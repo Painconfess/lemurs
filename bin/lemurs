@@ -551,10 +551,10 @@ run_morris_agent() {
   selected_agent=$1
   if [ "$selected_agent" = codex ]; then
     command -v codex >/dev/null 2>&1 || die "Codex CLI is not installed"
-    codex -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
+    codex -c "developer_instructions=$PROMPT"
   else
     command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not installed"
-    claude --append-system-prompt "$PROMPT" "$SESSION_PROMPT"
+    claude --append-system-prompt "$PROMPT"
   fi
 }
 
@@ -677,6 +677,13 @@ choose_plan_interactively() {
   validate_plan_name "$CHOSEN_PLAN"
 }
 
+remove_plan_directory() {
+  removal_name=$1
+  removal_dir="$ROOT/.lemurs/plans/$removal_name"
+  rm -rf "$removal_dir" || die "cannot delete plan: $removal_name"
+  [ ! -e "$removal_dir" ] && [ ! -L "$removal_dir" ] || die "cannot delete plan: $removal_name"
+}
+
 cmd_delete() {
   require_initialized
   delete_plan=""
@@ -711,8 +718,7 @@ cmd_delete() {
     say "Plan kept: $delete_plan"
     return
   fi
-  rm -rf "$delete_plan_dir" || die "cannot delete plan: $delete_plan"
-  [ ! -e "$delete_plan_dir" ] && [ ! -L "$delete_plan_dir" ] || die "cannot delete plan: $delete_plan"
+  remove_plan_directory "$delete_plan"
   release_lock
   say "Plan deleted: $delete_plan"
 }
@@ -901,13 +907,6 @@ Edit this file directly: $meeting_file
 $(sed -n '1,$p' "$meeting_file")
 
 This is a fresh Morris meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, inspect the repository before asking questions whose answers are discoverable there. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, remove Open Questions and set its status to active; Lemurs will validate it and ask the user for final confirmation after this session."
-  if [ "$morris_new" -eq 1 ]; then
-    SESSION_PROMPT="Let's start the Morris meeting for plan '$morris_plan'."
-  elif [ "$meeting_kind" = revision ]; then
-    SESSION_PROMPT="Let's continue the Morris meeting and safely revise plan '$morris_plan'."
-  else
-    SESSION_PROMPT="Let's continue the Morris meeting for plan '$morris_plan'."
-  fi
   say "Starting Morris meeting for $morris_plan with $morris_agent..."
   run_morris_agent "$morris_agent"
   morris_status=$?
@@ -917,6 +916,22 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     return "$morris_status"
   fi
   candidate_status=$(plan_status "$meeting_file")
+  if [ "$candidate_status" = delete-requested ]; then
+    if confirm "Delete plan '$morris_plan' and all of its retained data? This cannot be undone."; then
+      remove_plan_directory "$morris_plan"
+      release_lock
+      say "Plan deleted: $morris_plan"
+      return
+    fi
+    if [ "$meeting_kind" = draft ]; then
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore draft status"
+    else
+      rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot restore revision status"
+    fi
+    release_lock
+    say "Plan kept: $morris_plan"
+    return
+  fi
   if [ "$meeting_kind" = draft ] && [ "$candidate_status" = draft ]; then
     if ! validate_draft_identity "$meeting_file" "$morris_plan"; then
       warn "invalid draft was retained for recovery"
@@ -928,7 +943,7 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     say "Draft saved: $morris_plan"
     return
   fi
-  [ "$candidate_status" = active ] || die "Morris candidate must remain draft or become active"
+  [ "$candidate_status" = active ] || die "Morris candidate status must be draft, active, or delete-requested (found '${candidate_status:-missing}')"
   if ! validate_active_plan "$meeting_file" "$morris_plan"; then
     warn "candidate was retained for the next Morris session"
     release_lock

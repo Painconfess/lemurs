@@ -27,10 +27,22 @@ printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
 
 prompt=""
 visible_prompt=""
+hidden_prompt_next=0
 for argument in "$@"; do
-  visible_prompt=$argument
+  if [ "$hidden_prompt_next" -eq 1 ]; then
+    prompt=$argument
+    hidden_prompt_next=0
+    continue
+  fi
+  case "$argument" in
+    -c|--append-system-prompt)
+      hidden_prompt_next=1
+      continue
+      ;;
+  esac
   case "$argument" in
     *"--- Living plan ---"*|*"--- Active plan ---"*) prompt=$argument ;;
+    *) visible_prompt=$argument ;;
   esac
 done
 [ -n "$prompt" ] || prompt=$visible_prompt
@@ -90,6 +102,10 @@ EOF
         ;;
       mutate_done)
         sed 's/immutable completed behavior/changed completed behavior/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      request_delete)
+        sed 's/^status: .*/status: delete-requested/' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
       save) ;;
@@ -315,22 +331,45 @@ test_morris_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (repository-root)" || return 1
   assert_contains "$MOCK_LOG" "Supplemental CLAUDE.md (src)" || return 1
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (src)" || return 1
-  grep -Fqx "VISIBLE=Let's start the Morris meeting for plan 'instructed'." "$MOCK_LOG" || fail "Morris exposed more than the brief meeting opener" || return 1
+  grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Morris received a synthetic visible prompt" || return 1
   assert_contains "$MOCK_LOG" "developer_instructions=" || return 1
   assert_contains "$MOCK_LOG" "plan name is only an identifier" || return 1
+  assert_contains "$MOCK_LOG" "refer to yourself as Morris" || return 1
+  assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
+  assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
   supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"
 }
 
-test_claude_uses_brief_morris_opener() {
+test_claude_starts_morris_without_synthetic_prompt() {
   new_repo "claude-morris-opener"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new claude-plan --agent claude >/dev/null || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   assert_contains "$MOCK_LOG" "--append-system-prompt" || return 1
-  grep -Fqx "VISIBLE=Let's start the Morris meeting for plan 'claude-plan'." "$MOCK_LOG" || fail "Claude exposed more than the brief meeting opener"
+  grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Morris received a synthetic visible prompt"
+}
+
+test_morris_plan_deletion_request() {
+  new_repo "morris-delete"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  cancelled_output=$(printf 'n\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" morris --new keep-draft) || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans/keep-draft" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/keep-draft/plan.md" "status: draft" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/keep-draft/plan.md" "status: delete-requested" || return 1
+  case "$cancelled_output" in *"Plan kept: keep-draft"*) ;; *) fail "cancelled Morris deletion was not reported"; return 1 ;; esac
+
+  deleted_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" morris keep-draft) || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/keep-draft" ] || fail "Morris deletion request retained the draft" || return 1
+  case "$deleted_output" in *"Plan deleted: keep-draft"*) ;; *) fail "confirmed Morris deletion was not reported"; return 1 ;; esac
+
+  activate_plan remove-active || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" morris remove-active >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/remove-active" ] || fail "Morris deletion request retained the active plan"
 }
 
 test_mort_order_reports_and_completion() {
@@ -345,6 +384,9 @@ test_mort_order_reports_and_completion() {
   assert_contains "$plan_file" "### T002 [pending]" || return 1
   assert_contains "$MOCK_LOG" "Selected task" || return 1
   assert_contains "$MOCK_LOG" "### T001 [pending]" || return 1
+  assert_contains "$MOCK_LOG" "refer to yourself as Mort" || return 1
+  assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
+  assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
   assert_file "$TEST_REPO/implementation.txt" || return 1
   first_reports=$(find "$TEST_REPO/.lemurs/plans/ordered/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$first_reports" 1 || return 1
@@ -513,7 +555,8 @@ run_test "initialization and configuration precedence" test_init_and_config_prec
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
-run_test "Claude Morris uses hidden guidance and a brief opener" test_claude_uses_brief_morris_opener
+run_test "Claude Morris uses hidden guidance without a synthetic prompt" test_claude_starts_morris_without_synthetic_prompt
+run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morris_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery

@@ -34,7 +34,7 @@ Add the first account-creation path to the mobile application.
 - Verify: Run the authentication service tests.
 ```
 
-Plan statuses are `draft`, `active`, and `completed`. Task statuses are `pending`, `done`, and `blocked`. Drafts may contain `## Open Questions`; active plans may not.
+Persistent plan statuses are `draft`, `active`, and `completed`. During a Morris meeting only, `delete-requested` is allowed as a transient control signal after the user explicitly asks to delete the current plan; Lemurs must never retain that status. Task statuses are `pending`, `done`, and `blocked`. Drafts may contain `## Open Questions`; active plans may not.
 
 Acceptance criteria describe observable behavior or preserved engineering outcomes. Scope is brief and always includes both an `Includes` and an `Excludes` item. Decisions include rationale or a “do not” constraint only when it prevents likely drift.
 
