@@ -229,7 +229,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.0.1" || return 1
+  assert_equals "$installed_version" "lemurs 1.1.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -323,7 +323,7 @@ test_morris_activation_and_instruction_order() {
   printf '%s\n' CHILD_AGENTS >src/AGENTS.md
   printf '%s\n' CHILD_CLAUDE >src/CLAUDE.md
   cd src || return 1
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new instructed >/dev/null || return 1
+  morris_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new instructed) || return 1
   plan_file="$TEST_REPO/.lemurs/plans/instructed/plan.md"
   assert_contains "$plan_file" "status: active" || return 1
   assert_not_contains "$plan_file" "## Open Questions" || return 1
@@ -337,6 +337,7 @@ test_morris_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "refer to yourself as Morris" || return 1
   assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
   assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
+  case "$morris_output" in *"Starting the meeting with Morris for instructed..."*) ;; *) fail "Morris start message was not reported naturally"; return 1 ;; esac
   supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"

@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.0.1"
+LEMURS_VERSION="1.1.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -907,7 +907,7 @@ Edit this file directly: $meeting_file
 $(sed -n '1,$p' "$meeting_file")
 
 This is a fresh Morris meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, inspect the repository before asking questions whose answers are discoverable there. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, remove Open Questions and set its status to active; Lemurs will validate it and ask the user for final confirmation after this session."
-  say "Starting Morris meeting for $morris_plan with $morris_agent..."
+  say "Starting the meeting with Morris for $morris_plan..."
   run_morris_agent "$morris_agent"
   morris_status=$?
   if [ "$morris_status" -ne 0 ]; then
