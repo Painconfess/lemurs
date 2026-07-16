@@ -53,7 +53,7 @@ Configuration precedence is invocation flag, project configuration, global confi
 
 Without a plan argument, Morris and Mort show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
-Morris saves unfinished meetings as drafts. Active-plan changes use `revision.md` and are applied only after validation and explicit approval; completed task sections remain immutable. Mort accepts active plans only, never skips a blocked task, allows dirty worktrees with a warning, and never commits or reverts changes.
+Morris opens with a short meeting message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Morris saves unfinished meetings as drafts. Active-plan changes use `revision.md` and are applied only after validation and explicit approval; completed task sections remain immutable. Mort accepts active plans only, never skips a blocked task, allows dirty worktrees with a warning, and never commits or reverts changes.
 
 ## Test
 

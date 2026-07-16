@@ -26,9 +26,15 @@ printf 'PROVIDER=%s\n' "$provider" >>"${MOCK_LOG:?}"
 printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
 
 prompt=""
+visible_prompt=""
 for argument in "$@"; do
-  prompt=$argument
+  visible_prompt=$argument
+  case "$argument" in
+    *"--- Living plan ---"*|*"--- Active plan ---"*) prompt=$argument ;;
+  esac
 done
+[ -n "$prompt" ] || prompt=$visible_prompt
+printf 'VISIBLE=%s\n' "$visible_prompt" >>"$MOCK_LOG"
 
 case "$prompt" in
   *"--- Living plan ---"*)
@@ -207,7 +213,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.0.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.0.1" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -272,9 +278,22 @@ test_morris_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (repository-root)" || return 1
   assert_contains "$MOCK_LOG" "Supplemental CLAUDE.md (src)" || return 1
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (src)" || return 1
+  grep -Fqx "VISIBLE=Let's start the Morris meeting for plan 'instructed'." "$MOCK_LOG" || fail "Morris exposed more than the brief meeting opener" || return 1
+  assert_contains "$MOCK_LOG" "developer_instructions=" || return 1
+  assert_contains "$MOCK_LOG" "plan name is only an identifier" || return 1
   supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"
+}
+
+test_claude_uses_brief_morris_opener() {
+  new_repo "claude-morris-opener"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new claude-plan --agent claude >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
+  assert_contains "$MOCK_LOG" "--append-system-prompt" || return 1
+  grep -Fqx "VISIBLE=Let's start the Morris meeting for plan 'claude-plan'." "$MOCK_LOG" || fail "Claude exposed more than the brief meeting opener"
 }
 
 test_mort_order_reports_and_completion() {
@@ -449,6 +468,7 @@ run_test "installation and upgrades in paths with spaces" test_install_and_upgra
 run_test "initialization and configuration precedence" test_init_and_config_precedence
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
 run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
+run_test "Claude Morris uses hidden guidance and a brief opener" test_claude_uses_brief_morris_opener
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery
