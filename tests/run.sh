@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+
+set -u
+
+PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
+LEMURS="$PROJECT_DIR/bin/lemurs"
+TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-tests.XXXXXX") || exit 1
+MOCK_BIN="$TEST_TMP/mock bin"
+MOCK_LOG="$TEST_TMP/provider.log"
+PASS_COUNT=0
+FAIL_COUNT=0
+
+cleanup() {
+  rm -rf "$TEST_TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+mkdir -p "$MOCK_BIN"
+
+cat >"$MOCK_BIN/provider-mock" <<'MOCK'
+#!/usr/bin/env bash
+set -u
+
+provider=$(basename -- "$0")
+printf 'PROVIDER=%s\n' "$provider" >>"${MOCK_LOG:?}"
+printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
+
+prompt=""
+for argument in "$@"; do
+  prompt=$argument
+done
+
+case "$prompt" in
+  *"--- Living plan ---"*)
+    plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
+    plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
+    case "${MOCK_ACTION:-save}" in
+      activate)
+        plan_title=$(printf '%s\n' "$plan_name" | awk -F- '{ for (i=1;i<=NF;i++) printf "%s%s", (i==1?"":" "), (i==1?toupper(substr($i,1,1)) substr($i,2):$i); print "" }')
+        cat >"$plan_file" <<EOF
+---
+lemurs: 1
+name: $plan_name
+status: active
+updated: 2026-07-17T10:30:00Z
+---
+
+# $plan_title
+
+## Goal
+Deliver the tested outcome.
+
+## Acceptance Criteria
+- The requested behavior is observable.
+- Existing behavior remains unchanged.
+
+## Scope
+- Includes: the requested implementation and tests.
+- Excludes: unrelated features and automatic commits.
+
+## Decisions
+- Reuse repository conventions to limit drift.
+
+## Tasks
+
+### T001 [pending] Implement the first objective
+- Change: Add the first cohesive behavior.
+- Done when: The first behavior works.
+- Verify: Run its focused tests.
+EOF
+        if [ "${MOCK_PLAN_TASKS:-1}" = 2 ]; then
+          cat >>"$plan_file" <<'EOF'
+
+### T002 [pending] Implement the second objective
+- Change: Add the dependent behavior.
+- Done when: The dependent behavior works.
+- Verify: Run its focused tests.
+EOF
+        fi
+        ;;
+      unblock)
+        sed 's/### T001 \[blocked\]/### T001 [pending]/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      mutate_done)
+        sed 's/immutable completed behavior/changed completed behavior/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      save) ;;
+    esac
+    exit "${MOCK_EXIT:-0}"
+    ;;
+esac
+
+if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
+  printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
+fi
+
+if [ "${MOCK_ECHO_CONTRACT:-0}" = 1 ]; then
+  printf '%s\n' 'LEMURS_OUTCOME: done|blocked|retry'
+fi
+
+if [ "${MOCK_MALFORMED:-0}" = 1 ]; then
+  printf '%s\n' 'agent returned without the result contract'
+else
+  printf 'LEMURS_OUTCOME: %s\n' "${MOCK_OUTCOME:-done}"
+  printf 'LEMURS_SUMMARY: %s\n' "${MOCK_SUMMARY:-implemented selected task}"
+  printf 'LEMURS_VERIFICATION: %s\n' "${MOCK_VERIFICATION:-focused tests passed}"
+  printf 'LEMURS_DETAILS: %s\n' "${MOCK_DETAILS:-none}"
+fi
+exit "${MOCK_EXIT:-0}"
+MOCK
+
+chmod +x "$MOCK_BIN/provider-mock"
+cp "$MOCK_BIN/provider-mock" "$MOCK_BIN/codex"
+cp "$MOCK_BIN/provider-mock" "$MOCK_BIN/claude"
+chmod +x "$MOCK_BIN/codex" "$MOCK_BIN/claude"
+
+export PATH="$MOCK_BIN:$PATH"
+export MOCK_LOG
+
+fail() {
+  printf '    %s\n' "$*" >&2
+  return 1
+}
+
+assert_file() {
+  [ -f "$1" ] || fail "expected file: $1"
+}
+
+assert_dir() {
+  [ -d "$1" ] || fail "expected directory: $1"
+}
+
+assert_contains() {
+  grep -Fq -- "$2" "$1" || fail "expected '$2' in $1"
+}
+
+assert_not_contains() {
+  if grep -Fq -- "$2" "$1"; then
+    fail "did not expect '$2' in $1"
+  fi
+}
+
+assert_equals() {
+  [ "$1" = "$2" ] || fail "expected '$2', got '$1'"
+}
+
+new_repo() {
+  repo_label=$1
+  TEST_REPO="$TEST_TMP/$repo_label"
+  TEST_HOME="$TEST_TMP/home-$repo_label"
+  mkdir -p "$TEST_REPO" "$TEST_HOME"
+  git -C "$TEST_REPO" init -q
+  : >"$MOCK_LOG"
+}
+
+init_repo() {
+  HOME="$TEST_HOME" "$LEMURS" init --agent codex >/dev/null
+}
+
+activate_plan() {
+  activate_name=$1
+  activate_tasks=${2:-1}
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS="$activate_tasks" "$LEMURS" morris --new "$activate_name" >/dev/null
+}
+
+write_active_plan() {
+  manual_name=$1
+  manual_time=$2
+  mkdir -p "$TEST_REPO/.lemurs/plans/$manual_name/runs"
+  cat >"$TEST_REPO/.lemurs/plans/$manual_name/plan.md" <<EOF
+---
+lemurs: 1
+name: $manual_name
+status: active
+updated: $manual_time
+---
+
+# Manual plan
+
+## Goal
+Exercise Mort.
+
+## Acceptance Criteria
+- The task result is observable.
+
+## Scope
+- Includes: one test task.
+- Excludes: unrelated work.
+
+## Decisions
+- Keep the fixture small.
+
+## Tasks
+
+### T001 [pending] Run the manual task
+- Change: Implement the selected behavior.
+- Done when: The behavior is present.
+- Verify: Run the focused check.
+EOF
+}
+
+test_install_and_upgrade() {
+  install_prefix="$TEST_TMP/prefix with spaces"
+  HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
+  assert_file "$install_prefix/bin/lemurs" || return 1
+  assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
+  installed_version=$("$install_prefix/bin/lemurs" --version)
+  assert_equals "$installed_version" "lemurs 1.0.0" || return 1
+  printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
+  HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
+  assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
+}
+
+test_init_and_config_precedence() {
+  new_repo "config repo with spaces"
+  cd "$TEST_REPO" || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  initial_agent=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
+  assert_equals "$initial_agent" claude || return 1
+  HOME="$TEST_HOME" "$LEMURS" init --agent codex >/dev/null || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans" || return 1
+  ignore_count=$(grep -Fxc '/.lemurs/' "$TEST_REPO/.gitignore")
+  assert_equals "$ignore_count" 1 || return 1
+  effective_agent=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
+  assert_equals "$effective_agent" codex || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-mode interactive >/dev/null || return 1
+  effective_mode=$(HOME="$TEST_HOME" "$LEMURS" config get mort_mode)
+  assert_equals "$effective_mode" interactive || return 1
+  display=$(HOME="$TEST_HOME" "$LEMURS" config)
+  case "$display" in *"agent=codex (project)"*"mort_mode=interactive (project)"*) ;; *) fail "effective configuration did not report project sources"; return 1 ;; esac
+  write_active_plan invocation-flags 2026-07-17T10:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-flags --agent claude --autonomous >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-flags/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Mode: `autonomous`'
+}
+
+test_unsafe_names_and_noninteractive_selector() {
+  new_repo "selection"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  if HOME="$TEST_HOME" "$LEMURS" morris --new '../escape' >/dev/null 2>&1; then
+    fail "unsafe plan name was accepted"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" morris </dev/null >/dev/null 2>&1; then
+    fail "non-interactive Morris selector was accepted"
+    return 1
+  fi
+  [ ! -e "$TEST_REPO/escape" ] || fail "unsafe plan escaped state directory"
+}
+
+test_morris_activation_and_instruction_order() {
+  new_repo "morris-instructions"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  printf '%s\n' ROOT_AGENTS >AGENTS.md
+  printf '%s\n' ROOT_CLAUDE >CLAUDE.md
+  mkdir -p src
+  printf '%s\n' CHILD_AGENTS >src/AGENTS.md
+  printf '%s\n' CHILD_CLAUDE >src/CLAUDE.md
+  cd src || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new instructed >/dev/null || return 1
+  plan_file="$TEST_REPO/.lemurs/plans/instructed/plan.md"
+  assert_contains "$plan_file" "status: active" || return 1
+  assert_not_contains "$plan_file" "## Open Questions" || return 1
+  assert_contains "$MOCK_LOG" "Supplemental CLAUDE.md (repository-root)" || return 1
+  assert_contains "$MOCK_LOG" "Primary AGENTS.md (repository-root)" || return 1
+  assert_contains "$MOCK_LOG" "Supplemental CLAUDE.md (src)" || return 1
+  assert_contains "$MOCK_LOG" "Primary AGENTS.md (src)" || return 1
+  supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
+  primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
+  [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"
+}
+
+test_mort_order_reports_and_completion() {
+  new_repo "mort-order"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan ordered 2 || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_ECHO_CONTRACT=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/implementation.txt" "$LEMURS" mort ordered >/dev/null || return 1
+  plan_file="$TEST_REPO/.lemurs/plans/ordered/plan.md"
+  assert_contains "$plan_file" "### T001 [done]" || return 1
+  assert_contains "$plan_file" "### T002 [pending]" || return 1
+  assert_contains "$MOCK_LOG" "Selected task" || return 1
+  assert_contains "$MOCK_LOG" "### T001 [pending]" || return 1
+  assert_file "$TEST_REPO/implementation.txt" || return 1
+  first_reports=$(find "$TEST_REPO/.lemurs/plans/ordered/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$first_reports" 1 || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort --latest >/dev/null || return 1
+  assert_contains "$plan_file" "status: completed" || return 1
+  assert_contains "$plan_file" "### T002 [done]" || return 1
+  assert_contains "$MOCK_LOG" "### T002 [pending]" || return 1
+  report_count=$(find "$TEST_REPO/.lemurs/plans/ordered/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$report_count" 2
+}
+
+test_latest_uses_updated_time() {
+  new_repo "latest"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan older 2026-07-17T10:00:00Z
+  write_active_plan newer 2026-07-17T11:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort --latest >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/newer/plan.md" "status: completed" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/older/plan.md" "status: active"
+}
+
+test_blocker_and_morris_recovery() {
+  new_repo "blocker"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan blocked-work 2 || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_DETAILS='missing product decision' "$LEMURS" mort blocked-work >/dev/null 2>&1 || true
+  plan_file="$TEST_REPO/.lemurs/plans/blocked-work/plan.md"
+  assert_contains "$plan_file" "### T001 [blocked]" || return 1
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" "$LEMURS" mort blocked-work >/dev/null 2>&1; then
+    fail "blocked Mort invocation succeeded"
+    return 1
+  fi
+  assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
+  blocked_reports=$(find "$TEST_REPO/.lemurs/plans/blocked-work/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$blocked_reports" 2 || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris blocked-work >/dev/null || return 1
+  assert_contains "$plan_file" "### T001 [pending]" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/blocked-work/revision.md" ] || fail "approved revision was not removed"
+}
+
+test_retry_malformed_and_interruption() {
+  new_repo "retry"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan retryable 2026-07-17T10:00:00Z
+  if env HOME="$TEST_HOME" MOCK_MALFORMED=1 "$LEMURS" mort retryable >/dev/null 2>&1; then
+    fail "malformed agent result succeeded"
+    return 1
+  fi
+  plan_file="$TEST_REPO/.lemurs/plans/retryable/plan.md"
+  assert_contains "$plan_file" "### T001 [pending]" || return 1
+  first_report=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$first_report" "## Retry Details" || return 1
+  if env HOME="$TEST_HOME" MOCK_EXIT=130 "$LEMURS" mort retryable >/dev/null 2>&1; then
+    fail "interrupted agent result succeeded"
+    return 1
+  fi
+  assert_contains "$plan_file" "### T001 [pending]" || return 1
+  report_count=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$report_count" 2
+}
+
+test_interactive_confirmation() {
+  new_repo "interactive"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan hands-on 2026-07-17T10:00:00Z
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/hands-on/plan.md" "status: completed" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Mode: `interactive`'
+}
+
+test_revision_preserves_completed_tasks() {
+  new_repo "immutable-revision"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  mkdir -p "$TEST_REPO/.lemurs/plans/safe-revision/runs"
+  cat >"$TEST_REPO/.lemurs/plans/safe-revision/plan.md" <<'EOF'
+---
+lemurs: 1
+name: safe-revision
+status: active
+updated: 2026-07-17T10:00:00Z
+---
+
+# Safe revision
+
+## Goal
+Keep completed work immutable.
+
+## Acceptance Criteria
+- Completed behavior stays unchanged.
+
+## Scope
+- Includes: safe replanning.
+- Excludes: rewriting completed work.
+
+## Decisions
+- Preserve task history.
+
+## Tasks
+
+### T001 [done] Preserve immutable completed behavior
+- Change: Keep immutable completed behavior.
+- Done when: Completed behavior remains.
+- Verify: Compare the completed task section.
+
+### T002 [pending] Finish remaining work
+- Change: Implement remaining behavior.
+- Done when: Remaining behavior works.
+- Verify: Run focused tests.
+EOF
+  if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=mutate_done "$LEMURS" morris safe-revision >/dev/null 2>&1; then
+    fail "unsafe completed-task revision was approved"
+    return 1
+  fi
+  assert_contains "$TEST_REPO/.lemurs/plans/safe-revision/plan.md" "immutable completed behavior" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/safe-revision/plan.md" "changed completed behavior" || return 1
+  assert_file "$TEST_REPO/.lemurs/plans/safe-revision/revision.md"
+}
+
+test_lock_rejects_concurrent_change() {
+  new_repo "locking"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  mkdir "$TEST_REPO/.lemurs/.lock" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+    rmdir "$TEST_REPO/.lemurs/.lock"
+    fail "concurrent state mutation ignored the lock"
+    return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  rmdir "$TEST_REPO/.lemurs/.lock"
+  configured=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
+  assert_equals "$configured" codex
+}
+
+run_test() {
+  test_name=$1
+  shift
+  printf 'test: %s\n' "$test_name"
+  if ( "$@" ); then
+    PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  ok\n'
+  else
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    printf '  FAIL\n'
+  fi
+}
+
+run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
+run_test "initialization and configuration precedence" test_init_and_config_precedence
+run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
+run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
+run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
+run_test "--latest uses updated timestamps" test_latest_uses_updated_time
+run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery
+run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
+run_test "interactive Mort confirmation" test_interactive_confirmation
+run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
+run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
+
+printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
+[ "$FAIL_COUNT" -eq 0 ]

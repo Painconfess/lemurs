@@ -1,0 +1,41 @@
+# Lemurs plan format contract (schema 1)
+
+Plans are concise Markdown with YAML-like frontmatter. Schema `lemurs: 1` must remain readable. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
+
+```markdown
+---
+lemurs: 1
+name: email-registration
+status: active
+updated: 2026-07-17T10:30:00Z
+---
+
+# Email registration
+
+## Goal
+Add the first account-creation path to the mobile application.
+
+## Acceptance Criteria
+- As a mobile application user, I can register with my email and password.
+- Existing sign-in behavior remains unchanged.
+
+## Scope
+- Includes: registration UI, backend integration, validation, and tests.
+- Excludes: social login, email verification, and password reset.
+
+## Decisions
+- Reuse the existing authentication client.
+
+## Tasks
+
+### T001 [pending] Add the registration service operation
+- Change: Add the service contract and expected error mapping.
+- Done when: Success and expected failures work through the service layer.
+- Verify: Run the authentication service tests.
+```
+
+Plan statuses are `draft`, `active`, and `completed`. Task statuses are `pending`, `done`, and `blocked`. Drafts may contain `## Open Questions`; active plans may not.
+
+Acceptance criteria describe observable behavior or preserved engineering outcomes. Scope is brief and always includes both an `Includes` and an `Excludes` item. Decisions include rationale or a “do not” constraint only when it prevents likely drift.
+
+Tasks are cohesive objectives, not file inventories or arbitrary layer splits. Each task has non-empty `Change`, `Done when`, and `Verify` items. File order is execution order. Task IDs remain stable. Completed task headers and bodies are immutable.

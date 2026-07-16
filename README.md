@@ -1,2 +1,66 @@
-# lemurs
-Coding agent tool for collaborative planning and execution using less context
+# Lemurs
+
+Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execution. It wraps the installed Codex or Claude Code CLI; it does not use provider APIs.
+
+Morris runs structured planning meetings inside a Git repository. Mort opens a fresh coding-agent session for exactly the first unfinished task, records the result, and exits. Plans and retained run reports live in the gitignored `.lemurs/` directory.
+
+## Install
+
+Lemurs supports Bash 3.2 (including the Bash shipped with macOS) and is designed to remain portable to Windows Git Bash.
+
+```bash
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+lemurs --version
+```
+
+Choose another installation root with `./install.sh --prefix DIR`. An update replaces the executable and built-in instructions without touching project plans:
+
+```bash
+git pull --ff-only
+./install.sh
+lemurs --version
+```
+
+## Start a repository
+
+```bash
+cd path/to/git-repository
+lemurs init --agent codex --mort-mode autonomous
+lemurs morris --new email-registration
+lemurs mort email-registration
+```
+
+`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts the provider normally and asks you to confirm the task outcome afterward.
+
+## Commands
+
+```text
+lemurs init [--agent codex|claude] [--mort-mode autonomous|interactive]
+
+lemurs config
+lemurs config get KEY
+lemurs config set KEY VALUE
+lemurs config --global get KEY
+lemurs config --global set KEY VALUE
+
+lemurs morris [PLAN | --new PLAN | --latest] [--agent codex|claude]
+lemurs mort [PLAN | --latest] [--agent codex|claude]
+            [--autonomous|--interactive]
+```
+
+Configuration precedence is invocation flag, project configuration, global configuration, then agent detection (or the autonomous Mort default). Global configuration is stored under `$XDG_CONFIG_HOME/lemurs/config`, falling back to `$HOME/.config/lemurs/config`.
+
+Without a plan argument, Morris and Mort show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
+
+Morris saves unfinished meetings as drafts. Active-plan changes use `revision.md` and are applied only after validation and explicit approval; completed task sections remain immutable. Mort accepts active plans only, never skips a blocked task, allows dirty worktrees with a warning, and never commits or reverts changes.
+
+## Test
+
+The suite uses mocked Codex and Claude executables and does not require either provider:
+
+```bash
+bash tests/run.sh
+```
+
+Run the same command manually in Windows Git Bash after installation changes or Windows-specific work. Linux compatibility is best-effort in v1; no multi-platform CI matrix is maintained.

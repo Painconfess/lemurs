@@ -1,0 +1,1140 @@
+#!/usr/bin/env bash
+
+# Lemurs v1. Bash 3.2 is the portability baseline.
+
+set -u
+
+LEMURS_VERSION="1.0.0"
+PROGRAM_NAME="lemurs"
+INVOCATION_DIR=$(pwd -P)
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
+LOCK_DIR=""
+ROOT=""
+RESOLVED_VALUE=""
+RESOLVED_SOURCE=""
+
+say() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf '%s: warning: %s\n' "$PROGRAM_NAME" "$*" >&2
+}
+
+die() {
+  printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  lemurs init [--agent codex|claude] [--mort-mode autonomous|interactive]
+
+  lemurs config
+  lemurs config get KEY
+  lemurs config set KEY VALUE
+  lemurs config --global get KEY
+  lemurs config --global set KEY VALUE
+
+  lemurs morris
+  lemurs morris PLAN
+  lemurs morris --new PLAN
+  lemurs morris --latest
+  lemurs morris PLAN --agent codex|claude
+
+  lemurs mort
+  lemurs mort PLAN
+  lemurs mort --latest
+  lemurs mort PLAN --agent codex|claude
+  lemurs mort PLAN --autonomous|--interactive
+EOF
+}
+
+release_lock() {
+  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
+    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
+  LOCK_DIR=""
+}
+
+signal_exit() {
+  release_lock
+  exit 130
+}
+
+trap 'release_lock' EXIT
+trap 'signal_exit' HUP INT TERM
+
+acquire_lock() {
+  requested_lock=$1
+  if ! mkdir "$requested_lock" 2>/dev/null; then
+    die "state is locked by another Lemurs process: $requested_lock"
+  fi
+  LOCK_DIR=$requested_lock
+  printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+}
+
+require_git_root() {
+  ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this command inside a Git repository"
+  ROOT=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P)
+}
+
+require_initialized() {
+  require_git_root
+  [ -d "$ROOT/.lemurs/plans" ] || die "Lemurs is not initialized; run 'lemurs init' first"
+}
+
+global_config_path() {
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    printf '%s\n' "$XDG_CONFIG_HOME/lemurs/config"
+  else
+    [ -n "${HOME:-}" ] || die "HOME is not set"
+    printf '%s\n' "$HOME/.config/lemurs/config"
+  fi
+}
+
+normalize_key() {
+  case "$1" in
+    agent) printf '%s\n' agent ;;
+    mort_mode|mort-mode) printf '%s\n' mort_mode ;;
+    *) die "unknown configuration key: $1" ;;
+  esac
+}
+
+validate_setting() {
+  case "$1" in
+    agent)
+      case "$2" in codex|claude) return 0 ;; esac
+      die "agent must be 'codex' or 'claude'"
+      ;;
+    mort_mode)
+      case "$2" in autonomous|interactive) return 0 ;; esac
+      die "mort_mode must be 'autonomous' or 'interactive'"
+      ;;
+  esac
+}
+
+config_read() {
+  config_file=$1
+  config_key=$2
+  [ -f "$config_file" ] || return 1
+  awk -F= -v key="$config_key" '
+    $1 == key {
+      sub(/^[^=]*=/, "")
+      value = $0
+      found = 1
+    }
+    END {
+      if (found) print value
+      else exit 1
+    }
+  ' "$config_file"
+}
+
+config_write() {
+  config_file=$1
+  config_key=$2
+  config_value=$3
+  config_dir=$(dirname -- "$config_file")
+  mkdir -p "$config_dir" || die "cannot create configuration directory: $config_dir"
+  config_tmp="$config_file.tmp.$$"
+  if [ -f "$config_file" ]; then
+    awk -F= -v key="$config_key" '$1 != key { print }' "$config_file" >"$config_tmp" || {
+      rm -f "$config_tmp"
+      die "cannot update configuration"
+    }
+  else
+    : >"$config_tmp" || die "cannot create configuration: $config_file"
+  fi
+  printf '%s=%s\n' "$config_key" "$config_value" >>"$config_tmp"
+  chmod 600 "$config_tmp" 2>/dev/null || true
+  mv -f "$config_tmp" "$config_file" || die "cannot replace configuration: $config_file"
+}
+
+detect_agent() {
+  if command -v codex >/dev/null 2>&1; then
+    printf '%s\n' codex
+  elif command -v claude >/dev/null 2>&1; then
+    printf '%s\n' claude
+  else
+    return 1
+  fi
+}
+
+resolve_setting() {
+  setting_key=$1
+  invocation_value=${2:-}
+  if [ -n "$invocation_value" ]; then
+    RESOLVED_VALUE=$invocation_value
+    RESOLVED_SOURCE=invocation
+    return
+  fi
+  if [ -n "$ROOT" ] && project_value=$(config_read "$ROOT/.lemurs/config" "$setting_key" 2>/dev/null); then
+    RESOLVED_VALUE=$project_value
+    RESOLVED_SOURCE=project
+    return
+  fi
+  global_file=$(global_config_path)
+  if global_value=$(config_read "$global_file" "$setting_key" 2>/dev/null); then
+    RESOLVED_VALUE=$global_value
+    RESOLVED_SOURCE=global
+    return
+  fi
+  if [ "$setting_key" = agent ]; then
+    if detected_value=$(detect_agent); then
+      RESOLVED_VALUE=$detected_value
+      RESOLVED_SOURCE=detected
+      return
+    fi
+    die "no coding agent found; install Codex or Claude Code, or configure agent explicitly"
+  fi
+  RESOLVED_VALUE=autonomous
+  RESOLVED_SOURCE=default
+}
+
+validate_plan_name() {
+  case "$1" in
+    ""|*[!a-z0-9-]*|-*|*-) die "unsafe plan name '$1'; use lowercase letters, digits, and interior hyphens" ;;
+  esac
+}
+
+frontmatter_value() {
+  awk -v wanted="$2" '
+    NR == 1 && $0 != "---" { exit 1 }
+    NR > 1 && $0 == "---" { exit }
+    NR > 1 {
+      prefix = wanted ":"
+      if (index($0, prefix) == 1) {
+        value = substr($0, length(prefix) + 1)
+        sub(/^[[:space:]]+/, "", value)
+        print value
+        found = 1
+        exit
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$1"
+}
+
+utc_iso() {
+  date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+utc_stamp() {
+  date -u '+%Y%m%dT%H%M%SZ'
+}
+
+title_from_name() {
+  printf '%s\n' "$1" | awk -F- '{
+    for (i = 1; i <= NF; i++) {
+      if (i == 1) $i = toupper(substr($i, 1, 1)) substr($i, 2)
+      printf "%s%s", (i == 1 ? "" : " "), $i
+    }
+    printf "\n"
+  }'
+}
+
+create_draft() {
+  plan_name=$1
+  plan_dir="$ROOT/.lemurs/plans/$plan_name"
+  [ ! -e "$plan_dir" ] || die "plan already exists: $plan_name"
+  mkdir -p "$plan_dir/runs" || die "cannot create plan directory"
+  plan_title=$(title_from_name "$plan_name")
+  plan_time=$(utc_iso)
+  cat >"$plan_dir/plan.md" <<EOF
+---
+lemurs: 1
+name: $plan_name
+status: draft
+updated: $plan_time
+---
+
+# $plan_title
+
+## Goal
+Describe the user-visible or engineering outcome.
+
+## Acceptance Criteria
+- Describe an observable successful outcome.
+
+## Scope
+- Includes: define the work included in this plan.
+- Excludes: define nearby work that is intentionally excluded.
+
+## Decisions
+- Record only decisions that prevent likely implementation drift.
+
+## Open Questions
+- Resolve product and architectural questions before activation.
+
+## Tasks
+
+### T001 [pending] Define the first cohesive implementation objective
+- Change: Describe the outcome, not merely a list of files.
+- Done when: State the objective completion condition.
+- Verify: State the concrete verification method.
+EOF
+}
+
+plan_status() {
+  frontmatter_value "$1" status 2>/dev/null || true
+}
+
+first_unfinished() {
+  awk '
+    /^### T[0-9][0-9][0-9] \[(pending|blocked)\] / {
+      id = $2
+      state = $3
+      gsub(/^\[/, "", state)
+      gsub(/\]$/, "", state)
+      title = $0
+      sub(/^### T[0-9][0-9][0-9] \[(pending|blocked)\] /, "", title)
+      print id "|" state "|" title
+      exit
+    }
+  ' "$1"
+}
+
+select_task() {
+  task_line=$(first_unfinished "$1")
+  if [ -z "$task_line" ]; then
+    TASK_ID=""
+    TASK_STATUS=""
+    TASK_TITLE=""
+    return 1
+  fi
+  TASK_ID=${task_line%%|*}
+  task_rest=${task_line#*|}
+  TASK_STATUS=${task_rest%%|*}
+  TASK_TITLE=${task_rest#*|}
+  return 0
+}
+
+task_section() {
+  awk -v wanted="$2" '
+    /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      if (printing) exit
+      if ($2 == wanted) printing = 1
+    }
+    printing { print }
+  ' "$1"
+}
+
+validate_active_plan() {
+  candidate=$1
+  expected_name=$2
+  awk -v expected_name="$expected_name" '
+    function problem(message) {
+      print "plan validation: " message > "/dev/stderr"
+      invalid = 1
+    }
+    function finish_task() {
+      if (!in_task) return
+      if (!task_change) problem(task_id " is missing Change")
+      if (!task_done) problem(task_id " is missing Done when")
+      if (!task_verify) problem(task_id " is missing Verify")
+    }
+    NR == 1 {
+      if ($0 != "---") problem("frontmatter must begin on line 1")
+      front = 1
+      next
+    }
+    front && $0 == "---" {
+      front = 0
+      front_closed = 1
+      next
+    }
+    front {
+      if ($0 ~ /^lemurs:[[:space:]]*/) { value = $0; sub(/^lemurs:[[:space:]]*/, "", value); schema = value }
+      if ($0 ~ /^name:[[:space:]]*/) { value = $0; sub(/^name:[[:space:]]*/, "", value); plan_name = value }
+      if ($0 ~ /^status:[[:space:]]*/) { value = $0; sub(/^status:[[:space:]]*/, "", value); plan_status = value }
+      if ($0 ~ /^updated:[[:space:]]*/) { value = $0; sub(/^updated:[[:space:]]*/, "", value); updated = value }
+      next
+    }
+    $0 == "## Goal" { finish_task(); section = "goal"; goal = 1; next }
+    $0 == "## Acceptance Criteria" { finish_task(); section = "acceptance"; acceptance = 1; next }
+    $0 == "## Scope" { finish_task(); section = "scope"; scope = 1; next }
+    $0 == "## Decisions" { finish_task(); section = "decisions"; decisions = 1; next }
+    $0 == "## Open Questions" { open_questions = 1; section = "questions"; next }
+    $0 == "## Tasks" { finish_task(); section = "tasks"; tasks_heading = 1; next }
+    section == "goal" && $0 !~ /^[[:space:]]*$/ { goal_text = 1 }
+    section == "acceptance" && $0 ~ /^-[[:space:]]+/ { acceptance_items++ }
+    section == "scope" && $0 ~ /^-[[:space:]]*Includes:[[:space:]]+/ { includes = 1 }
+    section == "scope" && $0 ~ /^-[[:space:]]*Excludes:[[:space:]]+/ { excludes = 1 }
+    /^### / {
+      finish_task()
+      if (section != "tasks") problem("task appears outside Tasks section")
+      if ($0 !~ /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] .+/) {
+        problem("malformed task header: " $0)
+        in_task = 0
+        next
+      }
+      task_id = $2
+      task_state = $3
+      gsub(/^\[/, "", task_state)
+      gsub(/\]$/, "", task_state)
+      if (seen[task_id]++) problem("duplicate task ID " task_id)
+      if (plan_status == "completed" && task_state != "done") problem("completed plan contains unfinished task " task_id)
+      task_count++
+      in_task = 1
+      task_change = task_done = task_verify = 0
+      next
+    }
+    in_task && $0 ~ /^-[[:space:]]*Change:[[:space:]]+./ { task_change = 1 }
+    in_task && $0 ~ /^-[[:space:]]*Done when:[[:space:]]+./ { task_done = 1 }
+    in_task && $0 ~ /^-[[:space:]]*Verify:[[:space:]]+./ { task_verify = 1 }
+    END {
+      finish_task()
+      if (!front_closed) problem("frontmatter is not closed")
+      if (schema != "1") problem("lemurs schema must be 1")
+      if (plan_name != expected_name) problem("frontmatter name does not match directory")
+      if (plan_status != "active" && plan_status != "completed") problem("candidate status must be active or completed")
+      if (updated == "") problem("updated timestamp is required")
+      if (!goal || !goal_text) problem("Goal is required")
+      if (!acceptance || acceptance_items < 1) problem("Acceptance Criteria need at least one item")
+      if (!scope || !includes || !excludes) problem("Scope must state Includes and Excludes")
+      if (!decisions) problem("Decisions section is required")
+      if (!tasks_heading || task_count < 1) problem("at least one task is required")
+      if (plan_status == "active" && open_questions) problem("active plans may not contain Open Questions")
+      exit invalid ? 1 : 0
+    }
+  ' "$candidate"
+}
+
+validate_draft_identity() {
+  draft_file=$1
+  draft_name=$2
+  draft_schema=$(frontmatter_value "$draft_file" lemurs 2>/dev/null || true)
+  draft_file_name=$(frontmatter_value "$draft_file" name 2>/dev/null || true)
+  draft_status=$(frontmatter_value "$draft_file" status 2>/dev/null || true)
+  draft_updated=$(frontmatter_value "$draft_file" updated 2>/dev/null || true)
+  draft_frontmatter=0
+  if awk 'NR == 1 && $0 == "---" { opened=1; next } opened && $0 == "---" { found=1; exit } END { exit found ? 0 : 1 }' "$draft_file"; then
+    draft_frontmatter=1
+  fi
+  if [ "$draft_frontmatter" -ne 1 ] || [ "$draft_schema" != 1 ] || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ] || [ -z "$draft_updated" ]; then
+    warn "draft frontmatter must retain schema 1, its directory name, draft status, and an updated timestamp"
+    return 1
+  fi
+  return 0
+}
+
+validate_revision_safety() {
+  original=$1
+  revised=$2
+  safety_dir="$ROOT/.lemurs/.safety.$$"
+  mkdir "$safety_dir" || return 1
+  awk '/^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / { state=$3; gsub(/[\[\]]/, "", state); print $2 " " state }' "$original" >"$safety_dir/original"
+  awk '/^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / { state=$3; gsub(/[\[\]]/, "", state); print $2 " " state }' "$revised" >"$safety_dir/revised"
+  safe=1
+  while read -r stable_id stable_state; do
+    revised_count=$(awk -v id="$stable_id" '$1 == id { count++ } END { print count + 0 }' "$safety_dir/revised")
+    if [ "$revised_count" -ne 1 ]; then
+      warn "revision removed or duplicated stable task ID $stable_id"
+      safe=0
+      continue
+    fi
+    revised_state=$(awk -v id="$stable_id" '$1 == id { print $2; exit }' "$safety_dir/revised")
+    if [ "$stable_state" = done ]; then
+      if [ "$revised_state" != done ]; then
+        warn "revision changed completed task $stable_id"
+        safe=0
+      else
+        task_section "$original" "$stable_id" >"$safety_dir/original-task"
+        task_section "$revised" "$stable_id" >"$safety_dir/revised-task"
+        if ! cmp -s "$safety_dir/original-task" "$safety_dir/revised-task"; then
+          warn "revision modified completed task $stable_id"
+          safe=0
+        fi
+      fi
+    elif [ "$revised_state" = done ]; then
+      warn "Morris cannot mark task $stable_id done"
+      safe=0
+    fi
+  done <"$safety_dir/original"
+  rm -rf "$safety_dir"
+  [ "$safe" -eq 1 ]
+}
+
+rewrite_metadata() {
+  metadata_file=$1
+  metadata_status=$2
+  metadata_time=$3
+  metadata_tmp="$metadata_file.tmp.$$"
+  awk -v new_status="$metadata_status" -v new_time="$metadata_time" '
+    NR == 1 { front = 1 }
+    front && /^status:[[:space:]]*/ { print "status: " new_status; next }
+    front && /^updated:[[:space:]]*/ { print "updated: " new_time; next }
+    front && NR > 1 && $0 == "---" { front = 0 }
+    { print }
+  ' "$metadata_file" >"$metadata_tmp" || {
+    rm -f "$metadata_tmp"
+    return 1
+  }
+  mv -f "$metadata_tmp" "$metadata_file"
+}
+
+instruction_dir() {
+  if [ -n "${LEMURS_INSTRUCTIONS_DIR:-}" ] && [ -d "$LEMURS_INSTRUCTIONS_DIR" ]; then
+    printf '%s\n' "$LEMURS_INSTRUCTIONS_DIR"
+  elif [ -d "$SCRIPT_DIR/../share/lemurs/instructions" ]; then
+    printf '%s\n' "$SCRIPT_DIR/../share/lemurs/instructions"
+  elif [ -d "$SCRIPT_DIR/../instructions" ]; then
+    printf '%s\n' "$SCRIPT_DIR/../instructions"
+  else
+    die "installed instruction files were not found"
+  fi
+}
+
+append_file_to_prompt() {
+  prompt_label=$1
+  prompt_file=$2
+  [ -f "$prompt_file" ] || return
+  PROMPT="$PROMPT
+
+--- $prompt_label ---
+$(sed -n '1,$p' "$prompt_file")"
+}
+
+append_repository_instructions() {
+  selected_agent=$1
+  instruction_path=$ROOT
+  relative_path=${INVOCATION_DIR#"$ROOT"}
+  process_instruction_scope "$instruction_path" "$selected_agent"
+  if [ -n "$relative_path" ]; then
+    old_ifs=$IFS
+    IFS=/
+    for path_part in $relative_path; do
+      [ -n "$path_part" ] || continue
+      instruction_path="$instruction_path/$path_part"
+      process_instruction_scope "$instruction_path" "$selected_agent"
+    done
+    IFS=$old_ifs
+  fi
+  PROMPT="$PROMPT
+
+Before changing files, inspect any additional AGENTS.md and CLAUDE.md files that apply to the files you touch. Nearest directory-scoped instructions override parent instructions. At the same scope, the selected provider's native file is primary and the other file is supplemental. Repository guidance controls implementation; Lemurs controls workflow and plan state."
+}
+
+process_instruction_scope() {
+  scope_dir=$1
+  scope_agent=$2
+  scope_name=${scope_dir#"$ROOT"/}
+  [ "$scope_name" != "$scope_dir" ] || scope_name=repository-root
+  if [ "$scope_agent" = codex ]; then
+    append_file_to_prompt "Supplemental CLAUDE.md ($scope_name)" "$scope_dir/CLAUDE.md"
+    append_file_to_prompt "Primary AGENTS.md ($scope_name)" "$scope_dir/AGENTS.md"
+  else
+    append_file_to_prompt "Supplemental AGENTS.md ($scope_name)" "$scope_dir/AGENTS.md"
+    append_file_to_prompt "Primary CLAUDE.md ($scope_name)" "$scope_dir/CLAUDE.md"
+  fi
+}
+
+build_base_prompt() {
+  role=$1
+  selected_agent=$2
+  installed_dir=$(instruction_dir)
+  PROMPT=""
+  append_file_to_prompt "Lemurs $role instructions" "$installed_dir/$role.md"
+  append_file_to_prompt "Lemurs plan format contract" "$installed_dir/plan.md"
+  append_repository_instructions "$selected_agent"
+}
+
+run_morris_agent() {
+  selected_agent=$1
+  if [ "$selected_agent" = codex ]; then
+    command -v codex >/dev/null 2>&1 || die "Codex CLI is not installed"
+    codex "$PROMPT"
+  else
+    command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not installed"
+    claude "$PROMPT"
+  fi
+}
+
+run_mort_agent() {
+  selected_agent=$1
+  selected_mode=$2
+  output_file=$3
+  if [ "$selected_agent" = codex ]; then
+    if ! command -v codex >/dev/null 2>&1; then
+      printf '%s\n' "Codex CLI is not installed." >"$output_file"
+      return 127
+    fi
+    if [ "$selected_mode" = autonomous ]; then
+      codex exec "$PROMPT" >"$output_file" 2>&1
+    else
+      set -o pipefail
+      codex "$PROMPT" 2>&1 | tee "$output_file"
+      command_status=$?
+      set +o pipefail
+      return "$command_status"
+    fi
+  else
+    if ! command -v claude >/dev/null 2>&1; then
+      printf '%s\n' "Claude Code CLI is not installed." >"$output_file"
+      return 127
+    fi
+    if [ "$selected_mode" = autonomous ]; then
+      claude -p "$PROMPT" >"$output_file" 2>&1
+    else
+      set -o pipefail
+      claude "$PROMPT" 2>&1 | tee "$output_file"
+      command_status=$?
+      set +o pipefail
+      return "$command_status"
+    fi
+  fi
+}
+
+latest_plan() {
+  command_kind=$1
+  latest_name=""
+  latest_updated=""
+  for latest_dir in "$ROOT/.lemurs/plans/"*; do
+    [ -d "$latest_dir" ] || continue
+    latest_file="$latest_dir/plan.md"
+    [ -f "$latest_file" ] || continue
+    latest_status=$(plan_status "$latest_file")
+    if [ "$command_kind" = mort ]; then
+      [ "$latest_status" = active ] || continue
+    else
+      [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue
+    fi
+    latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
+    latest_candidate_name=$(basename -- "$latest_dir")
+    if [ -z "$latest_name" ] || [[ "$latest_candidate" > "$latest_updated" ]] || { [ "$latest_candidate" = "$latest_updated" ] && [[ "$latest_candidate_name" > "$latest_name" ]]; }; then
+      latest_name=$latest_candidate_name
+      latest_updated=$latest_candidate
+    fi
+  done
+  [ -n "$latest_name" ] || die "no eligible plans found"
+  printf '%s\n' "$latest_name"
+}
+
+choose_plan_interactively() {
+  command_kind=$1
+  [ -t 0 ] || die "non-interactive terminals require an explicit plan or --latest"
+  found=0
+  if [ "$command_kind" = morris ]; then
+    say "Draft and active plans:"
+  else
+    say "Active plans:"
+  fi
+  for choice_dir in "$ROOT/.lemurs/plans/"*; do
+    [ -d "$choice_dir" ] || continue
+    choice_file="$choice_dir/plan.md"
+    [ -f "$choice_file" ] || continue
+    choice_status=$(plan_status "$choice_file")
+    if [ "$command_kind" = mort ]; then
+      [ "$choice_status" = active ] || continue
+    else
+      [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue
+    fi
+    found=1
+    choice_name=$(basename -- "$choice_dir")
+    if select_task "$choice_file"; then
+      say "  $choice_name [$choice_status] - $TASK_ID [$TASK_STATUS] $TASK_TITLE"
+    else
+      say "  $choice_name [$choice_status]"
+    fi
+  done
+  if [ "$command_kind" = morris ]; then
+    say "  new PLAN - create a new draft"
+  fi
+  [ "$found" -eq 1 ] || [ "$command_kind" = morris ] || die "no active plans found"
+  printf '> '
+  IFS= read -r chosen_value || die "no plan selected"
+  case "$chosen_value" in
+    "new "*)
+      [ "$command_kind" = morris ] || die "Mort cannot create plans"
+      CHOSEN_NEW=1
+      CHOSEN_PLAN=${chosen_value#new }
+      ;;
+    *)
+      CHOSEN_NEW=0
+      CHOSEN_PLAN=$chosen_value
+      ;;
+  esac
+  validate_plan_name "$CHOSEN_PLAN"
+}
+
+confirm() {
+  printf '%s [y/N] ' "$1"
+  IFS= read -r answer || answer=""
+  case "$answer" in y|Y|yes|YES|Yes) return 0 ;; esac
+  return 1
+}
+
+cmd_init() {
+  init_agent=""
+  init_mode=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --agent)
+        [ "$#" -ge 2 ] || die "--agent requires a value"
+        init_agent=$2
+        shift 2
+        ;;
+      --mort-mode)
+        [ "$#" -ge 2 ] || die "--mort-mode requires a value"
+        init_mode=$2
+        shift 2
+        ;;
+      *) die "unknown init option: $1" ;;
+    esac
+  done
+  require_git_root
+  resolve_setting agent "$init_agent"
+  init_agent=$RESOLVED_VALUE
+  resolve_setting mort_mode "$init_mode"
+  init_mode=$RESOLVED_VALUE
+  validate_setting agent "$init_agent"
+  validate_setting mort_mode "$init_mode"
+  mkdir -p "$ROOT/.lemurs/plans" || die "cannot create .lemurs/plans"
+  acquire_lock "$ROOT/.lemurs/.lock"
+  config_write "$ROOT/.lemurs/config" agent "$init_agent"
+  config_write "$ROOT/.lemurs/config" mort_mode "$init_mode"
+  gitignore_file="$ROOT/.gitignore"
+  if ! grep -Fqx '/.lemurs/' "$gitignore_file" 2>/dev/null; then
+    if [ -s "$gitignore_file" ] && [ -n "$(tail -c 1 "$gitignore_file" 2>/dev/null)" ]; then
+      printf '\n' >>"$gitignore_file"
+    fi
+    printf '/.lemurs/\n' >>"$gitignore_file" || die "cannot update .gitignore"
+  fi
+  release_lock
+  say "Initialized Lemurs in $ROOT"
+  say "agent=$init_agent"
+  say "mort_mode=$init_mode"
+}
+
+cmd_config() {
+  config_global=0
+  if [ "${1:-}" = --global ]; then
+    config_global=1
+    shift
+  fi
+  config_action=${1:-show}
+  if [ "$config_action" = show ]; then
+    [ "$#" -eq 0 ] || die "unexpected config arguments"
+    if [ "$config_global" -eq 1 ]; then
+      die "use 'config --global get KEY' to read global-only configuration"
+    fi
+    if git_root=$(git rev-parse --show-toplevel 2>/dev/null); then
+      ROOT=$(CDPATH= cd -- "$git_root" 2>/dev/null && pwd -P)
+    fi
+    resolve_setting agent ""
+    display_agent=$RESOLVED_VALUE
+    display_agent_source=$RESOLVED_SOURCE
+    resolve_setting mort_mode ""
+    say "agent=$display_agent ($display_agent_source)"
+    say "mort_mode=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
+    return
+  fi
+  case "$config_action" in
+    get)
+      [ "$#" -eq 2 ] || die "usage: lemurs config [--global] get KEY"
+      config_key=$(normalize_key "$2")
+      if [ "$config_global" -eq 1 ]; then
+        config_file=$(global_config_path)
+        config_read "$config_file" "$config_key" || die "global setting is not configured: $config_key"
+      else
+        if git_root=$(git rev-parse --show-toplevel 2>/dev/null); then
+          ROOT=$(CDPATH= cd -- "$git_root" 2>/dev/null && pwd -P)
+        fi
+        resolve_setting "$config_key" ""
+        say "$RESOLVED_VALUE"
+      fi
+      ;;
+    set)
+      [ "$#" -eq 3 ] || die "usage: lemurs config [--global] set KEY VALUE"
+      config_key=$(normalize_key "$2")
+      config_value=$3
+      validate_setting "$config_key" "$config_value"
+      if [ "$config_global" -eq 1 ]; then
+        config_file=$(global_config_path)
+        mkdir -p "$(dirname -- "$config_file")" || die "cannot create global configuration directory"
+        acquire_lock "$config_file.lock"
+      else
+        require_initialized
+        config_file="$ROOT/.lemurs/config"
+        acquire_lock "$ROOT/.lemurs/.lock"
+      fi
+      config_write "$config_file" "$config_key" "$config_value"
+      release_lock
+      say "$config_key=$config_value"
+      ;;
+    *) die "unknown config action: $config_action" ;;
+  esac
+}
+
+cmd_morris() {
+  require_initialized
+  morris_plan=""
+  morris_agent=""
+  morris_new=0
+  morris_latest=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --new)
+        [ "$#" -ge 2 ] || die "--new requires a plan name"
+        morris_new=1
+        morris_plan=$2
+        shift 2
+        ;;
+      --latest) morris_latest=1; shift ;;
+      --agent)
+        [ "$#" -ge 2 ] || die "--agent requires a value"
+        morris_agent=$2
+        shift 2
+        ;;
+      --*) die "unknown Morris option: $1" ;;
+      *)
+        [ -z "$morris_plan" ] || die "only one plan may be selected"
+        morris_plan=$1
+        shift
+        ;;
+    esac
+  done
+  [ "$morris_new" -eq 0 ] || [ "$morris_latest" -eq 0 ] || die "--new and --latest cannot be combined"
+  [ -z "$morris_plan" ] || [ "$morris_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  if [ "$morris_latest" -eq 1 ]; then
+    morris_plan=$(latest_plan morris)
+  elif [ -z "$morris_plan" ]; then
+    choose_plan_interactively morris
+    morris_plan=$CHOSEN_PLAN
+    morris_new=$CHOSEN_NEW
+  fi
+  validate_plan_name "$morris_plan"
+  [ -z "$morris_agent" ] || validate_setting agent "$morris_agent"
+  resolve_setting agent "$morris_agent"
+  morris_agent=$RESOLVED_VALUE
+  validate_setting agent "$morris_agent"
+  plan_dir="$ROOT/.lemurs/plans/$morris_plan"
+  acquire_lock "$ROOT/.lemurs/.lock"
+  if [ "$morris_new" -eq 1 ]; then
+    create_draft "$morris_plan"
+  fi
+  [ -f "$plan_dir/plan.md" ] || die "plan not found: $morris_plan (use --new to create it)"
+  current_status=$(plan_status "$plan_dir/plan.md")
+  case "$current_status" in
+    draft)
+      meeting_file="$plan_dir/plan.md"
+      meeting_kind=draft
+      ;;
+    active)
+      meeting_file="$plan_dir/revision.md"
+      meeting_kind=revision
+      if [ ! -f "$meeting_file" ]; then
+        cp "$plan_dir/plan.md" "$meeting_file" || die "cannot create safe revision"
+      fi
+      ;;
+    completed) die "completed plans are immutable" ;;
+    *) die "plan has invalid status: $current_status" ;;
+  esac
+  build_base_prompt morris "$morris_agent"
+  PROMPT="$PROMPT
+
+--- Living plan ---
+Plan name: $morris_plan
+Meeting kind: $meeting_kind
+Edit this file directly: $meeting_file
+
+$(sed -n '1,$p' "$meeting_file")
+
+This is a fresh Morris meeting. Inspect the repository before asking discoverable questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, remove Open Questions and set its status to active; Lemurs will validate it and ask the user for final confirmation after this session."
+  say "Starting Morris with $morris_agent for $morris_plan..."
+  run_morris_agent "$morris_agent"
+  morris_status=$?
+  if [ "$morris_status" -ne 0 ]; then
+    warn "Morris exited with status $morris_status; the living draft or revision was retained"
+    release_lock
+    return "$morris_status"
+  fi
+  candidate_status=$(plan_status "$meeting_file")
+  if [ "$meeting_kind" = draft ] && [ "$candidate_status" = draft ]; then
+    if ! validate_draft_identity "$meeting_file" "$morris_plan"; then
+      warn "invalid draft was retained for recovery"
+      release_lock
+      return 1
+    fi
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot update draft timestamp"
+    release_lock
+    say "Draft saved: $morris_plan"
+    return
+  fi
+  [ "$candidate_status" = active ] || die "Morris candidate must remain draft or become active"
+  if ! validate_active_plan "$meeting_file" "$morris_plan"; then
+    warn "candidate was retained for the next Morris session"
+    release_lock
+    return 1
+  fi
+  if [ "$meeting_kind" = revision ] && ! validate_revision_safety "$plan_dir/plan.md" "$meeting_file"; then
+    warn "unsafe revision was retained and not applied"
+    release_lock
+    return 1
+  fi
+  if ! confirm "Approve and activate this plan?"; then
+    if [ "$meeting_kind" = draft ]; then
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot return candidate to draft status"
+      say "Candidate retained as a draft."
+    else
+      say "Revision retained for the next Morris session."
+    fi
+    release_lock
+    return
+  fi
+  rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot update plan metadata"
+  if [ "$meeting_kind" = revision ]; then
+    replacement="$plan_dir/plan.md.replacement.$$"
+    cp "$meeting_file" "$replacement" || die "cannot stage approved revision"
+    mv -f "$replacement" "$plan_dir/plan.md" || die "cannot apply approved revision"
+    rm -f "$meeting_file"
+    say "Revision approved: $morris_plan"
+  else
+    say "Plan activated: $morris_plan"
+  fi
+  release_lock
+}
+
+parse_result_field() {
+  result_file=$1
+  result_prefix=$2
+  awk -v prefix="$result_prefix" '
+    index($0, prefix) == 1 {
+      value = substr($0, length(prefix) + 1)
+      sub(/^[[:space:]]*/, "", value)
+      sub(/\r$/, "", value)
+      found = 1
+    }
+    END { if (found) print value; else exit 1 }
+  ' "$result_file"
+}
+
+write_run_report() {
+  report_dir=$1
+  report_plan=$2
+  report_task=$3
+  report_title=$4
+  report_agent=$5
+  report_mode=$6
+  report_outcome=$7
+  report_summary=$8
+  report_verification=$9
+  shift 9
+  report_details=$1
+  mkdir -p "$report_dir" || die "cannot create run report directory"
+  report_stamp=$(utc_stamp)
+  report_file="$report_dir/$report_stamp-$report_task.md"
+  report_number=1
+  while [ -e "$report_file" ]; do
+    report_file="$report_dir/$report_stamp-$report_task-$report_number.md"
+    report_number=$((report_number + 1))
+  done
+  report_tmp="$report_file.tmp.$$"
+  {
+    printf '# Mort run %s\n\n' "$report_task"
+    printf -- '- Plan: `%s`\n' "$report_plan"
+    printf -- '- Task: `%s` — %s\n' "$report_task" "$report_title"
+    printf -- '- Agent: `%s`\n' "$report_agent"
+    printf -- '- Mode: `%s`\n' "$report_mode"
+    printf -- '- Started: `%s`\n\n' "$(utc_iso)"
+    printf '## Outcome\n\n%s\n\n' "$report_outcome"
+    printf '## Implementation Summary\n\n%s\n\n' "$report_summary"
+    printf '## Verification\n\n%s\n' "$report_verification"
+    if [ "$report_outcome" != done ]; then
+      printf '\n## %s Details\n\n%s\n' "$(printf '%s' "$report_outcome" | awk '{ print toupper(substr($0,1,1)) substr($0,2) }')" "$report_details"
+    fi
+  } >"$report_tmp" || {
+    rm -f "$report_tmp"
+    die "cannot write Mort run report"
+  }
+  mv -f "$report_tmp" "$report_file" || die "cannot retain Mort run report"
+  LAST_REPORT=$report_file
+}
+
+update_task_state() {
+  state_file=$1
+  state_id=$2
+  state_outcome=$3
+  final_plan_status=active
+  if [ "$state_outcome" = done ]; then
+    remaining_tasks=$(awk -v wanted="$state_id" '
+      /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+        state=$3
+        gsub(/[\[\]]/, "", state)
+        if ($2 == wanted) state="done"
+        if (state != "done") remaining++
+      }
+      END { print remaining + 0 }
+    ' "$state_file")
+    [ "$remaining_tasks" -gt 0 ] || final_plan_status=completed
+  fi
+  state_tmp="$state_file.tmp.$$"
+  awk -v wanted="$state_id" -v outcome="$state_outcome" -v plan_status="$final_plan_status" -v updated="$(utc_iso)" '
+    NR == 1 { front = 1 }
+    front && /^status:[[:space:]]*/ { print "status: " plan_status; next }
+    front && /^updated:[[:space:]]*/ { print "updated: " updated; next }
+    front && NR > 1 && $0 == "---" { front = 0 }
+    $2 == wanted && $0 ~ /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      replacement = (outcome == "done" ? "[done]" : "[blocked]")
+      sub(/\[(pending|done|blocked)\]/, replacement)
+    }
+    { print }
+  ' "$state_file" >"$state_tmp" || {
+    rm -f "$state_tmp"
+    return 1
+  }
+  mv -f "$state_tmp" "$state_file"
+}
+
+cmd_mort() {
+  require_initialized
+  mort_plan=""
+  mort_agent=""
+  mort_mode=""
+  mort_latest=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --latest) mort_latest=1; shift ;;
+      --agent)
+        [ "$#" -ge 2 ] || die "--agent requires a value"
+        mort_agent=$2
+        shift 2
+        ;;
+      --autonomous) mort_mode=autonomous; shift ;;
+      --interactive) mort_mode=interactive; shift ;;
+      --*) die "unknown Mort option: $1" ;;
+      *)
+        [ -z "$mort_plan" ] || die "only one plan may be selected"
+        mort_plan=$1
+        shift
+        ;;
+    esac
+  done
+  [ -z "$mort_plan" ] || [ "$mort_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  if [ "$mort_latest" -eq 1 ]; then
+    mort_plan=$(latest_plan mort)
+  elif [ -z "$mort_plan" ]; then
+    choose_plan_interactively mort
+    mort_plan=$CHOSEN_PLAN
+  fi
+  validate_plan_name "$mort_plan"
+  [ -z "$mort_agent" ] || validate_setting agent "$mort_agent"
+  [ -z "$mort_mode" ] || validate_setting mort_mode "$mort_mode"
+  resolve_setting agent "$mort_agent"
+  mort_agent=$RESOLVED_VALUE
+  resolve_setting mort_mode "$mort_mode"
+  mort_mode=$RESOLVED_VALUE
+  validate_setting agent "$mort_agent"
+  validate_setting mort_mode "$mort_mode"
+  plan_dir="$ROOT/.lemurs/plans/$mort_plan"
+  plan_file="$plan_dir/plan.md"
+  [ -f "$plan_file" ] || die "plan not found: $mort_plan"
+  acquire_lock "$ROOT/.lemurs/.lock"
+  current_status=$(plan_status "$plan_file")
+  [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
+  validate_active_plan "$plan_file" "$mort_plan" || die "active plan failed validation"
+  select_task "$plan_file" || die "active plan contains no unfinished task"
+  if [ "$TASK_STATUS" = blocked ]; then
+    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
+    release_lock
+    warn "$TASK_ID is blocked; later tasks will not be skipped"
+    say "Report: $LAST_REPORT"
+    return 1
+  fi
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    warn "the Git worktree is dirty; Mort will preserve existing changes"
+  fi
+  task_text=$(task_section "$plan_file" "$TASK_ID")
+  build_base_prompt mort "$mort_agent"
+  PROMPT="$PROMPT
+
+--- Active plan ---
+$(sed -n '1,$p' "$plan_file")
+
+--- Selected task ---
+$task_text
+
+Execute exactly this one task in a fresh session, then stop. File order is execution order. Do not work on later tasks. You may make routine implementation decisions, but missing product, architectural, or scope decisions must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+
+End your final response with exactly these four single-line fields:
+LEMURS_OUTCOME: done|blocked|retry
+LEMURS_SUMMARY: concise implementation summary
+LEMURS_VERIFICATION: commands run and results
+LEMURS_DETAILS: blocker or retry details, or none"
+  output_file="$ROOT/.lemurs/.mort-output.$$"
+  : >"$output_file" || die "cannot create Mort output capture"
+  say "Starting Mort with $mort_agent ($mort_mode) for $mort_plan $TASK_ID..."
+  mort_interrupted=0
+  trap 'mort_interrupted=1' HUP INT TERM
+  run_mort_agent "$mort_agent" "$mort_mode" "$output_file"
+  agent_status=$?
+  trap 'signal_exit' HUP INT TERM
+  if [ "$mort_interrupted" -eq 1 ]; then
+    agent_status=130
+  fi
+  if [ "$mort_mode" = autonomous ]; then
+    sed -n '1,$p' "$output_file"
+  fi
+  parsed_outcome=$(parse_result_field "$output_file" 'LEMURS_OUTCOME:' 2>/dev/null || true)
+  parsed_summary=$(parse_result_field "$output_file" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+  parsed_verification=$(parse_result_field "$output_file" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
+  parsed_details=$(parse_result_field "$output_file" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  structured_result=1
+  if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
+    structured_result=0
+  fi
+  [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
+  [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
+  [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
+  result_outcome=retry
+  result_details=$parsed_details
+  if [ "$agent_status" -ne 0 ]; then
+    result_details="The coding agent exited with status $agent_status. $parsed_details"
+  elif [ "$mort_mode" = interactive ]; then
+    printf 'Confirm task outcome (done/blocked/pending) [pending]: '
+    IFS= read -r interactive_outcome || interactive_outcome=""
+    case "$interactive_outcome" in
+      done) result_outcome=done ;;
+      blocked) result_outcome=blocked ;;
+      ""|pending|retry) result_outcome=retry; result_details="The task was left pending. $parsed_details" ;;
+      *) result_outcome=retry; result_details="Unrecognized confirmation; the task was left pending. $parsed_details" ;;
+    esac
+  else
+    if [ "$structured_result" -eq 1 ]; then
+      case "$parsed_outcome" in
+        done|blocked|retry) result_outcome=$parsed_outcome ;;
+        *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $parsed_details" ;;
+      esac
+    else
+      result_outcome=retry
+      result_details="The coding agent returned malformed or missing outcome data. $parsed_details"
+    fi
+  fi
+  rm -f "$output_file"
+  write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
+  if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
+    update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
+  fi
+  release_lock
+  say "Mort outcome: $result_outcome"
+  say "Report: $LAST_REPORT"
+  [ "$result_outcome" = done ]
+}
+
+main() {
+  command_name=${1:-}
+  case "$command_name" in
+    --version|-V) say "lemurs $LEMURS_VERSION" ;;
+    --help|-h|help|"") usage ;;
+    init) shift; cmd_init "$@" ;;
+    config) shift; cmd_config "$@" ;;
+    morris) shift; cmd_morris "$@" ;;
+    mort) shift; cmd_mort "$@" ;;
+    *) die "unknown command: $command_name" ;;
+  esac
+}
+
+main "$@"
