@@ -48,6 +48,11 @@ Usage:
   lemurs mort --latest
   lemurs mort PLAN --agent codex|claude
   lemurs mort PLAN --autonomous|--interactive
+
+  lemurs delete
+  lemurs delete PLAN
+  lemurs delete --latest
+  lemurs delete PLAN --yes
 EOF
 }
 
@@ -597,11 +602,11 @@ latest_plan() {
     latest_file="$latest_dir/plan.md"
     [ -f "$latest_file" ] || continue
     latest_status=$(plan_status "$latest_file")
-    if [ "$command_kind" = mort ]; then
-      [ "$latest_status" = active ] || continue
-    else
-      [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue
-    fi
+    case "$command_kind" in
+      mort) [ "$latest_status" = active ] || continue ;;
+      morris) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
+      delete) ;;
+    esac
     latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
     latest_candidate_name=$(basename -- "$latest_dir")
     if [ -z "$latest_name" ] || [[ "$latest_candidate" > "$latest_updated" ]] || { [ "$latest_candidate" = "$latest_updated" ] && [[ "$latest_candidate_name" > "$latest_name" ]]; }; then
@@ -609,7 +614,13 @@ latest_plan() {
       latest_updated=$latest_candidate
     fi
   done
-  [ -n "$latest_name" ] || die "no eligible plans found"
+  if [ -z "$latest_name" ]; then
+    case "$command_kind" in
+      morris) die "no draft or active plans found" ;;
+      mort) die "no active plans found" ;;
+      delete) die "no plans found" ;;
+    esac
+  fi
   printf '%s\n' "$latest_name"
 }
 
@@ -617,21 +628,21 @@ choose_plan_interactively() {
   command_kind=$1
   [ -t 0 ] || die "non-interactive terminals require an explicit plan or --latest"
   found=0
-  if [ "$command_kind" = morris ]; then
-    say "Draft and active plans:"
-  else
-    say "Active plans:"
-  fi
+  case "$command_kind" in
+    morris) say "Draft and active plans:" ;;
+    mort) say "Active plans:" ;;
+    delete) say "Plans:" ;;
+  esac
   for choice_dir in "$ROOT/.lemurs/plans/"*; do
     [ -d "$choice_dir" ] || continue
     choice_file="$choice_dir/plan.md"
     [ -f "$choice_file" ] || continue
     choice_status=$(plan_status "$choice_file")
-    if [ "$command_kind" = mort ]; then
-      [ "$choice_status" = active ] || continue
-    else
-      [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue
-    fi
+    case "$command_kind" in
+      mort) [ "$choice_status" = active ] || continue ;;
+      morris) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
+      delete) [ -n "$choice_status" ] || choice_status=unknown ;;
+    esac
     found=1
     choice_name=$(basename -- "$choice_dir")
     if select_task "$choice_file"; then
@@ -643,12 +654,18 @@ choose_plan_interactively() {
   if [ "$command_kind" = morris ]; then
     say "  new PLAN - create a new draft"
   fi
-  [ "$found" -eq 1 ] || [ "$command_kind" = morris ] || die "no active plans found"
+  if [ "$found" -ne 1 ]; then
+    case "$command_kind" in
+      morris) ;;
+      mort) die "no active plans found" ;;
+      delete) die "no plans found" ;;
+    esac
+  fi
   printf '> '
   IFS= read -r chosen_value || die "no plan selected"
   case "$chosen_value" in
     "new "*)
-      [ "$command_kind" = morris ] || die "Mort cannot create plans"
+      [ "$command_kind" = morris ] || die "only Morris can create plans"
       CHOSEN_NEW=1
       CHOSEN_PLAN=${chosen_value#new }
       ;;
@@ -658,6 +675,46 @@ choose_plan_interactively() {
       ;;
   esac
   validate_plan_name "$CHOSEN_PLAN"
+}
+
+cmd_delete() {
+  require_initialized
+  delete_plan=""
+  delete_latest=0
+  delete_yes=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --latest) delete_latest=1; shift ;;
+      --yes|-y) delete_yes=1; shift ;;
+      --*) die "unknown delete option: $1" ;;
+      *)
+        [ -z "$delete_plan" ] || die "only one plan may be selected"
+        delete_plan=$1
+        shift
+        ;;
+    esac
+  done
+  [ -z "$delete_plan" ] || [ "$delete_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  if [ "$delete_latest" -eq 1 ]; then
+    delete_plan=$(latest_plan delete) || return 1
+  elif [ -z "$delete_plan" ]; then
+    choose_plan_interactively delete
+    delete_plan=$CHOSEN_PLAN
+  fi
+  validate_plan_name "$delete_plan"
+  delete_plan_dir="$ROOT/.lemurs/plans/$delete_plan"
+  [ -d "$delete_plan_dir" ] || die "plan not found: $delete_plan"
+  acquire_lock "$ROOT/.lemurs/.lock"
+  [ -d "$delete_plan_dir" ] || die "plan not found: $delete_plan"
+  if [ "$delete_yes" -ne 1 ] && ! confirm "Delete plan '$delete_plan' and all of its retained data? This cannot be undone."; then
+    release_lock
+    say "Plan kept: $delete_plan"
+    return
+  fi
+  rm -rf "$delete_plan_dir" || die "cannot delete plan: $delete_plan"
+  [ ! -e "$delete_plan_dir" ] && [ ! -L "$delete_plan_dir" ] || die "cannot delete plan: $delete_plan"
+  release_lock
+  say "Plan deleted: $delete_plan"
 }
 
 confirm() {
@@ -800,7 +857,7 @@ cmd_morris() {
   [ "$morris_new" -eq 0 ] || [ "$morris_latest" -eq 0 ] || die "--new and --latest cannot be combined"
   [ -z "$morris_plan" ] || [ "$morris_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
   if [ "$morris_latest" -eq 1 ]; then
-    morris_plan=$(latest_plan morris)
+    morris_plan=$(latest_plan morris) || return 1
   elif [ -z "$morris_plan" ]; then
     choose_plan_interactively morris
     morris_plan=$CHOSEN_PLAN
@@ -1022,7 +1079,7 @@ cmd_mort() {
   done
   [ -z "$mort_plan" ] || [ "$mort_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
   if [ "$mort_latest" -eq 1 ]; then
-    mort_plan=$(latest_plan mort)
+    mort_plan=$(latest_plan mort) || return 1
   elif [ -z "$mort_plan" ]; then
     choose_plan_interactively mort
     mort_plan=$CHOSEN_PLAN
@@ -1141,6 +1198,7 @@ main() {
     config) shift; cmd_config "$@" ;;
     morris) shift; cmd_morris "$@" ;;
     mort) shift; cmd_mort "$@" ;;
+    delete) shift; cmd_delete "$@" ;;
     *) die "unknown command: $command_name" ;;
   esac
 }

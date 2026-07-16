@@ -253,11 +253,48 @@ test_unsafe_names_and_noninteractive_selector() {
     fail "unsafe plan name was accepted"
     return 1
   fi
+  if HOME="$TEST_HOME" "$LEMURS" delete '../escape' --yes >/dev/null 2>&1; then
+    fail "unsafe plan name was accepted for deletion"
+    return 1
+  fi
   if HOME="$TEST_HOME" "$LEMURS" morris </dev/null >/dev/null 2>&1; then
     fail "non-interactive Morris selector was accepted"
     return 1
   fi
+  if HOME="$TEST_HOME" "$LEMURS" delete </dev/null >/dev/null 2>&1; then
+    fail "non-interactive delete selector was accepted"
+    return 1
+  fi
   [ ! -e "$TEST_REPO/escape" ] || fail "unsafe plan escaped state directory"
+}
+
+test_delete_plans() {
+  new_repo "delete-plans"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan delete-me 2026-07-17T11:00:00Z
+  printf '%s\n' retained >"$TEST_REPO/.lemurs/plans/delete-me/revision.md"
+  printf '%s\n' retained >"$TEST_REPO/.lemurs/plans/delete-me/runs/report.md"
+  cancel_output=$(printf 'n\n' | HOME="$TEST_HOME" "$LEMURS" delete delete-me) || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans/delete-me" || return 1
+  case "$cancel_output" in *"Plan kept: delete-me"*) ;; *) fail "delete cancellation was not reported"; return 1 ;; esac
+  delete_output=$(printf 'y\n' | HOME="$TEST_HOME" "$LEMURS" delete delete-me) || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/delete-me" ] || fail "confirmed plan deletion retained plan data" || return 1
+  case "$delete_output" in *"Plan deleted: delete-me"*) ;; *) fail "confirmed deletion was not reported"; return 1 ;; esac
+
+  write_active_plan keep-me 2026-07-17T12:00:00Z
+  write_active_plan completed-latest 2026-07-17T13:00:00Z
+  sed -e 's/status: active/status: completed/' -e 's/### T001 \[pending\]/### T001 [done]/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp"
+  mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
+  HOME="$TEST_HOME" "$LEMURS" delete --latest --yes >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/completed-latest" ] || fail "--latest did not include completed plans" || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans/keep-me" || return 1
+  HOME="$TEST_HOME" "$LEMURS" delete keep-me -y >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/keep-me" ] || fail "-y did not delete the selected plan" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" delete --latest --yes >/dev/null 2>&1; then
+    fail "--latest succeeded without any plans"
+    return 1
+  fi
 }
 
 test_morris_activation_and_instruction_order() {
@@ -445,6 +482,13 @@ test_lock_rejects_concurrent_change() {
     fail "concurrent state mutation ignored the lock"
     return 1
   fi
+  write_active_plan locked-plan 2026-07-17T10:00:00Z
+  if HOME="$TEST_HOME" "$LEMURS" delete locked-plan --yes >/dev/null 2>&1; then
+    rmdir "$TEST_REPO/.lemurs/.lock"
+    fail "plan deletion ignored the lock"
+    return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/plans/locked-plan" || return 1
   assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
   rmdir "$TEST_REPO/.lemurs/.lock"
   configured=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
@@ -467,6 +511,7 @@ run_test() {
 run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
 run_test "initialization and configuration precedence" test_init_and_config_precedence
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
+run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
 run_test "Claude Morris uses hidden guidance and a brief opener" test_claude_uses_brief_morris_opener
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
