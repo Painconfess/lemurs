@@ -55,11 +55,13 @@ case "$prompt" in
     case "${MOCK_ACTION:-save}" in
       activate)
         plan_title=$(printf '%s\n' "$plan_name" | awk -F- '{ for (i=1;i<=NF;i++) printf "%s%s", (i==1?"":" "), (i==1?toupper(substr($i,1,1)) substr($i,2):$i); print "" }')
+        plan_created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file" | sed -n '1p')
         cat >"$plan_file" <<EOF
 ---
 lemurs: 1
 name: $plan_name
 status: active
+created: $plan_created
 updated: 2026-07-17T10:30:00Z
 ---
 
@@ -102,6 +104,10 @@ EOF
         ;;
       mutate_done)
         sed 's/immutable completed behavior/changed completed behavior/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      mutate_created)
+        sed 's/^created: .*/created: 2000-01-01T00:00:00Z/' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
       request_delete)
@@ -223,13 +229,28 @@ Exercise Mort.
 EOF
 }
 
+write_list_plan() {
+  list_name=$1
+  list_status=$2
+  list_created=$3
+  list_updated=$4
+  mkdir -p "$TEST_REPO/.lemurs/plans/$list_name"
+  {
+    printf '%s\n' '---' 'lemurs: 1' "name: $list_name"
+    [ "$list_status" = missing ] || printf 'status: %s\n' "$list_status"
+    [ "$list_created" = missing ] || printf 'created: %s\n' "$list_created"
+    [ "$list_updated" = missing ] || printf 'updated: %s\n' "$list_updated"
+    printf '%s\n' '---' '' "# $list_name"
+  } >"$TEST_REPO/.lemurs/plans/$list_name/plan.md"
+}
+
 test_install_and_upgrade() {
   install_prefix="$TEST_TMP/prefix with spaces"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.1.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.2.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -416,6 +437,96 @@ test_latest_uses_updated_time() {
   assert_contains "$TEST_REPO/.lemurs/plans/older/plan.md" "status: active"
 }
 
+test_created_metadata_is_immutable() {
+  new_repo "created-metadata"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  if env HOME="$TEST_HOME" MOCK_EXIT=1 "$LEMURS" morris --new creation-time >/dev/null 2>&1; then
+    fail "failed Morris session unexpectedly succeeded"
+    return 1
+  fi
+  plan_file="$TEST_REPO/.lemurs/plans/creation-time/plan.md"
+  created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file")
+  updated=$(sed -n 's/^updated:[[:space:]]*//p' "$plan_file")
+  [ -n "$created" ] || fail "new plan is missing created timestamp" || return 1
+  assert_equals "$created" "$updated" || return 1
+
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris creation-time >/dev/null || return 1
+  assert_contains "$plan_file" "created: $created" || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris creation-time >/dev/null || return 1
+  assert_contains "$plan_file" "created: $created" || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort creation-time >/dev/null || return 1
+  assert_contains "$plan_file" "created: $created" || return 1
+
+  write_active_plan legacy-metadata 2026-07-17T09:00:00Z
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort legacy-metadata >/dev/null || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/legacy-metadata/plan.md" "created:" || return 1
+
+  activate_plan immutable-created || return 1
+  immutable_file="$TEST_REPO/.lemurs/plans/immutable-created/plan.md"
+  immutable_created=$(sed -n 's/^created:[[:space:]]*//p' "$immutable_file")
+  if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=mutate_created "$LEMURS" morris immutable-created >/dev/null 2>&1; then
+    fail "Morris revision changed the created timestamp"
+    return 1
+  fi
+  assert_contains "$immutable_file" "created: $immutable_created"
+}
+
+test_list_plans_order_filters_and_errors() {
+  new_repo "list-plans"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  empty_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans) || return 1
+  assert_equals "$empty_output" "No plans found." || return 1
+
+  write_list_plan newest-active active 2026-07-17T12:00:00Z 2020-01-01T00:00:00Z
+  write_list_plan tied-alpha draft 2026-07-17T11:00:00Z 2026-07-17T11:00:00Z
+  write_list_plan tied-bravo completed 2026-07-17T11:00:00Z 2026-07-17T11:00:00Z
+  write_list_plan malformed-status paused 2026-07-17T10:30:00Z 2026-07-17T10:30:00Z
+  write_list_plan legacy-active active missing 2026-07-17T10:00:00Z
+  write_list_plan invalid-created draft not-a-timestamp 2026-07-17T09:00:00Z
+  write_list_plan missing-everything missing missing missing
+
+  expected_output='newest-active [active]
+tied-alpha [draft]
+tied-bravo [completed]
+malformed-status [unknown]
+legacy-active [active]
+invalid-created [draft]
+missing-everything [unknown]'
+  list_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans) || return 1
+  assert_equals "$list_output" "$expected_output" || return 1
+
+  active_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status active) || return 1
+  assert_equals "$active_output" 'newest-active [active]
+legacy-active [active]' || return 1
+  combined_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status draft --status completed) || return 1
+  assert_equals "$combined_output" 'tied-alpha [draft]
+tied-bravo [completed]
+invalid-created [draft]' || return 1
+
+  mkdir "$TEST_REPO/.lemurs/.lock" || return 1
+  HOME="$TEST_HOME" "$LEMURS" list-plans >/dev/null || return 1
+  rmdir "$TEST_REPO/.lemurs/.lock"
+
+  for invalid_arguments in '--status' '--status paused' 'positional' '--unknown'; do
+    if HOME="$TEST_HOME" "$LEMURS" list-plans $invalid_arguments >/dev/null 2>&1; then
+      fail "invalid list-plans arguments were accepted: $invalid_arguments"
+      return 1
+    fi
+  done
+
+  new_repo "list-no-matches"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_list_plan only-draft draft 2026-07-17T10:00:00Z 2026-07-17T10:00:00Z
+  no_match_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status completed) || return 1
+  assert_equals "$no_match_output" "No plans match the selected status filters." || return 1
+  help_output=$(HOME="$TEST_HOME" "$LEMURS" --help)
+  case "$help_output" in *"lemurs list-plans [--status draft|active|completed]..."*) ;; *) fail "help omitted list-plans"; return 1 ;; esac
+}
+
 test_blocker_and_morris_recovery() {
   new_repo "blocker"
   cd "$TEST_REPO" || return 1
@@ -564,6 +675,8 @@ run_test "Claude Morris uses hidden guidance without a synthetic prompt" test_cl
 run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morris_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
+run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
+run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
 run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation

@@ -7,6 +7,7 @@ Plans are concise Markdown with YAML-like frontmatter. Schema `lemurs: 1` must r
 lemurs: 1
 name: email-registration
 status: active
+created: 2026-07-17T10:00:00Z
 updated: 2026-07-17T10:30:00Z
 ---
 
@@ -35,6 +36,8 @@ Add the first account-creation path to the mobile application.
 ```
 
 Persistent plan statuses are `draft`, `active`, and `completed`. During a Morris meeting only, `delete-requested` is allowed as a transient control signal after the user explicitly asks to delete the current plan; Lemurs must never retain that status. Task statuses are `pending`, `done`, and `blocked`. Drafts may contain `## Open Questions`; active plans may not.
+
+New plans have a `created` UTC timestamp that is immutable and an `updated` UTC timestamp that changes with accepted plan-state updates. Preserve `created` exactly during Morris revisions and Mort execution. Legacy plans without `created` remain valid and must not gain one during an update.
 
 Acceptance criteria describe observable behavior or preserved engineering outcomes. Scope is brief and always includes both an `Includes` and an `Excludes` item. Decisions include rationale or a “do not” constraint only when it prevents likely drift.
 

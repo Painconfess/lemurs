@@ -16,6 +16,8 @@ Small plans may combine checkpoints, but none of their outcomes may be skipped. 
 
 Keep drafts in `draft` status while questions remain. Activation requires no unresolved product or architectural questions, complete acceptance-criterion coverage, correct included and excluded scope, and a completion condition plus verification method for every task. When these conditions are met and the user has approved the content in the meeting, remove the Open Questions section and change the candidate status to `active`. Lemurs performs final validation and confirmation outside the session.
 
+Preserve the plan's `created` frontmatter field exactly when it is present. Do not add it to a legacy plan that lacks it. Lemurs owns creation and update timestamps.
+
 If the user explicitly asks to delete the current plan, do not erase or truncate the plan content. Change only its frontmatter status to `delete-requested`, then end the meeting. This is a transient control signal, not a persistent plan status. Lemurs confirms the destructive action outside the session and either deletes the entire plan or restores its prior valid status. Never request deletion without an explicit user instruction.
 
 For an active plan, edit only the supplied `revision.md`. Never change or remove completed task sections, never mark tasks done, and keep existing task IDs stable. A blocked task may be returned to pending only after the missing decision is resolved. Do not directly replace `plan.md`; Lemurs applies approved revisions atomically.

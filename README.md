@@ -47,12 +47,15 @@ lemurs config --global set KEY VALUE
 lemurs morris [PLAN | --new PLAN | --latest] [--agent codex|claude]
 lemurs mort [PLAN | --latest] [--agent codex|claude]
             [--autonomous|--interactive]
+lemurs list-plans [--status draft|active|completed]...
 lemurs delete-plan [PLAN | --latest] [--yes]
 ```
 
 Configuration precedence is invocation flag, project configuration, global configuration, then agent detection (or the autonomous Mort default). Global configuration is stored under `$XDG_CONFIG_HOME/lemurs/config`, falling back to `$HOME/.config/lemurs/config`.
 
 Without a plan argument, Morris, Mort, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
+
+`list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
 
 The underlying coding agent identifies itself as Morris during planning and Mort during implementation; Lemurs does not assign a role name or persona to the user. Morris opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Morris saves unfinished meetings as drafts. Active-plan changes use `revision.md` and are applied only after validation and explicit approval; completed task sections remain immutable. If you explicitly ask Morris to delete the current plan, Lemurs confirms the request after the meeting before removing it. Mort accepts active plans only, never skips a blocked task, allows dirty worktrees with a warning, and never commits or reverts changes.
 

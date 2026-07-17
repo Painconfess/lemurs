@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.1.0"
+LEMURS_VERSION="1.2.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -48,6 +48,8 @@ Usage:
   lemurs mort --latest
   lemurs mort PLAN --agent codex|claude
   lemurs mort PLAN --autonomous|--interactive
+
+  lemurs list-plans [--status draft|active|completed]...
 
   lemurs delete-plan
   lemurs delete-plan PLAN
@@ -253,6 +255,7 @@ create_draft() {
 lemurs: 1
 name: $plan_name
 status: draft
+created: $plan_time
 updated: $plan_time
 ---
 
@@ -285,6 +288,52 @@ EOF
 
 plan_status() {
   frontmatter_value "$1" status 2>/dev/null || true
+}
+
+valid_utc_timestamp() {
+  printf '%s\n' "$1" | awk '
+    function leap(year) {
+      return (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0))
+    }
+    function valid_days(year, month, day, maximum) {
+      maximum = 31
+      if (month == 4 || month == 6 || month == 9 || month == 11) maximum = 30
+      if (month == 2) maximum = leap(year) ? 29 : 28
+      return day >= 1 && day <= maximum
+    }
+    length($0) == 20 &&
+    $0 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ {
+      year = substr($0, 1, 4) + 0
+      month = substr($0, 6, 2) + 0
+      day = substr($0, 9, 2) + 0
+      hour = substr($0, 12, 2) + 0
+      minute = substr($0, 15, 2) + 0
+      second = substr($0, 18, 2) + 0
+      if (month >= 1 && month <= 12 && valid_days(year, month, day) &&
+          hour <= 23 && minute <= 59 && second <= 59) exit 0
+    }
+    { exit 1 }
+  '
+}
+
+validate_created_unchanged() {
+  created_file=$1
+  expected_created_present=$2
+  expected_created=$3
+  actual_created_present=0
+  actual_created=""
+  if actual_created=$(frontmatter_value "$created_file" created 2>/dev/null); then
+    actual_created_present=1
+  fi
+  if [ "$actual_created_present" -ne "$expected_created_present" ] || [ "$actual_created" != "$expected_created" ]; then
+    warn "created timestamp is immutable and must be preserved"
+    return 1
+  fi
+  if [ "$actual_created_present" -eq 1 ] && ! valid_utc_timestamp "$actual_created"; then
+    warn "created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
+    return 1
+  fi
+  return 0
 }
 
 first_unfinished() {
@@ -330,6 +379,12 @@ task_section() {
 validate_active_plan() {
   candidate=$1
   expected_name=$2
+  if candidate_created=$(frontmatter_value "$candidate" created 2>/dev/null); then
+    if ! valid_utc_timestamp "$candidate_created"; then
+      printf '%s\n' "plan validation: created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format" >&2
+      return 1
+    fi
+  fi
   awk -v expected_name="$expected_name" '
     function problem(message) {
       print "plan validation: " message > "/dev/stderr"
@@ -415,6 +470,12 @@ validate_draft_identity() {
   draft_file_name=$(frontmatter_value "$draft_file" name 2>/dev/null || true)
   draft_status=$(frontmatter_value "$draft_file" status 2>/dev/null || true)
   draft_updated=$(frontmatter_value "$draft_file" updated 2>/dev/null || true)
+  if draft_created=$(frontmatter_value "$draft_file" created 2>/dev/null); then
+    if ! valid_utc_timestamp "$draft_created"; then
+      warn "draft created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
+      return 1
+    fi
+  fi
   draft_frontmatter=0
   if awk 'NR == 1 && $0 == "---" { opened=1; next } opened && $0 == "---" { found=1; exit } END { exit found ? 0 : 1 }' "$draft_file"; then
     draft_frontmatter=1
@@ -723,6 +784,78 @@ cmd_delete_plan() {
   say "Plan deleted: $delete_plan"
 }
 
+cmd_list_plans() {
+  require_initialized
+  list_statuses=""
+  list_filtering=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --status)
+        [ "$#" -ge 2 ] || die "--status requires a value"
+        case "$2" in
+          draft|active|completed) ;;
+          *) die "invalid plan status '$2'; expected draft, active, or completed" ;;
+        esac
+        list_filtering=1
+        list_statuses="$list_statuses|$2|"
+        shift 2
+        ;;
+      --*) die "unknown list-plans option: $1" ;;
+      *) die "list-plans does not accept positional arguments: $1" ;;
+    esac
+  done
+
+  list_count=0
+  list_match_count=0
+  list_rows=""
+  list_separator=$(printf '\t')
+  for list_dir in "$ROOT/.lemurs/plans/"*; do
+    [ -d "$list_dir" ] || continue
+    list_file="$list_dir/plan.md"
+    [ -f "$list_file" ] || continue
+    list_count=$((list_count + 1))
+    list_name=$(basename -- "$list_dir")
+    list_status=$(plan_status "$list_file")
+    case "$list_status" in
+      draft|active|completed) ;;
+      *) list_status=unknown ;;
+    esac
+    if [ "$list_filtering" -eq 1 ]; then
+      case "$list_statuses" in
+        *"|$list_status|"*) ;;
+        *) continue ;;
+      esac
+    fi
+
+    list_match_count=$((list_match_count + 1))
+    list_time=""
+    if list_created=$(frontmatter_value "$list_file" created 2>/dev/null) && valid_utc_timestamp "$list_created"; then
+      list_time=$list_created
+    elif list_updated=$(frontmatter_value "$list_file" updated 2>/dev/null) && valid_utc_timestamp "$list_updated"; then
+      list_time=$list_updated
+    fi
+    if [ -n "$list_time" ]; then
+      list_sort_group=0
+    else
+      list_sort_group=1
+    fi
+    list_rows="${list_rows}${list_sort_group}${list_separator}${list_time}${list_separator}${list_name}${list_separator}${list_status}
+"
+  done
+
+  if [ "$list_count" -eq 0 ]; then
+    say "No plans found."
+    return
+  fi
+  if [ "$list_match_count" -eq 0 ]; then
+    say "No plans match the selected status filters."
+    return
+  fi
+  printf '%s' "$list_rows" |
+    LC_ALL=C sort -t "$list_separator" -k1,1n -k2,2r -k3,3 |
+    awk -F "$list_separator" '{ printf "%s [%s]\n", $3, $4 }'
+}
+
 confirm() {
   printf '%s [y/N] ' "$1"
   IFS= read -r answer || answer=""
@@ -880,6 +1013,11 @@ cmd_morris() {
     create_draft "$morris_plan"
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $morris_plan (use --new to create it)"
+  morris_created_present=0
+  morris_created=""
+  if morris_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null); then
+    morris_created_present=1
+  fi
   current_status=$(plan_status "$plan_dir/plan.md")
   case "$current_status" in
     draft)
@@ -914,6 +1052,11 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     warn "Morris exited with status $morris_status; the living draft or revision was retained"
     release_lock
     return "$morris_status"
+  fi
+  if ! validate_created_unchanged "$meeting_file" "$morris_created_present" "$morris_created"; then
+    warn "candidate was retained for the next Morris session"
+    release_lock
+    return 1
   fi
   candidate_status=$(plan_status "$meeting_file")
   if [ "$candidate_status" = delete-requested ]; then
@@ -1213,6 +1356,7 @@ main() {
     config) shift; cmd_config "$@" ;;
     morris) shift; cmd_morris "$@" ;;
     mort) shift; cmd_mort "$@" ;;
+    list-plans) shift; cmd_list_plans "$@" ;;
     delete-plan) shift; cmd_delete_plan "$@" ;;
     *) die "unknown command: $command_name" ;;
   esac
