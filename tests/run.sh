@@ -269,7 +269,7 @@ test_unsafe_names_and_noninteractive_selector() {
     fail "unsafe plan name was accepted"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" delete '../escape' --yes >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" delete-plan '../escape' --yes >/dev/null 2>&1; then
     fail "unsafe plan name was accepted for deletion"
     return 1
   fi
@@ -277,7 +277,7 @@ test_unsafe_names_and_noninteractive_selector() {
     fail "non-interactive Morris selector was accepted"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" delete </dev/null >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" delete-plan </dev/null >/dev/null 2>&1; then
     fail "non-interactive delete selector was accepted"
     return 1
   fi
@@ -289,12 +289,16 @@ test_delete_plans() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   write_active_plan delete-me 2026-07-17T11:00:00Z
+  if HOME="$TEST_HOME" "$LEMURS" delete delete-me --yes >/dev/null 2>&1; then
+    fail "legacy delete command was still accepted"
+    return 1
+  fi
   printf '%s\n' retained >"$TEST_REPO/.lemurs/plans/delete-me/revision.md"
   printf '%s\n' retained >"$TEST_REPO/.lemurs/plans/delete-me/runs/report.md"
-  cancel_output=$(printf 'n\n' | HOME="$TEST_HOME" "$LEMURS" delete delete-me) || return 1
+  cancel_output=$(printf 'n\n' | HOME="$TEST_HOME" "$LEMURS" delete-plan delete-me) || return 1
   assert_dir "$TEST_REPO/.lemurs/plans/delete-me" || return 1
   case "$cancel_output" in *"Plan kept: delete-me"*) ;; *) fail "delete cancellation was not reported"; return 1 ;; esac
-  delete_output=$(printf 'y\n' | HOME="$TEST_HOME" "$LEMURS" delete delete-me) || return 1
+  delete_output=$(printf 'y\n' | HOME="$TEST_HOME" "$LEMURS" delete-plan delete-me) || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/delete-me" ] || fail "confirmed plan deletion retained plan data" || return 1
   case "$delete_output" in *"Plan deleted: delete-me"*) ;; *) fail "confirmed deletion was not reported"; return 1 ;; esac
 
@@ -302,12 +306,12 @@ test_delete_plans() {
   write_active_plan completed-latest 2026-07-17T13:00:00Z
   sed -e 's/status: active/status: completed/' -e 's/### T001 \[pending\]/### T001 [done]/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp"
   mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
-  HOME="$TEST_HOME" "$LEMURS" delete --latest --yes >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" delete-plan --latest --yes >/dev/null || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-latest" ] || fail "--latest did not include completed plans" || return 1
   assert_dir "$TEST_REPO/.lemurs/plans/keep-me" || return 1
-  HOME="$TEST_HOME" "$LEMURS" delete keep-me -y >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" delete-plan keep-me -y >/dev/null || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/keep-me" ] || fail "-y did not delete the selected plan" || return 1
-  if HOME="$TEST_HOME" "$LEMURS" delete --latest --yes >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" delete-plan --latest --yes >/dev/null 2>&1; then
     fail "--latest succeeded without any plans"
     return 1
   fi
@@ -526,7 +530,7 @@ test_lock_rejects_concurrent_change() {
     return 1
   fi
   write_active_plan locked-plan 2026-07-17T10:00:00Z
-  if HOME="$TEST_HOME" "$LEMURS" delete locked-plan --yes >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" delete-plan locked-plan --yes >/dev/null 2>&1; then
     rmdir "$TEST_REPO/.lemurs/.lock"
     fail "plan deletion ignored the lock"
     return 1
