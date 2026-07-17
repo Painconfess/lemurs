@@ -26,17 +26,18 @@ lemurs --version
 
 ```bash
 cd path/to/git-repository
-lemurs init --agent codex --mort-mode autonomous
+lemurs init --agent codex --mort-mode autonomous --mort-model default
 lemurs morris --new email-registration
 lemurs mort email-registration
 ```
 
-`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts the provider normally and asks you to confirm the task outcome afterward.
+`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts the provider normally and asks you to confirm the task outcome afterward. By default, Mort lets the selected provider choose its configured/default model.
 
 ## Commands
 
 ```text
 lemurs init [--agent codex|claude] [--mort-mode autonomous|interactive]
+            [--mort-model MODEL]
 
 lemurs config
 lemurs config get KEY
@@ -46,12 +47,29 @@ lemurs config --global set KEY VALUE
 
 lemurs morris [PLAN | --new PLAN | --latest] [--agent codex|claude]
 lemurs mort [PLAN | --latest] [--agent codex|claude]
-            [--autonomous|--interactive]
+            [--autonomous|--interactive] [--model MODEL]
 lemurs list-plans [--status draft|active|completed]...
 lemurs delete-plan [PLAN | --latest] [--yes]
 ```
 
-Configuration precedence is invocation flag, project configuration, global configuration, then agent detection (or the autonomous Mort default). Global configuration is stored under `$XDG_CONFIG_HOME/lemurs/config`, falling back to `$HOME/.config/lemurs/config`.
+Configuration precedence is invocation flag, project configuration, global configuration, then agent detection or the applicable default. Global configuration is stored under `$XDG_CONFIG_HOME/lemurs/config`, falling back to `$HOME/.config/lemurs/config`.
+
+Mort has one model setting shared by both providers. Set it for one project with either accepted key spelling, or globally for all projects:
+
+```bash
+lemurs config set mort-model gpt-5.4
+lemurs config set mort_model claude-sonnet-4-5
+lemurs config --global set mort-model provider/model-name
+```
+
+For a Mort run, model precedence is `lemurs mort --model MODEL`, project `mort_model`, global `mort_model`, then the provider default. `lemurs init --mort-model MODEL` initializes or updates the project setting using the same project/global/default resolution. Model names are passed through unchanged for Codex or Claude Code to validate, so switching providers while retaining an incompatible model uses that provider's normal failure and Mort retry flow. Use `default` to restore provider-selected behavior; Lemurs then omits the provider's `--model` flag:
+
+```bash
+lemurs config set mort-model default
+lemurs mort email-registration --model default
+```
+
+This setting affects autonomous and interactive Mort sessions only. Morris model selection remains provider-controlled and may still be changed interactively.
 
 Without a plan argument, Morris, Mort, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 

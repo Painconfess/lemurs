@@ -250,7 +250,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.2.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.3.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -280,6 +280,133 @@ test_init_and_config_precedence() {
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-flags/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Mode: `autonomous`'
+}
+
+test_mort_model_config_and_precedence() {
+  new_repo "model precedence"
+  cd "$TEST_REPO" || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set mort_model global/model >/dev/null || return 1
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex --mort-model init/model) || return 1
+  case "$init_output" in *"mort_model=init/model"*) ;; *) fail "init did not report its Mort model"; return 1 ;; esac
+  assert_contains "$TEST_REPO/.lemurs/config" "mort_model=init/model" || return 1
+  configured_global=$(HOME="$TEST_HOME" "$LEMURS" config --global get mort-model) || return 1
+  assert_equals "$configured_global" "global/model" || return 1
+
+  sed '/^mort_model=/d' "$TEST_REPO/.lemurs/config" >"$TEST_REPO/.lemurs/config.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/config.tmp" "$TEST_REPO/.lemurs/config" || return 1
+  inherited_model=$(HOME="$TEST_HOME" "$LEMURS" config get mort-model) || return 1
+  assert_equals "$inherited_model" "global/model" || return 1
+  display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  case "$display" in *"mort_model=global/model (global)"*) ;; *) fail "global Mort model source was not displayed"; return 1 ;; esac
+
+  write_active_plan global-model 2026-07-17T10:00:00Z
+  : >"$MOCK_LOG"
+  global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-model) || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --model global/model" || return 1
+  case "$global_output" in *"model: global/model"*) ;; *) fail "global model was not included in startup output"; return 1 ;; esac
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-model project/model >/dev/null || return 1
+  project_model=$(HOME="$TEST_HOME" "$LEMURS" config get mort_model) || return 1
+  assert_equals "$project_model" "project/model" || return 1
+  display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  case "$display" in *"mort_model=project/model (project)"*) ;; *) fail "project Mort model source was not displayed"; return 1 ;; esac
+  write_active_plan project-model 2026-07-17T11:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-model >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --model project/model" || return 1
+
+  write_active_plan invocation-model 2026-07-17T12:00:00Z
+  : >"$MOCK_LOG"
+  invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-model --model invocation/model) || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --model invocation/model" || return 1
+  case "$invocation_output" in *"model: invocation/model"*) ;; *) fail "invocation model was not included in startup output"; return 1 ;; esac
+  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-model/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Model: `invocation/model`'
+}
+
+test_mort_model_launch_paths_and_morris_isolation() {
+  new_repo "model launch paths"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  write_active_plan codex-autonomous-model 2026-07-17T10:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --agent codex --autonomous --model o3 >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --model o3" || return 1
+
+  write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --agent codex --interactive --model openai/gpt-5.4 >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model openai/gpt-5.4 -c" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/codex-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Model: `openai/gpt-5.4`' || return 1
+
+  write_active_plan claude-autonomous-model 2026-07-17T12:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --agent claude --autonomous --model sonnet >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model sonnet -p" || return 1
+
+  write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --agent claude --interactive --model anthropic/claude-sonnet-4-5 >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Model: `anthropic/claude-sonnet-4-5`' || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-model configured-but-mort-only >/dev/null || return 1
+  : >"$MOCK_LOG"
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new no-morris-model --agent codex >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" "--model"
+}
+
+test_mort_model_default_and_validation() {
+  new_repo "model default and validation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  sed '/^mort_model=/d' "$TEST_REPO/.lemurs/config" >"$TEST_REPO/.lemurs/config.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/config.tmp" "$TEST_REPO/.lemurs/config" || return 1
+  default_model=$(HOME="$TEST_HOME" "$LEMURS" config get mort-model) || return 1
+  assert_equals "$default_model" default || return 1
+  display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  case "$display" in *"mort_model=default (default)"*) ;; *) fail "provider-default model source was not displayed"; return 1 ;; esac
+
+  write_active_plan provider-default 2026-07-17T10:00:00Z
+  : >"$MOCK_LOG"
+  default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default) || return 1
+  assert_not_contains "$MOCK_LOG" "--model" || return 1
+  case "$default_output" in *"model: provider default"*) ;; *) fail "provider default was not included in startup output"; return 1 ;; esac
+  report_file=$(find "$TEST_REPO/.lemurs/plans/provider-default/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Model: `provider default`' || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort_model configured/model >/dev/null || return 1
+  write_active_plan invocation-default 2026-07-17T11:00:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort invocation-default --agent claude --interactive --model default >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" "--model" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Model: `provider default`' || return 1
+
+  for invalid_command in mort-missing init-missing config-missing mort-empty init-empty config-empty config-multiline; do
+    case "$invalid_command" in
+      mort-missing) HOME="$TEST_HOME" "$LEMURS" mort validation-plan --model >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      init-missing) HOME="$TEST_HOME" "$LEMURS" init --mort-model >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      config-missing) HOME="$TEST_HOME" "$LEMURS" config set mort-model >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      mort-empty) HOME="$TEST_HOME" "$LEMURS" mort validation-plan --model "" >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      init-empty) HOME="$TEST_HOME" "$LEMURS" init --mort-model "" >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      config-empty) HOME="$TEST_HOME" "$LEMURS" config set mort-model "" >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      config-multiline) HOME="$TEST_HOME" "$LEMURS" config set mort-model $'bad\nmodel' >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+    esac
+    if [ "$invalid_status" -eq 0 ]; then
+      fail "invalid Mort model input was accepted: $invalid_command"
+      return 1
+    fi
+  done
+
+  help_output=$(HOME="$TEST_HOME" "$LEMURS" --help) || return 1
+  case "$help_output" in
+    *"lemurs init"*"[--mort-model MODEL]"*"lemurs mort PLAN --model MODEL"*"mort_model (mort-model)"*) ;;
+    *) fail "help omitted Mort model usage"; return 1 ;;
+  esac
 }
 
 test_unsafe_names_and_noninteractive_selector() {
@@ -561,13 +688,15 @@ test_retry_malformed_and_interruption() {
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   first_report=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$first_report" "## Retry Details" || return 1
-  if env HOME="$TEST_HOME" MOCK_EXIT=130 "$LEMURS" mort retryable >/dev/null 2>&1; then
+  if env HOME="$TEST_HOME" MOCK_EXIT=130 "$LEMURS" mort retryable --model unavailable/model >/dev/null 2>&1; then
     fail "interrupted agent result succeeded"
     return 1
   fi
+  assert_contains "$MOCK_LOG" "ARGS=exec --model unavailable/model" || return 1
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | wc -l | tr -d ' ')
-  assert_equals "$report_count" 2
+  assert_equals "$report_count" 2 || return 1
+  grep -Fq -- 'Model: `unavailable/model`' "$TEST_REPO/.lemurs/plans/retryable/runs/"*.md || fail "failed provider model was not retained in a retry report"
 }
 
 test_interactive_confirmation() {
@@ -668,6 +797,9 @@ run_test() {
 
 run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
 run_test "initialization and configuration precedence" test_init_and_config_precedence
+run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
+run_test "Mort models reach every launch path without affecting Morris" test_mort_model_launch_paths_and_morris_isolation
+run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
