@@ -840,6 +840,8 @@ test_morris_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "refer to yourself as Morris" || return 1
   assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
   assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
+  assert_output_contains "$morris_output" "Approve and activate this plan? [y/N]" || return 1
+  assert_output_not_contains "$morris_output" "Approve and apply this revision?" || return 1
   case "$morris_output" in *"Starting the meeting with Morris for instructed..."*) ;; *) fail "Morris start message was not reported naturally"; return 1 ;; esac
   supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
@@ -1060,7 +1062,9 @@ test_blocker_and_morris_recovery() {
   assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
   blocked_reports=$(find "$TEST_REPO/.lemurs/plans/blocked-work/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$blocked_reports" 2 || return 1
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris blocked-work >/dev/null || return 1
+  revision_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris blocked-work) || return 1
+  assert_output_contains "$revision_output" "Approve and apply this revision? [y/N]" || return 1
+  assert_output_not_contains "$revision_output" "Approve and activate this plan?" || return 1
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/blocked-work/revision.md" ] || fail "approved revision was not removed"
 }

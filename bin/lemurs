@@ -1505,7 +1505,12 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     release_lock
     return 1
   fi
-  if ! confirm "Approve and activate this plan?"; then
+  if [ "$meeting_kind" = revision ]; then
+    approval_prompt="Approve and apply this revision?"
+  else
+    approval_prompt="Approve and activate this plan?"
+  fi
+  if ! confirm "$approval_prompt"; then
     if [ "$meeting_kind" = draft ]; then
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot return candidate to draft status"
       say "Candidate retained as a draft."
