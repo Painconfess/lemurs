@@ -29,40 +29,234 @@ die() {
 usage() {
   cat <<'EOF'
 Usage:
-  lemurs init [--agent codex|claude] [--mort-mode autonomous|interactive]
+  lemurs COMMAND [OPTIONS]
+
+Commands:
+  init         Initialize Lemurs in a Git repository.
+  config       Show, get, or set Lemurs configuration.
+  morris       Create or revise a plan with a coding agent.
+  mort         Execute the first unfinished task in an active plan.
+  list-plans   List plans and optionally filter them by status.
+  delete-plan  Permanently delete a plan and its retained data.
+
+Global options:
+  -h, --help     Show this command catalog.
+  -V, --version  Show the Lemurs version.
+
+Run 'lemurs COMMAND --help' for detailed command help.
+EOF
+}
+
+help_init() {
+  cat <<'EOF'
+Initialize Lemurs in a Git repository.
+
+Usage:
+  lemurs init [--agent AGENT] [--mort-mode MODE]
               [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
 
+Arguments:
+  None.
+
+Options:
+  --agent AGENT                  Set the coding agent.
+  --mort-mode MODE               Set the Mort session mode.
+  --mort-model MODEL             Set the model used by Mort.
+  --mort-reasoning-effort EFFORT Set the reasoning effort used by Mort.
+  -h, --help                     Show this help page.
+
+Accepted values and defaults:
+  With no option, init checks existing project configuration, then global
+  configuration, before using the fallback described for each setting.
+  AGENT   codex, claude. The fallback detects Codex and then Claude Code.
+  MODE    autonomous, interactive. The built-in default is autonomous.
+  MODEL   A provider model name or default. The built-in default is default,
+          which omits the provider model override.
+  EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
+          default preserves the provider's configured reasoning effort and
+          supplies no override. Explicit value availability and compatibility
+          depend on the selected provider and model.
+
+Examples:
+  lemurs init --agent codex
+  lemurs init --mort-mode interactive --mort-model default
+  lemurs init --mort-reasoning-effort high
+EOF
+}
+
+help_config() {
+  cat <<'EOF'
+Show, get, or set Lemurs configuration.
+
+Usage:
   lemurs config
   lemurs config get KEY
   lemurs config set KEY VALUE
   lemurs config --global get KEY
   lemurs config --global set KEY VALUE
 
-  lemurs morris
-  lemurs morris PLAN
-  lemurs morris --new PLAN
-  lemurs morris --latest
-  lemurs morris PLAN --agent codex|claude
+Arguments:
+  KEY    A supported configuration key or alias listed below.
+  VALUE  A value accepted by that key.
 
-  lemurs mort
-  lemurs mort PLAN
-  lemurs mort --latest
-  lemurs mort PLAN --agent codex|claude
-  lemurs mort PLAN --autonomous|--interactive
-  lemurs mort PLAN --model MODEL
-  lemurs mort PLAN --reasoning-effort EFFORT
+Options:
+  --global   Read or write the global scope. Place it before get or set.
+  -h, --help Show this help page.
 
-  lemurs list-plans [--status draft|active|completed]...
+Accepted values and defaults:
+  agent
+    codex, claude. With no configured value, Lemurs detects Codex and then
+    Claude Code.
+  mort_mode, mort-mode
+    autonomous, interactive. The built-in default is autonomous.
+  mort_model, mort-model
+    A provider model name or default. default omits the provider model
+    override, preserving provider-selected behavior.
+  mort_reasoning_effort, mort-reasoning-effort
+    default, none, minimal, low, medium, high, xhigh, max, ultra. default
+    preserves the provider's configured reasoning effort and supplies no
+    override. Explicit value availability and compatibility depend on the
+    selected provider and model.
 
-  lemurs delete-plan
-  lemurs delete-plan PLAN
-  lemurs delete-plan --latest
-  lemurs delete-plan PLAN --yes
-
-Configuration keys:
-  agent, mort_mode (mort-mode), mort_model (mort-model),
-  mort_reasoning_effort (mort-reasoning-effort)
+Examples:
+  lemurs config
+  lemurs config get mort-mode
+  lemurs config set mort_model provider/model-name
+  lemurs config --global set mort-reasoning-effort medium
 EOF
+}
+
+help_morris() {
+  cat <<'EOF'
+Create or revise a plan with a coding agent.
+
+Usage:
+  lemurs morris [PLAN] [--agent AGENT]
+  lemurs morris --new PLAN [--agent AGENT]
+  lemurs morris --latest [--agent AGENT]
+
+Arguments:
+  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+
+Options:
+  --new PLAN    Create a new draft plan.
+  --latest      Open the most recently updated eligible plan.
+  --agent AGENT Use codex or claude for this meeting.
+  -h, --help    Show this help page.
+
+Accepted values and defaults:
+  AGENT  codex, claude. Resolution uses the invocation option, project setting,
+         global setting, then detection of Codex followed by Claude Code.
+  PLAN   Morris accepts draft and active plans. A new plan starts as draft.
+
+Examples:
+  lemurs morris --new email-registration
+  lemurs morris email-registration --agent claude
+  lemurs morris --latest
+EOF
+}
+
+help_mort() {
+  cat <<'EOF'
+Execute the first unfinished task in an active plan.
+
+Usage:
+  lemurs mort [PLAN] [OPTIONS]
+  lemurs mort --latest [OPTIONS]
+
+Arguments:
+  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+
+Options:
+  --latest                  Select the most recently updated active plan.
+  --agent AGENT             Use codex or claude for this run.
+  --autonomous              Run the provider non-interactively.
+  --interactive             Run the provider interactively.
+  --model MODEL             Override the provider model for this run.
+  --reasoning-effort EFFORT Override reasoning effort for this run.
+  -h, --help                Show this help page.
+
+Accepted values and defaults:
+  AGENT   codex, claude. With no configured agent, Lemurs detects Codex and
+          then Claude Code.
+  MODE    autonomous, interactive. The built-in default is autonomous.
+  MODEL   A provider model name or default. default omits the provider model
+          override, preserving provider-selected behavior.
+  EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
+          default preserves the provider's configured reasoning effort and
+          supplies no override. Explicit value availability and compatibility
+          depend on the selected provider and model.
+  Settings use invocation, project, global, then agent detection or the
+  applicable built-in default precedence.
+
+Examples:
+  lemurs mort email-registration
+  lemurs mort --latest --autonomous --model default
+  lemurs mort email-registration --reasoning-effort high
+EOF
+}
+
+help_list_plans() {
+  cat <<'EOF'
+List plans and optionally filter them by status.
+
+Usage:
+  lemurs list-plans [--status STATUS]...
+
+Arguments:
+  None.
+
+Options:
+  --status STATUS Repeat to include one or more plan statuses.
+  -h, --help      Show this help page.
+
+Accepted values and defaults:
+  STATUS  draft, active, completed. With no --status option, all plans are
+          listed, including legacy or malformed plans with unknown status.
+
+Examples:
+  lemurs list-plans
+  lemurs list-plans --status active
+  lemurs list-plans --status draft --status completed
+EOF
+}
+
+help_delete_plan() {
+  cat <<'EOF'
+Permanently delete a plan and its retained data.
+
+Usage:
+  lemurs delete-plan [PLAN] [--yes]
+  lemurs delete-plan --latest [--yes]
+
+Arguments:
+  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+
+Options:
+  --latest   Select the most recently updated plan.
+  --yes, -y  Skip the deletion confirmation.
+  -h, --help Show this help page.
+
+Accepted values and defaults:
+  PLAN may have status draft, active, or completed. Without --yes, deletion
+  requires confirmation.
+
+Examples:
+  lemurs delete-plan email-registration
+  lemurs delete-plan --latest
+  lemurs delete-plan email-registration --yes
+EOF
+}
+
+command_help() {
+  case "$1" in
+    init) help_init ;;
+    config) help_config ;;
+    morris) help_morris ;;
+    mort) help_mort ;;
+    list-plans) help_list_plans ;;
+    delete-plan) help_delete_plan ;;
+  esac
 }
 
 release_lock() {
@@ -1473,6 +1667,16 @@ LEMURS_DETAILS: blocker or retry details, or none"
 
 main() {
   command_name=${1:-}
+  case "$command_name" in
+    init|config|morris|mort|list-plans|delete-plan)
+      case "${2:-}" in
+        --help|-h)
+          command_help "$command_name"
+          return
+          ;;
+      esac
+      ;;
+  esac
   case "$command_name" in
     --version|-V) say "lemurs $LEMURS_VERSION" ;;
     --help|-h|help|"") usage ;;

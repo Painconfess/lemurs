@@ -181,6 +181,19 @@ assert_equals() {
   [ "$1" = "$2" ] || fail "expected '$2', got '$1'"
 }
 
+assert_output_contains() {
+  case "$1" in
+    *"$2"*) return 0 ;;
+  esac
+  fail "expected '$2' in command output"
+}
+
+assert_output_not_contains() {
+  case "$1" in
+    *"$2"*) fail "did not expect '$2' in command output"; return 1 ;;
+  esac
+}
+
 new_repo() {
   repo_label=$1
   TEST_REPO="$TEST_TMP/$repo_label"
@@ -249,6 +262,96 @@ write_list_plan() {
     [ "$list_updated" = missing ] || printf 'updated: %s\n' "$list_updated"
     printf '%s\n' '---' '' "# $list_name"
   } >"$TEST_REPO/.lemurs/plans/$list_name/plan.md"
+}
+
+test_command_specific_help() {
+  help_dir="$TEST_TMP/help outside git"
+  help_home="$TEST_TMP/help-home"
+  help_xdg="$TEST_TMP/help-xdg"
+  mkdir -p "$help_dir"
+  cd "$help_dir" || return 1
+  : >"$MOCK_LOG"
+
+  root_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" --help) || return 1
+  root_short_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" -h) || return 1
+  assert_equals "$root_short_help" "$root_help" || return 1
+  assert_output_contains "$root_help" "lemurs COMMAND [OPTIONS]" || return 1
+  assert_output_contains "$root_help" "init         Initialize Lemurs in a Git repository." || return 1
+  assert_output_contains "$root_help" "config       Show, get, or set Lemurs configuration." || return 1
+  assert_output_contains "$root_help" "morris       Create or revise a plan with a coding agent." || return 1
+  assert_output_contains "$root_help" "mort         Execute the first unfinished task in an active plan." || return 1
+  assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
+  assert_output_contains "$root_help" "delete-plan  Permanently delete a plan and its retained data." || return 1
+  assert_output_contains "$root_help" "-h, --help" || return 1
+  assert_output_contains "$root_help" "-V, --version" || return 1
+  assert_output_contains "$root_help" "lemurs COMMAND --help" || return 1
+  assert_output_not_contains "$root_help" "--mort-model" || return 1
+  assert_output_not_contains "$root_help" "Configuration keys" || return 1
+
+  for help_command in init config morris mort list-plans delete-plan; do
+    case "$help_command" in
+      init)
+        help_purpose="Initialize Lemurs in a Git repository."
+        help_usage="lemurs init [--agent AGENT]"
+        ;;
+      config)
+        help_purpose="Show, get, or set Lemurs configuration."
+        help_usage="lemurs config --global set KEY VALUE"
+        ;;
+      morris)
+        help_purpose="Create or revise a plan with a coding agent."
+        help_usage="lemurs morris --new PLAN"
+        ;;
+      mort)
+        help_purpose="Execute the first unfinished task in an active plan."
+        help_usage="lemurs mort [PLAN] [OPTIONS]"
+        ;;
+      list-plans)
+        help_purpose="List plans and optionally filter them by status."
+        help_usage="lemurs list-plans [--status STATUS]..."
+        ;;
+      delete-plan)
+        help_purpose="Permanently delete a plan and its retained data."
+        help_usage="lemurs delete-plan [PLAN] [--yes]"
+        ;;
+    esac
+    long_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" "$help_command" --help) || return 1
+    short_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" "$help_command" -h) || return 1
+    assert_equals "$short_help" "$long_help" || return 1
+    assert_output_contains "$long_help" "$help_purpose" || return 1
+    assert_output_contains "$long_help" "$help_usage" || return 1
+    assert_output_contains "$long_help" "Usage:" || return 1
+    assert_output_contains "$long_help" "Arguments:" || return 1
+    assert_output_contains "$long_help" "Options:" || return 1
+    assert_output_contains "$long_help" "Accepted values and defaults:" || return 1
+    assert_output_not_contains "$long_help" "Important constraints:" || return 1
+    assert_output_not_contains "$long_help" "Scopes and effective-value precedence:" || return 1
+    assert_output_contains "$long_help" "Examples:" || return 1
+  done
+
+  init_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" init --help) || return 1
+  mort_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" mort --help) || return 1
+  config_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" config --help) || return 1
+  effort_values="default, none, minimal, low, medium, high, xhigh, max, ultra"
+  assert_output_contains "$init_help" "$effort_values" || return 1
+  assert_output_contains "$mort_help" "$effort_values" || return 1
+  assert_output_contains "$init_help" "default preserves the provider's configured reasoning effort" || return 1
+  assert_output_contains "$mort_help" "default preserves the provider's configured reasoning effort" || return 1
+  assert_output_contains "$init_help" "selected provider and model" || return 1
+  assert_output_contains "$mort_help" "selected provider and model" || return 1
+
+  assert_output_contains "$config_help" "agent" || return 1
+  assert_output_contains "$config_help" "codex, claude" || return 1
+  assert_output_contains "$config_help" "mort_mode, mort-mode" || return 1
+  assert_output_contains "$config_help" "autonomous, interactive" || return 1
+  assert_output_contains "$config_help" "mort_model, mort-model" || return 1
+  assert_output_contains "$config_help" "provider model name or default" || return 1
+  assert_output_contains "$config_help" "mort_reasoning_effort, mort-reasoning-effort" || return 1
+  assert_output_contains "$config_help" "$effort_values" || return 1
+  [ ! -e "$help_dir/.lemurs" ] || fail "help created repository state" || return 1
+  [ ! -e "$help_home" ] || fail "help created HOME configuration" || return 1
+  [ ! -e "$help_xdg" ] || fail "help created XDG configuration" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "help invoked a coding-agent provider"
 }
 
 test_install_and_upgrade() {
@@ -409,11 +512,13 @@ test_mort_model_default_and_validation() {
     fi
   done
 
-  help_output=$(HOME="$TEST_HOME" "$LEMURS" --help) || return 1
-  case "$help_output" in
-    *"lemurs init"*"[--mort-model MODEL]"*"lemurs mort PLAN --model MODEL"*"mort_model (mort-model)"*) ;;
-    *) fail "help omitted Mort model usage"; return 1 ;;
-  esac
+  init_help=$(HOME="$TEST_HOME" "$LEMURS" init --help) || return 1
+  mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
+  config_help=$(HOME="$TEST_HOME" "$LEMURS" config --help) || return 1
+  assert_output_contains "$init_help" "--mort-model MODEL" || return 1
+  assert_output_contains "$mort_help" "--model MODEL" || return 1
+  assert_output_contains "$config_help" "mort_model, mort-model" || return 1
+  assert_output_contains "$mort_help" "provider model name or default"
 }
 
 test_mort_reasoning_effort_config_and_precedence() {
@@ -539,11 +644,13 @@ test_mort_reasoning_effort_validation_and_help() {
     fi
   done
 
-  help_output=$(HOME="$TEST_HOME" "$LEMURS" --help) || return 1
-  case "$help_output" in
-    *"--mort-reasoning-effort EFFORT"*"--reasoning-effort EFFORT"*"mort_reasoning_effort (mort-reasoning-effort)"*) ;;
-    *) fail "help omitted Mort reasoning-effort usage"; return 1 ;;
-  esac
+  init_help=$(HOME="$TEST_HOME" "$LEMURS" init --help) || return 1
+  mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
+  config_help=$(HOME="$TEST_HOME" "$LEMURS" config --help) || return 1
+  assert_output_contains "$init_help" "--mort-reasoning-effort EFFORT" || return 1
+  assert_output_contains "$mort_help" "--reasoning-effort EFFORT" || return 1
+  assert_output_contains "$config_help" "mort_reasoning_effort, mort-reasoning-effort" || return 1
+  assert_output_contains "$mort_help" "default, none, minimal, low, medium, high, xhigh, max, ultra"
 }
 
 test_unsafe_names_and_noninteractive_selector() {
@@ -787,8 +894,9 @@ invalid-created [draft]' || return 1
   write_list_plan only-draft draft 2026-07-17T10:00:00Z 2026-07-17T10:00:00Z
   no_match_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status completed) || return 1
   assert_equals "$no_match_output" "No plans match the selected status filters." || return 1
-  help_output=$(HOME="$TEST_HOME" "$LEMURS" --help)
-  case "$help_output" in *"lemurs list-plans [--status draft|active|completed]..."*) ;; *) fail "help omitted list-plans"; return 1 ;; esac
+  help_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --help) || return 1
+  assert_output_contains "$help_output" "lemurs list-plans [--status STATUS]..." || return 1
+  assert_output_contains "$help_output" "draft, active, completed"
 }
 
 test_blocker_and_morris_recovery() {
@@ -933,6 +1041,7 @@ run_test() {
 }
 
 run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
+run_test "root and command-specific help is detailed, safe, and repository-independent" test_command_specific_help
 run_test "initialization and configuration precedence" test_init_and_config_precedence
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort models reach every launch path without affecting Morris" test_mort_model_launch_paths_and_morris_isolation

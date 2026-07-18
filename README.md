@@ -36,22 +36,17 @@ lemurs mort email-registration
 
 ## Commands
 
-```text
-lemurs init [--agent codex|claude] [--mort-mode autonomous|interactive]
-            [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
+`lemurs --help` prints a compact catalog of the six top-level commands. Use
+command-specific help for complete usage forms, arguments, options, accepted
+values, defaults, and examples:
 
-lemurs config
-lemurs config get KEY
-lemurs config set KEY VALUE
-lemurs config --global get KEY
-lemurs config --global set KEY VALUE
-
-lemurs morris [PLAN | --new PLAN | --latest] [--agent codex|claude]
-lemurs mort [PLAN | --latest] [--agent codex|claude]
-            [--autonomous|--interactive] [--model MODEL]
-            [--reasoning-effort EFFORT]
-lemurs list-plans [--status draft|active|completed]...
-lemurs delete-plan [PLAN | --latest] [--yes]
+```bash
+lemurs init --help
+lemurs config --help
+lemurs morris --help
+lemurs mort --help
+lemurs list-plans --help
+lemurs delete-plan --help
 ```
 
 Configuration precedence is invocation flag, project configuration, global configuration, then agent detection or the applicable default. Global configuration is stored under `$XDG_CONFIG_HOME/lemurs/config`, falling back to `$HOME/.config/lemurs/config`.
