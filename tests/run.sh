@@ -535,11 +535,13 @@ test_mort_model_launch_paths_and_morris_isolation() {
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --agent codex --autonomous --model o3 >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --model o3" || return 1
+  assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
 
   write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --agent codex --interactive --model openai/gpt-5.4 >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--model openai/gpt-5.4 -c" || return 1
+  assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/codex-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `openai/gpt-5.4`' || return 1
 
@@ -558,7 +560,8 @@ test_mort_model_launch_paths_and_morris_isolation() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-model configured-but-mort-only >/dev/null || return 1
   : >"$MOCK_LOG"
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new no-morris-model --agent codex >/dev/null || return 1
-  assert_not_contains "$MOCK_LOG" "--model"
+  assert_not_contains "$MOCK_LOG" "--model" || return 1
+  assert_not_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true"
 }
 
 test_mort_model_default_and_validation() {

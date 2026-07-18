@@ -971,26 +971,26 @@ run_mort_agent() {
     if [ "$selected_mode" = autonomous ]; then
       set -o pipefail
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex exec "$PROMPT" 2>&1 | tee "$output_file"
+        codex exec -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
       elif [ "$selected_model" = default ]; then
-        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
+        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
       elif [ "$selected_reasoning_effort" = default ]; then
-        codex exec --model "$selected_model" "$PROMPT" 2>&1 | tee "$output_file"
+        codex exec --model "$selected_model" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
       else
-        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
+        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
       fi
       command_status=$?
       set +o pipefail
       return "$command_status"
     else
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
+        codex -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
       elif [ "$selected_model" = default ]; then
-        codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
+        codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
       elif [ "$selected_reasoning_effort" = default ]; then
-        codex --model "$selected_model" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
+        codex --model "$selected_model" -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
       else
-        codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
+        codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
       fi
     fi
   else
