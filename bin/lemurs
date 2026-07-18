@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.5.0"
+LEMURS_VERSION="1.6.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -18,6 +18,8 @@ FOLLOW_TAIL_PID=""
 FOLLOW_RELAY_PID=""
 FOLLOW_TEMP_DIR=""
 FOLLOW_CAPTURE_OPEN=0
+MORT_OUTPUT_FILE=""
+MORT_TASK_OUTPUT_FILE=""
 
 say() {
   printf '%s\n' "$*"
@@ -41,7 +43,7 @@ Commands:
   init         Initialize Lemurs in a Git repository.
   config       Show, get, or set Lemurs configuration.
   morris       Create or revise a plan with a coding agent.
-  mort         Execute the first unfinished task in an active plan.
+  mort         Execute remaining tasks in an active plan.
   list-plans   List plans and optionally filter them by status.
   delete-plan  Permanently delete a plan and its retained data.
 
@@ -164,7 +166,7 @@ EOF
 
 help_mort() {
   cat <<'EOF'
-Execute the first unfinished task in an active plan.
+Execute remaining tasks in an active plan.
 
 Usage:
   lemurs mort [PLAN] [OPTIONS]
@@ -177,6 +179,7 @@ Arguments:
 Options:
   --follow                  Continuously stream autonomous Mort output.
   --latest                  Select the most recently updated active plan.
+  --one-task                Execute only the first unfinished task.
   --agent AGENT             Use codex or claude for this run.
   --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
@@ -196,17 +199,21 @@ Accepted values and defaults:
           Value availability depends on the selected provider and model.
   Settings use invocation, project, global, then agent detection or the
   applicable built-in default precedence.
+  By default, Mort executes every remaining task in order, opening a fresh
+  provider session and retaining a separate report for each task.
 
 Examples:
   lemurs mort email-registration
+  lemurs mort email-registration --one-task
   lemurs mort --latest --autonomous --model default
   lemurs mort email-registration --reasoning-effort high
   lemurs mort --follow
 
-Run --follow in a second terminal before or during autonomous Mort runs. It
-stays active across plans and fresh sessions until Ctrl-C. Watcher status is
-written to stderr and captured Mort output is written to stdout. Interactive
-Mort runs are excluded because they already display progress directly.
+Run --follow by itself in a second terminal before or during autonomous Mort
+runs. It stays active across plans and fresh sessions until Ctrl-C.
+Watcher status is written to stderr and captured Mort output is written to stdout.
+Interactive Mort runs are excluded because they already display progress
+directly.
 EOF
 }
 
@@ -310,13 +317,25 @@ cleanup_follow() {
   FOLLOW_TEMP_DIR=""
 }
 
+cleanup_mort() {
+  if [ -n "$MORT_TASK_OUTPUT_FILE" ]; then
+    rm -f "$MORT_TASK_OUTPUT_FILE"
+  fi
+  if [ -n "$MORT_OUTPUT_FILE" ]; then
+    rm -f "$MORT_OUTPUT_FILE"
+  fi
+  MORT_TASK_OUTPUT_FILE=""
+  MORT_OUTPUT_FILE=""
+}
+
 signal_exit() {
   cleanup_follow
+  cleanup_mort
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -946,19 +965,23 @@ run_mort_agent() {
   selected_reasoning_effort=$5
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
-      printf '%s\n' "Codex CLI is not installed." >"$output_file"
+      printf '%s\n' "Codex CLI is not installed." | tee "$output_file"
       return 127
     fi
     if [ "$selected_mode" = autonomous ]; then
+      set -o pipefail
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex exec "$PROMPT" >"$output_file" 2>&1
+        codex exec "$PROMPT" 2>&1 | tee "$output_file"
       elif [ "$selected_model" = default ]; then
-        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" >"$output_file" 2>&1
+        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
       elif [ "$selected_reasoning_effort" = default ]; then
-        codex exec --model "$selected_model" "$PROMPT" >"$output_file" 2>&1
+        codex exec --model "$selected_model" "$PROMPT" 2>&1 | tee "$output_file"
       else
-        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" >"$output_file" 2>&1
+        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
       fi
+      command_status=$?
+      set +o pipefail
+      return "$command_status"
     else
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
         codex -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
@@ -972,19 +995,23 @@ run_mort_agent() {
     fi
   else
     if ! command -v claude >/dev/null 2>&1; then
-      printf '%s\n' "Claude Code CLI is not installed." >"$output_file"
+      printf '%s\n' "Claude Code CLI is not installed." | tee "$output_file"
       return 127
     fi
     if [ "$selected_mode" = autonomous ]; then
+      set -o pipefail
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        claude -p "$PROMPT" >"$output_file" 2>&1
+        claude -p "$PROMPT" 2>&1 | tee "$output_file"
       elif [ "$selected_model" = default ]; then
-        claude --effort "$selected_reasoning_effort" -p "$PROMPT" >"$output_file" 2>&1
+        claude --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
       elif [ "$selected_reasoning_effort" = default ]; then
-        claude --model "$selected_model" -p "$PROMPT" >"$output_file" 2>&1
+        claude --model "$selected_model" -p "$PROMPT" 2>&1 | tee "$output_file"
       else
-        claude --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" >"$output_file" 2>&1
+        claude --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
       fi
+      command_status=$?
+      set +o pipefail
+      return "$command_status"
     else
       set -o pipefail
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
@@ -1687,10 +1714,12 @@ cmd_mort() {
   mort_reasoning_effort=""
   mort_latest=0
   mort_follow=0
+  mort_one_task=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --follow) mort_follow=1; shift ;;
       --latest) mort_latest=1; shift ;;
+      --one-task) mort_one_task=1; shift ;;
       --agent)
         [ "$#" -ge 2 ] || die "--agent requires a value"
         mort_agent=$2
@@ -1719,7 +1748,7 @@ cmd_mort() {
     esac
   done
   if [ "$mort_follow" -eq 1 ]; then
-    if [ -n "$mort_plan" ] || [ "$mort_latest" -eq 1 ] || [ -n "$mort_agent" ] || [ -n "$mort_mode" ] || [ -n "$mort_model" ] || [ -n "$mort_reasoning_effort" ]; then
+    if [ -n "$mort_plan" ] || [ "$mort_latest" -eq 1 ] || [ "$mort_one_task" -eq 1 ] || [ -n "$mort_agent" ] || [ -n "$mort_mode" ] || [ -n "$mort_model" ] || [ -n "$mort_reasoning_effort" ]; then
       die "--follow cannot be combined with a plan, --latest, or Mort execution options"
     fi
     cmd_mort_follow
@@ -1775,6 +1804,7 @@ cmd_mort() {
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
     release_lock
     warn "$TASK_ID is blocked; later tasks will not be skipped"
+    say "Mort outcome: blocked"
     say "Report: $LAST_REPORT"
     return 1
   fi
@@ -1790,9 +1820,33 @@ cmd_mort() {
   if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     warn "the Git worktree is dirty; Mort will preserve existing changes"
   fi
-  task_text=$(task_section "$plan_file" "$TASK_ID")
-  build_base_prompt mort "$mort_agent"
-  PROMPT="$PROMPT
+  if [ "$mort_mode" = autonomous ]; then
+    MORT_OUTPUT_FILE="$ROOT/.lemurs/.mort-output.autonomous.$$"
+    : >"$MORT_OUTPUT_FILE" || die "cannot create Mort follower output stream"
+  fi
+
+  while :; do
+    if ! select_task "$plan_file"; then
+      current_status=$(plan_status "$plan_file")
+      [ "$current_status" = completed ] || die "active plan contains no unfinished task"
+      release_lock
+      cleanup_mort
+      say "Plan completed: $mort_plan"
+      return 0
+    fi
+    if [ "$TASK_STATUS" = blocked ]; then
+      write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
+      warn "$TASK_ID is blocked; later tasks will not be skipped"
+      say "Mort outcome: blocked"
+      say "Report: $LAST_REPORT"
+      release_lock
+      cleanup_mort
+      return 1
+    fi
+
+    task_text=$(task_section "$plan_file" "$TASK_ID")
+    build_base_prompt mort "$mort_agent"
+    PROMPT="$PROMPT
 
 --- Active plan ---
 $(sed -n '1,$p' "$plan_file")
@@ -1807,65 +1861,85 @@ LEMURS_OUTCOME: done|blocked|retry
 LEMURS_SUMMARY: concise implementation summary
 LEMURS_VERIFICATION: commands run and results
 LEMURS_DETAILS: blocker or retry details, or none"
-  SESSION_PROMPT="Work only on $mort_plan $TASK_ID: $TASK_TITLE"
-  output_file="$ROOT/.lemurs/.mort-output.$mort_mode.$$"
-  : >"$output_file" || die "cannot create Mort output capture"
-  say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID..."
-  mort_interrupted=0
-  trap 'mort_interrupted=1' HUP INT TERM
-  run_mort_agent "$mort_agent" "$mort_mode" "$output_file" "$mort_model" "$mort_launch_reasoning_effort"
-  agent_status=$?
-  trap 'signal_exit' HUP INT TERM
-  if [ "$mort_interrupted" -eq 1 ]; then
-    agent_status=130
-  fi
-  if [ "$mort_mode" = autonomous ]; then
-    sed -n '1,$p' "$output_file"
-  fi
-  parsed_outcome=$(parse_result_field "$output_file" 'LEMURS_OUTCOME:' 2>/dev/null || true)
-  parsed_summary=$(parse_result_field "$output_file" 'LEMURS_SUMMARY:' 2>/dev/null || true)
-  parsed_verification=$(parse_result_field "$output_file" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
-  parsed_details=$(parse_result_field "$output_file" 'LEMURS_DETAILS:' 2>/dev/null || true)
-  structured_result=1
-  if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
-    structured_result=0
-  fi
-  [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
-  [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
-  [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
-  result_outcome=retry
-  result_details=$parsed_details
-  if [ "$agent_status" -ne 0 ]; then
-    result_details="The coding agent exited with status $agent_status. $parsed_details"
-  elif [ "$mort_mode" = interactive ]; then
-    printf 'Confirm task outcome (done/blocked/pending) [pending]: '
-    IFS= read -r interactive_outcome || interactive_outcome=""
-    case "$interactive_outcome" in
-      done) result_outcome=done ;;
-      blocked) result_outcome=blocked ;;
-      ""|pending|retry) result_outcome=retry; result_details="The task was left pending. $parsed_details" ;;
-      *) result_outcome=retry; result_details="Unrecognized confirmation; the task was left pending. $parsed_details" ;;
-    esac
-  else
-    if [ "$structured_result" -eq 1 ]; then
-      case "$parsed_outcome" in
-        done|blocked|retry) result_outcome=$parsed_outcome ;;
-        *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $parsed_details" ;;
+    SESSION_PROMPT="Work only on $mort_plan $TASK_ID: $TASK_TITLE"
+    MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
+    say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID..."
+    mort_interrupted=0
+    trap 'mort_interrupted=1' HUP INT TERM
+    if [ "$mort_mode" = autonomous ]; then
+      run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort" >>"$MORT_OUTPUT_FILE"
+    else
+      run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
+    fi
+    agent_status=$?
+    trap 'signal_exit' HUP INT TERM
+    if [ "$mort_interrupted" -eq 1 ]; then
+      agent_status=130
+    fi
+    if [ "$mort_mode" = autonomous ]; then
+      sed -n '1,$p' "$MORT_TASK_OUTPUT_FILE"
+    fi
+    parsed_outcome=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_OUTCOME:' 2>/dev/null || true)
+    parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+    parsed_verification=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
+    parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+    structured_result=1
+    if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
+      structured_result=0
+    fi
+    [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
+    [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
+    [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
+    result_outcome=retry
+    result_details=$parsed_details
+    if [ "$agent_status" -ne 0 ]; then
+      result_details="The coding agent exited with status $agent_status. $parsed_details"
+    elif [ "$mort_mode" = interactive ]; then
+      printf 'Confirm task outcome (done/blocked/pending) [pending]: '
+      IFS= read -r interactive_outcome || interactive_outcome=""
+      case "$interactive_outcome" in
+        done) result_outcome=done ;;
+        blocked) result_outcome=blocked ;;
+        ""|pending|retry) result_outcome=retry; result_details="The task was left pending. $parsed_details" ;;
+        *) result_outcome=retry; result_details="Unrecognized confirmation; the task was left pending. $parsed_details" ;;
       esac
     else
-      result_outcome=retry
-      result_details="The coding agent returned malformed or missing outcome data. $parsed_details"
+      if [ "$structured_result" -eq 1 ]; then
+        case "$parsed_outcome" in
+          done|blocked|retry) result_outcome=$parsed_outcome ;;
+          *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $parsed_details" ;;
+        esac
+      else
+        result_outcome=retry
+        result_details="The coding agent returned malformed or missing outcome data. $parsed_details"
+      fi
     fi
-  fi
-  rm -f "$output_file"
-  write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
-  if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
-    update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
-  fi
-  release_lock
-  say "Mort outcome: $result_outcome"
-  say "Report: $LAST_REPORT"
-  [ "$result_outcome" = done ]
+    rm -f "$MORT_TASK_OUTPUT_FILE"
+    MORT_TASK_OUTPUT_FILE=""
+    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
+    if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
+      update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
+    fi
+    say "Mort outcome: $result_outcome"
+    say "Report: $LAST_REPORT"
+
+    if [ "$result_outcome" != done ]; then
+      release_lock
+      cleanup_mort
+      return 1
+    fi
+    if [ "$(plan_status "$plan_file")" = completed ]; then
+      release_lock
+      cleanup_mort
+      say "Plan completed: $mort_plan"
+      return 0
+    fi
+    if [ "$mort_one_task" -eq 1 ]; then
+      release_lock
+      cleanup_mort
+      return 0
+    fi
+  done
 }
 
 main() {

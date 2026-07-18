@@ -69,6 +69,10 @@ for argument in "$@"; do
 done
 [ -n "$prompt" ] || prompt=$visible_prompt
 printf 'VISIBLE=%s\n' "$visible_prompt" >>"$MOCK_LOG"
+selected_task=$(printf '%s\n' "$prompt" | awk '
+  /^--- Selected task ---$/ { selected = 1; next }
+  selected && /^### T[0-9][0-9][0-9] / { print $2; exit }
+')
 
 case "$prompt" in
   *"--- Living plan ---"*)
@@ -110,12 +114,21 @@ Deliver the tested outcome.
 - Done when: The first behavior works.
 - Verify: Run its focused tests.
 EOF
-        if [ "${MOCK_PLAN_TASKS:-1}" = 2 ]; then
+        if [ "${MOCK_PLAN_TASKS:-1}" = 2 ] || [ "${MOCK_PLAN_TASKS:-1}" = 3 ]; then
           cat >>"$plan_file" <<'EOF'
 
 ### T002 [pending] Implement the second objective
 - Change: Add the dependent behavior.
 - Done when: The dependent behavior works.
+- Verify: Run its focused tests.
+EOF
+        fi
+        if [ "${MOCK_PLAN_TASKS:-1}" = 3 ]; then
+          cat >>"$plan_file" <<'EOF'
+
+### T003 [pending] Implement the third objective
+- Change: Add the final dependent behavior.
+- Done when: The final behavior works.
 - Verify: Run its focused tests.
 EOF
         fi
@@ -142,6 +155,27 @@ EOF
     ;;
 esac
 
+mock_outcome=${MOCK_OUTCOME:-done}
+mock_malformed=${MOCK_MALFORMED:-0}
+mock_exit=${MOCK_EXIT:-0}
+case "$selected_task" in
+  T001)
+    [ -z "${MOCK_OUTCOME_T001:-}" ] || mock_outcome=$MOCK_OUTCOME_T001
+    [ -z "${MOCK_MALFORMED_T001:-}" ] || mock_malformed=$MOCK_MALFORMED_T001
+    [ -z "${MOCK_EXIT_T001:-}" ] || mock_exit=$MOCK_EXIT_T001
+    ;;
+  T002)
+    [ -z "${MOCK_OUTCOME_T002:-}" ] || mock_outcome=$MOCK_OUTCOME_T002
+    [ -z "${MOCK_MALFORMED_T002:-}" ] || mock_malformed=$MOCK_MALFORMED_T002
+    [ -z "${MOCK_EXIT_T002:-}" ] || mock_exit=$MOCK_EXIT_T002
+    ;;
+  T003)
+    [ -z "${MOCK_OUTCOME_T003:-}" ] || mock_outcome=$MOCK_OUTCOME_T003
+    [ -z "${MOCK_MALFORMED_T003:-}" ] || mock_malformed=$MOCK_MALFORMED_T003
+    [ -z "${MOCK_EXIT_T003:-}" ] || mock_exit=$MOCK_EXIT_T003
+    ;;
+esac
+
 if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
 fi
@@ -149,10 +183,10 @@ fi
 if [ -n "${MOCK_PROGRESS:-}" ]; then
   printf '%s\n' "$MOCK_PROGRESS"
 fi
-if [ -n "${MOCK_READY_FILE:-}" ]; then
+if [ -n "${MOCK_READY_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ]; }; then
   : >"$MOCK_READY_FILE"
 fi
-if [ -n "${MOCK_RELEASE_FILE:-}" ]; then
+if [ -n "${MOCK_RELEASE_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ]; }; then
   while [ ! -f "$MOCK_RELEASE_FILE" ]; do
     sleep 0.05
   done
@@ -165,15 +199,15 @@ if [ "${MOCK_ECHO_CONTRACT:-0}" = 1 ]; then
   printf '%s\n' 'LEMURS_OUTCOME: done|blocked|retry'
 fi
 
-if [ "${MOCK_MALFORMED:-0}" = 1 ]; then
+if [ "$mock_malformed" = 1 ]; then
   printf '%s\n' 'agent returned without the result contract'
 else
-  printf 'LEMURS_OUTCOME: %s\n' "${MOCK_OUTCOME:-done}"
+  printf 'LEMURS_OUTCOME: %s\n' "$mock_outcome"
   printf 'LEMURS_SUMMARY: %s\n' "${MOCK_SUMMARY:-implemented selected task}"
   printf 'LEMURS_VERIFICATION: %s\n' "${MOCK_VERIFICATION:-focused tests passed}"
   printf 'LEMURS_DETAILS: %s\n' "${MOCK_DETAILS:-none}"
 fi
-exit "${MOCK_EXIT:-0}"
+exit "$mock_exit"
 MOCK
 
 chmod +x "$MOCK_BIN/provider-mock"
@@ -330,7 +364,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "init         Initialize Lemurs in a Git repository." || return 1
   assert_output_contains "$root_help" "config       Show, get, or set Lemurs configuration." || return 1
   assert_output_contains "$root_help" "morris       Create or revise a plan with a coding agent." || return 1
-  assert_output_contains "$root_help" "mort         Execute the first unfinished task in an active plan." || return 1
+  assert_output_contains "$root_help" "mort         Execute remaining tasks in an active plan." || return 1
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan and its retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
@@ -354,7 +388,7 @@ test_command_specific_help() {
         help_usage="lemurs morris --new PLAN"
         ;;
       mort)
-        help_purpose="Execute the first unfinished task in an active plan."
+        help_purpose="Execute remaining tasks in an active plan."
         help_usage="lemurs mort [PLAN] [OPTIONS]"
         ;;
       list-plans)
@@ -391,6 +425,8 @@ test_command_specific_help() {
   assert_output_contains "$init_help" "selected provider and model" || return 1
   assert_output_contains "$mort_help" "selected provider and model" || return 1
   assert_output_contains "$mort_help" "lemurs mort --follow" || return 1
+  assert_output_contains "$mort_help" "--one-task" || return 1
+  assert_output_contains "$mort_help" "executes every remaining task in order" || return 1
   assert_output_contains "$mort_help" "Continuously stream autonomous Mort output" || return 1
   assert_output_contains "$mort_help" "stays active across plans and fresh sessions until Ctrl-C" || return 1
   assert_output_contains "$mort_help" "Watcher status is" || return 1
@@ -416,7 +452,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.5.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.6.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -843,25 +879,60 @@ test_mort_order_reports_and_completion() {
   init_repo || return 1
   activate_plan ordered 2 || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_ECHO_CONTRACT=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/implementation.txt" "$LEMURS" mort ordered >/dev/null || return 1
+  mkdir -p "$TEST_REPO/mort-tmp"
+  mort_output=$(env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/mort-tmp" MOCK_OUTCOME=done MOCK_ECHO_CONTRACT=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/implementation.txt" "$LEMURS" mort ordered) || return 1
   plan_file="$TEST_REPO/.lemurs/plans/ordered/plan.md"
+  assert_contains "$plan_file" "status: completed" || return 1
   assert_contains "$plan_file" "### T001 [done]" || return 1
-  assert_contains "$plan_file" "### T002 [pending]" || return 1
+  assert_contains "$plan_file" "### T002 [done]" || return 1
   assert_contains "$MOCK_LOG" "Selected task" || return 1
   assert_contains "$MOCK_LOG" "### T001 [pending]" || return 1
+  assert_contains "$MOCK_LOG" "### T001 [done]" || return 1
+  assert_contains "$MOCK_LOG" "### T002 [pending]" || return 1
   assert_contains "$MOCK_LOG" "refer to yourself as Mort" || return 1
   assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
   assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
   assert_file "$TEST_REPO/implementation.txt" || return 1
-  first_reports=$(find "$TEST_REPO/.lemurs/plans/ordered/runs" -type f -name '*.md' | wc -l | tr -d ' ')
-  assert_equals "$first_reports" 1 || return 1
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort --latest >/dev/null || return 1
-  assert_contains "$plan_file" "status: completed" || return 1
-  assert_contains "$plan_file" "### T002 [done]" || return 1
-  assert_contains "$MOCK_LOG" "### T002 [pending]" || return 1
+  task_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
+  assert_equals "$task_sessions" 2 || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/ordered/runs" -type f -name '*.md' | wc -l | tr -d ' ')
-  assert_equals "$report_count" 2
+  assert_equals "$report_count" 2 || return 1
+  assert_output_contains "$mort_output" "Mort outcome: done" || return 1
+  assert_output_contains "$mort_output" "Plan completed: ordered" || return 1
+  remaining_captures=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' | wc -l | tr -d ' ')
+  if [ "$remaining_captures" -ne 0 ]; then
+    find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' >&2
+    fail "Mort follower output stream was not cleaned up"
+    return 1
+  fi
+  remaining_task_temps=$(find "$TEST_REPO/mort-tmp" -type f -name 'lemurs-mort-task.*' | wc -l | tr -d ' ')
+  if [ "$remaining_task_temps" -ne 0 ]; then
+    find "$TEST_REPO/mort-tmp" -type f -name 'lemurs-mort-task.*' >&2
+    fail "Mort task output capture was not cleaned up"
+    return 1
+  fi
+}
+
+test_mort_one_task_composes_with_execution_options() {
+  new_repo "one-task"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan single-step 2 || return 1
+  : >"$MOCK_LOG"
+  one_task_output=$(printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort --latest --one-task --agent claude --interactive --model sonnet --reasoning-effort high) || return 1
+  plan_file="$TEST_REPO/.lemurs/plans/single-step/plan.md"
+  assert_contains "$plan_file" "status: active" || return 1
+  assert_contains "$plan_file" "### T001 [done]" || return 1
+  assert_contains "$plan_file" "### T002 [pending]" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model sonnet --effort high --append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" "VISIBLE=Work only on single-step T001" || return 1
+  report_count=$(find "$TEST_REPO/.lemurs/plans/single-step/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$report_count" 1 || return 1
+  assert_output_not_contains "$one_task_output" "Plan completed:" || return 1
+
+  completion_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort single-step --one-task --autonomous) || return 1
+  assert_contains "$plan_file" "status: completed" || return 1
+  assert_output_contains "$completion_output" "Plan completed: single-step"
 }
 
 test_latest_uses_updated_time() {
@@ -975,6 +1046,9 @@ test_blocker_and_morris_recovery() {
   env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_DETAILS='missing product decision' "$LEMURS" mort blocked-work >/dev/null 2>&1 || true
   plan_file="$TEST_REPO/.lemurs/plans/blocked-work/plan.md"
   assert_contains "$plan_file" "### T001 [blocked]" || return 1
+  assert_contains "$plan_file" "### T002 [pending]" || return 1
+  task_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
+  assert_equals "$task_sessions" 1 || return 1
   : >"$MOCK_LOG"
   if env HOME="$TEST_HOME" "$LEMURS" mort blocked-work >/dev/null 2>&1; then
     fail "blocked Mort invocation succeeded"
@@ -986,6 +1060,39 @@ test_blocker_and_morris_recovery() {
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris blocked-work >/dev/null || return 1
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/blocked-work/revision.md" ] || fail "approved revision was not removed"
+}
+
+test_mort_stops_on_later_blocker_and_retry() {
+  new_repo "later-stop"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan later-blocker 3 || return 1
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME_T002=blocked "$LEMURS" mort later-blocker >/dev/null 2>&1; then
+    fail "Mort succeeded after a later task blocked"
+    return 1
+  fi
+  blocker_file="$TEST_REPO/.lemurs/plans/later-blocker/plan.md"
+  assert_contains "$blocker_file" "### T001 [done]" || return 1
+  assert_contains "$blocker_file" "### T002 [blocked]" || return 1
+  assert_contains "$blocker_file" "### T003 [pending]" || return 1
+  blocker_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
+  assert_equals "$blocker_sessions" 2 || return 1
+
+  activate_plan later-retry 3 || return 1
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME_T002=retry "$LEMURS" mort later-retry >/dev/null 2>&1; then
+    fail "Mort succeeded after a later task requested retry"
+    return 1
+  fi
+  retry_file="$TEST_REPO/.lemurs/plans/later-retry/plan.md"
+  assert_contains "$retry_file" "### T001 [done]" || return 1
+  assert_contains "$retry_file" "### T002 [pending]" || return 1
+  assert_contains "$retry_file" "### T003 [pending]" || return 1
+  retry_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
+  assert_equals "$retry_sessions" 2 || return 1
+  retry_reports=$(find "$TEST_REPO/.lemurs/plans/later-retry/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$retry_reports" 2
 }
 
 test_retry_malformed_and_interruption() {
@@ -1016,11 +1123,15 @@ test_interactive_confirmation() {
   new_repo "interactive"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  write_active_plan hands-on 2026-07-17T10:00:00Z
-  printf 'done\n' | env HOME="$TEST_HOME" MOCK_REJECT_PIPE_STDOUT=1 "$LEMURS" mort hands-on --interactive >/dev/null || return 1
+  activate_plan hands-on 2 || return 1
+  : >"$MOCK_LOG"
+  printf 'done\ndone\n' | env HOME="$TEST_HOME" MOCK_REJECT_PIPE_STDOUT=1 "$LEMURS" mort hands-on --interactive >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/hands-on/plan.md" "status: completed" || return 1
-  report_file=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Mode: `interactive`'
+  assert_contains "$MOCK_LOG" "VISIBLE=Work only on hands-on T001" || return 1
+  assert_contains "$MOCK_LOG" "VISIBLE=Work only on hands-on T002" || return 1
+  report_count=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$report_count" 2 || return 1
+  grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md
 }
 
 test_mort_follow_validation() {
@@ -1030,6 +1141,7 @@ test_mort_follow_validation() {
   for invalid_arguments in \
     'selected-plan --follow' \
     '--follow --latest' \
+    '--follow --one-task' \
     '--follow --agent claude' \
     '--follow --autonomous' \
     '--follow --interactive' \
@@ -1048,7 +1160,7 @@ test_mort_follow_streams_continuously() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   write_active_plan interactive-follow 2026-07-17T09:00:00Z
-  write_active_plan follow-first 2026-07-17T10:00:00Z
+  activate_plan follow-first 2 || return 1
   write_active_plan follow-second 2026-07-17T11:00:00Z
 
   follow_output="$TEST_REPO/follower.out"
@@ -1124,6 +1236,10 @@ EOF
   wait "$active_mort_pid" || return 1
   active_mort_pid=""
   wait_for_contains "$follow_output" first-final-progress || return 1
+  first_live_count=$(grep -Fc -- first-live-progress "$follow_output")
+  first_final_count=$(grep -Fc -- first-final-progress "$follow_output")
+  assert_equals "$first_live_count" 2 || return 1
+  assert_equals "$first_final_count" 2 || return 1
 
   second_ready="$TEST_REPO/ready-second"
   env HOME="$TEST_HOME" MOCK_PROGRESS=second-live-progress MOCK_FINISH_PROGRESS=second-final-progress \
@@ -1144,6 +1260,8 @@ EOF
   assert_equals "$follow_exit" 130 || return 1
   assert_contains "$follow_status" "following autonomous Mort run" || return 1
   assert_contains "$follow_status" "autonomous Mort run finished; waiting for the next run" || return 1
+  followed_invocations=$(grep -c -- '-n +1 -f' "$tail_log")
+  assert_equals "$followed_invocations" 2 || return 1
 }
 
 test_mort_follow_ctrl_c_cleanup() {
@@ -1284,7 +1402,36 @@ test_lock_rejects_concurrent_change() {
   assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
   rmdir "$TEST_REPO/.lemurs/.lock"
   configured=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
-  assert_equals "$configured" codex
+  assert_equals "$configured" codex || return 1
+
+  activate_plan loop-locked 2 || return 1
+  loop_ready="$TEST_REPO/loop-ready"
+  loop_release="$TEST_REPO/loop-release"
+  loop_mort_pid=""
+  loop_lock_cleanup() {
+    : >"$loop_release"
+    if [ -n "$loop_mort_pid" ]; then
+      wait "$loop_mort_pid" 2>/dev/null || true
+    fi
+  }
+  trap loop_lock_cleanup EXIT
+  env HOME="$TEST_HOME" MOCK_READY_FILE="$loop_ready" MOCK_RELEASE_FILE="$loop_release" MOCK_WAIT_TASK=T002 \
+    "$LEMURS" mort loop-locked >/dev/null 2>&1 &
+  loop_mort_pid=$!
+  wait_for_file "$loop_ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+    fail "Mort released the repository lock between task sessions"
+    return 1
+  fi
+  : >"$loop_release"
+  wait "$loop_mort_pid" || return 1
+  loop_mort_pid=""
+  trap - EXIT
+  assert_contains "$TEST_REPO/.lemurs/plans/loop-locked/plan.md" "status: completed" || return 1
+  [ ! -d "$TEST_REPO/.lemurs/.lock" ] || fail "Mort retained the repository lock after completion" || return 1
+  leftover_streams=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' | wc -l | tr -d ' ')
+  assert_equals "$leftover_streams" 0
 }
 
 run_test() {
@@ -1315,10 +1462,12 @@ run_test "Morris activation and repository instructions" test_morris_activation_
 run_test "Claude Morris uses hidden guidance without a synthetic prompt" test_claude_starts_morris_without_synthetic_prompt
 run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morris_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
+run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
 run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery
+run_test "later blockers and retries stop whole-plan execution" test_mort_stops_on_later_blocker_and_retry
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation
 run_test "Mort follow rejects execution arguments" test_mort_follow_validation

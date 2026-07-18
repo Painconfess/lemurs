@@ -2,7 +2,7 @@
 
 Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execution. It wraps the installed Codex or Claude Code CLI; it does not use provider APIs.
 
-Morris runs structured planning meetings inside a Git repository. Mort opens a fresh coding-agent session for exactly the first unfinished task, records the result, and exits. Plans and retained run reports live in the gitignored `.lemurs/` directory.
+Morris runs structured planning meetings inside a Git repository. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Plans and retained run reports live in the gitignored `.lemurs/` directory.
 
 ## Install
 
@@ -32,7 +32,7 @@ lemurs morris --new email-registration
 lemurs mort email-registration
 ```
 
-`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts the provider normally and asks you to confirm the task outcome afterward. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
+`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
 ## Commands
 
@@ -91,12 +91,12 @@ To watch autonomous Mort progress live, keep a follower open in a second termina
 # Terminal 1: stays active until Ctrl-C
 lemurs mort --follow
 
-# Terminal 2: run each task in a fresh session
+# Terminal 2: run all remaining tasks, each in a fresh session
 lemurs mort email-registration
 lemurs mort --latest
 ```
 
-The follower waits when no task is running, streams each autonomous capture from its beginning, and then waits for the next repository-wide Mort run regardless of plan or provider. It does not acquire the repository lock, so Mort and multiple followers can run normally. Watcher status goes to stderr and Mort output goes to stdout. Interactive Mort sessions are excluded because they already display progress directly and their captured terminal output is unsuitable for following.
+The follower waits when no task is running, streams the full autonomous invocation across all of its fresh task sessions, and then waits for the next repository-wide Mort run regardless of plan or provider. It does not acquire the repository lock, so Mort and multiple followers can run normally. Watcher status goes to stderr and Mort output goes to stdout. Interactive Mort sessions are excluded because they already display progress directly and their captured terminal output is unsuitable for following. `--follow` is standalone and cannot be combined with `--one-task` or other execution options.
 
 Without a plan argument, Morris, Mort, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
