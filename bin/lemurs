@@ -859,19 +859,15 @@ run_mort_agent() {
         codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" >"$output_file" 2>&1
       fi
     else
-      set -o pipefail
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+        codex -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
       elif [ "$selected_model" = default ]; then
-        codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+        codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
       elif [ "$selected_reasoning_effort" = default ]; then
-        codex --model "$selected_model" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+        codex --model "$selected_model" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
       else
-        codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+        codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT"
       fi
-      command_status=$?
-      set +o pipefail
-      return "$command_status"
     fi
   else
     if ! command -v claude >/dev/null 2>&1; then

@@ -25,6 +25,11 @@ provider=$(basename -- "$0")
 printf 'PROVIDER=%s\n' "$provider" >>"${MOCK_LOG:?}"
 printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
 
+if [ "${MOCK_REJECT_PIPE_STDOUT:-0}" = 1 ] && [ -p /dev/fd/1 ]; then
+  printf '%s\n' 'interactive provider stdout was piped' >&2
+  exit 92
+fi
+
 prompt=""
 visible_prompt=""
 hidden_prompt_next=0
@@ -949,7 +954,7 @@ test_interactive_confirmation() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   write_active_plan hands-on 2026-07-17T10:00:00Z
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive >/dev/null || return 1
+  printf 'done\n' | env HOME="$TEST_HOME" MOCK_REJECT_PIPE_STDOUT=1 "$LEMURS" mort hands-on --interactive >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/hands-on/plan.md" "status: completed" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Mode: `interactive`'
