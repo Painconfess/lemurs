@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.3.0"
+LEMURS_VERSION="1.4.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -30,7 +30,7 @@ usage() {
   cat <<'EOF'
 Usage:
   lemurs init [--agent codex|claude] [--mort-mode autonomous|interactive]
-              [--mort-model MODEL]
+              [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
 
   lemurs config
   lemurs config get KEY
@@ -50,6 +50,7 @@ Usage:
   lemurs mort PLAN --agent codex|claude
   lemurs mort PLAN --autonomous|--interactive
   lemurs mort PLAN --model MODEL
+  lemurs mort PLAN --reasoning-effort EFFORT
 
   lemurs list-plans [--status draft|active|completed]...
 
@@ -59,7 +60,8 @@ Usage:
   lemurs delete-plan PLAN --yes
 
 Configuration keys:
-  agent, mort_mode (mort-mode), mort_model (mort-model)
+  agent, mort_mode (mort-mode), mort_model (mort-model),
+  mort_reasoning_effort (mort-reasoning-effort)
 EOF
 }
 
@@ -112,6 +114,7 @@ normalize_key() {
     agent) printf '%s\n' agent ;;
     mort_mode|mort-mode) printf '%s\n' mort_mode ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
+    mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
     *) die "unknown configuration key: $1" ;;
   esac
 }
@@ -131,6 +134,10 @@ validate_setting() {
         ""|*$'\n'*|*$'\r'*) die "mort_model must be a non-empty, single-line model name or 'default'" ;;
       esac
       return 0
+      ;;
+    mort_reasoning_effort)
+      case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
+      die "mort_reasoning_effort must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
       ;;
   esac
 }
@@ -212,6 +219,7 @@ resolve_setting() {
   case "$setting_key" in
     mort_mode) RESOLVED_VALUE=autonomous ;;
     mort_model) RESOLVED_VALUE=default ;;
+    mort_reasoning_effort) RESOLVED_VALUE=default ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -640,23 +648,32 @@ run_mort_agent() {
   selected_mode=$2
   output_file=$3
   selected_model=$4
+  selected_reasoning_effort=$5
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
       printf '%s\n' "Codex CLI is not installed." >"$output_file"
       return 127
     fi
     if [ "$selected_mode" = autonomous ]; then
-      if [ "$selected_model" = default ]; then
+      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
         codex exec "$PROMPT" >"$output_file" 2>&1
-      else
+      elif [ "$selected_model" = default ]; then
+        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" >"$output_file" 2>&1
+      elif [ "$selected_reasoning_effort" = default ]; then
         codex exec --model "$selected_model" "$PROMPT" >"$output_file" 2>&1
+      else
+        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" >"$output_file" 2>&1
       fi
     else
       set -o pipefail
-      if [ "$selected_model" = default ]; then
+      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
         codex -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
-      else
+      elif [ "$selected_model" = default ]; then
+        codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+      elif [ "$selected_reasoning_effort" = default ]; then
         codex --model "$selected_model" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+      else
+        codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
       fi
       command_status=$?
       set +o pipefail
@@ -668,17 +685,25 @@ run_mort_agent() {
       return 127
     fi
     if [ "$selected_mode" = autonomous ]; then
-      if [ "$selected_model" = default ]; then
+      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
         claude -p "$PROMPT" >"$output_file" 2>&1
-      else
+      elif [ "$selected_model" = default ]; then
+        claude --effort "$selected_reasoning_effort" -p "$PROMPT" >"$output_file" 2>&1
+      elif [ "$selected_reasoning_effort" = default ]; then
         claude --model "$selected_model" -p "$PROMPT" >"$output_file" 2>&1
+      else
+        claude --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" >"$output_file" 2>&1
       fi
     else
       set -o pipefail
-      if [ "$selected_model" = default ]; then
+      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
         claude --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
-      else
+      elif [ "$selected_model" = default ]; then
+        claude --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+      elif [ "$selected_reasoning_effort" = default ]; then
         claude --model "$selected_model" --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+      else
+        claude --model "$selected_model" --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
       fi
       command_status=$?
       set +o pipefail
@@ -900,6 +925,7 @@ cmd_init() {
   init_agent=""
   init_mode=""
   init_model=""
+  init_reasoning_effort=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --agent)
@@ -918,6 +944,12 @@ cmd_init() {
         init_model=$2
         shift 2
         ;;
+      --mort-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--mort-reasoning-effort requires a value"
+        validate_setting mort_reasoning_effort "$2"
+        init_reasoning_effort=$2
+        shift 2
+        ;;
       *) die "unknown init option: $1" ;;
     esac
   done
@@ -928,14 +960,18 @@ cmd_init() {
   init_mode=$RESOLVED_VALUE
   resolve_setting mort_model "$init_model"
   init_model=$RESOLVED_VALUE
+  resolve_setting mort_reasoning_effort "$init_reasoning_effort"
+  init_reasoning_effort=$RESOLVED_VALUE
   validate_setting agent "$init_agent"
   validate_setting mort_mode "$init_mode"
   validate_setting mort_model "$init_model"
+  validate_setting mort_reasoning_effort "$init_reasoning_effort"
   mkdir -p "$ROOT/.lemurs/plans" || die "cannot create .lemurs/plans"
   acquire_lock "$ROOT/.lemurs/.lock"
   config_write "$ROOT/.lemurs/config" agent "$init_agent"
   config_write "$ROOT/.lemurs/config" mort_mode "$init_mode"
   config_write "$ROOT/.lemurs/config" mort_model "$init_model"
+  config_write "$ROOT/.lemurs/config" mort_reasoning_effort "$init_reasoning_effort"
   gitignore_file="$ROOT/.gitignore"
   if ! grep -Fqx '/.lemurs/' "$gitignore_file" 2>/dev/null; then
     if [ -s "$gitignore_file" ] && [ -n "$(tail -c 1 "$gitignore_file" 2>/dev/null)" ]; then
@@ -948,6 +984,7 @@ cmd_init() {
   say "agent=$init_agent"
   say "mort_mode=$init_mode"
   say "mort_model=$init_model"
+  say "mort_reasoning_effort=$init_reasoning_effort"
 }
 
 cmd_config() {
@@ -972,9 +1009,13 @@ cmd_config() {
     display_mode=$RESOLVED_VALUE
     display_mode_source=$RESOLVED_SOURCE
     resolve_setting mort_model ""
+    display_model=$RESOLVED_VALUE
+    display_model_source=$RESOLVED_SOURCE
+    resolve_setting mort_reasoning_effort ""
     say "agent=$display_agent ($display_agent_source)"
     say "mort_mode=$display_mode ($display_mode_source)"
-    say "mort_model=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
+    say "mort_model=$display_model ($display_model_source)"
+    say "mort_reasoning_effort=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     return
   fi
   case "$config_action" in
@@ -1191,11 +1232,12 @@ write_run_report() {
   report_agent=$5
   report_mode=$6
   report_model=$7
-  report_outcome=$8
-  report_summary=$9
+  report_reasoning_effort=$8
+  report_outcome=$9
   shift 9
-  report_verification=$1
-  report_details=$2
+  report_summary=$1
+  report_verification=$2
+  report_details=$3
   mkdir -p "$report_dir" || die "cannot create run report directory"
   report_stamp=$(utc_stamp)
   report_file="$report_dir/$report_stamp-$report_task.md"
@@ -1212,6 +1254,7 @@ write_run_report() {
     printf -- '- Agent: `%s`\n' "$report_agent"
     printf -- '- Mode: `%s`\n' "$report_mode"
     printf -- '- Model: `%s`\n' "$report_model"
+    printf -- '- Reasoning effort: `%s`\n' "$report_reasoning_effort"
     printf -- '- Started: `%s`\n\n' "$(utc_iso)"
     printf '## Outcome\n\n%s\n\n' "$report_outcome"
     printf '## Implementation Summary\n\n%s\n\n' "$report_summary"
@@ -1268,6 +1311,7 @@ cmd_mort() {
   mort_agent=""
   mort_mode=""
   mort_model=""
+  mort_reasoning_effort=""
   mort_latest=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1281,6 +1325,12 @@ cmd_mort() {
         [ "$#" -ge 2 ] || die "--model requires a value"
         validate_setting mort_model "$2"
         mort_model=$2
+        shift 2
+        ;;
+      --reasoning-effort)
+        [ "$#" -ge 2 ] || die "--reasoning-effort requires a value"
+        validate_setting mort_reasoning_effort "$2"
+        mort_reasoning_effort=$2
         shift 2
         ;;
       --autonomous) mort_mode=autonomous; shift ;;
@@ -1309,13 +1359,21 @@ cmd_mort() {
   mort_mode=$RESOLVED_VALUE
   resolve_setting mort_model "$mort_model"
   mort_model=$RESOLVED_VALUE
+  resolve_setting mort_reasoning_effort "$mort_reasoning_effort"
+  mort_reasoning_effort=$RESOLVED_VALUE
   validate_setting agent "$mort_agent"
   validate_setting mort_mode "$mort_mode"
   validate_setting mort_model "$mort_model"
+  validate_setting mort_reasoning_effort "$mort_reasoning_effort"
   if [ "$mort_model" = default ]; then
     mort_model_display="provider default"
   else
     mort_model_display=$mort_model
+  fi
+  if [ "$mort_reasoning_effort" = default ]; then
+    mort_reasoning_effort_display="provider default"
+  else
+    mort_reasoning_effort_display=$mort_reasoning_effort
   fi
   plan_dir="$ROOT/.lemurs/plans/$mort_plan"
   plan_file="$plan_dir/plan.md"
@@ -1326,7 +1384,7 @@ cmd_mort() {
   validate_active_plan "$plan_file" "$mort_plan" || die "active plan failed validation"
   select_task "$plan_file" || die "active plan contains no unfinished task"
   if [ "$TASK_STATUS" = blocked ]; then
-    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
+    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
     release_lock
     warn "$TASK_ID is blocked; later tasks will not be skipped"
     say "Report: $LAST_REPORT"
@@ -1355,10 +1413,10 @@ LEMURS_DETAILS: blocker or retry details, or none"
   SESSION_PROMPT="Work only on $mort_plan $TASK_ID: $TASK_TITLE"
   output_file="$ROOT/.lemurs/.mort-output.$$"
   : >"$output_file" || die "cannot create Mort output capture"
-  say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display) for $mort_plan $TASK_ID..."
+  say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID..."
   mort_interrupted=0
   trap 'mort_interrupted=1' HUP INT TERM
-  run_mort_agent "$mort_agent" "$mort_mode" "$output_file" "$mort_model"
+  run_mort_agent "$mort_agent" "$mort_mode" "$output_file" "$mort_model" "$mort_reasoning_effort"
   agent_status=$?
   trap 'signal_exit' HUP INT TERM
   if [ "$mort_interrupted" -eq 1 ]; then
@@ -1403,7 +1461,7 @@ LEMURS_DETAILS: blocker or retry details, or none"
     fi
   fi
   rm -f "$output_file"
-  write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
+  write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
   if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
     update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
   fi

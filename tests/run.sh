@@ -28,15 +28,22 @@ printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
 prompt=""
 visible_prompt=""
 hidden_prompt_next=0
+hidden_prompt_option=""
 for argument in "$@"; do
   if [ "$hidden_prompt_next" -eq 1 ]; then
-    prompt=$argument
+    if [ "$hidden_prompt_option" = --append-system-prompt ]; then
+      prompt=$argument
+    else
+      case "$argument" in developer_instructions=*) prompt=${argument#developer_instructions=} ;; esac
+    fi
     hidden_prompt_next=0
+    hidden_prompt_option=""
     continue
   fi
   case "$argument" in
     -c|--append-system-prompt)
       hidden_prompt_next=1
+      hidden_prompt_option=$argument
       continue
       ;;
   esac
@@ -250,7 +257,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.3.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.4.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -406,6 +413,136 @@ test_mort_model_default_and_validation() {
   case "$help_output" in
     *"lemurs init"*"[--mort-model MODEL]"*"lemurs mort PLAN --model MODEL"*"mort_model (mort-model)"*) ;;
     *) fail "help omitted Mort model usage"; return 1 ;;
+  esac
+}
+
+test_mort_reasoning_effort_config_and_precedence() {
+  new_repo "reasoning effort precedence"
+  cd "$TEST_REPO" || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set mort_reasoning_effort xhigh >/dev/null || return 1
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex --mort-reasoning-effort high) || return 1
+  case "$init_output" in *"mort_reasoning_effort=high"*) ;; *) fail "init did not report Mort reasoning effort"; return 1 ;; esac
+  assert_contains "$TEST_REPO/.lemurs/config" "mort_reasoning_effort=high" || return 1
+  configured_global=$(HOME="$TEST_HOME" "$LEMURS" config --global get mort-reasoning-effort) || return 1
+  assert_equals "$configured_global" xhigh || return 1
+
+  sed '/^mort_reasoning_effort=/d' "$TEST_REPO/.lemurs/config" >"$TEST_REPO/.lemurs/config.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/config.tmp" "$TEST_REPO/.lemurs/config" || return 1
+  inherited_effort=$(HOME="$TEST_HOME" "$LEMURS" config get mort-reasoning-effort) || return 1
+  assert_equals "$inherited_effort" xhigh || return 1
+  display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  case "$display" in *"mort_reasoning_effort=xhigh (global)"*) ;; *) fail "global Mort reasoning-effort source was not displayed"; return 1 ;; esac
+
+  write_active_plan global-reasoning 2026-07-17T10:00:00Z
+  : >"$MOCK_LOG"
+  global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-reasoning) || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=xhigh" || return 1
+  case "$global_output" in *"reasoning effort: xhigh"*) ;; *) fail "global reasoning effort was not included in startup output"; return 1 ;; esac
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort medium >/dev/null || return 1
+  project_effort=$(HOME="$TEST_HOME" "$LEMURS" config get mort_reasoning_effort) || return 1
+  assert_equals "$project_effort" medium || return 1
+  display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  case "$display" in *"mort_reasoning_effort=medium (project)"*) ;; *) fail "project Mort reasoning-effort source was not displayed"; return 1 ;; esac
+  write_active_plan project-reasoning 2026-07-17T11:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-reasoning >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=medium" || return 1
+
+  write_active_plan invocation-reasoning 2026-07-17T12:00:00Z
+  : >"$MOCK_LOG"
+  invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-reasoning --reasoning-effort low) || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=low" || return 1
+  case "$invocation_output" in *"reasoning effort: low"*) ;; *) fail "invocation reasoning effort was not included in startup output"; return 1 ;; esac
+  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-reasoning/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Reasoning effort: `low`'
+}
+
+test_mort_reasoning_effort_launch_paths_and_defaults() {
+  new_repo "reasoning effort launch paths"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  write_active_plan codex-autonomous-reasoning 2026-07-17T10:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-reasoning --agent codex --autonomous --model o3 --reasoning-effort high >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --model o3 -c model_reasoning_effort=high" || return 1
+
+  write_active_plan codex-interactive-reasoning 2026-07-17T11:00:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-reasoning --agent codex --interactive --reasoning-effort max >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=-c model_reasoning_effort=max -c developer_instructions=" || return 1
+
+  write_active_plan claude-autonomous-reasoning 2026-07-17T12:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --agent claude --autonomous --model sonnet --reasoning-effort high >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model sonnet --effort high -p" || return 1
+
+  write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-reasoning --agent claude --interactive --reasoning-effort xhigh >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--effort xhigh --append-system-prompt" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-reasoning/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Reasoning effort: `xhigh`' || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
+  : >"$MOCK_LOG"
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new no-morris-reasoning --agent codex >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" "model_reasoning_effort=" || return 1
+  assert_not_contains "$MOCK_LOG" "--effort" || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort default >/dev/null || return 1
+  write_active_plan provider-default-reasoning 2026-07-17T14:00:00Z
+  : >"$MOCK_LOG"
+  default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default-reasoning --agent codex --autonomous) || return 1
+  assert_not_contains "$MOCK_LOG" "model_reasoning_effort=" || return 1
+  assert_not_contains "$MOCK_LOG" "--effort" || return 1
+  case "$default_output" in *"reasoning effort: provider default"*) ;; *) fail "provider-default reasoning effort was not included in startup output"; return 1 ;; esac
+  report_file=$(find "$TEST_REPO/.lemurs/plans/provider-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Reasoning effort: `provider default`' || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
+  write_active_plan invocation-default-reasoning 2026-07-17T15:00:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort invocation-default-reasoning --agent claude --interactive --reasoning-effort default >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" "--effort" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Reasoning effort: `provider default`'
+}
+
+test_mort_reasoning_effort_validation_and_help() {
+  new_repo "reasoning effort validation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  for accepted_effort in default none minimal low medium high xhigh max ultra; do
+    HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort "$accepted_effort" >/dev/null || {
+      fail "valid Mort reasoning effort was rejected: $accepted_effort"
+      return 1
+    }
+  done
+
+  for invalid_command in mort-missing init-missing config-missing mort-empty init-empty config-empty mort-unknown config-multiline; do
+    case "$invalid_command" in
+      mort-missing) HOME="$TEST_HOME" "$LEMURS" mort validation-plan --reasoning-effort >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      init-missing) HOME="$TEST_HOME" "$LEMURS" init --mort-reasoning-effort >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      config-missing) HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      mort-empty) HOME="$TEST_HOME" "$LEMURS" mort validation-plan --reasoning-effort "" >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      init-empty) HOME="$TEST_HOME" "$LEMURS" init --mort-reasoning-effort "" >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      config-empty) HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort "" >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      mort-unknown) HOME="$TEST_HOME" "$LEMURS" mort validation-plan --reasoning-effort extreme >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+      config-multiline) HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort $'high\nlow' >/dev/null 2>&1 && invalid_status=0 || invalid_status=$? ;;
+    esac
+    if [ "$invalid_status" -eq 0 ]; then
+      fail "invalid Mort reasoning effort was accepted: $invalid_command"
+      return 1
+    fi
+  done
+
+  help_output=$(HOME="$TEST_HOME" "$LEMURS" --help) || return 1
+  case "$help_output" in
+    *"--mort-reasoning-effort EFFORT"*"--reasoning-effort EFFORT"*"mort_reasoning_effort (mort-reasoning-effort)"*) ;;
+    *) fail "help omitted Mort reasoning-effort usage"; return 1 ;;
   esac
 }
 
@@ -800,6 +937,9 @@ run_test "initialization and configuration precedence" test_init_and_config_prec
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort models reach every launch path without affecting Morris" test_mort_model_launch_paths_and_morris_isolation
 run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation
+run_test "Mort reasoning-effort configuration and precedence" test_mort_reasoning_effort_config_and_precedence
+run_test "Mort reasoning effort reaches every launch path and preserves defaults" test_mort_reasoning_effort_launch_paths_and_defaults
+run_test "Mort reasoning-effort validation and help" test_mort_reasoning_effort_validation_and_help
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
