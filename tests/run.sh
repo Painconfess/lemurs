@@ -179,6 +179,9 @@ esac
 if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
 fi
+if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
+  printf '%s\n' implemented >"$MOCK_IMPLEMENT_DIR/$selected_task.txt"
+fi
 
 if [ -n "${MOCK_PROGRESS:-}" ]; then
   printf '%s\n' "$MOCK_PROGRESS"
@@ -426,6 +429,8 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "selected provider and model" || return 1
   assert_output_contains "$mort_help" "lemurs mort --follow" || return 1
   assert_output_contains "$mort_help" "--one-task" || return 1
+  assert_output_contains "$mort_help" "--commit" || return 1
+  assert_output_contains "$mort_help" "uses the task title as the commit message" || return 1
   assert_output_contains "$mort_help" "executes every remaining task in order" || return 1
   assert_output_contains "$mort_help" "Continuously stream autonomous Mort output" || return 1
   assert_output_contains "$mort_help" "stays active across plans and fresh sessions until Ctrl-C" || return 1
@@ -452,7 +457,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.6.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.7.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -940,6 +945,46 @@ test_mort_one_task_composes_with_execution_options() {
   assert_output_contains "$completion_output" "Plan completed: single-step"
 }
 
+test_mort_commit_flag() {
+  new_repo "mort-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  git config user.name "Lemurs Test" || return 1
+  git config user.email "lemurs-test@example.invalid" || return 1
+  git add .gitignore || return 1
+  git commit -qm "Initialize repository" || return 1
+  activate_plan commit-tasks 2 || return 1
+  mkdir -p "$TEST_REPO/implementation"
+
+  commit_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" "$LEMURS" mort commit-tasks --commit) || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/commit-tasks/plan.md" "status: completed" || return 1
+  assert_equals "$(git log -1 --format=%s)" "Implement the second objective" || return 1
+  assert_equals "$(git log -2 --format=%s | sed -n '2p')" "Implement the first objective" || return 1
+  assert_equals "$(git log --format=%s | wc -l | tr -d ' ')" 3 || return 1
+  git ls-files --error-unmatch implementation/T001.txt >/dev/null 2>&1 || fail "the first task changes were not committed" || return 1
+  git ls-files --error-unmatch implementation/T002.txt >/dev/null 2>&1 || fail "the second task changes were not committed" || return 1
+  [ -z "$(git status --porcelain)" ] || fail "--commit left task changes uncommitted" || return 1
+  assert_output_contains "$commit_output" "Committed task: Implement the first objective" || return 1
+  assert_output_contains "$commit_output" "Committed task: Implement the second objective" || return 1
+
+  activate_plan blocked-commit || return 1
+  commit_count=$(git rev-list --count HEAD) || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort blocked-commit --commit >/dev/null 2>&1; then
+    fail "--commit succeeded for a blocked task"
+    return 1
+  fi
+  assert_equals "$(git rev-list --count HEAD)" "$commit_count" || return 1
+
+  write_active_plan dirty-commit 2026-07-17T12:00:00Z
+  printf '%s\n' unrelated >"$TEST_REPO/unrelated.txt"
+  : >"$MOCK_LOG"
+  if HOME="$TEST_HOME" "$LEMURS" mort dirty-commit --commit >/dev/null 2>&1; then
+    fail "--commit accepted a dirty worktree"
+    return 1
+  fi
+  assert_not_contains "$MOCK_LOG" "PROVIDER="
+}
+
 test_latest_uses_updated_time() {
   new_repo "latest"
   cd "$TEST_REPO" || return 1
@@ -1149,6 +1194,7 @@ test_mort_follow_validation() {
     'selected-plan --follow' \
     '--follow --latest' \
     '--follow --one-task' \
+    '--follow --commit' \
     '--follow --agent claude' \
     '--follow --autonomous' \
     '--follow --interactive' \
@@ -1470,6 +1516,7 @@ run_test "Claude Morris uses hidden guidance without a synthetic prompt" test_cl
 run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morris_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
+run_test "--commit creates one task-titled commit per successful task" test_mort_commit_flag
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors

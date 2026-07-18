@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.6.0"
+LEMURS_VERSION="1.7.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -180,6 +180,7 @@ Options:
   --follow                  Continuously stream autonomous Mort output.
   --latest                  Select the most recently updated active plan.
   --one-task                Execute only the first unfinished task.
+  --commit                  Commit after each successful task.
   --agent AGENT             Use codex or claude for this run.
   --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
@@ -201,10 +202,13 @@ Accepted values and defaults:
   applicable built-in default precedence.
   By default, Mort executes every remaining task in order, opening a fresh
   provider session and retaining a separate report for each task.
+  --commit uses the task title as the commit message and requires a clean
+  worktree. Without --commit, Mort does not create commits.
 
 Examples:
   lemurs mort email-registration
   lemurs mort email-registration --one-task
+  lemurs mort email-registration --commit
   lemurs mort --latest --autonomous --model default
   lemurs mort email-registration --reasoning-effort high
   lemurs mort --follow
@@ -1628,6 +1632,19 @@ update_task_state() {
   mv -f "$state_tmp" "$state_file"
 }
 
+commit_task_changes() {
+  commit_title=$1
+  if ! git -C "$ROOT" add -A; then
+    warn "could not stage changes for $TASK_ID"
+    return 1
+  fi
+  if ! git -C "$ROOT" commit --allow-empty -m "$commit_title"; then
+    warn "could not commit changes for $TASK_ID"
+    return 1
+  fi
+  say "Committed task: $commit_title"
+}
+
 follow_owner_active() {
   expected_owner=$1
   current_owner=""
@@ -1720,11 +1737,13 @@ cmd_mort() {
   mort_latest=0
   mort_follow=0
   mort_one_task=0
+  mort_commit=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --follow) mort_follow=1; shift ;;
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
+      --commit) mort_commit=1; shift ;;
       --agent)
         [ "$#" -ge 2 ] || die "--agent requires a value"
         mort_agent=$2
@@ -1753,7 +1772,7 @@ cmd_mort() {
     esac
   done
   if [ "$mort_follow" -eq 1 ]; then
-    if [ -n "$mort_plan" ] || [ "$mort_latest" -eq 1 ] || [ "$mort_one_task" -eq 1 ] || [ -n "$mort_agent" ] || [ -n "$mort_mode" ] || [ -n "$mort_model" ] || [ -n "$mort_reasoning_effort" ]; then
+    if [ -n "$mort_plan" ] || [ "$mort_latest" -eq 1 ] || [ "$mort_one_task" -eq 1 ] || [ "$mort_commit" -eq 1 ] || [ -n "$mort_agent" ] || [ -n "$mort_mode" ] || [ -n "$mort_model" ] || [ -n "$mort_reasoning_effort" ]; then
       die "--follow cannot be combined with a plan, --latest, or Mort execution options"
     fi
     cmd_mort_follow
@@ -1813,6 +1832,12 @@ cmd_mort() {
     say "Report: $LAST_REPORT"
     return 1
   fi
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    if [ "$mort_commit" -eq 1 ]; then
+      die "--commit requires a clean Git worktree so unrelated changes are not included"
+    fi
+    warn "the Git worktree is dirty; Mort will preserve existing changes"
+  fi
   if [ "$mort_agent" = codex ] && [ "$mort_reasoning_effort" = default ]; then
     if resolve_codex_default_reasoning_effort "$mort_model"; then
       mort_launch_reasoning_effort=$CODEX_DEFAULT_REASONING_EFFORT
@@ -1821,9 +1846,6 @@ cmd_mort() {
       mort_reasoning_effort_display="provider configured/default"
       warn "could not resolve the Codex model-default reasoning effort; Codex configuration may apply"
     fi
-  fi
-  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-    warn "the Git worktree is dirty; Mort will preserve existing changes"
   fi
   if [ "$mort_mode" = autonomous ]; then
     MORT_OUTPUT_FILE="$ROOT/.lemurs/.mort-output.autonomous.$$"
@@ -1847,6 +1869,9 @@ cmd_mort() {
       release_lock
       cleanup_mort
       return 1
+    fi
+    if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+      die "--commit requires a clean Git worktree before each task"
     fi
 
     task_text=$(task_section "$plan_file" "$TASK_ID")
@@ -1921,6 +1946,12 @@ LEMURS_DETAILS: blocker or retry details, or none"
     fi
     rm -f "$MORT_TASK_OUTPUT_FILE"
     MORT_TASK_OUTPUT_FILE=""
+    if [ "$result_outcome" = done ] && [ "$mort_commit" -eq 1 ]; then
+      if ! commit_task_changes "$TASK_TITLE"; then
+        result_outcome=retry
+        result_details="Automatic commit failed after the task reported success. The task remains pending; review the Git worktree and index before retrying."
+      fi
+    fi
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
     if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
       update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"

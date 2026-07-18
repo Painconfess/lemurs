@@ -34,6 +34,12 @@ lemurs mort email-registration
 
 `init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort sessions receive outbound network access within the workspace-write sandbox, while Morris retains the provider's normal network policy. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
+Pass `--commit` to create a commit after every successfully completed task, using the task title as the commit message. Mort requires a clean worktree with this option so unrelated changes cannot be included; it stages all changes produced by the task and creates an empty commit when the task has no file changes. Without `--commit`, Mort does not create commits.
+
+```bash
+lemurs mort email-registration --commit
+```
+
 ## Commands
 
 `lemurs --help` prints a compact catalog of the six top-level commands. Use
@@ -102,7 +108,7 @@ Without a plan argument, Morris, Mort, and `delete-plan` show an interactive pla
 
 `list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
 
-The underlying coding agent identifies itself as Morris during planning and Mort during implementation; Lemurs does not assign a role name or persona to the user. Morris opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Morris saves unfinished meetings as drafts. Active-plan changes use `revision.md` and are applied only after validation and explicit approval; completed task sections remain immutable. If you explicitly ask Morris to delete the current plan, Lemurs confirms the request after the meeting before removing it. Mort accepts active plans only, never skips a blocked task, allows dirty worktrees with a warning, and never commits or reverts changes.
+The underlying coding agent identifies itself as Morris during planning and Mort during implementation; Lemurs does not assign a role name or persona to the user. Morris opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Morris saves unfinished meetings as drafts. Active-plan changes use `revision.md` and are applied only after validation and explicit approval; completed task sections remain immutable. If you explicitly ask Morris to delete the current plan, Lemurs confirms the request after the meeting before removing it. Mort accepts active plans only, never skips a blocked task, and allows dirty worktrees with a warning unless `--commit` is selected. The coding agent never commits or reverts changes; Lemurs creates task commits only when explicitly requested with `--commit`.
 
 `delete-plan` removes a plan created in collaboration with Morris. It accepts draft, active, and completed plans and asks for confirmation before permanently removing the plan and all retained revisions and run reports; pass `--yes` (or `-y`) to skip confirmation in scripts.
 
