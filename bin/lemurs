@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.7.0"
+LEMURS_VERSION="1.8.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -20,6 +20,7 @@ FOLLOW_TEMP_DIR=""
 FOLLOW_CAPTURE_OPEN=0
 MORT_OUTPUT_FILE=""
 MORT_TASK_OUTPUT_FILE=""
+ROLE_OUTPUT_FILE=""
 
 say() {
   printf '%s\n' "$*"
@@ -44,6 +45,7 @@ Commands:
   config       Show, get, or set Lemurs configuration.
   morris       Create or revise a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
+  julien       Execute a plan with autonomous blocker recovery.
   list-plans   List plans and optionally filter them by status.
   delete-plan  Permanently delete a plan and its retained data.
 
@@ -62,6 +64,8 @@ Initialize Lemurs in a Git repository.
 Usage:
   lemurs init [--agent AGENT] [--mort-mode MODE]
               [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
+              [--morris-model MODEL] [--morris-reasoning-effort EFFORT]
+              [--julien-model MODEL] [--julien-reasoning-effort EFFORT]
 
 Arguments:
   None.
@@ -71,6 +75,12 @@ Options:
   --mort-mode MODE               Set the Mort session mode.
   --mort-model MODEL             Set the model used by Mort.
   --mort-reasoning-effort EFFORT Set the reasoning effort used by Mort.
+  --morris-model MODEL           Set the model used by Morris.
+  --morris-reasoning-effort EFFORT
+                                  Set the reasoning effort used by Morris.
+  --julien-model MODEL           Set the model used by Julien.
+  --julien-reasoning-effort EFFORT
+                                  Set the reasoning effort used by Julien.
   -h, --help                     Show this help page.
 
 Accepted values and defaults:
@@ -89,6 +99,7 @@ Examples:
   lemurs init --agent codex
   lemurs init --mort-mode interactive --mort-model default
   lemurs init --mort-reasoning-effort high
+  lemurs init --morris-model default --julien-reasoning-effort high
 EOF
 }
 
@@ -125,6 +136,12 @@ Accepted values and defaults:
     uses the selected model's advertised default with Codex and preserves the
     provider's configured effort with Claude. Explicit value availability and
     compatibility depend on the selected provider and model.
+  morris_model, morris-model; julien_model, julien-model
+    Provider model names or default, with the same precedence and provider
+    behavior as mort_model.
+  morris_reasoning_effort, morris-reasoning-effort;
+  julien_reasoning_effort, julien-reasoning-effort
+    The same accepted values and provider behavior as mort_reasoning_effort.
 
 Examples:
   lemurs config
@@ -139,9 +156,9 @@ help_morris() {
 Create or revise a plan with a coding agent.
 
 Usage:
-  lemurs morris [PLAN] [--agent AGENT]
-  lemurs morris --new PLAN [--agent AGENT]
-  lemurs morris --latest [--agent AGENT]
+  lemurs morris [PLAN] [OPTIONS]
+  lemurs morris --new PLAN [OPTIONS]
+  lemurs morris --latest [OPTIONS]
 
 Arguments:
   PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
@@ -150,16 +167,22 @@ Options:
   --new PLAN    Create a new draft plan.
   --latest      Open the most recently updated eligible plan.
   --agent AGENT Use codex or claude for this meeting.
+  --model MODEL Override the provider model for this meeting.
+  --reasoning-effort EFFORT
+                Override reasoning effort for this meeting.
   -h, --help    Show this help page.
 
 Accepted values and defaults:
   AGENT  codex, claude. Resolution uses the invocation option, project setting,
          global setting, then detection of Codex followed by Claude Code.
+  MODEL  A provider model name or default.
+  EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
   PLAN   Morris accepts draft and active plans. A new plan starts as draft.
 
 Examples:
   lemurs morris --new email-registration
   lemurs morris email-registration --agent claude
+  lemurs morris email-registration --model default
   lemurs morris --latest
 EOF
 }
@@ -221,6 +244,47 @@ directly.
 EOF
 }
 
+help_julien() {
+  cat <<'EOF'
+Execute an active plan with autonomous blocker recovery.
+
+Usage:
+  lemurs julien [PLAN] [OPTIONS]
+  lemurs julien --latest [OPTIONS]
+
+Arguments:
+  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+
+Options:
+  --latest                         Select the most recently updated active plan.
+  --agent AGENT                    Use codex or claude for every role.
+  --mort-model MODEL               Override the model used by Mort.
+  --mort-reasoning-effort EFFORT   Override Mort reasoning effort.
+  --morris-model MODEL             Override the model used by Morris.
+  --morris-reasoning-effort EFFORT Override Morris reasoning effort.
+  --julien-model MODEL             Override the model used by Julien.
+  --julien-reasoning-effort EFFORT Override Julien reasoning effort.
+  --max-retries N                  Retry one Mort task up to N times (default 3).
+  --max-blocker-cycles N           Recover one task up to N times (default 10).
+  --review-rounds N                Allow N Morris response rounds (default 1).
+  -h, --help                       Show this help page.
+
+Accepted values and defaults:
+  AGENT   codex, claude. All roles share the configured provider.
+  MODEL   A provider model name or default. Each role resolves invocation,
+          project, global, then provider-default behavior independently.
+  EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
+  N       A non-negative integer. Limits reset on every explicit invocation.
+  Julien always runs autonomously, does not support --commit, and escalates
+  decisions that would change the approved product goal or scope.
+
+Examples:
+  lemurs julien email-registration
+  lemurs julien --latest --review-rounds 1
+  lemurs julien email-registration --mort-model default --julien-model gpt-5.4
+EOF
+}
+
 help_list_plans() {
   cat <<'EOF'
 List plans and optionally filter them by status.
@@ -279,6 +343,7 @@ command_help() {
     config) help_config ;;
     morris) help_morris ;;
     mort) help_mort ;;
+    julien) help_julien ;;
     list-plans) help_list_plans ;;
     delete-plan) help_delete_plan ;;
   esac
@@ -330,6 +395,10 @@ cleanup_mort() {
   fi
   MORT_TASK_OUTPUT_FILE=""
   MORT_OUTPUT_FILE=""
+  if [ -n "$ROLE_OUTPUT_FILE" ]; then
+    rm -f "$ROLE_OUTPUT_FILE"
+  fi
+  ROLE_OUTPUT_FILE=""
 }
 
 signal_exit() {
@@ -376,6 +445,10 @@ normalize_key() {
     mort_mode|mort-mode) printf '%s\n' mort_mode ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
+    morris_model|morris-model) printf '%s\n' morris_model ;;
+    morris_reasoning_effort|morris-reasoning-effort) printf '%s\n' morris_reasoning_effort ;;
+    julien_model|julien-model) printf '%s\n' julien_model ;;
+    julien_reasoning_effort|julien-reasoning-effort) printf '%s\n' julien_reasoning_effort ;;
     *) die "unknown configuration key: $1" ;;
   esac
 }
@@ -390,15 +463,15 @@ validate_setting() {
       case "$2" in autonomous|interactive) return 0 ;; esac
       die "mort_mode must be 'autonomous' or 'interactive'"
       ;;
-    mort_model)
+    mort_model|morris_model|julien_model)
       case "$2" in
-        ""|*$'\n'*|*$'\r'*) die "mort_model must be a non-empty, single-line model name or 'default'" ;;
+        ""|*$'\n'*|*$'\r'*) die "$1 must be a non-empty, single-line model name or 'default'" ;;
       esac
       return 0
       ;;
-    mort_reasoning_effort)
+    mort_reasoning_effort|morris_reasoning_effort|julien_reasoning_effort)
       case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
-      die "mort_reasoning_effort must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
+      die "$1 must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
       ;;
   esac
 }
@@ -479,8 +552,8 @@ resolve_setting() {
   fi
   case "$setting_key" in
     mort_mode) RESOLVED_VALUE=autonomous ;;
-    mort_model) RESOLVED_VALUE=default ;;
-    mort_reasoning_effort) RESOLVED_VALUE=default ;;
+    mort_model|morris_model|julien_model) RESOLVED_VALUE=default ;;
+    mort_reasoning_effort|morris_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -895,13 +968,100 @@ build_base_prompt() {
 
 run_morris_agent() {
   selected_agent=$1
+  selected_model=$2
+  selected_reasoning_effort=$3
   if [ "$selected_agent" = codex ]; then
     command -v codex >/dev/null 2>&1 || die "Codex CLI is not installed"
-    codex -c "developer_instructions=$PROMPT"
+    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+      codex -c "developer_instructions=$PROMPT"
+    elif [ "$selected_model" = default ]; then
+      codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT"
+    elif [ "$selected_reasoning_effort" = default ]; then
+      codex --model "$selected_model" -c "developer_instructions=$PROMPT"
+    else
+      codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT"
+    fi
   else
     command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not installed"
-    claude --append-system-prompt "$PROMPT"
+    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+      claude --append-system-prompt "$PROMPT"
+    elif [ "$selected_model" = default ]; then
+      claude --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT"
+    elif [ "$selected_reasoning_effort" = default ]; then
+      claude --model "$selected_model" --append-system-prompt "$PROMPT"
+    else
+      claude --model "$selected_model" --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT"
+    fi
   fi
+}
+
+run_autonomous_role_agent() {
+  selected_agent=$1
+  output_file=$2
+  selected_model=$3
+  selected_reasoning_effort=$4
+  selected_access=$5
+  if [ "$selected_agent" = codex ]; then
+    if ! command -v codex >/dev/null 2>&1; then
+      printf '%s\n' "Codex CLI is not installed." | tee "$output_file"
+      return 127
+    fi
+    set -o pipefail
+    if [ "$selected_access" = read ]; then
+      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+        codex exec --sandbox read-only "$PROMPT" 2>&1 | tee "$output_file"
+      elif [ "$selected_model" = default ]; then
+        codex exec --sandbox read-only -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
+      elif [ "$selected_reasoning_effort" = default ]; then
+        codex exec --sandbox read-only --model "$selected_model" "$PROMPT" 2>&1 | tee "$output_file"
+      else
+        codex exec --sandbox read-only --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
+      fi
+    else
+      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+        codex exec -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
+      elif [ "$selected_model" = default ]; then
+        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
+      elif [ "$selected_reasoning_effort" = default ]; then
+        codex exec --model "$selected_model" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
+      else
+        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
+      fi
+    fi
+    command_status=$?
+    set +o pipefail
+    return "$command_status"
+  fi
+
+  if ! command -v claude >/dev/null 2>&1; then
+    printf '%s\n' "Claude Code CLI is not installed." | tee "$output_file"
+    return 127
+  fi
+  set -o pipefail
+  if [ "$selected_access" = read ]; then
+    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+      claude --permission-mode plan -p "$PROMPT" 2>&1 | tee "$output_file"
+    elif [ "$selected_model" = default ]; then
+      claude --permission-mode plan --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
+    elif [ "$selected_reasoning_effort" = default ]; then
+      claude --permission-mode plan --model "$selected_model" -p "$PROMPT" 2>&1 | tee "$output_file"
+    else
+      claude --permission-mode plan --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
+    fi
+  else
+    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+      claude -p "$PROMPT" 2>&1 | tee "$output_file"
+    elif [ "$selected_model" = default ]; then
+      claude --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
+    elif [ "$selected_reasoning_effort" = default ]; then
+      claude --model "$selected_model" -p "$PROMPT" 2>&1 | tee "$output_file"
+    else
+      claude --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
+    fi
+  fi
+  command_status=$?
+  set +o pipefail
+  return "$command_status"
 }
 
 resolve_codex_effective_model() {
@@ -1044,7 +1204,7 @@ latest_plan() {
     [ -f "$latest_file" ] || continue
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
-      mort) [ "$latest_status" = active ] || continue ;;
+      mort|julien) [ "$latest_status" = active ] || continue ;;
       morris) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
       delete-plan) ;;
     esac
@@ -1058,7 +1218,7 @@ latest_plan() {
   if [ -z "$latest_name" ]; then
     case "$command_kind" in
       morris) die "no draft or active plans found" ;;
-      mort) die "no active plans found" ;;
+      mort|julien) die "no active plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
   fi
@@ -1071,7 +1231,7 @@ choose_plan_interactively() {
   found=0
   case "$command_kind" in
     morris) say "Draft and active plans:" ;;
-    mort) say "Active plans:" ;;
+    mort|julien) say "Active plans:" ;;
     delete-plan) say "Plans:" ;;
   esac
   for choice_dir in "$ROOT/.lemurs/plans/"*; do
@@ -1080,7 +1240,7 @@ choose_plan_interactively() {
     [ -f "$choice_file" ] || continue
     choice_status=$(plan_status "$choice_file")
     case "$command_kind" in
-      mort) [ "$choice_status" = active ] || continue ;;
+      mort|julien) [ "$choice_status" = active ] || continue ;;
       morris) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
     esac
@@ -1098,7 +1258,7 @@ choose_plan_interactively() {
   if [ "$found" -ne 1 ]; then
     case "$command_kind" in
       morris) ;;
-      mort) die "no active plans found" ;;
+      mort|julien) die "no active plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
   fi
@@ -1248,6 +1408,10 @@ cmd_init() {
   init_mode=""
   init_model=""
   init_reasoning_effort=""
+  init_morris_model=""
+  init_morris_reasoning_effort=""
+  init_julien_model=""
+  init_julien_reasoning_effort=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --agent)
@@ -1272,6 +1436,30 @@ cmd_init() {
         init_reasoning_effort=$2
         shift 2
         ;;
+      --morris-model)
+        [ "$#" -ge 2 ] || die "--morris-model requires a value"
+        validate_setting morris_model "$2"
+        init_morris_model=$2
+        shift 2
+        ;;
+      --morris-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--morris-reasoning-effort requires a value"
+        validate_setting morris_reasoning_effort "$2"
+        init_morris_reasoning_effort=$2
+        shift 2
+        ;;
+      --julien-model)
+        [ "$#" -ge 2 ] || die "--julien-model requires a value"
+        validate_setting julien_model "$2"
+        init_julien_model=$2
+        shift 2
+        ;;
+      --julien-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--julien-reasoning-effort requires a value"
+        validate_setting julien_reasoning_effort "$2"
+        init_julien_reasoning_effort=$2
+        shift 2
+        ;;
       *) die "unknown init option: $1" ;;
     esac
   done
@@ -1284,16 +1472,32 @@ cmd_init() {
   init_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$init_reasoning_effort"
   init_reasoning_effort=$RESOLVED_VALUE
+  resolve_setting morris_model "$init_morris_model"
+  init_morris_model=$RESOLVED_VALUE
+  resolve_setting morris_reasoning_effort "$init_morris_reasoning_effort"
+  init_morris_reasoning_effort=$RESOLVED_VALUE
+  resolve_setting julien_model "$init_julien_model"
+  init_julien_model=$RESOLVED_VALUE
+  resolve_setting julien_reasoning_effort "$init_julien_reasoning_effort"
+  init_julien_reasoning_effort=$RESOLVED_VALUE
   validate_setting agent "$init_agent"
   validate_setting mort_mode "$init_mode"
   validate_setting mort_model "$init_model"
   validate_setting mort_reasoning_effort "$init_reasoning_effort"
+  validate_setting morris_model "$init_morris_model"
+  validate_setting morris_reasoning_effort "$init_morris_reasoning_effort"
+  validate_setting julien_model "$init_julien_model"
+  validate_setting julien_reasoning_effort "$init_julien_reasoning_effort"
   mkdir -p "$ROOT/.lemurs/plans" || die "cannot create .lemurs/plans"
   acquire_lock "$ROOT/.lemurs/.lock"
   config_write "$ROOT/.lemurs/config" agent "$init_agent"
   config_write "$ROOT/.lemurs/config" mort_mode "$init_mode"
   config_write "$ROOT/.lemurs/config" mort_model "$init_model"
   config_write "$ROOT/.lemurs/config" mort_reasoning_effort "$init_reasoning_effort"
+  config_write "$ROOT/.lemurs/config" morris_model "$init_morris_model"
+  config_write "$ROOT/.lemurs/config" morris_reasoning_effort "$init_morris_reasoning_effort"
+  config_write "$ROOT/.lemurs/config" julien_model "$init_julien_model"
+  config_write "$ROOT/.lemurs/config" julien_reasoning_effort "$init_julien_reasoning_effort"
   gitignore_file="$ROOT/.gitignore"
   if ! grep -Fqx '/.lemurs/' "$gitignore_file" 2>/dev/null; then
     if [ -s "$gitignore_file" ] && [ -n "$(tail -c 1 "$gitignore_file" 2>/dev/null)" ]; then
@@ -1307,6 +1511,10 @@ cmd_init() {
   say "mort_mode=$init_mode"
   say "mort_model=$init_model"
   say "mort_reasoning_effort=$init_reasoning_effort"
+  say "morris_model=$init_morris_model"
+  say "morris_reasoning_effort=$init_morris_reasoning_effort"
+  say "julien_model=$init_julien_model"
+  say "julien_reasoning_effort=$init_julien_reasoning_effort"
 }
 
 cmd_config() {
@@ -1334,10 +1542,28 @@ cmd_config() {
     display_model=$RESOLVED_VALUE
     display_model_source=$RESOLVED_SOURCE
     resolve_setting mort_reasoning_effort ""
+    display_reasoning_effort=$RESOLVED_VALUE
+    display_reasoning_effort_source=$RESOLVED_SOURCE
+    resolve_setting morris_model ""
+    display_morris_model=$RESOLVED_VALUE
+    display_morris_model_source=$RESOLVED_SOURCE
+    resolve_setting morris_reasoning_effort ""
+    display_morris_reasoning_effort=$RESOLVED_VALUE
+    display_morris_reasoning_effort_source=$RESOLVED_SOURCE
+    resolve_setting julien_model ""
+    display_julien_model=$RESOLVED_VALUE
+    display_julien_model_source=$RESOLVED_SOURCE
+    resolve_setting julien_reasoning_effort ""
+    display_julien_reasoning_effort=$RESOLVED_VALUE
+    display_julien_reasoning_effort_source=$RESOLVED_SOURCE
     say "agent=$display_agent ($display_agent_source)"
     say "mort_mode=$display_mode ($display_mode_source)"
     say "mort_model=$display_model ($display_model_source)"
-    say "mort_reasoning_effort=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
+    say "mort_reasoning_effort=$display_reasoning_effort ($display_reasoning_effort_source)"
+    say "morris_model=$display_morris_model ($display_morris_model_source)"
+    say "morris_reasoning_effort=$display_morris_reasoning_effort ($display_morris_reasoning_effort_source)"
+    say "julien_model=$display_julien_model ($display_julien_model_source)"
+    say "julien_reasoning_effort=$display_julien_reasoning_effort ($display_julien_reasoning_effort_source)"
     return
   fi
   case "$config_action" in
@@ -1381,6 +1607,8 @@ cmd_morris() {
   require_initialized
   morris_plan=""
   morris_agent=""
+  morris_model=""
+  morris_reasoning_effort=""
   morris_new=0
   morris_latest=0
   while [ "$#" -gt 0 ]; do
@@ -1395,6 +1623,18 @@ cmd_morris() {
       --agent)
         [ "$#" -ge 2 ] || die "--agent requires a value"
         morris_agent=$2
+        shift 2
+        ;;
+      --model)
+        [ "$#" -ge 2 ] || die "--model requires a value"
+        validate_setting morris_model "$2"
+        morris_model=$2
+        shift 2
+        ;;
+      --reasoning-effort)
+        [ "$#" -ge 2 ] || die "--reasoning-effort requires a value"
+        validate_setting morris_reasoning_effort "$2"
+        morris_reasoning_effort=$2
         shift 2
         ;;
       --*) die "unknown Morris option: $1" ;;
@@ -1418,7 +1658,21 @@ cmd_morris() {
   [ -z "$morris_agent" ] || validate_setting agent "$morris_agent"
   resolve_setting agent "$morris_agent"
   morris_agent=$RESOLVED_VALUE
+  resolve_setting morris_model "$morris_model"
+  morris_model=$RESOLVED_VALUE
+  resolve_setting morris_reasoning_effort "$morris_reasoning_effort"
+  morris_reasoning_effort=$RESOLVED_VALUE
   validate_setting agent "$morris_agent"
+  validate_setting morris_model "$morris_model"
+  validate_setting morris_reasoning_effort "$morris_reasoning_effort"
+  morris_launch_reasoning_effort=$morris_reasoning_effort
+  if [ "$morris_agent" = codex ] && [ "$morris_reasoning_effort" = default ]; then
+    if resolve_codex_default_reasoning_effort "$morris_model"; then
+      morris_launch_reasoning_effort=$CODEX_DEFAULT_REASONING_EFFORT
+    else
+      warn "could not resolve the Codex model-default reasoning effort for Morris; Codex configuration may apply"
+    fi
+  fi
   plan_dir="$ROOT/.lemurs/plans/$morris_plan"
   acquire_lock "$ROOT/.lemurs/.lock"
   if [ "$morris_new" -eq 1 ]; then
@@ -1442,6 +1696,7 @@ cmd_morris() {
       if [ ! -f "$meeting_file" ]; then
         cp "$plan_dir/plan.md" "$meeting_file" || die "cannot create safe revision"
       fi
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot normalize revision candidate"
       ;;
     completed) die "completed plans are immutable" ;;
     *) die "plan has invalid status: $current_status" ;;
@@ -1456,16 +1711,18 @@ Edit this file directly: $meeting_file
 
 $(sed -n '1,$p' "$meeting_file")
 
-This is a fresh Morris meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, inspect the repository before asking questions whose answers are discoverable there. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, remove Open Questions and set its status to active; Lemurs will validate it and ask the user for final confirmation after this session."
+This is a fresh Morris meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, inspect the repository before asking questions whose answers are discoverable there. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, ask the user to approve it during this meeting. Set its status to active only after that explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   say "Starting the meeting with Morris for $morris_plan..."
-  run_morris_agent "$morris_agent"
+  run_morris_agent "$morris_agent" "$morris_model" "$morris_launch_reasoning_effort"
   morris_status=$?
   if [ "$morris_status" -ne 0 ]; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "Morris exited with status $morris_status; the living draft or revision was retained"
     release_lock
     return "$morris_status"
   fi
   if ! validate_created_unchanged "$meeting_file" "$morris_created_present" "$morris_created"; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "candidate was retained for the next Morris session"
     release_lock
     return 1
@@ -1481,48 +1738,49 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     if [ "$meeting_kind" = draft ]; then
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore draft status"
     else
-      rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot restore revision status"
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore revision status"
     fi
     release_lock
     say "Plan kept: $morris_plan"
     return
   fi
-  if [ "$meeting_kind" = draft ] && [ "$candidate_status" = draft ]; then
+  if [ "$candidate_status" = draft ]; then
     if ! validate_draft_identity "$meeting_file" "$morris_plan"; then
       warn "invalid draft was retained for recovery"
       release_lock
       return 1
     fi
+    if [ "$meeting_kind" = revision ] && ! validate_revision_safety "$plan_dir/plan.md" "$meeting_file"; then
+      warn "unsafe revision was retained and not applied"
+      release_lock
+      return 1
+    fi
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot update draft timestamp"
     release_lock
-    say "Draft saved: $morris_plan"
+    if [ "$meeting_kind" = revision ]; then
+      say "Revision draft saved: $morris_plan"
+    else
+      say "Draft saved: $morris_plan"
+    fi
     return
   fi
-  [ "$candidate_status" = active ] || die "Morris candidate status must be draft, active, or delete-requested (found '${candidate_status:-missing}')"
+  if [ "$candidate_status" != active ]; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+    warn "Morris candidate status must be draft, active, or delete-requested (found '${candidate_status:-missing}'); candidate retained"
+    release_lock
+    return 1
+  fi
   if ! validate_active_plan "$meeting_file" "$morris_plan"; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "candidate was retained for the next Morris session"
     release_lock
     return 1
   fi
   if [ "$meeting_kind" = revision ] && ! validate_revision_safety "$plan_dir/plan.md" "$meeting_file"; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "unsafe revision was retained and not applied"
     release_lock
     return 1
-  fi
-  if [ "$meeting_kind" = revision ]; then
-    approval_prompt="Approve and apply this revision?"
-  else
-    approval_prompt="Approve and activate this plan?"
-  fi
-  if ! confirm "$approval_prompt"; then
-    if [ "$meeting_kind" = draft ]; then
-      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot return candidate to draft status"
-      say "Candidate retained as a draft."
-    else
-      say "Revision retained for the next Morris session."
-    fi
-    release_lock
-    return
   fi
   rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot update plan metadata"
   if [ "$meeting_kind" = revision ]; then
@@ -1978,10 +2236,593 @@ LEMURS_DETAILS: blocker or retry details, or none"
   done
 }
 
+validate_nonnegative_integer() {
+  integer_option=$1
+  integer_value=$2
+  case "$integer_value" in
+    ""|*[!0-9]*) die "$integer_option requires a non-negative integer" ;;
+  esac
+}
+
+latest_task_report() {
+  latest_report_dir=$1
+  latest_report_task=$2
+  LATEST_TASK_REPORT=""
+  latest_report_stamp=""
+  latest_report_number=-1
+  for latest_report_candidate in "$latest_report_dir/"*"$latest_report_task"*.md; do
+    [ -f "$latest_report_candidate" ] || continue
+    latest_candidate_name=$(basename -- "$latest_report_candidate")
+    latest_candidate_base=${latest_candidate_name%.md}
+    case "$latest_candidate_base" in
+      *-"$latest_report_task") latest_candidate_number=0 ;;
+      *-"$latest_report_task"-[0-9]*)
+        latest_candidate_number=${latest_candidate_base##*-}
+        case "$latest_candidate_number" in ""|*[!0-9]*) continue ;; esac
+        ;;
+      *) continue ;;
+    esac
+    latest_candidate_stamp=${latest_candidate_base%%-"$latest_report_task"*}
+    if [ -z "$latest_report_stamp" ] || [[ "$latest_candidate_stamp" > "$latest_report_stamp" ]] || { [ "$latest_candidate_stamp" = "$latest_report_stamp" ] && [ "$latest_candidate_number" -gt "$latest_report_number" ]; }; then
+      latest_report_stamp=$latest_candidate_stamp
+      latest_report_number=$latest_candidate_number
+      LATEST_TASK_REPORT=$latest_report_candidate
+    fi
+  done
+  [ -n "$LATEST_TASK_REPORT" ]
+}
+
+report_details() {
+  details_report=$1
+  awk '
+    /^## (Blocked|Retry) Details$/ { capture = 1; next }
+    capture && /^## / { exit }
+    capture && $0 !~ /^[[:space:]]*$/ {
+      if (text != "") text = text " "
+      text = text $0
+    }
+    END { if (text != "") print text }
+  ' "$details_report"
+}
+
+reset_blocked_task() {
+  reset_file=$1
+  reset_id=$2
+  reset_tmp="$reset_file.tmp.$$"
+  awk -v wanted="$reset_id" -v updated="$(utc_iso)" '
+    NR == 1 { front = 1 }
+    front && /^status:[[:space:]]*/ { print "status: active"; next }
+    front && /^updated:[[:space:]]*/ { print "updated: " updated; next }
+    front && NR > 1 && $0 == "---" { front = 0 }
+    $2 == wanted && $0 ~ /^### T[0-9][0-9][0-9] \[(pending|blocked)\] / {
+      if ($0 ~ /\[blocked\]/) sub(/\[blocked\]/, "[pending]")
+      found = 1
+    }
+    { print }
+    END { if (!found) exit 1 }
+  ' "$reset_file" >"$reset_tmp" || {
+    rm -f "$reset_tmp"
+    return 1
+  }
+  mv -f "$reset_tmp" "$reset_file"
+}
+
+write_julien_escalation_report() {
+  mkdir -p "$JULIEN_PLAN_DIR/reviews" || die "cannot create Julien review directory"
+  escalation_stamp=$(utc_stamp)
+  escalation_file="$JULIEN_PLAN_DIR/reviews/$escalation_stamp-$JULIEN_TASK_ID.md"
+  escalation_number=1
+  while [ -e "$escalation_file" ]; do
+    escalation_file="$JULIEN_PLAN_DIR/reviews/$escalation_stamp-$JULIEN_TASK_ID-$escalation_number.md"
+    escalation_number=$((escalation_number + 1))
+  done
+  escalation_tmp="$escalation_file.tmp.$$"
+  {
+    printf '# Julien escalation for %s\n\n' "$JULIEN_TASK_ID"
+    printf -- '- Plan: `%s`\n' "$JULIEN_PLAN"
+    printf -- '- Task: `%s` — %s\n' "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE"
+    printf -- '- Recorded: `%s`\n\n' "$(utc_iso)"
+    printf '## Blocker\n\n%s\n' "$JULIEN_ESCALATION_REASON"
+    if [ -n "$JULIEN_BLOCKER_REPORT" ]; then
+      printf '\nMort report: `%s`\n' "$JULIEN_BLOCKER_REPORT"
+    fi
+    if [ -n "$JULIEN_BLOCKER_DETAILS" ]; then
+      printf '\n%s\n' "$JULIEN_BLOCKER_DETAILS"
+    fi
+    printf '\n## Morris proposal\n\n'
+    if [ -f "$JULIEN_REVISION_FILE" ]; then
+      printf 'Retained at `%s`.\n\n~~~markdown\n' "$JULIEN_REVISION_FILE"
+      sed -n '1,$p' "$JULIEN_REVISION_FILE"
+      printf '\n~~~\n'
+    else
+      printf 'No recovery revision was produced.\n'
+    fi
+    printf '\n## Julien feedback\n\n%s\n' "$JULIEN_ESCALATION_FEEDBACK"
+    if [ -n "$JULIEN_REVIEW_HISTORY" ]; then
+      printf '\n### Prior reviews\n\n%s\n' "$JULIEN_REVIEW_HISTORY"
+    fi
+    printf '\n## User decision required\n\n%s\n' "$JULIEN_USER_DECISION"
+  } >"$escalation_tmp" || {
+    rm -f "$escalation_tmp"
+    die "cannot write Julien escalation report"
+  }
+  mv -f "$escalation_tmp" "$escalation_file" || die "cannot retain Julien escalation report"
+  JULIEN_ESCALATION_REPORT=$escalation_file
+}
+
+julien_escalate() {
+  JULIEN_ESCALATION_REASON=$1
+  JULIEN_ESCALATION_FEEDBACK=$2
+  JULIEN_USER_DECISION=$3
+  if [ -f "$JULIEN_REVISION_FILE" ]; then
+    rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" 2>/dev/null || true
+  fi
+  write_julien_escalation_report
+  warn "Julien escalated $JULIEN_TASK_ID: $JULIEN_ESCALATION_REASON"
+  say "Review: $JULIEN_ESCALATION_REPORT"
+  return 1
+}
+
+julien_run_mort_turn() {
+  task_text=$(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
+  build_base_prompt mort "$JULIEN_AGENT"
+  PROMPT="$PROMPT
+
+--- Active plan ---
+$(sed -n '1,$p' "$JULIEN_PLAN_FILE")
+
+--- Selected task ---
+$task_text
+
+Execute exactly this one task in a fresh autonomous session, then stop. File order is execution order. Do not work on later tasks. You may make routine implementation decisions, but missing product, architectural, or scope decisions must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+
+End your final response with exactly these four single-line fields:
+LEMURS_OUTCOME: done|blocked|retry
+LEMURS_SUMMARY: concise implementation summary
+LEMURS_VERIFICATION: commands run and results
+LEMURS_DETAILS: blocker or retry details, or none"
+  SESSION_PROMPT="Work only on $JULIEN_PLAN $JULIEN_TASK_ID: $JULIEN_TASK_TITLE"
+  MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-mort.XXXXXX") || die "cannot create Mort task output capture"
+  say "Starting Mort with $JULIEN_AGENT (autonomous, model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY) for $JULIEN_PLAN $JULIEN_TASK_ID..."
+  run_mort_agent "$JULIEN_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT" >>"$MORT_OUTPUT_FILE"
+  julien_mort_status=$?
+  sed -n '1,$p' "$MORT_TASK_OUTPUT_FILE"
+
+  parsed_outcome=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_OUTCOME:' 2>/dev/null || true)
+  parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+  parsed_verification=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
+  parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  julien_structured_result=1
+  if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
+    julien_structured_result=0
+  fi
+  [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
+  [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
+  [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
+  JULIEN_MORT_OUTCOME=retry
+  JULIEN_MORT_DETAILS=$parsed_details
+  if [ "$julien_mort_status" -ne 0 ]; then
+    JULIEN_MORT_DETAILS="The coding agent exited with status $julien_mort_status. $parsed_details"
+  elif [ "$julien_structured_result" -eq 1 ]; then
+    case "$parsed_outcome" in
+      done|blocked|retry) JULIEN_MORT_OUTCOME=$parsed_outcome ;;
+      *) JULIEN_MORT_DETAILS="The coding agent returned malformed outcome data. $parsed_details" ;;
+    esac
+  else
+    JULIEN_MORT_DETAILS="The coding agent returned malformed or missing outcome data. $parsed_details"
+  fi
+  rm -f "$MORT_TASK_OUTPUT_FILE"
+  MORT_TASK_OUTPUT_FILE=""
+  write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$parsed_summary" "$parsed_verification" "$JULIEN_MORT_DETAILS"
+  if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
+    update_task_state "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" "$JULIEN_MORT_OUTCOME" || die "cannot update plan task state"
+  fi
+  JULIEN_BLOCKER_REPORT=$LAST_REPORT
+  say "Mort outcome: $JULIEN_MORT_OUTCOME"
+  say "Report: $LAST_REPORT"
+}
+
+julien_run_morris_recovery() {
+  rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
+  build_base_prompt morris "$JULIEN_AGENT"
+  PROMPT="$PROMPT
+
+--- Julien recovery ---
+Plan name: $JULIEN_PLAN
+Edit this file directly: $JULIEN_REVISION_FILE
+Blocked task: $JULIEN_TASK_ID — $JULIEN_TASK_TITLE
+Blocker cycle: $JULIEN_BLOCKER_CYCLES of $JULIEN_MAX_BLOCKER_CYCLES
+Review response round: $JULIEN_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
+
+--- Active plan ---
+$(sed -n '1,$p' "$JULIEN_PLAN_FILE")
+
+--- Selected task ---
+$(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
+
+--- Latest Mort report ---
+$(if [ -f "$JULIEN_BLOCKER_REPORT" ]; then sed -n '1,$p' "$JULIEN_BLOCKER_REPORT"; else printf '%s\n' 'No retained Mort report is available.'; fi)
+
+--- Living plan ---
+Plan name: $JULIEN_PLAN
+Meeting kind: autonomous recovery revision
+Edit this file directly: $JULIEN_REVISION_FILE
+
+$(sed -n '1,$p' "$JULIEN_REVISION_FILE")
+
+--- Prior Julien reviews ---
+${JULIEN_REVIEW_HISTORY:-None.}
+
+This is an autonomous recovery turn. Diagnose the evidenced blocker and edit only revision.md into the narrowest recovery proposal consistent with the already approved goal, acceptance criteria, and scope. Preserve completed work, stable task IDs, created metadata, and verification strength. Do not make a new product or scope decision, implement code, or ask the user questions. Leave the candidate status as draft. Julien will review it independently."
+  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-morris.XXXXXX") || die "cannot create Morris output capture"
+  say "Starting Morris recovery for $JULIEN_PLAN $JULIEN_TASK_ID..."
+  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MORRIS_MODEL" "$JULIEN_MORRIS_LAUNCH_EFFORT" write
+  julien_morris_status=$?
+  rm -f "$ROLE_OUTPUT_FILE"
+  ROLE_OUTPUT_FILE=""
+  [ "$julien_morris_status" -eq 0 ] || return "$julien_morris_status"
+  [ -f "$JULIEN_REVISION_FILE" ] || return 1
+  rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
+  validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED" || return 1
+  validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN"
+}
+
+julien_run_review() {
+  build_base_prompt julien "$JULIEN_AGENT"
+  PROMPT="$PROMPT
+
+--- Julien independent review ---
+
+--- Approved active plan ---
+$(sed -n '1,$p' "$JULIEN_PLAN_FILE")
+
+--- Blocked task ---
+$(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
+
+--- Latest Mort report ---
+$(if [ -f "$JULIEN_BLOCKER_REPORT" ]; then sed -n '1,$p' "$JULIEN_BLOCKER_REPORT"; else printf '%s\n' 'No retained Mort report is available.'; fi)
+
+--- Morris draft recovery revision ---
+$(sed -n '1,$p' "$JULIEN_REVISION_FILE")
+
+--- Prior Julien reviews ---
+${JULIEN_REVIEW_HISTORY:-None.}
+
+Review round: $JULIEN_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
+Repeated identical blocker evidence: $JULIEN_REPEATED_BLOCKER
+
+Review read-only and independently. Do not modify any file. Approve only when evidence shows the draft is the narrowest in-scope recovery, preserves the approved goal, completed work, acceptance strength, and verification requirements, and resolves the blocker without inventing a preference. Request revision when Morris can correct an evidenced defect within the remaining response-round budget. Escalate any new product preference, scope broadening, weakened acceptance or verification, unsupported proposal, repeated unresolved blocker, or exhausted limit.
+
+End with exactly these three single-line fields:
+LEMURS_REVIEW: approve|revise|escalate
+LEMURS_FEEDBACK: concise evidence-based review
+LEMURS_USER_DECISION: exact decision required from the user, or none"
+  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-review.XXXXXX") || die "cannot create Julien output capture"
+  say "Starting Julien review for $JULIEN_PLAN $JULIEN_TASK_ID..."
+  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
+  julien_review_status=$?
+  JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
+  JULIEN_REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
+  JULIEN_REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
+  rm -f "$ROLE_OUTPUT_FILE"
+  ROLE_OUTPUT_FILE=""
+  if [ "$julien_review_status" -ne 0 ] || [ -z "$JULIEN_REVIEW_FEEDBACK" ] || [ -z "$JULIEN_REVIEW_USER_DECISION" ]; then
+    JULIEN_REVIEW_RESULT=escalate
+    JULIEN_REVIEW_FEEDBACK="Julien's provider session failed or returned malformed review data."
+    JULIEN_REVIEW_USER_DECISION="Decide whether and how to revise the retained recovery proposal before rerunning Julien."
+  fi
+  case "$JULIEN_REVIEW_RESULT" in
+    approve|revise|escalate) ;;
+    *)
+      JULIEN_REVIEW_RESULT=escalate
+      JULIEN_REVIEW_FEEDBACK="Julien returned an invalid review outcome. $JULIEN_REVIEW_FEEDBACK"
+      JULIEN_REVIEW_USER_DECISION="Decide whether and how to revise the retained recovery proposal before rerunning Julien."
+      ;;
+  esac
+  JULIEN_REVIEW_HISTORY="$JULIEN_REVIEW_HISTORY
+
+- Round $JULIEN_REVIEW_RESPONSES: $JULIEN_REVIEW_RESULT — $JULIEN_REVIEW_FEEDBACK"
+}
+
+julien_apply_revision() {
+  if ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED"; then
+    return 1
+  fi
+  rewrite_metadata "$JULIEN_REVISION_FILE" active "$(utc_iso)" || return 1
+  if ! validate_active_plan "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" || ! validate_revision_safety "$JULIEN_PLAN_FILE" "$JULIEN_REVISION_FILE"; then
+    rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" 2>/dev/null || true
+    return 1
+  fi
+  julien_replacement="$JULIEN_PLAN_FILE.replacement.$$"
+  cp "$JULIEN_REVISION_FILE" "$julien_replacement" || return 1
+  mv -f "$julien_replacement" "$JULIEN_PLAN_FILE" || return 1
+  if ! reset_blocked_task "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID"; then
+    return 1
+  fi
+  rm -f "$JULIEN_REVISION_FILE"
+  validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN"
+}
+
+cmd_julien() {
+  require_initialized
+  JULIEN_PLAN=""
+  JULIEN_AGENT=""
+  julien_latest=0
+  julien_mort_model_option=""
+  julien_mort_effort_option=""
+  julien_morris_model_option=""
+  julien_morris_effort_option=""
+  julien_julien_model_option=""
+  julien_julien_effort_option=""
+  JULIEN_MAX_RETRIES=3
+  JULIEN_MAX_BLOCKER_CYCLES=10
+  JULIEN_REVIEW_ROUNDS=1
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --latest) julien_latest=1; shift ;;
+      --agent)
+        [ "$#" -ge 2 ] || die "--agent requires a value"
+        JULIEN_AGENT=$2
+        shift 2
+        ;;
+      --mort-model)
+        [ "$#" -ge 2 ] || die "--mort-model requires a value"
+        validate_setting mort_model "$2"
+        julien_mort_model_option=$2
+        shift 2
+        ;;
+      --mort-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--mort-reasoning-effort requires a value"
+        validate_setting mort_reasoning_effort "$2"
+        julien_mort_effort_option=$2
+        shift 2
+        ;;
+      --morris-model)
+        [ "$#" -ge 2 ] || die "--morris-model requires a value"
+        validate_setting morris_model "$2"
+        julien_morris_model_option=$2
+        shift 2
+        ;;
+      --morris-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--morris-reasoning-effort requires a value"
+        validate_setting morris_reasoning_effort "$2"
+        julien_morris_effort_option=$2
+        shift 2
+        ;;
+      --julien-model)
+        [ "$#" -ge 2 ] || die "--julien-model requires a value"
+        validate_setting julien_model "$2"
+        julien_julien_model_option=$2
+        shift 2
+        ;;
+      --julien-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--julien-reasoning-effort requires a value"
+        validate_setting julien_reasoning_effort "$2"
+        julien_julien_effort_option=$2
+        shift 2
+        ;;
+      --max-retries)
+        [ "$#" -ge 2 ] || die "--max-retries requires a value"
+        validate_nonnegative_integer --max-retries "$2"
+        JULIEN_MAX_RETRIES=$2
+        shift 2
+        ;;
+      --max-blocker-cycles)
+        [ "$#" -ge 2 ] || die "--max-blocker-cycles requires a value"
+        validate_nonnegative_integer --max-blocker-cycles "$2"
+        JULIEN_MAX_BLOCKER_CYCLES=$2
+        shift 2
+        ;;
+      --review-rounds)
+        [ "$#" -ge 2 ] || die "--review-rounds requires a value"
+        validate_nonnegative_integer --review-rounds "$2"
+        JULIEN_REVIEW_ROUNDS=$2
+        shift 2
+        ;;
+      --commit) die "lemurs julien does not support --commit" ;;
+      --*) die "unknown Julien option: $1" ;;
+      *)
+        [ -z "$JULIEN_PLAN" ] || die "only one plan may be selected"
+        JULIEN_PLAN=$1
+        shift
+        ;;
+    esac
+  done
+  [ -z "$JULIEN_PLAN" ] || [ "$julien_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  if [ "$julien_latest" -eq 1 ]; then
+    JULIEN_PLAN=$(latest_plan julien) || return 1
+  elif [ -z "$JULIEN_PLAN" ]; then
+    choose_plan_interactively julien
+    JULIEN_PLAN=$CHOSEN_PLAN
+  fi
+  validate_plan_name "$JULIEN_PLAN"
+  [ -z "$JULIEN_AGENT" ] || validate_setting agent "$JULIEN_AGENT"
+  resolve_setting agent "$JULIEN_AGENT"
+  JULIEN_AGENT=$RESOLVED_VALUE
+  resolve_setting mort_model "$julien_mort_model_option"
+  JULIEN_MORT_MODEL=$RESOLVED_VALUE
+  resolve_setting mort_reasoning_effort "$julien_mort_effort_option"
+  JULIEN_MORT_EFFORT=$RESOLVED_VALUE
+  resolve_setting morris_model "$julien_morris_model_option"
+  JULIEN_MORRIS_MODEL=$RESOLVED_VALUE
+  resolve_setting morris_reasoning_effort "$julien_morris_effort_option"
+  JULIEN_MORRIS_EFFORT=$RESOLVED_VALUE
+  resolve_setting julien_model "$julien_julien_model_option"
+  JULIEN_JULIEN_MODEL=$RESOLVED_VALUE
+  resolve_setting julien_reasoning_effort "$julien_julien_effort_option"
+  JULIEN_JULIEN_EFFORT=$RESOLVED_VALUE
+  validate_setting agent "$JULIEN_AGENT"
+  validate_setting mort_model "$JULIEN_MORT_MODEL"
+  validate_setting mort_reasoning_effort "$JULIEN_MORT_EFFORT"
+  validate_setting morris_model "$JULIEN_MORRIS_MODEL"
+  validate_setting morris_reasoning_effort "$JULIEN_MORRIS_EFFORT"
+  validate_setting julien_model "$JULIEN_JULIEN_MODEL"
+  validate_setting julien_reasoning_effort "$JULIEN_JULIEN_EFFORT"
+
+  JULIEN_PLAN_DIR="$ROOT/.lemurs/plans/$JULIEN_PLAN"
+  JULIEN_PLAN_FILE="$JULIEN_PLAN_DIR/plan.md"
+  JULIEN_REVISION_FILE="$JULIEN_PLAN_DIR/revision.md"
+  [ -f "$JULIEN_PLAN_FILE" ] || die "plan not found: $JULIEN_PLAN"
+  acquire_lock "$ROOT/.lemurs/.lock"
+  [ "$(plan_status "$JULIEN_PLAN_FILE")" = active ] || die "Julien accepts active plans only"
+  validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" || die "active plan failed validation"
+  JULIEN_CREATED_PRESENT=0
+  JULIEN_CREATED=""
+  if JULIEN_CREATED=$(frontmatter_value "$JULIEN_PLAN_FILE" created 2>/dev/null); then JULIEN_CREATED_PRESENT=1; fi
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    warn "the Git worktree is dirty; Mort will preserve existing changes"
+  fi
+  JULIEN_MORT_LAUNCH_EFFORT=$JULIEN_MORT_EFFORT
+  JULIEN_MORRIS_LAUNCH_EFFORT=$JULIEN_MORRIS_EFFORT
+  JULIEN_JULIEN_LAUNCH_EFFORT=$JULIEN_JULIEN_EFFORT
+  if [ "$JULIEN_AGENT" = codex ]; then
+    if [ "$JULIEN_MORT_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_MORT_MODEL"; then JULIEN_MORT_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
+    if [ "$JULIEN_MORRIS_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_MORRIS_MODEL"; then JULIEN_MORRIS_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
+    if [ "$JULIEN_JULIEN_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_JULIEN_MODEL"; then JULIEN_JULIEN_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
+  fi
+  if [ "$JULIEN_MORT_MODEL" = default ]; then JULIEN_MORT_MODEL_DISPLAY="provider default"; else JULIEN_MORT_MODEL_DISPLAY=$JULIEN_MORT_MODEL; fi
+  if [ "$JULIEN_MORT_EFFORT" = default ]; then
+    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_MORT_LAUNCH_EFFORT" != default ]; then
+      JULIEN_MORT_EFFORT_DISPLAY="model default ($JULIEN_MORT_LAUNCH_EFFORT)"
+    else
+      JULIEN_MORT_EFFORT_DISPLAY="provider configured/default"
+    fi
+  else
+    JULIEN_MORT_EFFORT_DISPLAY=$JULIEN_MORT_EFFORT
+  fi
+  MORT_OUTPUT_FILE="$ROOT/.lemurs/.mort-output.autonomous.$$"
+  : >"$MORT_OUTPUT_FILE" || die "cannot create Mort follower output stream"
+  JULIEN_CURRENT_TASK=""
+  JULIEN_RETRY_COUNT=0
+  JULIEN_BLOCKER_CYCLES=0
+  JULIEN_PREVIOUS_BLOCKER_DETAILS=""
+  JULIEN_REVIEW_HISTORY=""
+  JULIEN_BLOCKER_REPORT=""
+  JULIEN_BLOCKER_DETAILS=""
+
+  while :; do
+    if ! select_task "$JULIEN_PLAN_FILE"; then
+      [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ] || die "active plan contains no unfinished task"
+      release_lock
+      cleanup_mort
+      say "Plan completed: $JULIEN_PLAN"
+      return 0
+    fi
+    JULIEN_TASK_ID=$TASK_ID
+    JULIEN_TASK_TITLE=$TASK_TITLE
+    if [ "$JULIEN_CURRENT_TASK" != "$JULIEN_TASK_ID" ]; then
+      JULIEN_CURRENT_TASK=$JULIEN_TASK_ID
+      JULIEN_RETRY_COUNT=0
+      JULIEN_BLOCKER_CYCLES=0
+      JULIEN_PREVIOUS_BLOCKER_DETAILS=""
+      JULIEN_REVIEW_HISTORY=""
+    fi
+
+    if [ "$TASK_STATUS" = pending ]; then
+      julien_run_mort_turn
+      case "$JULIEN_MORT_OUTCOME" in
+        done)
+          JULIEN_RETRY_COUNT=0
+          continue
+          ;;
+        retry)
+          JULIEN_RETRY_COUNT=$((JULIEN_RETRY_COUNT + 1))
+          if [ "$JULIEN_RETRY_COUNT" -le "$JULIEN_MAX_RETRIES" ]; then
+            warn "retrying $JULIEN_TASK_ID ($JULIEN_RETRY_COUNT of $JULIEN_MAX_RETRIES)"
+            continue
+          fi
+          JULIEN_BLOCKER_DETAILS=$JULIEN_MORT_DETAILS
+          julien_escalate "Mort retry limit exhausted." "$JULIEN_MORT_DETAILS" "Decide whether the task or environment should change before rerunning Julien."
+          release_lock
+          cleanup_mort
+          return 1
+          ;;
+        blocked) ;;
+      esac
+    else
+      if latest_task_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_TASK_ID"; then
+        JULIEN_BLOCKER_REPORT=$LATEST_TASK_REPORT
+        JULIEN_MORT_DETAILS=$(report_details "$JULIEN_BLOCKER_REPORT")
+      else
+        JULIEN_BLOCKER_REPORT=""
+        JULIEN_MORT_DETAILS="The task was already blocked and has no retained Mort report."
+      fi
+    fi
+    JULIEN_BLOCKER_DETAILS=$JULIEN_MORT_DETAILS
+    JULIEN_REPEATED_BLOCKER=0
+    if [ -n "$JULIEN_PREVIOUS_BLOCKER_DETAILS" ] && [ "$JULIEN_BLOCKER_DETAILS" = "$JULIEN_PREVIOUS_BLOCKER_DETAILS" ]; then
+      JULIEN_REPEATED_BLOCKER=1
+    fi
+    if [ "$JULIEN_BLOCKER_CYCLES" -ge "$JULIEN_MAX_BLOCKER_CYCLES" ]; then
+      julien_escalate "Blocker recovery limit exhausted." "$JULIEN_BLOCKER_DETAILS" "Decide how to resolve $JULIEN_TASK_ID before rerunning Julien."
+      release_lock
+      cleanup_mort
+      return 1
+    fi
+    JULIEN_BLOCKER_CYCLES=$((JULIEN_BLOCKER_CYCLES + 1))
+    if [ ! -f "$JULIEN_REVISION_FILE" ]; then
+      cp "$JULIEN_PLAN_FILE" "$JULIEN_REVISION_FILE" || die "cannot create recovery revision"
+    fi
+    rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || die "cannot normalize recovery revision"
+    JULIEN_REVIEW_RESPONSES=0
+    if ! julien_run_morris_recovery; then
+      julien_escalate "Morris recovery failed or produced an invalid draft." "The autonomous Morris session did not produce a reviewable recovery revision." "Decide whether to edit or discard the retained revision before rerunning Julien."
+      release_lock
+      cleanup_mort
+      return 1
+    fi
+
+    while :; do
+      julien_run_review
+      case "$JULIEN_REVIEW_RESULT" in
+        approve)
+          if [ "$JULIEN_REPEATED_BLOCKER" -eq 1 ]; then
+            julien_escalate "The same blocker repeated after an approved recovery." "$JULIEN_REVIEW_FEEDBACK" "Decide the missing product, scope, or implementation direction for $JULIEN_TASK_ID."
+            release_lock
+            cleanup_mort
+            return 1
+          fi
+          if ! julien_apply_revision; then
+            julien_escalate "Julien approved a candidate that failed Lemurs validation." "$JULIEN_REVIEW_FEEDBACK" "Decide how the retained revision should be corrected before rerunning Julien."
+            release_lock
+            cleanup_mort
+            return 1
+          fi
+          JULIEN_PREVIOUS_BLOCKER_DETAILS=$JULIEN_BLOCKER_DETAILS
+          JULIEN_RETRY_COUNT=0
+          say "Recovery revision approved: $JULIEN_PLAN $JULIEN_TASK_ID"
+          break
+          ;;
+        revise)
+          if [ "$JULIEN_REVIEW_RESPONSES" -ge "$JULIEN_REVIEW_ROUNDS" ]; then
+            julien_escalate "Julien review-round limit exhausted." "$JULIEN_REVIEW_FEEDBACK" "Decide how to revise the retained recovery proposal for $JULIEN_TASK_ID."
+            release_lock
+            cleanup_mort
+            return 1
+          fi
+          JULIEN_REVIEW_RESPONSES=$((JULIEN_REVIEW_RESPONSES + 1))
+          if ! julien_run_morris_recovery; then
+            julien_escalate "Morris failed to answer Julien's requested revision." "$JULIEN_REVIEW_FEEDBACK" "Decide how to revise the retained recovery proposal for $JULIEN_TASK_ID."
+            release_lock
+            cleanup_mort
+            return 1
+          fi
+          ;;
+        escalate)
+          julien_escalate "Julien requires a user decision." "$JULIEN_REVIEW_FEEDBACK" "$JULIEN_REVIEW_USER_DECISION"
+          release_lock
+          cleanup_mort
+          return 1
+          ;;
+      esac
+    done
+  done
+}
+
 main() {
   command_name=${1:-}
   case "$command_name" in
-    init|config|morris|mort|list-plans|delete-plan)
+    init|config|morris|mort|julien|list-plans|delete-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -1997,6 +2838,7 @@ main() {
     config) shift; cmd_config "$@" ;;
     morris) shift; cmd_morris "$@" ;;
     mort) shift; cmd_mort "$@" ;;
+    julien) shift; cmd_julien "$@" ;;
     list-plans) shift; cmd_list_plans "$@" ;;
     delete-plan) shift; cmd_delete_plan "$@" ;;
     *) die "unknown command: $command_name" ;;

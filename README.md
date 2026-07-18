@@ -2,7 +2,7 @@
 
 Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execution. It wraps the installed Codex or Claude Code CLI; it does not use provider APIs.
 
-Morris runs structured planning meetings inside a Git repository. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Plans and retained run reports live in the gitignored `.lemurs/` directory.
+Morris runs structured planning meetings inside a Git repository. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Julien adds an autonomous recovery cycle: it runs Mort, asks Morris for a narrow recovery revision when a task blocks, reviews that proposal independently, and resumes execution only after an evidence-backed approval. Plans and retained reports live in the gitignored `.lemurs/` directory.
 
 ## Install
 
@@ -29,10 +29,10 @@ cd path/to/git-repository
 lemurs init --agent codex --mort-mode autonomous \
   --mort-model default --mort-reasoning-effort default
 lemurs morris --new email-registration
-lemurs mort email-registration
+lemurs julien email-registration
 ```
 
-`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort sessions receive outbound network access within the workspace-write sandbox, while Morris retains the provider's normal network policy. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
+`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Morris recovery sessions receive outbound network access within the workspace-write sandbox. Interactive Morris retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
 Pass `--commit` to create a commit after every successfully completed task, using the task title as the commit message. Mort requires a clean worktree with this option so unrelated changes cannot be included; it stages all changes produced by the task and creates an empty commit when the task has no file changes. Without `--commit`, Mort does not create commits.
 
@@ -42,7 +42,7 @@ lemurs mort email-registration --commit
 
 ## Commands
 
-`lemurs --help` prints a compact catalog of the six top-level commands. Use
+`lemurs --help` prints a compact catalog of the seven top-level commands. Use
 command-specific help for complete usage forms, arguments, options, accepted
 values, defaults, and examples:
 
@@ -51,6 +51,7 @@ lemurs init --help
 lemurs config --help
 lemurs morris --help
 lemurs mort --help
+lemurs julien --help
 lemurs list-plans --help
 lemurs delete-plan --help
 ```
@@ -89,7 +90,29 @@ lemurs config set mort-reasoning-effort default
 lemurs mort email-registration --reasoning-effort default
 ```
 
-The model and reasoning-effort settings affect autonomous and interactive Mort sessions only. Morris selection remains provider-controlled and may still be changed interactively.
+Morris and Julien have equivalent per-role model and reasoning-effort settings:
+
+```bash
+lemurs config set morris-model default
+lemurs config set morris-reasoning-effort high
+lemurs config set julien-model default
+lemurs config set julien-reasoning-effort high
+```
+
+All three roles share the configured `agent` provider. `lemurs morris --model` and `--reasoning-effort` override Morris for one interactive meeting. `lemurs julien` accepts role-prefixed overrides such as `--mort-model`, `--morris-model`, `--julien-model`, and their reasoning-effort counterparts. Every role uses invocation, project, global, then its provider-aware default precedence.
+
+## Autonomous recovery with Julien
+
+Run Julien on an active plan when implementation should continue through recoverable blockers without another interactive planning meeting:
+
+```bash
+lemurs julien email-registration
+lemurs julien --latest --max-retries 3 --max-blocker-cycles 10 --review-rounds 1
+```
+
+Julien always runs autonomously. Each Mort task attempt, Morris recovery proposal, and Julien review gets a fresh provider session. On `retry`, Mort is retried up to the configured per-invocation limit. On `blocked`, Morris receives the approved plan, task, latest report, retained draft revision, and prior Julien reviews. Morris leaves a draft recovery revision; Julien reviews it read-only and may approve, request a bounded response, or escalate.
+
+Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, and writes an actionable report under `.lemurs/plans/PLAN/reviews/`. Limits reset whenever Julien is explicitly invoked again. Julien does not support `--commit`; dirty worktrees use Mort's normal warn-and-preserve behavior.
 
 To watch autonomous Mort progress live, keep a follower open in a second terminal:
 
@@ -102,13 +125,13 @@ lemurs mort email-registration
 lemurs mort --latest
 ```
 
-The follower waits when no task is running, streams the full autonomous invocation across all of its fresh task sessions, and then waits for the next repository-wide Mort run regardless of plan or provider. It does not acquire the repository lock, so Mort and multiple followers can run normally. Watcher status goes to stderr and Mort output goes to stdout. Interactive Mort sessions are excluded because they already display progress directly and their captured terminal output is unsuitable for following. `--follow` is standalone and cannot be combined with `--one-task` or other execution options.
+The follower waits when no task is running, streams the full autonomous Mort invocation across all of its fresh task sessions, and then waits for the next repository-wide run regardless of plan or provider. A Julien invocation retains the same stream across all Mort portions of its recovery cycles; Morris and Julien review output is not included. The follower does not acquire the repository lock, so execution and multiple followers can run normally. Watcher status goes to stderr and Mort output goes to stdout. Interactive Mort sessions are excluded because they already display progress directly and their captured terminal output is unsuitable for following. `--follow` is standalone and cannot be combined with `--one-task` or other execution options.
 
-Without a plan argument, Morris, Mort, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
+Without a plan argument, Morris, Mort, Julien, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
 `list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
 
-The underlying coding agent identifies itself as Morris during planning and Mort during implementation; Lemurs does not assign a role name or persona to the user. Morris opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Morris saves unfinished meetings as drafts. Active-plan changes use `revision.md` and are applied only after validation and explicit approval; completed task sections remain immutable. If you explicitly ask Morris to delete the current plan, Lemurs confirms the request after the meeting before removing it. Mort accepts active plans only, never skips a blocked task, and allows dirty worktrees with a warning unless `--commit` is selected. The coding agent never commits or reverts changes; Lemurs creates task commits only when explicitly requested with `--commit`.
+The underlying coding agent identifies itself as Morris during planning, Mort during implementation, and Julien during recovery review; Lemurs does not assign a role name or persona to the user. Morris opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Morris saves unfinished meetings as drafts and asks for approval inside the meeting. Once Morris marks a plan or interactive revision active, Lemurs validates and applies it without a duplicate CLI approval prompt. Active-plan candidates use `revision.md`, retained candidates are normalized to draft, and completed task sections remain immutable. Autonomous Morris recovery proposals remain drafts until Julien approves them. If you explicitly ask Morris to delete the current plan, Lemurs retains the separate destructive confirmation. Mort and Julien accept active plans only and never skip a blocked task.
 
 `delete-plan` removes a plan created in collaboration with Morris. It accepts draft, active, and completed plans and asks for confirmation before permanently removing the plan and all retained revisions and run reports; pass `--yes` (or `-y`) to skip confirmation in scripts.
 
