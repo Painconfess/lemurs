@@ -25,6 +25,16 @@ provider=$(basename -- "$0")
 printf 'PROVIDER=%s\n' "$provider" >>"${MOCK_LOG:?}"
 printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
 
+if [ "$provider" = codex ] && [ "${1:-}" = doctor ] && [ "${2:-}" = --json ]; then
+  printf '{"checks":{"config.load":{"details":{"model":"%s"}}}}\n' "${MOCK_CODEX_MODEL:-mock-default-model}"
+  exit 0
+fi
+
+if [ "$provider" = codex ] && [ "${1:-}" = debug ] && [ "${2:-}" = models ]; then
+  printf '%s\n' '{"models":[{"slug":"mock-default-model","default_reasoning_level":"low"},{"slug":"mock-medium-model","default_reasoning_level":"medium"},{"slug":"mock-high-model","default_reasoning_level":"high"}]}'
+  exit 0
+fi
+
 if [ "${MOCK_REJECT_PIPE_STDOUT:-0}" = 1 ] && [ -p /dev/fd/1 ]; then
   printf '%s\n' 'interactive provider stdout was piped' >&2
   exit 92
@@ -136,6 +146,21 @@ if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
 fi
 
+if [ -n "${MOCK_PROGRESS:-}" ]; then
+  printf '%s\n' "$MOCK_PROGRESS"
+fi
+if [ -n "${MOCK_READY_FILE:-}" ]; then
+  : >"$MOCK_READY_FILE"
+fi
+if [ -n "${MOCK_RELEASE_FILE:-}" ]; then
+  while [ ! -f "$MOCK_RELEASE_FILE" ]; do
+    sleep 0.05
+  done
+fi
+if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
+  printf '%s\n' "$MOCK_FINISH_PROGRESS"
+fi
+
 if [ "${MOCK_ECHO_CONTRACT:-0}" = 1 ]; then
   printf '%s\n' 'LEMURS_OUTCOME: done|blocked|retry'
 fi
@@ -197,6 +222,27 @@ assert_output_not_contains() {
   case "$1" in
     *"$2"*) fail "did not expect '$2' in command output"; return 1 ;;
   esac
+}
+
+wait_for_file() {
+  waited_file=$1
+  waited_count=0
+  while [ ! -e "$waited_file" ]; do
+    [ "$waited_count" -lt 200 ] || fail "timed out waiting for file: $waited_file" || return 1
+    sleep 0.05
+    waited_count=$((waited_count + 1))
+  done
+}
+
+wait_for_contains() {
+  waited_output=$1
+  waited_text=$2
+  waited_count=0
+  while ! grep -Fq -- "$waited_text" "$waited_output" 2>/dev/null; do
+    [ "$waited_count" -lt 200 ] || fail "timed out waiting for '$waited_text' in $waited_output" || return 1
+    sleep 0.05
+    waited_count=$((waited_count + 1))
+  done
 }
 
 new_repo() {
@@ -340,10 +386,15 @@ test_command_specific_help() {
   effort_values="default, none, minimal, low, medium, high, xhigh, max, ultra"
   assert_output_contains "$init_help" "$effort_values" || return 1
   assert_output_contains "$mort_help" "$effort_values" || return 1
-  assert_output_contains "$init_help" "default preserves the provider's configured reasoning effort" || return 1
-  assert_output_contains "$mort_help" "default preserves the provider's configured reasoning effort" || return 1
+  assert_output_contains "$init_help" "default uses the selected model's advertised default" || return 1
+  assert_output_contains "$mort_help" "default uses the selected model's advertised default" || return 1
   assert_output_contains "$init_help" "selected provider and model" || return 1
   assert_output_contains "$mort_help" "selected provider and model" || return 1
+  assert_output_contains "$mort_help" "lemurs mort --follow" || return 1
+  assert_output_contains "$mort_help" "Continuously stream autonomous Mort output" || return 1
+  assert_output_contains "$mort_help" "stays active across plans and fresh sessions until Ctrl-C" || return 1
+  assert_output_contains "$mort_help" "Watcher status is" || return 1
+  assert_output_contains "$mort_help" "Interactive" || return 1
 
   assert_output_contains "$config_help" "agent" || return 1
   assert_output_contains "$config_help" "codex, claude" || return 1
@@ -365,7 +416,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.4.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.5.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
@@ -605,11 +656,23 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   write_active_plan provider-default-reasoning 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
   default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default-reasoning --agent codex --autonomous) || return 1
-  assert_not_contains "$MOCK_LOG" "model_reasoning_effort=" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=low" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
-  case "$default_output" in *"reasoning effort: provider default"*) ;; *) fail "provider-default reasoning effort was not included in startup output"; return 1 ;; esac
+  case "$default_output" in *"reasoning effort: model default (low)"*) ;; *) fail "model-default reasoning effort was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/provider-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Reasoning effort: `provider default`' || return 1
+  assert_contains "$report_file" 'Reasoning effort: `model default (low)`' || return 1
+
+  write_active_plan interactive-model-default-reasoning 2026-07-17T14:15:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort interactive-model-default-reasoning --agent codex --interactive >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=-c model_reasoning_effort=low -c developer_instructions=" || return 1
+
+  write_active_plan selected-model-default-reasoning 2026-07-17T14:30:00Z
+  : >"$MOCK_LOG"
+  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort selected-model-default-reasoning --agent codex --interactive --model mock-high-model >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model mock-high-model -c model_reasoning_effort=high -c developer_instructions=" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/selected-model-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Reasoning effort: `model default (high)`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
   write_active_plan invocation-default-reasoning 2026-07-17T15:00:00Z
@@ -960,6 +1023,198 @@ test_interactive_confirmation() {
   assert_contains "$report_file" 'Mode: `interactive`'
 }
 
+test_mort_follow_validation() {
+  new_repo "follow-validation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  for invalid_arguments in \
+    'selected-plan --follow' \
+    '--follow --latest' \
+    '--follow --agent claude' \
+    '--follow --autonomous' \
+    '--follow --interactive' \
+    '--follow --model default' \
+    '--follow --reasoning-effort high'; do
+    if invalid_output=$(HOME="$TEST_HOME" "$LEMURS" mort $invalid_arguments 2>&1); then
+      fail "conflicting --follow arguments were accepted: $invalid_arguments"
+      return 1
+    fi
+    assert_output_contains "$invalid_output" "--follow cannot be combined with a plan, --latest, or Mort execution options" || return 1
+  done
+}
+
+test_mort_follow_streams_continuously() {
+  new_repo "continuous-follow"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan interactive-follow 2026-07-17T09:00:00Z
+  write_active_plan follow-first 2026-07-17T10:00:00Z
+  write_active_plan follow-second 2026-07-17T11:00:00Z
+
+  follow_output="$TEST_REPO/follower.out"
+  follow_status="$TEST_REPO/follower.err"
+  tail_log="$TEST_REPO/tail.log"
+  follow_bin="$TEST_TMP/follow-bin"
+  system_tail=$(command -v tail)
+  mkdir -p "$follow_bin"
+  cat >"$follow_bin/tail" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s\n' "$$" "$*" >>"${MOCK_TAIL_LOG:?}"
+exec "${SYSTEM_TAIL:?}" "$@"
+EOF
+  chmod +x "$follow_bin/tail"
+  : >"$follow_output"
+  : >"$follow_status"
+  : >"$tail_log"
+  printf '%s\n' stale-autonomous-output >"$TEST_REPO/.lemurs/.mort-output.autonomous.999999"
+  printf '%s\n' stale-interactive-output >"$TEST_REPO/.lemurs/.mort-output.interactive.999999"
+
+  interactive_release="$TEST_REPO/release-interactive"
+  first_release="$TEST_REPO/release-first"
+  second_release="$TEST_REPO/release-second"
+  follow_pid=""
+  active_mort_pid=""
+  follow_test_cleanup() {
+    : >"$interactive_release"
+    : >"$first_release"
+    : >"$second_release"
+    if [ -n "$follow_pid" ]; then
+      kill -TERM "$follow_pid" 2>/dev/null || true
+      wait "$follow_pid" 2>/dev/null || true
+    fi
+    if [ -n "$active_mort_pid" ]; then
+      wait "$active_mort_pid" 2>/dev/null || true
+    fi
+  }
+  trap follow_test_cleanup EXIT
+
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" PATH="$follow_bin:$PATH" SYSTEM_TAIL="$system_tail" MOCK_TAIL_LOG="$tail_log" \
+      "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+  ) &
+  follow_pid=$!
+  wait_for_contains "$follow_status" "waiting for autonomous Mort runs" || return 1
+  [ ! -d "$TEST_REPO/.lemurs/.lock" ] || fail "the Mort follower acquired the repository lock" || return 1
+  sleep 0.2
+  assert_not_contains "$follow_output" stale-autonomous-output || return 1
+  assert_not_contains "$follow_output" stale-interactive-output || return 1
+
+  interactive_ready="$TEST_REPO/ready-interactive"
+  printf 'done\n' | env HOME="$TEST_HOME" MOCK_PROGRESS=interactive-only-progress \
+    MOCK_READY_FILE="$interactive_ready" MOCK_RELEASE_FILE="$interactive_release" \
+    "$LEMURS" mort interactive-follow --interactive >"$TEST_REPO/interactive.out" 2>"$TEST_REPO/interactive.err" &
+  active_mort_pid=$!
+  wait_for_file "$interactive_ready" || return 1
+  sleep 0.2
+  assert_not_contains "$follow_output" interactive-only-progress || return 1
+  : >"$interactive_release"
+  wait "$active_mort_pid" || return 1
+  active_mort_pid=""
+
+  first_ready="$TEST_REPO/ready-first"
+  env HOME="$TEST_HOME" MOCK_PROGRESS=first-live-progress MOCK_FINISH_PROGRESS=first-final-progress \
+    MOCK_READY_FILE="$first_ready" MOCK_RELEASE_FILE="$first_release" \
+    "$LEMURS" mort follow-first --autonomous >"$TEST_REPO/first.out" 2>"$TEST_REPO/first.err" &
+  active_mort_pid=$!
+  wait_for_file "$first_ready" || return 1
+  wait_for_contains "$follow_output" first-live-progress || return 1
+  kill -0 "$active_mort_pid" 2>/dev/null || fail "Mort exited before live progress was observed" || return 1
+  : >"$first_release"
+  wait "$active_mort_pid" || return 1
+  active_mort_pid=""
+  wait_for_contains "$follow_output" first-final-progress || return 1
+
+  second_ready="$TEST_REPO/ready-second"
+  env HOME="$TEST_HOME" MOCK_PROGRESS=second-live-progress MOCK_FINISH_PROGRESS=second-final-progress \
+    MOCK_READY_FILE="$second_ready" MOCK_RELEASE_FILE="$second_release" \
+    "$LEMURS" mort follow-second --autonomous >"$TEST_REPO/second.out" 2>"$TEST_REPO/second.err" &
+  active_mort_pid=$!
+  wait_for_file "$second_ready" || return 1
+  wait_for_contains "$follow_output" second-live-progress || return 1
+  : >"$second_release"
+  wait "$active_mort_pid" || return 1
+  active_mort_pid=""
+  wait_for_contains "$follow_output" second-final-progress || return 1
+
+  kill -TERM "$follow_pid" || return 1
+  wait "$follow_pid"
+  follow_exit=$?
+  follow_pid=""
+  assert_equals "$follow_exit" 130 || return 1
+  assert_contains "$follow_status" "following autonomous Mort run" || return 1
+  assert_contains "$follow_status" "autonomous Mort run finished; waiting for the next run" || return 1
+}
+
+test_mort_follow_ctrl_c_cleanup() {
+  new_repo "follow-ctrl-c"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  follow_output="$TEST_REPO/follower.out"
+  follow_status="$TEST_REPO/follower.err"
+  follower_pid_file="$TEST_REPO/follower.pid"
+  tail_log="$TEST_REPO/tail.log"
+  follow_bin="$TEST_TMP/follow-signal-bin"
+  system_tail=$(command -v tail)
+  mkdir -p "$follow_bin"
+  cat >"$follow_bin/tail" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s\n' "$$" "$*" >>"${MOCK_TAIL_LOG:?}"
+exec "${SYSTEM_TAIL:?}" "$@"
+EOF
+  chmod +x "$follow_bin/tail"
+  : >"$tail_log"
+
+  owner_pid=""
+  signal_helper_pid=""
+  follow_signal_cleanup() {
+    if [ -n "$signal_helper_pid" ]; then
+      kill "$signal_helper_pid" 2>/dev/null || true
+      wait "$signal_helper_pid" 2>/dev/null || true
+    fi
+    if [ -n "$owner_pid" ]; then
+      kill "$owner_pid" 2>/dev/null || true
+      wait "$owner_pid" 2>/dev/null || true
+    fi
+  }
+  trap follow_signal_cleanup EXIT
+
+  sleep 30 &
+  owner_pid=$!
+  mkdir "$TEST_REPO/.lemurs/.lock" || return 1
+  printf '%s\n' "$owner_pid" >"$TEST_REPO/.lemurs/.lock/pid"
+  printf '%s\n' ctrl-c-live-progress >"$TEST_REPO/.lemurs/.mort-output.autonomous.$owner_pid"
+
+  (
+    wait_for_file "$follower_pid_file" || exit 1
+    wait_for_contains "$tail_log" "-n +1 -f" || exit 1
+    signal_follower_pid=$(sed -n '1p' "$follower_pid_file")
+    kill -INT "$signal_follower_pid"
+  ) &
+  signal_helper_pid=$!
+
+  bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' signal-launcher "$follower_pid_file" \
+    env HOME="$TEST_HOME" PATH="$follow_bin:$PATH" SYSTEM_TAIL="$system_tail" MOCK_TAIL_LOG="$tail_log" \
+    "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+  follow_exit=$?
+  wait "$signal_helper_pid" || return 1
+  signal_helper_pid=""
+  assert_equals "$follow_exit" 130 || return 1
+  followed_tail_pid=$(awk -F'|' '$2 ~ /-n \+1 -f/ { pid=$1 } END { print pid }' "$tail_log")
+  [ -n "$followed_tail_pid" ] || fail "the follower did not launch tail -f" || return 1
+  if kill -0 "$followed_tail_pid" 2>/dev/null; then
+    fail "the follower left its tail child running after Ctrl-C"
+    return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  finished_owner_pid=$owner_pid
+  kill "$owner_pid" 2>/dev/null || true
+  wait "$owner_pid" 2>/dev/null || true
+  owner_pid=""
+  rm -f "$TEST_REPO/.lemurs/.lock/pid" "$TEST_REPO/.lemurs/.mort-output.autonomous.$finished_owner_pid"
+  rmdir "$TEST_REPO/.lemurs/.lock" || return 1
+}
+
 test_revision_preserves_completed_tasks() {
   new_repo "immutable-revision"
   cd "$TEST_REPO" || return 1
@@ -1066,6 +1321,9 @@ run_test "plan listing orders, filters, and validates arguments" test_list_plans
 run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation
+run_test "Mort follow rejects execution arguments" test_mort_follow_validation
+run_test "Mort follow streams sequential autonomous runs continuously" test_mort_follow_streams_continuously
+run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 

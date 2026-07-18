@@ -32,7 +32,7 @@ lemurs morris --new email-registration
 lemurs mort email-registration
 ```
 
-`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts the provider normally and asks you to confirm the task outcome afterward. By default, Mort lets the selected provider choose its configured/default model and reasoning effort.
+`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts the provider normally and asks you to confirm the task outcome afterward. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
 ## Commands
 
@@ -74,9 +74,9 @@ lemurs config set mort_reasoning_effort xhigh
 lemurs config --global set mort-reasoning-effort medium
 ```
 
-Reasoning-effort precedence is `lemurs mort --reasoning-effort EFFORT`, project `mort_reasoning_effort`, global `mort_reasoning_effort`, then the provider's configured/default effort. `lemurs init --mort-reasoning-effort EFFORT` initializes or updates the project setting with the same resolution. Supported values are `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; availability still depends on the selected provider and model. Lemurs sends an explicit effort to Codex as the invocation-scoped `model_reasoning_effort` setting and to Claude Code with `--effort`.
+Reasoning-effort precedence is `lemurs mort --reasoning-effort EFFORT`, project `mort_reasoning_effort`, global `mort_reasoning_effort`, then `default`. `lemurs init --mort-reasoning-effort EFFORT` initializes or updates the project setting with the same resolution. Supported values are `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; availability still depends on the selected provider and model. Lemurs sends an explicit effort to Codex as the invocation-scoped `model_reasoning_effort` setting and to Claude Code with `--effort`.
 
-Use `default` to preserve the provider's own reasoning setting. Lemurs then supplies no reasoning-effort override:
+Use `default` to select the model's advertised default reasoning effort with Codex, independently of `model_reasoning_effort` in Codex configuration. Claude Code receives no reasoning-effort override and retains its own configured/default behavior. If the installed Codex CLI cannot identify the model or its default effort, Mort warns and falls back to Codex's configured/default behavior:
 
 ```bash
 lemurs config set mort-reasoning-effort default
@@ -84,6 +84,19 @@ lemurs mort email-registration --reasoning-effort default
 ```
 
 The model and reasoning-effort settings affect autonomous and interactive Mort sessions only. Morris selection remains provider-controlled and may still be changed interactively.
+
+To watch autonomous Mort progress live, keep a follower open in a second terminal:
+
+```bash
+# Terminal 1: stays active until Ctrl-C
+lemurs mort --follow
+
+# Terminal 2: run each task in a fresh session
+lemurs mort email-registration
+lemurs mort --latest
+```
+
+The follower waits when no task is running, streams each autonomous capture from its beginning, and then waits for the next repository-wide Mort run regardless of plan or provider. It does not acquire the repository lock, so Mort and multiple followers can run normally. Watcher status goes to stderr and Mort output goes to stdout. Interactive Mort sessions are excluded because they already display progress directly and their captured terminal output is unsuitable for following.
 
 Without a plan argument, Morris, Mort, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
