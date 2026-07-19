@@ -44,6 +44,7 @@ prompt=""
 visible_prompt=""
 hidden_prompt_next=0
 hidden_prompt_option=""
+structured_output=0
 for argument in "$@"; do
   if [ "$hidden_prompt_next" -eq 1 ]; then
     if [ "$hidden_prompt_option" = --append-system-prompt ]; then
@@ -63,6 +64,7 @@ for argument in "$@"; do
       ;;
   esac
   case "$argument" in
+    --json|--output-format|stream-json|--verbose) structured_output=1 ;;
     *"--- Living plan ---"*|*"--- Active plan ---"*) prompt=$argument ;;
     *) visible_prompt=$argument ;;
   esac
@@ -241,7 +243,11 @@ if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
 fi
 
 if [ -n "${MOCK_PROGRESS:-}" ]; then
-  printf '%s\n' "$MOCK_PROGRESS"
+  if [ "$structured_output" = 1 ]; then
+    printf '{"type":"assistant","message":"%s"}\n' "$MOCK_PROGRESS"
+  else
+    printf '%s\n' "$MOCK_PROGRESS"
+  fi
 fi
 if [ -n "${MOCK_READY_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ]; }; then
   : >"$MOCK_READY_FILE"
@@ -252,20 +258,35 @@ if [ -n "${MOCK_RELEASE_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK
   done
 fi
 if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
-  printf '%s\n' "$MOCK_FINISH_PROGRESS"
+  if [ "$structured_output" = 1 ]; then
+    printf '{"type":"assistant","message":"%s"}\n' "$MOCK_FINISH_PROGRESS"
+  else
+    printf '%s\n' "$MOCK_FINISH_PROGRESS"
+  fi
 fi
 
 if [ "${MOCK_ECHO_CONTRACT:-0}" = 1 ]; then
-  printf '%s\n' 'LEMURS_OUTCOME: done|blocked|retry'
+  if [ "$structured_output" = 1 ]; then
+    printf '%s\n' '{"type":"assistant","message":"LEMURS_OUTCOME: done|blocked|retry"}'
+  else
+    printf '%s\n' 'LEMURS_OUTCOME: done|blocked|retry'
+  fi
 fi
 
 if [ "$mock_malformed" = 1 ]; then
-  printf '%s\n' 'agent returned without the result contract'
+  if [ "$structured_output" = 1 ]; then
+    printf '%s\n' '{"type":"result","status":"success","result":"agent returned without the result contract"}'
+  else
+    printf '%s\n' 'agent returned without the result contract'
+  fi
 else
-  printf 'LEMURS_OUTCOME: %s\n' "$mock_outcome"
-  printf 'LEMURS_SUMMARY: %s\n' "${MOCK_SUMMARY:-implemented selected task}"
-  printf 'LEMURS_VERIFICATION: %s\n' "${MOCK_VERIFICATION:-focused tests passed}"
-  printf 'LEMURS_DETAILS: %s\n' "${MOCK_DETAILS:-none}"
+  contract=$(printf 'LEMURS_OUTCOME: %s\nLEMURS_SUMMARY: %s\nLEMURS_VERIFICATION: %s\nLEMURS_DETAILS: %s\n' "$mock_outcome" "${MOCK_SUMMARY:-implemented selected task}" "${MOCK_VERIFICATION:-focused tests passed}" "${MOCK_DETAILS:-none}")
+  if [ "$structured_output" = 1 ]; then
+    escaped_contract=$(printf '%s' "$contract" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s%s", (NR == 1 ? "" : "\\n"), $0 }')
+    printf '{"type":"turn.completed","status":"success","result":"%s","input_tokens":1234,"cached_input_tokens":200,"output_tokens":56}\n' "$escaped_contract"
+  else
+    printf '%s' "$contract"
+  fi
 fi
 exit "$mock_exit"
 MOCK
@@ -426,6 +447,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "morris       Create or revise a plan with a coding agent." || return 1
   assert_output_contains "$root_help" "mort         Execute remaining tasks in an active plan." || return 1
   assert_output_contains "$root_help" "julien       Execute a plan with autonomous blocker recovery." || return 1
+  assert_output_contains "$root_help" "follow       Follow autonomous Mort and Julien runs." || return 1
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan and its retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
@@ -434,7 +456,7 @@ test_command_specific_help() {
   assert_output_not_contains "$root_help" "--mort-model" || return 1
   assert_output_not_contains "$root_help" "Configuration keys" || return 1
 
-  for help_command in init config morris mort julien list-plans delete-plan; do
+  for help_command in init config morris mort julien follow list-plans delete-plan; do
     case "$help_command" in
       init)
         help_purpose="Initialize Lemurs in a Git repository."
@@ -455,6 +477,10 @@ test_command_specific_help() {
       julien)
         help_purpose="Execute an active plan with autonomous blocker recovery."
         help_usage="lemurs julien [PLAN] [OPTIONS]"
+        ;;
+      follow)
+        help_purpose="Follow autonomous Mort and Julien runs."
+        help_usage="lemurs follow [--verbose]"
         ;;
       list-plans)
         help_purpose="List plans and optionally filter them by status."
@@ -482,6 +508,7 @@ test_command_specific_help() {
   init_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" init --help) || return 1
   mort_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" mort --help) || return 1
   julien_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" julien --help) || return 1
+  follow_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" follow --help) || return 1
   config_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" config --help) || return 1
   effort_values="default, none, minimal, low, medium, high, xhigh, max, ultra"
   assert_output_contains "$init_help" "$effort_values" || return 1
@@ -490,6 +517,9 @@ test_command_specific_help() {
   assert_output_contains "$julien_help" "--review-rounds N" || return 1
   assert_output_contains "$julien_help" "--max-blocker-cycles N" || return 1
   assert_output_contains "$julien_help" "does not support --commit" || return 1
+  assert_output_contains "$julien_help" "current/(max-retries + 1)" || return 1
+  assert_output_contains "$julien_help" "response current/review-rounds" || return 1
+  assert_output_contains "$julien_help" "current/(review-rounds + 1)" || return 1
   assert_output_contains "$init_help" "default uses the selected model's advertised default" || return 1
   assert_output_contains "$mort_help" "default uses the selected model's advertised default" || return 1
   assert_output_contains "$init_help" "selected provider and model" || return 1
@@ -503,6 +533,9 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "stays active across plans and fresh sessions until Ctrl-C" || return 1
   assert_output_contains "$mort_help" "Watcher status is" || return 1
   assert_output_contains "$mort_help" "Interactive" || return 1
+  assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
+  assert_output_contains "$follow_help" "JSON events, hidden reasoning, and thinking content are never" || return 1
+  assert_output_contains "$follow_help" "messages are written to stderr" || return 1
 
   assert_output_contains "$config_help" "agent" || return 1
   assert_output_contains "$config_help" "codex, claude" || return 1
@@ -526,11 +559,14 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
+  assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
   assert_equals "$installed_version" "lemurs 1.8.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
+  printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
+  assert_contains "$install_prefix/share/lemurs/lib/jsonl-decode.awk" "function json_string"
 }
 
 test_init_and_config_precedence() {
@@ -579,7 +615,7 @@ test_mort_model_config_and_precedence() {
   write_active_plan global-model 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-model) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model global/model" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model global/model" || return 1
   case "$global_output" in *"model: global/model"*) ;; *) fail "global model was not included in startup output"; return 1 ;; esac
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-model project/model >/dev/null || return 1
@@ -590,12 +626,12 @@ test_mort_model_config_and_precedence() {
   write_active_plan project-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-model >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model project/model" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model project/model" || return 1
 
   write_active_plan invocation-model 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-model --model invocation/model) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model invocation/model" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/model" || return 1
   case "$invocation_output" in *"model: invocation/model"*) ;; *) fail "invocation model was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `invocation/model`'
@@ -609,7 +645,7 @@ test_mort_model_launch_paths_and_morris_isolation() {
   write_active_plan codex-autonomous-model 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --agent codex --autonomous --model o3 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model o3" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
 
   write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
@@ -623,7 +659,7 @@ test_mort_model_launch_paths_and_morris_isolation() {
   write_active_plan claude-autonomous-model 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --agent claude --autonomous --model sonnet >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model sonnet -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet -p" || return 1
 
   write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -711,7 +747,7 @@ test_mort_reasoning_effort_config_and_precedence() {
   write_active_plan global-reasoning 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-reasoning) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=xhigh" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=xhigh" || return 1
   case "$global_output" in *"reasoning effort: xhigh"*) ;; *) fail "global reasoning effort was not included in startup output"; return 1 ;; esac
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort medium >/dev/null || return 1
@@ -722,12 +758,12 @@ test_mort_reasoning_effort_config_and_precedence() {
   write_active_plan project-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-reasoning >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=medium" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=medium" || return 1
 
   write_active_plan invocation-reasoning 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-reasoning --reasoning-effort low) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=low" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   case "$invocation_output" in *"reasoning effort: low"*) ;; *) fail "invocation reasoning effort was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `low`'
@@ -741,7 +777,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   write_active_plan codex-autonomous-reasoning 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-reasoning --agent codex --autonomous --model o3 --reasoning-effort high >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model o3 -c model_reasoning_effort=high" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3 -c model_reasoning_effort=high" || return 1
 
   write_active_plan codex-interactive-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
@@ -751,7 +787,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   write_active_plan claude-autonomous-reasoning 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --agent claude --autonomous --model sonnet --reasoning-effort high >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model sonnet --effort high -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet --effort high -p" || return 1
 
   write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -772,7 +808,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   write_active_plan provider-default-reasoning 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
   default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default-reasoning --agent codex --autonomous) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=low" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   case "$default_output" in *"reasoning effort: model default (low)"*) ;; *) fail "model-default reasoning effort was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/provider-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
@@ -981,10 +1017,26 @@ test_mort_order_reports_and_completion() {
   assert_equals "$report_count" 2 || return 1
   assert_output_contains "$mort_output" "Mort outcome: done" || return 1
   assert_output_contains "$mort_output" "Plan completed: ordered" || return 1
+  assert_output_contains "$mort_output" "Plan: ordered" || return 1
+  assert_output_contains "$mort_output" "Task 1/2: T001 - Implement the first objective" || return 1
+  assert_output_contains "$mort_output" "Task 2/2: T002 - Implement the second objective" || return 1
+  assert_output_contains "$mort_output" "Mort session finished: status success, elapsed" || return 1
+  assert_output_contains "$mort_output" "Run summary: completed in" || return 1
+  assert_output_contains "$mort_output" "sessions: 2; input tokens: 2468; cached input tokens: 400; output tokens: 112" || return 1
+  grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous input tokens were not retained exactly" || return 1
+  grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous cached tokens were not retained exactly" || return 1
+  grep -Fq -- 'Output tokens: `56`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous output tokens were not retained exactly" || return 1
+  grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous unavailable context was not retained" || return 1
   remaining_captures=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' | wc -l | tr -d ' ')
   if [ "$remaining_captures" -ne 0 ]; then
     find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' >&2
     fail "Mort follower output stream was not cleaned up"
+    return 1
+  fi
+  remaining_event_streams=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.run-events.*' | wc -l | tr -d ' ')
+  if [ "$remaining_event_streams" -ne 0 ]; then
+    find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.run-events.*' >&2
+    fail "autonomous run event stream was not cleaned up"
     return 1
   fi
   remaining_task_temps=$(find "$TEST_REPO/mort-tmp" -type f -name 'lemurs-mort-task.*' | wc -l | tr -d ' ')
@@ -1012,9 +1064,10 @@ test_mort_one_task_composes_with_execution_options() {
   assert_equals "$report_count" 1 || return 1
   assert_output_not_contains "$one_task_output" "Plan completed:" || return 1
 
-  completion_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort single-step --one-task --autonomous) || return 1
+  completion_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_PROGRESS=visible-verbose-progress "$LEMURS" mort single-step --one-task --autonomous --verbose) || return 1
   assert_contains "$plan_file" "status: completed" || return 1
   assert_output_contains "$completion_output" "Plan completed: single-step"
+  assert_output_contains "$completion_output" "visible-verbose-progress"
 }
 
 test_mort_commit_flag() {
@@ -1179,6 +1232,8 @@ test_blocker_and_morris_recovery() {
   assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
   blocked_reports=$(find "$TEST_REPO/.lemurs/plans/blocked-work/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$blocked_reports" 2 || return 1
+  grep -Fq -- 'Started: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run telemetry" || return 1
+  grep -Fq -- 'Input tokens: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run tokens" || return 1
   revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris blocked-work) || return 1
   assert_output_not_contains "$revision_output" "Approve and apply this revision?" || return 1
   assert_output_not_contains "$revision_output" "Approve and activate this plan?" || return 1
@@ -1236,7 +1291,7 @@ test_retry_malformed_and_interruption() {
     fail "interrupted agent result succeeded"
     return 1
   fi
-  assert_contains "$MOCK_LOG" "ARGS=exec --model unavailable/model" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model unavailable/model" || return 1
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
@@ -1256,6 +1311,11 @@ test_interactive_confirmation() {
   report_count=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
   grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md
+  grep -Fq -- 'Input tokens: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || fail "interactive telemetry did not remain unavailable" || return 1
+  if printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive --verbose >/dev/null 2>&1; then
+    fail "interactive Mort accepted --verbose"
+    return 1
+  fi
 }
 
 test_mort_follow_validation() {
@@ -1278,6 +1338,11 @@ test_mort_follow_validation() {
     fi
     assert_output_contains "$invalid_output" "--follow cannot be combined with a plan, --latest, or Mort execution options" || return 1
   done
+  if follow_invalid_output=$(HOME="$TEST_HOME" "$LEMURS" follow selected-plan 2>&1); then
+    fail "lemurs follow accepted a plan argument"
+    return 1
+  fi
+  assert_output_contains "$follow_invalid_output" "lemurs follow does not accept a plan or execution arguments" || return 1
 }
 
 test_mort_follow_streams_continuously() {
@@ -1303,7 +1368,7 @@ EOF
   : >"$follow_output"
   : >"$follow_status"
   : >"$tail_log"
-  printf '%s\n' stale-autonomous-output >"$TEST_REPO/.lemurs/.mort-output.autonomous.999999"
+  printf '%s\n' "transcript	stale-autonomous-output" >"$TEST_REPO/.lemurs/.run-events.autonomous.999999"
   printf '%s\n' stale-interactive-output >"$TEST_REPO/.lemurs/.mort-output.interactive.999999"
 
   interactive_release="$TEST_REPO/release-interactive"
@@ -1328,10 +1393,10 @@ EOF
   (
     trap - INT
     exec env HOME="$TEST_HOME" PATH="$follow_bin:$PATH" SYSTEM_TAIL="$system_tail" MOCK_TAIL_LOG="$tail_log" \
-      "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+      "$LEMURS" follow --verbose >"$follow_output" 2>"$follow_status"
   ) &
   follow_pid=$!
-  wait_for_contains "$follow_status" "waiting for autonomous Mort runs" || return 1
+  wait_for_contains "$follow_status" "waiting for autonomous runs" || return 1
   [ ! -d "$TEST_REPO/.lemurs/.lock" ] || fail "the Mort follower acquired the repository lock" || return 1
   sleep 0.2
   assert_not_contains "$follow_output" stale-autonomous-output || return 1
@@ -1383,10 +1448,59 @@ EOF
   follow_exit=$?
   follow_pid=""
   assert_equals "$follow_exit" 130 || return 1
-  assert_contains "$follow_status" "following autonomous Mort run" || return 1
-  assert_contains "$follow_status" "autonomous Mort run finished; waiting for the next run" || return 1
+  assert_contains "$follow_status" "following autonomous run" || return 1
+  assert_contains "$follow_status" "autonomous run finished; waiting for the next run" || return 1
   followed_invocations=$(grep -c -- '-n +1 -f' "$tail_log")
   assert_equals "$followed_invocations" 2 || return 1
+}
+
+test_follow_concise_suppresses_transcript() {
+  new_repo "concise-follow"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan concise-follow || return 1
+  follow_output="$TEST_REPO/concise-follower.out"
+  follow_status="$TEST_REPO/concise-follower.err"
+  ready_file="$TEST_REPO/concise-ready"
+  release_file="$TEST_REPO/concise-release"
+  : >"$follow_output"
+  : >"$follow_status"
+  follow_pid=""
+  mort_pid=""
+  concise_cleanup() {
+    : >"$release_file"
+    if [ -n "$follow_pid" ]; then
+      kill -TERM "$follow_pid" 2>/dev/null || true
+      wait "$follow_pid" 2>/dev/null || true
+    fi
+    if [ -n "$mort_pid" ]; then
+      wait "$mort_pid" 2>/dev/null || true
+    fi
+  }
+  trap concise_cleanup EXIT
+
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" "$LEMURS" follow >"$follow_output" 2>"$follow_status"
+  ) &
+  follow_pid=$!
+  wait_for_contains "$follow_status" "waiting for autonomous runs" || return 1
+  env HOME="$TEST_HOME" MOCK_PROGRESS=concise-hidden-progress MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" \
+    "$LEMURS" mort concise-follow --autonomous >"$TEST_REPO/mort.out" 2>"$TEST_REPO/mort.err" &
+  mort_pid=$!
+  wait_for_file "$ready_file" || return 1
+  sleep 0.2
+  assert_not_contains "$follow_output" concise-hidden-progress || return 1
+  : >"$release_file"
+  wait "$mort_pid" || return 1
+  mort_pid=""
+  wait_for_contains "$follow_output" "Mort outcome: done" || return 1
+  assert_not_contains "$follow_output" concise-hidden-progress || return 1
+  kill -TERM "$follow_pid" || return 1
+  wait "$follow_pid"
+  follow_exit=$?
+  follow_pid=""
+  assert_equals "$follow_exit" 130 || return 1
 }
 
 test_mort_follow_ctrl_c_cleanup() {
@@ -1426,7 +1540,7 @@ EOF
   owner_pid=$!
   mkdir "$TEST_REPO/.lemurs/.lock" || return 1
   printf '%s\n' "$owner_pid" >"$TEST_REPO/.lemurs/.lock/pid"
-  printf '%s\n' ctrl-c-live-progress >"$TEST_REPO/.lemurs/.mort-output.autonomous.$owner_pid"
+  printf '%s\n' "transcript	ctrl-c-live-progress" >"$TEST_REPO/.lemurs/.run-events.autonomous.$owner_pid"
 
   (
     wait_for_file "$follower_pid_file" || exit 1
@@ -1438,7 +1552,7 @@ EOF
 
   bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' signal-launcher "$follower_pid_file" \
     env HOME="$TEST_HOME" PATH="$follow_bin:$PATH" SYSTEM_TAIL="$system_tail" MOCK_TAIL_LOG="$tail_log" \
-    "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+    "$LEMURS" follow --verbose >"$follow_output" 2>"$follow_status"
   follow_exit=$?
   wait "$signal_helper_pid" || return 1
   signal_helper_pid=""
@@ -1454,7 +1568,7 @@ EOF
   kill "$owner_pid" 2>/dev/null || true
   wait "$owner_pid" 2>/dev/null || true
   owner_pid=""
-  rm -f "$TEST_REPO/.lemurs/.lock/pid" "$TEST_REPO/.lemurs/.mort-output.autonomous.$finished_owner_pid"
+  rm -f "$TEST_REPO/.lemurs/.lock/pid" "$TEST_REPO/.lemurs/.run-events.autonomous.$finished_owner_pid"
   rmdir "$TEST_REPO/.lemurs/.lock" || return 1
 }
 
@@ -1486,10 +1600,10 @@ test_mort_follow_spans_julien_recovery() {
 
   (
     trap - INT
-    exec env HOME="$TEST_HOME" "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+    exec env HOME="$TEST_HOME" "$LEMURS" follow --verbose >"$follow_output" 2>"$follow_status"
   ) &
   follow_pid=$!
-  wait_for_contains "$follow_status" "waiting for autonomous Mort runs" || return 1
+  wait_for_contains "$follow_status" "waiting for autonomous runs" || return 1
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
     MOCK_PROGRESS=julien-mort-progress MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" \
     MOCK_REVIEW=approve "$LEMURS" julien followed-julien >"$TEST_REPO/julien.out" 2>"$TEST_REPO/julien.err" &
@@ -1499,9 +1613,9 @@ test_mort_follow_spans_julien_recovery() {
   : >"$release_file"
   wait "$julien_pid" || return 1
   julien_pid=""
-  wait_for_contains "$follow_output" "LEMURS_OUTCOME: done" || return 1
-  wait_for_contains "$follow_status" "autonomous Mort run finished" || return 1
-  assert_contains "$follow_output" "LEMURS_OUTCOME: blocked" || return 1
+  wait_for_contains "$follow_output" "Mort outcome: done" || return 1
+  wait_for_contains "$follow_status" "autonomous run finished" || return 1
+  assert_contains "$follow_output" "Mort outcome: blocked" || return 1
   assert_not_contains "$follow_output" "LEMURS_REVIEW:" || return 1
   kill -TERM "$follow_pid" || return 1
   wait "$follow_pid"
@@ -1593,28 +1707,47 @@ test_julien_direct_completion_retries_and_limits() {
   assert_contains "$TEST_REPO/.lemurs/plans/julien-direct/plan.md" "status: completed" || return 1
   direct_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
   assert_equals "$direct_sessions" 2 || return 1
+  assert_output_contains "$direct_output" "Plan: julien-direct" || return 1
+  assert_output_contains "$direct_output" "Mort attempt 1/4 for task 1/2: T001" || return 1
+  assert_output_contains "$direct_output" "Mort attempt 1/4 for task 2/2: T002" || return 1
+  assert_output_contains "$direct_output" "Run summary: completed in" || return 1
+  assert_output_contains "$direct_output" "sessions: 2; input tokens: 2468; cached input tokens: 400; output tokens: 112" || return 1
   assert_output_contains "$direct_output" "Plan completed: julien-direct" || return 1
 
   activate_plan julien-retry || return 1
   retry_state="$TEST_REPO/retry-state"
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,retry,done \
-    "$LEMURS" julien julien-retry --max-retries 2 >/dev/null || return 1
+  retry_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,retry,done \
+    "$LEMURS" julien julien-retry --max-retries 2) || return 1
   retry_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
   assert_equals "$retry_sessions" 3 || return 1
+  assert_output_contains "$retry_output" "Mort attempt 1/3 for task 1/1: T001" || return 1
+  assert_output_contains "$retry_output" "Next: retry Mort for T001 (2/3)" || return 1
+  assert_output_contains "$retry_output" "Mort attempt 3/3 for task 1/1: T001" || return 1
+  assert_output_contains "$retry_output" "Run summary: completed in" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/julien-retry/plan.md" "status: completed" || return 1
 
   activate_plan retry-limit || return 1
   : >"$MOCK_LOG"
-  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" julien retry-limit --max-retries 0 >/dev/null 2>&1; then
+  limit_output="$TEST_REPO/retry-limit.out"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" julien retry-limit --max-retries 0 >"$limit_output" 2>&1; then
     fail "Julien succeeded after exhausting its retry limit"
     return 1
   fi
+  assert_contains "$limit_output" "Mort attempt 1/1 for task 1/1: T001" || return 1
+  assert_contains "$limit_output" "Julien escalation: Mort retry limit exhausted." || return 1
+  assert_contains "$limit_output" "Run summary: escalated in" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/retry-limit/plan.md" "### T001 [pending]" || return 1
   limit_report=$(find "$TEST_REPO/.lemurs/plans/retry-limit/reviews" -type f -name '*.md' | sed -n '1p')
   assert_file "$limit_report" || return 1
   assert_contains "$limit_report" "Mort retry limit exhausted" || return 1
   assert_contains "$limit_report" "User decision required" || return 1
+
+  activate_plan julien-verbose || return 1
+  verbose_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_PROGRESS=julien-visible-progress "$LEMURS" julien julien-verbose --verbose) || return 1
+  assert_output_contains "$verbose_output" "julien-visible-progress" || return 1
+  assert_output_contains "$verbose_output" "Mort session finished: status success" || return 1
+  assert_output_not_contains "$verbose_output" '"type"' || return 1
 
   if HOME="$TEST_HOME" "$LEMURS" julien retry-limit --max-retries -1 >/dev/null 2>&1; then
     fail "Julien accepted a negative limit"
@@ -1648,7 +1781,22 @@ test_julien_blocker_recovery_and_review_round() {
   assert_equals "$morris_sessions" 5 || return 1
   assert_contains "$MOCK_LOG" "Prior Julien reviews" || return 1
   assert_contains "$MOCK_LOG" "Round 0: revise" || return 1
+  assert_output_contains "$recovery_output" "Mort attempt 1/4 for task 1/2: T001" || return 1
+  assert_output_contains "$recovery_output" "Blocker detected: T001" || return 1
+  assert_output_contains "$recovery_output" "Blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Morris proposal for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Julien review 1/2 for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Julien review outcome: revise" || return 1
+  assert_output_contains "$recovery_output" "Next: request Morris response 1/1" || return 1
+  assert_output_contains "$recovery_output" "Morris response 1/1 for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Julien review 2/2 for blocker cycle 1/10: T001" || return 1
   assert_output_contains "$recovery_output" "Recovery revision approved: recovered-plan T001" || return 1
+  assert_output_contains "$recovery_output" "Mort attempt 1/4 for task 2/2: T002" || return 1
+  assert_output_contains "$recovery_output" "sessions: 7; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  assert_output_contains "$recovery_output" "Recovery revision approved: recovered-plan T001" || return 1
+  grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain exact input telemetry" || return 1
+  grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain exact cached telemetry" || return 1
+  grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain context fallback" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Julien retained the repository lock"
 }
 
@@ -1767,9 +1915,9 @@ test_julien_role_configuration_and_overrides() {
     --mort-model invocation/mort --mort-reasoning-effort high \
     --morris-model invocation/morris --morris-reasoning-effort medium \
     --julien-model invocation/julien --julien-reasoning-effort low >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model invocation/mort -c model_reasoning_effort=high" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model invocation/morris -c model_reasoning_effort=medium" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --sandbox read-only --model invocation/julien -c model_reasoning_effort=low" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/mort -c model_reasoning_effort=high" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/morris -c model_reasoning_effort=medium" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/julien -c model_reasoning_effort=low" || return 1
   assert_contains "$MOCK_LOG" "refer to yourself as Julien" || return 1
   assert_contains "$MOCK_LOG" "Do not modify any file" || return 1
 
@@ -1781,9 +1929,9 @@ test_julien_role_configuration_and_overrides() {
     --mort-model claude/mort --mort-reasoning-effort high \
     --morris-model claude/morris --morris-reasoning-effort medium \
     --julien-model claude/julien --julien-reasoning-effort low >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model claude/mort --effort high -p" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model claude/morris --effort medium -p" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--permission-mode plan --model claude/julien --effort low -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/mort --effort high -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/morris --effort medium -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode plan --model claude/julien --effort low -p" || return 1
 
   activate_plan latest-julien || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien --latest >/dev/null || return 1
@@ -1884,6 +2032,7 @@ run_test "malformed output and interruptions remain pending" test_retry_malforme
 run_test "interactive Mort confirmation" test_interactive_confirmation
 run_test "Mort follow rejects execution arguments" test_mort_follow_validation
 run_test "Mort follow streams sequential autonomous runs continuously" test_mort_follow_streams_continuously
+run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup
 run_test "Mort follow spans every Mort portion of a Julien recovery" test_mort_follow_spans_julien_recovery
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks

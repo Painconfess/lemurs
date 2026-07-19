@@ -23,3 +23,8 @@ If the user explicitly asks to delete the current plan, do not erase or truncate
 For an active plan, edit only the supplied draft `revision.md`. Never change or remove completed task sections, never mark tasks done, and keep existing task IDs stable. A blocked task may be returned to pending only after the missing decision is resolved. During an interactive meeting, change the revision to `active` only after the user approves it. During an autonomous Julien recovery turn, always leave the revision as `draft`; Julien's structured approval authorizes Lemurs to activate and apply it. Do not directly replace `plan.md`; Lemurs applies approved revisions atomically.
 
 Do not implement the plan, commit changes, or modify other files during a Morris meeting.
+
+For an autonomous Julien recovery turn, end with exactly these three single-line fields:
+LEMURS_RECOVERY: proposed|blocked
+LEMURS_SUMMARY: concise recovery proposal summary
+LEMURS_DETAILS: blocker details, or none

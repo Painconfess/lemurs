@@ -19,8 +19,20 @@ FOLLOW_RELAY_PID=""
 FOLLOW_TEMP_DIR=""
 FOLLOW_CAPTURE_OPEN=0
 MORT_OUTPUT_FILE=""
+RUN_EVENT_FILE=""
 MORT_TASK_OUTPUT_FILE=""
+RUN_DIRECT_VERBOSE=0
 ROLE_OUTPUT_FILE=""
+SESSION_STDERR_FILE=""
+SESSION_FINAL_RESPONSE=""
+SESSION_STATUS="unavailable"
+SESSION_INPUT_TOKENS="unavailable"
+SESSION_CACHED_INPUT_TOKENS="unavailable"
+SESSION_OUTPUT_TOKENS="unavailable"
+SESSION_CONTEXT_REMAINING="unavailable"
+SESSION_STARTED_AT=""
+SESSION_FINISHED_AT=""
+SESSION_ELAPSED_SECONDS="unavailable"
 
 say() {
   printf '%s\n' "$*"
@@ -46,6 +58,7 @@ Commands:
   morris       Create or revise a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
   julien       Execute a plan with autonomous blocker recovery.
+  follow       Follow autonomous Mort and Julien runs.
   list-plans   List plans and optionally filter them by status.
   delete-plan  Permanently delete a plan and its retained data.
 
@@ -194,13 +207,15 @@ Execute remaining tasks in an active plan.
 Usage:
   lemurs mort [PLAN] [OPTIONS]
   lemurs mort --latest [OPTIONS]
-  lemurs mort --follow
+  lemurs mort --follow [--verbose]
 
 Arguments:
   PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
 
 Options:
   --follow                  Continuously stream autonomous Mort output.
+  --verbose                 In autonomous mode, include provider narration and tools.
+                            With --follow, include provider narration and tools.
   --latest                  Select the most recently updated active plan.
   --one-task                Execute only the first unfinished task.
   --commit                  Commit after each successful task.
@@ -234,13 +249,45 @@ Examples:
   lemurs mort email-registration --commit
   lemurs mort --latest --autonomous --model default
   lemurs mort email-registration --reasoning-effort high
-  lemurs mort --follow
+  lemurs mort --follow --verbose
 
 Run --follow by itself in a second terminal before or during autonomous Mort
-runs. It stays active across plans and fresh sessions until Ctrl-C.
-Watcher status is written to stderr and captured Mort output is written to stdout.
-Interactive Mort runs are excluded because they already display progress
-directly.
+or Julien runs. It stays active across plans and fresh sessions until Ctrl-C.
+Watcher status is written to stderr and lifecycle output is written to stdout.
+Use --verbose to include provider narration and readable tool progress.
+Interactive Mort runs are excluded because they already display progress directly.
+EOF
+}
+
+help_follow() {
+  cat <<'EOF'
+Follow autonomous Mort and Julien runs.
+
+Usage:
+  lemurs follow [--verbose]
+
+Arguments:
+  None.
+
+Options:
+  --verbose  Include provider narration and readable tool progress.
+  -h, --help Show this help page.
+
+Accepted values and defaults:
+  Without --verbose, the follower renders lifecycle transitions, structured
+  role outcomes, telemetry, report paths, and run summaries only. With
+  --verbose, it also renders decoded provider narration and readable tool
+  progress. JSON events, hidden reasoning, and thinking content are never
+  displayed.
+
+Examples:
+  lemurs follow
+  lemurs follow --verbose
+
+The follower replays the active autonomous run from its first event, follows
+Mort, Morris, and Julien live, then waits for later runs until Ctrl-C. Status
+messages are written to stderr and rendered lifecycle or transcript output is
+written to stdout.
 EOF
 }
 
@@ -267,6 +314,7 @@ Options:
   --max-retries N                  Retry one Mort task up to N times (default 3).
   --max-blocker-cycles N           Recover one task up to N times (default 10).
   --review-rounds N                Allow N Morris response rounds (default 1).
+  --verbose                        Include provider narration and tool progress.
   -h, --help                       Show this help page.
 
 Accepted values and defaults:
@@ -277,11 +325,18 @@ Accepted values and defaults:
   N       A non-negative integer. Limits reset on every explicit invocation.
   Julien always runs autonomously, does not support --commit, and escalates
   decisions that would change the approved product goal or scope.
+  Mort attempts are shown as current/(max-retries + 1), Morris recovery starts
+  with proposal and then response current/review-rounds, and Julien reviews are
+  shown as current/(review-rounds + 1).
+  Concise output suppresses provider narration. --verbose adds decoded
+  narration and readable tool progress without JSON, hidden reasoning, or
+  thinking content.
 
 Examples:
   lemurs julien email-registration
   lemurs julien --latest --review-rounds 1
   lemurs julien email-registration --mort-model default --julien-model gpt-5.4
+  lemurs julien email-registration --verbose
 EOF
 }
 
@@ -344,6 +399,7 @@ command_help() {
     morris) help_morris ;;
     mort) help_mort ;;
     julien) help_julien ;;
+    follow) help_follow ;;
     list-plans) help_list_plans ;;
     delete-plan) help_delete_plan ;;
   esac
@@ -393,12 +449,54 @@ cleanup_mort() {
   if [ -n "$MORT_OUTPUT_FILE" ]; then
     rm -f "$MORT_OUTPUT_FILE"
   fi
+  if [ -n "$RUN_EVENT_FILE" ]; then
+    rm -f "$RUN_EVENT_FILE"
+  fi
   MORT_TASK_OUTPUT_FILE=""
   MORT_OUTPUT_FILE=""
+  RUN_EVENT_FILE=""
   if [ -n "$ROLE_OUTPUT_FILE" ]; then
     rm -f "$ROLE_OUTPUT_FILE"
   fi
   ROLE_OUTPUT_FILE=""
+  if [ -n "$SESSION_STDERR_FILE" ]; then
+    rm -f "$SESSION_STDERR_FILE"
+  fi
+  SESSION_STDERR_FILE=""
+}
+
+run_event_emit() {
+  event_kind=$1
+  shift
+  event_text=$*
+  if [ "$event_kind" = transcript ] && [ "${RUN_DIRECT_VERBOSE:-0}" -eq 1 ]; then
+    printf '%s\n' "$event_text"
+  fi
+  [ -n "$RUN_EVENT_FILE" ] || return 0
+  printf '%s' "$event_text" | awk -v kind="$event_kind" '
+    BEGIN { emitted = 0 }
+    {
+      gsub(/\r/, "")
+      printf "%s\t%s\n", kind, $0
+      emitted = 1
+    }
+    END {
+      if (!emitted) printf "%s\t\n", kind
+    }
+  ' >>"$RUN_EVENT_FILE"
+}
+
+run_lifecycle() {
+  run_event_emit lifecycle "$*"
+  say "$*"
+}
+
+render_run_events() {
+  render_verbose=$1
+  awk -F'	' -v verbose="$render_verbose" '
+    $1 == "lifecycle" { print substr($0, index($0, "\t") + 1); fflush(); next }
+    $1 == "transcript" && verbose == 1 { print substr($0, index($0, "\t") + 1); fflush(); next }
+  '
 }
 
 signal_exit() {
@@ -724,6 +822,93 @@ select_task() {
   return 0
 }
 
+task_position() {
+  task_file=$1
+  task_id=$2
+  TASK_ORDINAL=""
+  TASK_TOTAL=""
+  task_position_line=$(awk -v wanted="$task_id" '
+    /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      total++
+      if ($2 == wanted) ordinal = total
+    }
+    END {
+      if (ordinal != "") print ordinal "|" total
+    }
+  ' "$task_file")
+  [ -n "$task_position_line" ] || return 1
+  TASK_ORDINAL=${task_position_line%%|*}
+  TASK_TOTAL=${task_position_line#*|}
+  return 0
+}
+
+session_value_or_unavailable() {
+  value_name=$1
+  eval "value=\${$value_name:-}"
+  [ -n "$value" ] || value=unavailable
+  printf '%s\n' "$value"
+}
+
+reset_run_totals() {
+  RUN_SESSION_COUNT=0
+  RUN_INPUT_TOKENS=0
+  RUN_CACHED_INPUT_TOKENS=0
+  RUN_OUTPUT_TOKENS=0
+  RUN_INPUT_AVAILABLE=1
+  RUN_CACHED_AVAILABLE=1
+  RUN_OUTPUT_AVAILABLE=1
+}
+
+add_session_to_run_totals() {
+  RUN_SESSION_COUNT=$((RUN_SESSION_COUNT + 1))
+  case "${SESSION_INPUT_TOKENS:-unavailable}" in
+    *[!0-9]*|"") RUN_INPUT_AVAILABLE=0 ;;
+    *) RUN_INPUT_TOKENS=$((RUN_INPUT_TOKENS + SESSION_INPUT_TOKENS)) ;;
+  esac
+  case "${SESSION_CACHED_INPUT_TOKENS:-unavailable}" in
+    *[!0-9]*|"") RUN_CACHED_AVAILABLE=0 ;;
+    *) RUN_CACHED_INPUT_TOKENS=$((RUN_CACHED_INPUT_TOKENS + SESSION_CACHED_INPUT_TOKENS)) ;;
+  esac
+  case "${SESSION_OUTPUT_TOKENS:-unavailable}" in
+    *[!0-9]*|"") RUN_OUTPUT_AVAILABLE=0 ;;
+    *) RUN_OUTPUT_TOKENS=$((RUN_OUTPUT_TOKENS + SESSION_OUTPUT_TOKENS)) ;;
+  esac
+}
+
+julien_session_finished() {
+  session_role=$1
+  add_session_to_run_totals
+  run_lifecycle "$session_role session finished: status $SESSION_STATUS, elapsed ${SESSION_ELAPSED_SECONDS}s, input $(session_value_or_unavailable SESSION_INPUT_TOKENS), cached $(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS), output $(session_value_or_unavailable SESSION_OUTPUT_TOKENS), context remaining $(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
+}
+
+julien_set_report_session_from_current() {
+  REPORT_SESSION_STARTED_AT=$(session_value_or_unavailable SESSION_STARTED_AT)
+  REPORT_SESSION_FINISHED_AT=$(session_value_or_unavailable SESSION_FINISHED_AT)
+  REPORT_SESSION_ELAPSED_SECONDS=$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)
+  REPORT_SESSION_STATUS=$(session_value_or_unavailable SESSION_STATUS)
+  REPORT_SESSION_INPUT_TOKENS=$(session_value_or_unavailable SESSION_INPUT_TOKENS)
+  REPORT_SESSION_CACHED_INPUT_TOKENS=$(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS)
+  REPORT_SESSION_OUTPUT_TOKENS=$(session_value_or_unavailable SESSION_OUTPUT_TOKENS)
+  REPORT_SESSION_CONTEXT_REMAINING=$(session_value_or_unavailable SESSION_CONTEXT_REMAINING)
+}
+
+run_total_value() {
+  total_value=$1
+  total_available=$2
+  if [ "$total_available" -eq 1 ]; then
+    printf '%s\n' "$total_value"
+  else
+    printf '%s\n' unavailable
+  fi
+}
+
+julien_run_summary() {
+  summary_outcome=$1
+  RUN_FINISHED_EPOCH=$(date +%s)
+  RUN_FINISHED_AT=$(date -u -r "$RUN_FINISHED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  run_lifecycle "Run summary: $summary_outcome in $((RUN_FINISHED_EPOCH - RUN_STARTED_EPOCH))s; sessions: $RUN_SESSION_COUNT; input tokens: $(run_total_value "$RUN_INPUT_TOKENS" "$RUN_INPUT_AVAILABLE"); cached input tokens: $(run_total_value "$RUN_CACHED_INPUT_TOKENS" "$RUN_CACHED_AVAILABLE"); output tokens: $(run_total_value "$RUN_OUTPUT_TOKENS" "$RUN_OUTPUT_AVAILABLE")"
+}
+
 task_section() {
   awk -v wanted="$2" '
     /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
@@ -912,6 +1097,25 @@ instruction_dir() {
   fi
 }
 
+lemurs_lib_dir() {
+  if [ -n "${LEMURS_LIB_DIR:-}" ] && [ -d "$LEMURS_LIB_DIR" ]; then
+    printf '%s\n' "$LEMURS_LIB_DIR"
+  elif [ -d "$SCRIPT_DIR/../share/lemurs/lib" ]; then
+    printf '%s\n' "$SCRIPT_DIR/../share/lemurs/lib"
+  elif [ -d "$SCRIPT_DIR/../lib" ]; then
+    printf '%s\n' "$SCRIPT_DIR/../lib"
+  else
+    die "installed Lemurs library files were not found"
+  fi
+}
+
+jsonl_decoder() {
+  decoder_dir=$(lemurs_lib_dir)
+  decoder_file="$decoder_dir/jsonl-decode.awk"
+  [ -f "$decoder_file" ] || die "installed JSONL decoder was not found"
+  printf '%s\n' "$decoder_file"
+}
+
 append_file_to_prompt() {
   prompt_label=$1
   prompt_file=$2
@@ -995,72 +1199,165 @@ run_morris_agent() {
   fi
 }
 
+normalize_autonomous_session() {
+  selected_agent=$1
+  raw_stdout=$2
+  normalized_output=$3
+  stderr_file=$4
+  start_epoch=$5
+  finish_epoch=$6
+  cli_status=$7
+  SESSION_STARTED_AT=$(date -u -r "$start_epoch" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  SESSION_FINISHED_AT=$(date -u -r "$finish_epoch" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  SESSION_ELAPSED_SECONDS=$((finish_epoch - start_epoch))
+  SESSION_STATUS=$cli_status
+  SESSION_FINAL_RESPONSE=""
+  SESSION_INPUT_TOKENS=unavailable
+  SESSION_CACHED_INPUT_TOKENS=unavailable
+  SESSION_OUTPUT_TOKENS=unavailable
+  SESSION_CONTEXT_REMAINING=unavailable
+
+  decoded_file="$raw_stdout.decoded.$$"
+  awk -f "$(jsonl_decoder)" "$raw_stdout" >"$decoded_file" || true
+  while IFS='	' read -r record_kind record_value record_extra1 record_extra2 record_extra3 record_extra4 record_extra5; do
+    case "$record_kind" in
+      narration|tool)
+        [ -n "$record_value" ] && printf '%b\n' "$record_value" >>"$normalized_output"
+        ;;
+      final)
+        SESSION_FINAL_RESPONSE=$(printf '%b' "$record_value")
+        ;;
+      status)
+        [ -n "$record_value" ] && SESSION_STATUS=$record_value
+        ;;
+      usage)
+        if [ "$selected_agent" = claude ]; then
+          if [ -n "$record_value" ] || [ -n "$record_extra3" ] || [ -n "$record_extra4" ]; then
+            input_value=${record_value:-0}
+            creation_value=${record_extra3:-0}
+            read_value=${record_extra4:-0}
+            case "$input_value:$creation_value:$read_value" in
+              *[!0-9:]*|::*|*::*) ;;
+              *) SESSION_INPUT_TOKENS=$((input_value + creation_value + read_value)); SESSION_CACHED_INPUT_TOKENS=$read_value ;;
+            esac
+          fi
+        else
+          [ -n "$record_value" ] && SESSION_INPUT_TOKENS=$record_value
+          [ -n "$record_extra1" ] && SESSION_CACHED_INPUT_TOKENS=$record_extra1
+        fi
+        [ -n "$record_extra2" ] && SESSION_OUTPUT_TOKENS=$record_extra2
+        if [ -n "$record_value" ] && [ -n "$record_extra5" ]; then
+          case "$record_value:$record_extra5" in
+            *[!0-9:]*|::*|*::*) ;;
+            *) SESSION_CONTEXT_REMAINING=$((record_extra5 - record_value)) ;;
+          esac
+        fi
+        ;;
+    esac
+  done <"$decoded_file"
+  rm -f "$decoded_file"
+  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ "$cli_status" -eq 0 ]; then
+    SESSION_FINAL_RESPONSE=$(sed -n '1,$p' "$raw_stdout")
+  fi
+  if [ -n "$SESSION_FINAL_RESPONSE" ]; then
+    printf '%s\n' "$SESSION_FINAL_RESPONSE" >>"$normalized_output"
+  fi
+  if [ -s "$stderr_file" ]; then
+    sed -n '1,$p' "$stderr_file" >&2
+  fi
+}
+
+run_structured_codex() {
+  selected_model=$1
+  selected_reasoning_effort=$2
+  selected_access=$3
+  if [ "$selected_access" = read ]; then
+    sandbox_args="--sandbox read-only"
+  else
+    sandbox_args="-c sandbox_workspace_write.network_access=true"
+  fi
+  if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+    codex exec --json $sandbox_args "$PROMPT"
+  elif [ "$selected_model" = default ]; then
+    codex exec --json -c "model_reasoning_effort=$selected_reasoning_effort" $sandbox_args "$PROMPT"
+  elif [ "$selected_reasoning_effort" = default ]; then
+    codex exec --json --model "$selected_model" $sandbox_args "$PROMPT"
+  else
+    codex exec --json --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" $sandbox_args "$PROMPT"
+  fi
+}
+
+run_structured_claude() {
+  selected_model=$1
+  selected_reasoning_effort=$2
+  selected_access=$3
+  if [ "$selected_access" = read ]; then
+    access_args="--permission-mode plan"
+  else
+    access_args=""
+  fi
+  if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
+    claude --output-format stream-json --verbose $access_args -p "$PROMPT"
+  elif [ "$selected_model" = default ]; then
+    claude --output-format stream-json --verbose $access_args --effort "$selected_reasoning_effort" -p "$PROMPT"
+  elif [ "$selected_reasoning_effort" = default ]; then
+    claude --output-format stream-json --verbose $access_args --model "$selected_model" -p "$PROMPT"
+  else
+    claude --output-format stream-json --verbose $access_args --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT"
+  fi
+}
+
 run_autonomous_role_agent() {
   selected_agent=$1
   output_file=$2
   selected_model=$3
   selected_reasoning_effort=$4
   selected_access=$5
+  raw_output="$output_file.raw.$$"
+  SESSION_STDERR_FILE="$output_file.stderr.$$"
+  : >"$output_file" || die "cannot create role output capture"
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
-      printf '%s\n' "Codex CLI is not installed." | tee "$output_file"
+      printf '%s\n' "Codex CLI is not installed." >"$output_file"
       return 127
     fi
+    session_start=$(date +%s)
     set -o pipefail
-    if [ "$selected_access" = read ]; then
-      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex exec --sandbox read-only "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_model" = default ]; then
-        codex exec --sandbox read-only -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_reasoning_effort" = default ]; then
-        codex exec --sandbox read-only --model "$selected_model" "$PROMPT" 2>&1 | tee "$output_file"
-      else
-        codex exec --sandbox read-only --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" "$PROMPT" 2>&1 | tee "$output_file"
-      fi
-    else
-      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex exec -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_model" = default ]; then
-        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_reasoning_effort" = default ]; then
-        codex exec --model "$selected_model" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      else
-        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      fi
-    fi
+    run_structured_codex "$selected_model" "$selected_reasoning_effort" "$selected_access" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
+      case "$decoded_kind" in
+        narration|tool)
+          [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
+          ;;
+      esac
+    done
     command_status=$?
     set +o pipefail
+    session_finish=$(date +%s)
+    normalize_autonomous_session "$selected_agent" "$raw_output" "$output_file" "$SESSION_STDERR_FILE" "$session_start" "$session_finish" "$command_status"
+    rm -f "$raw_output" "$SESSION_STDERR_FILE"
+    SESSION_STDERR_FILE=""
     return "$command_status"
   fi
 
   if ! command -v claude >/dev/null 2>&1; then
-    printf '%s\n' "Claude Code CLI is not installed." | tee "$output_file"
+    printf '%s\n' "Claude Code CLI is not installed." >"$output_file"
     return 127
   fi
+  session_start=$(date +%s)
   set -o pipefail
-  if [ "$selected_access" = read ]; then
-    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-      claude --permission-mode plan -p "$PROMPT" 2>&1 | tee "$output_file"
-    elif [ "$selected_model" = default ]; then
-      claude --permission-mode plan --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
-    elif [ "$selected_reasoning_effort" = default ]; then
-      claude --permission-mode plan --model "$selected_model" -p "$PROMPT" 2>&1 | tee "$output_file"
-    else
-      claude --permission-mode plan --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
-    fi
-  else
-    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-      claude -p "$PROMPT" 2>&1 | tee "$output_file"
-    elif [ "$selected_model" = default ]; then
-      claude --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
-    elif [ "$selected_reasoning_effort" = default ]; then
-      claude --model "$selected_model" -p "$PROMPT" 2>&1 | tee "$output_file"
-    else
-      claude --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
-    fi
-  fi
+  run_structured_claude "$selected_model" "$selected_reasoning_effort" "$selected_access" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
+    case "$decoded_kind" in
+      narration|tool)
+        [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
+        ;;
+    esac
+  done
   command_status=$?
   set +o pipefail
+  session_finish=$(date +%s)
+  normalize_autonomous_session "$selected_agent" "$raw_output" "$output_file" "$SESSION_STDERR_FILE" "$session_start" "$session_finish" "$command_status"
+  rm -f "$raw_output" "$SESSION_STDERR_FILE"
+  SESSION_STDERR_FILE=""
   return "$command_status"
 }
 
@@ -1133,19 +1430,8 @@ run_mort_agent() {
       return 127
     fi
     if [ "$selected_mode" = autonomous ]; then
-      set -o pipefail
-      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex exec -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_model" = default ]; then
-        codex exec -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_reasoning_effort" = default ]; then
-        codex exec --model "$selected_model" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      else
-        codex exec --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "sandbox_workspace_write.network_access=true" "$PROMPT" 2>&1 | tee "$output_file"
-      fi
-      command_status=$?
-      set +o pipefail
-      return "$command_status"
+      run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
+      return "$?"
     else
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
         codex -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
@@ -1163,19 +1449,8 @@ run_mort_agent() {
       return 127
     fi
     if [ "$selected_mode" = autonomous ]; then
-      set -o pipefail
-      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        claude -p "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_model" = default ]; then
-        claude --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_reasoning_effort" = default ]; then
-        claude --model "$selected_model" -p "$PROMPT" 2>&1 | tee "$output_file"
-      else
-        claude --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT" 2>&1 | tee "$output_file"
-      fi
-      command_status=$?
-      set +o pipefail
-      return "$command_status"
+      run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
+      return "$?"
     else
       set -o pipefail
       if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
@@ -1823,6 +2098,14 @@ write_run_report() {
   report_summary=$1
   report_verification=$2
   report_details=$3
+  report_started=${REPORT_SESSION_STARTED_AT:-unavailable}
+  report_finished=${REPORT_SESSION_FINISHED_AT:-unavailable}
+  report_elapsed=${REPORT_SESSION_ELAPSED_SECONDS:-unavailable}
+  report_status=${REPORT_SESSION_STATUS:-unavailable}
+  report_input=${REPORT_SESSION_INPUT_TOKENS:-unavailable}
+  report_cached=${REPORT_SESSION_CACHED_INPUT_TOKENS:-unavailable}
+  report_output=${REPORT_SESSION_OUTPUT_TOKENS:-unavailable}
+  report_context=${REPORT_SESSION_CONTEXT_REMAINING:-unavailable}
   mkdir -p "$report_dir" || die "cannot create run report directory"
   report_stamp=$(utc_stamp)
   report_file="$report_dir/$report_stamp-$report_task.md"
@@ -1840,7 +2123,14 @@ write_run_report() {
     printf -- '- Mode: `%s`\n' "$report_mode"
     printf -- '- Model: `%s`\n' "$report_model"
     printf -- '- Reasoning effort: `%s`\n' "$report_reasoning_effort"
-    printf -- '- Started: `%s`\n\n' "$(utc_iso)"
+    printf -- '- Started: `%s`\n' "$report_started"
+    printf -- '- Finished: `%s`\n' "$report_finished"
+    printf -- '- Elapsed seconds: `%s`\n' "$report_elapsed"
+    printf -- '- Provider status: `%s`\n' "$report_status"
+    printf -- '- Input tokens: `%s`\n' "$report_input"
+    printf -- '- Cached input tokens: `%s`\n' "$report_cached"
+    printf -- '- Output tokens: `%s`\n' "$report_output"
+    printf -- '- Context remaining: `%s`\n\n' "$report_context"
     printf '## Outcome\n\n%s\n\n' "$report_outcome"
     printf '## Implementation Summary\n\n%s\n\n' "$report_summary"
     printf '## Verification\n\n%s\n' "$report_verification"
@@ -1919,17 +2209,17 @@ follow_pause() {
 follow_capture() {
   capture_file=$1
   capture_owner=$2
+  capture_verbose=$3
   follow_fifo="$FOLLOW_TEMP_DIR/stream"
   follow_seen="$FOLLOW_TEMP_DIR/seen"
   follow_snapshot="$FOLLOW_TEMP_DIR/snapshot"
-  rm -f "$follow_fifo" "$follow_seen" "$follow_snapshot"
+  follow_rendered_snapshot="$FOLLOW_TEMP_DIR/rendered-snapshot"
+  rm -f "$follow_fifo" "$follow_seen" "$follow_snapshot" "$follow_rendered_snapshot"
   mkfifo "$follow_fifo" || die "cannot create Mort follower stream"
   : >"$follow_seen" || die "cannot create Mort follower buffer"
-  exec 8<"$capture_file" || return 1
-  FOLLOW_CAPTURE_OPEN=1
 
-  printf '%s: following autonomous Mort run (PID %s)...\n' "$PROGRAM_NAME" "$capture_owner" >&2
-  tee "$follow_seen" <"$follow_fifo" &
+  printf '%s: following autonomous run (PID %s)...\n' "$PROGRAM_NAME" "$capture_owner" >&2
+  render_run_events "$capture_verbose" <"$follow_fifo" | tee "$follow_seen" &
   FOLLOW_RELAY_PID=$!
   tail -n +1 -f "$capture_file" >"$follow_fifo" &
   FOLLOW_TAIL_PID=$!
@@ -1951,21 +2241,28 @@ follow_capture() {
     FOLLOW_RELAY_PID=""
   fi
 
-  cat <&8 >"$follow_snapshot" || true
-  exec 8<&-
-  FOLLOW_CAPTURE_OPEN=0
+  sed -n '1,$p' "$capture_file" >"$follow_snapshot" || true
+  render_run_events "$capture_verbose" <"$follow_snapshot" >"$follow_rendered_snapshot"
   followed_bytes=$(wc -c <"$follow_seen" | tr -d ' ')
-  snapshot_bytes=$(wc -c <"$follow_snapshot" | tr -d ' ')
+  snapshot_bytes=$(wc -c <"$follow_rendered_snapshot" | tr -d ' ')
   if [ "$followed_bytes" -lt "$snapshot_bytes" ]; then
-    tail -c "+$((followed_bytes + 1))" "$follow_snapshot"
+    tail -c "+$((followed_bytes + 1))" "$follow_rendered_snapshot"
   fi
-  rm -f "$follow_fifo" "$follow_seen" "$follow_snapshot"
-  printf '%s: autonomous Mort run finished; waiting for the next run...\n' "$PROGRAM_NAME" >&2
+  rm -f "$follow_fifo" "$follow_seen" "$follow_snapshot" "$follow_rendered_snapshot"
+  printf '%s: autonomous run finished; waiting for the next run...\n' "$PROGRAM_NAME" >&2
 }
 
-cmd_mort_follow() {
+cmd_follow() {
+  follow_verbose=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --verbose) follow_verbose=1; shift ;;
+      --*) die "unknown follow option: $1" ;;
+      *) die "lemurs follow does not accept a plan or execution arguments" ;;
+    esac
+  done
   FOLLOW_TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-follow.XXXXXX") || die "cannot create Mort follower directory"
-  printf '%s: waiting for autonomous Mort runs in %s...\n' "$PROGRAM_NAME" "$ROOT" >&2
+  printf '%s: waiting for autonomous runs in %s...\n' "$PROGRAM_NAME" "$ROOT" >&2
   while :; do
     follow_owner=""
     if [ -f "$ROOT/.lemurs/.lock/pid" ]; then
@@ -1974,9 +2271,9 @@ cmd_mort_follow() {
     case "$follow_owner" in
       ""|*[!0-9]*) ;;
       *)
-        follow_file="$ROOT/.lemurs/.mort-output.autonomous.$follow_owner"
+        follow_file="$ROOT/.lemurs/.run-events.autonomous.$follow_owner"
         if [ -f "$follow_file" ] && follow_owner_active "$follow_owner"; then
-          follow_capture "$follow_file" "$follow_owner"
+          follow_capture "$follow_file" "$follow_owner" "$follow_verbose"
           continue
         fi
         ;;
@@ -1994,11 +2291,14 @@ cmd_mort() {
   mort_reasoning_effort=""
   mort_latest=0
   mort_follow=0
+  mort_follow_verbose=0
+  mort_verbose=0
   mort_one_task=0
   mort_commit=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --follow) mort_follow=1; shift ;;
+      --verbose) mort_follow_verbose=1; mort_verbose=1; shift ;;
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
       --commit) mort_commit=1; shift ;;
@@ -2033,7 +2333,12 @@ cmd_mort() {
     if [ -n "$mort_plan" ] || [ "$mort_latest" -eq 1 ] || [ "$mort_one_task" -eq 1 ] || [ "$mort_commit" -eq 1 ] || [ -n "$mort_agent" ] || [ -n "$mort_mode" ] || [ -n "$mort_model" ] || [ -n "$mort_reasoning_effort" ]; then
       die "--follow cannot be combined with a plan, --latest, or Mort execution options"
     fi
-    cmd_mort_follow
+    warn "lemurs mort --follow is deprecated; use 'lemurs follow' instead"
+    if [ "$mort_follow_verbose" -eq 1 ]; then
+      cmd_follow --verbose
+    else
+      cmd_follow
+    fi
     return
   fi
   [ -z "$mort_plan" ] || [ "$mort_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
@@ -2058,6 +2363,14 @@ cmd_mort() {
   validate_setting mort_mode "$mort_mode"
   validate_setting mort_model "$mort_model"
   validate_setting mort_reasoning_effort "$mort_reasoning_effort"
+  if [ "$mort_verbose" -eq 1 ] && [ "$mort_mode" != autonomous ]; then
+    die "--verbose is only supported for autonomous Mort execution"
+  fi
+  if [ "$mort_mode" = autonomous ]; then
+    RUN_DIRECT_VERBOSE=$mort_verbose
+  else
+    RUN_DIRECT_VERBOSE=0
+  fi
   if [ "$mort_model" = default ]; then
     mort_model_display="provider default"
   else
@@ -2083,6 +2396,14 @@ cmd_mort() {
   validate_active_plan "$plan_file" "$mort_plan" || die "active plan failed validation"
   select_task "$plan_file" || die "active plan contains no unfinished task"
   if [ "$TASK_STATUS" = blocked ]; then
+    REPORT_SESSION_STARTED_AT="not run"
+    REPORT_SESSION_FINISHED_AT="not run"
+    REPORT_SESSION_ELAPSED_SECONDS="not run"
+    REPORT_SESSION_STATUS="not run"
+    REPORT_SESSION_INPUT_TOKENS="not run"
+    REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
+    REPORT_SESSION_OUTPUT_TOKENS="not run"
+    REPORT_SESSION_CONTEXT_REMAINING="not run"
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
     release_lock
     warn "$TASK_ID is blocked; later tasks will not be skipped"
@@ -2106,20 +2427,39 @@ cmd_mort() {
     fi
   fi
   if [ "$mort_mode" = autonomous ]; then
-    MORT_OUTPUT_FILE="$ROOT/.lemurs/.mort-output.autonomous.$$"
-    : >"$MORT_OUTPUT_FILE" || die "cannot create Mort follower output stream"
+    RUN_EVENT_FILE="$ROOT/.lemurs/.run-events.autonomous.$$"
+    : >"$RUN_EVENT_FILE" || die "cannot create autonomous run event stream"
+  fi
+  reset_run_totals
+  RUN_STARTED_EPOCH=$(date +%s)
+  RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  if [ "$mort_mode" = autonomous ]; then
+    run_lifecycle "Plan: $mort_plan"
   fi
 
   while :; do
     if ! select_task "$plan_file"; then
       current_status=$(plan_status "$plan_file")
       [ "$current_status" = completed ] || die "active plan contains no unfinished task"
+      if [ "$mort_mode" = autonomous ]; then
+        RUN_FINISHED_EPOCH=$(date +%s)
+        RUN_FINISHED_AT=$(date -u -r "$RUN_FINISHED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+        run_lifecycle "Run summary: completed in $((RUN_FINISHED_EPOCH - RUN_STARTED_EPOCH))s; sessions: $RUN_SESSION_COUNT; input tokens: $(run_total_value "$RUN_INPUT_TOKENS" "$RUN_INPUT_AVAILABLE"); cached input tokens: $(run_total_value "$RUN_CACHED_INPUT_TOKENS" "$RUN_CACHED_AVAILABLE"); output tokens: $(run_total_value "$RUN_OUTPUT_TOKENS" "$RUN_OUTPUT_AVAILABLE")"
+      fi
       release_lock
       cleanup_mort
       say "Plan completed: $mort_plan"
       return 0
     fi
     if [ "$TASK_STATUS" = blocked ]; then
+      REPORT_SESSION_STARTED_AT="not run"
+      REPORT_SESSION_FINISHED_AT="not run"
+      REPORT_SESSION_ELAPSED_SECONDS="not run"
+      REPORT_SESSION_STATUS="not run"
+      REPORT_SESSION_INPUT_TOKENS="not run"
+      REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
+      REPORT_SESSION_OUTPUT_TOKENS="not run"
+      REPORT_SESSION_CONTEXT_REMAINING="not run"
       write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
       warn "$TASK_ID is blocked; later tasks will not be skipped"
       say "Mort outcome: blocked"
@@ -2133,6 +2473,7 @@ cmd_mort() {
     fi
 
     task_text=$(task_section "$plan_file" "$TASK_ID")
+    task_position "$plan_file" "$TASK_ID" || die "cannot determine task position"
     build_base_prompt mort "$mort_agent"
     PROMPT="$PROMPT
 
@@ -2151,11 +2492,16 @@ LEMURS_VERIFICATION: commands run and results
 LEMURS_DETAILS: blocker or retry details, or none"
     SESSION_PROMPT="Work only on $mort_plan $TASK_ID: $TASK_TITLE"
     MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
-    say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID..."
+    if [ "$mort_mode" = autonomous ]; then
+      run_lifecycle "Task $TASK_ORDINAL/$TASK_TOTAL: $TASK_ID - $TASK_TITLE"
+      run_lifecycle "Mort session started: $mort_agent (model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display)"
+    else
+      say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID..."
+    fi
     mort_interrupted=0
     trap 'mort_interrupted=1' HUP INT TERM
     if [ "$mort_mode" = autonomous ]; then
-      run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort" >>"$MORT_OUTPUT_FILE"
+      run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
     else
       run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
     fi
@@ -2165,7 +2511,8 @@ LEMURS_DETAILS: blocker or retry details, or none"
       agent_status=130
     fi
     if [ "$mort_mode" = autonomous ]; then
-      sed -n '1,$p' "$MORT_TASK_OUTPUT_FILE"
+      add_session_to_run_totals
+      run_lifecycle "Mort session finished: status $SESSION_STATUS, elapsed ${SESSION_ELAPSED_SECONDS}s, input $(session_value_or_unavailable SESSION_INPUT_TOKENS), cached $(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS), output $(session_value_or_unavailable SESSION_OUTPUT_TOKENS), context remaining $(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
     fi
     parsed_outcome=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_OUTCOME:' 2>/dev/null || true)
     parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
@@ -2210,12 +2557,36 @@ LEMURS_DETAILS: blocker or retry details, or none"
         result_details="Automatic commit failed after the task reported success. The task remains pending; review the Git worktree and index before retrying."
       fi
     fi
+    if [ "$mort_mode" = autonomous ]; then
+      REPORT_SESSION_STARTED_AT=$(session_value_or_unavailable SESSION_STARTED_AT)
+      REPORT_SESSION_FINISHED_AT=$(session_value_or_unavailable SESSION_FINISHED_AT)
+      REPORT_SESSION_ELAPSED_SECONDS=$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)
+      REPORT_SESSION_STATUS=$(session_value_or_unavailable SESSION_STATUS)
+      REPORT_SESSION_INPUT_TOKENS=$(session_value_or_unavailable SESSION_INPUT_TOKENS)
+      REPORT_SESSION_CACHED_INPUT_TOKENS=$(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS)
+      REPORT_SESSION_OUTPUT_TOKENS=$(session_value_or_unavailable SESSION_OUTPUT_TOKENS)
+      REPORT_SESSION_CONTEXT_REMAINING=$(session_value_or_unavailable SESSION_CONTEXT_REMAINING)
+    else
+      REPORT_SESSION_STARTED_AT=unavailable
+      REPORT_SESSION_FINISHED_AT=unavailable
+      REPORT_SESSION_ELAPSED_SECONDS=unavailable
+      REPORT_SESSION_STATUS=unavailable
+      REPORT_SESSION_INPUT_TOKENS=unavailable
+      REPORT_SESSION_CACHED_INPUT_TOKENS=unavailable
+      REPORT_SESSION_OUTPUT_TOKENS=unavailable
+      REPORT_SESSION_CONTEXT_REMAINING=unavailable
+    fi
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
     if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
       update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
     fi
-    say "Mort outcome: $result_outcome"
-    say "Report: $LAST_REPORT"
+    if [ "$mort_mode" = autonomous ]; then
+      run_lifecycle "Mort outcome: $result_outcome"
+      run_lifecycle "Report: $LAST_REPORT"
+    else
+      say "Mort outcome: $result_outcome"
+      say "Report: $LAST_REPORT"
+    fi
 
     if [ "$result_outcome" != done ]; then
       release_lock
@@ -2223,6 +2594,11 @@ LEMURS_DETAILS: blocker or retry details, or none"
       return 1
     fi
     if [ "$(plan_status "$plan_file")" = completed ]; then
+      if [ "$mort_mode" = autonomous ]; then
+        RUN_FINISHED_EPOCH=$(date +%s)
+        RUN_FINISHED_AT=$(date -u -r "$RUN_FINISHED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+        run_lifecycle "Run summary: completed in $((RUN_FINISHED_EPOCH - RUN_STARTED_EPOCH))s; sessions: $RUN_SESSION_COUNT; input tokens: $(run_total_value "$RUN_INPUT_TOKENS" "$RUN_INPUT_AVAILABLE"); cached input tokens: $(run_total_value "$RUN_CACHED_INPUT_TOKENS" "$RUN_CACHED_AVAILABLE"); output tokens: $(run_total_value "$RUN_OUTPUT_TOKENS" "$RUN_OUTPUT_AVAILABLE")"
+      fi
       release_lock
       cleanup_mort
       say "Plan completed: $mort_plan"
@@ -2359,7 +2735,10 @@ julien_escalate() {
   fi
   write_julien_escalation_report
   warn "Julien escalated $JULIEN_TASK_ID: $JULIEN_ESCALATION_REASON"
-  say "Review: $JULIEN_ESCALATION_REPORT"
+  run_lifecycle "Julien escalation: $JULIEN_ESCALATION_REASON"
+  run_lifecycle "Next: $JULIEN_USER_DECISION"
+  run_lifecycle "Review: $JULIEN_ESCALATION_REPORT"
+  julien_run_summary escalated
   return 1
 }
 
@@ -2383,10 +2762,11 @@ LEMURS_VERIFICATION: commands run and results
 LEMURS_DETAILS: blocker or retry details, or none"
   SESSION_PROMPT="Work only on $JULIEN_PLAN $JULIEN_TASK_ID: $JULIEN_TASK_TITLE"
   MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-mort.XXXXXX") || die "cannot create Mort task output capture"
-  say "Starting Mort with $JULIEN_AGENT (autonomous, model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY) for $JULIEN_PLAN $JULIEN_TASK_ID..."
-  run_mort_agent "$JULIEN_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT" >>"$MORT_OUTPUT_FILE"
+  run_lifecycle "Mort attempt $JULIEN_MORT_ATTEMPT/$JULIEN_MORT_ATTEMPT_TOTAL for task $TASK_ORDINAL/$TASK_TOTAL: $JULIEN_TASK_ID - $JULIEN_TASK_TITLE"
+  run_lifecycle "Mort session started: $JULIEN_AGENT (model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY)"
+  run_mort_agent "$JULIEN_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT"
   julien_mort_status=$?
-  sed -n '1,$p' "$MORT_TASK_OUTPUT_FILE"
+  julien_session_finished Mort
 
   parsed_outcome=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_OUTCOME:' 2>/dev/null || true)
   parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
@@ -2413,13 +2793,15 @@ LEMURS_DETAILS: blocker or retry details, or none"
   fi
   rm -f "$MORT_TASK_OUTPUT_FILE"
   MORT_TASK_OUTPUT_FILE=""
+  julien_set_report_session_from_current
   write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$parsed_summary" "$parsed_verification" "$JULIEN_MORT_DETAILS"
   if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
     update_task_state "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" "$JULIEN_MORT_OUTCOME" || die "cannot update plan task state"
   fi
   JULIEN_BLOCKER_REPORT=$LAST_REPORT
-  say "Mort outcome: $JULIEN_MORT_OUTCOME"
-  say "Report: $LAST_REPORT"
+  run_lifecycle "Mort outcome: $JULIEN_MORT_OUTCOME"
+  [ -n "$JULIEN_MORT_DETAILS" ] && run_lifecycle "Mort details: $JULIEN_MORT_DETAILS"
+  run_lifecycle "Report: $LAST_REPORT"
 }
 
 julien_run_morris_recovery() {
@@ -2455,16 +2837,23 @@ ${JULIEN_REVIEW_HISTORY:-None.}
 
 This is an autonomous recovery turn. Diagnose the evidenced blocker and edit only revision.md into the narrowest recovery proposal consistent with the already approved goal, acceptance criteria, and scope. Preserve completed work, stable task IDs, created metadata, and verification strength. Do not make a new product or scope decision, implement code, or ask the user questions. Leave the candidate status as draft. Julien will review it independently."
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-morris.XXXXXX") || die "cannot create Morris output capture"
-  say "Starting Morris recovery for $JULIEN_PLAN $JULIEN_TASK_ID..."
+  if [ "$JULIEN_REVIEW_RESPONSES" -eq 0 ]; then
+    run_lifecycle "Morris proposal for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
+  else
+    run_lifecycle "Morris response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
+  fi
+  run_lifecycle "Morris session started: $JULIEN_AGENT (model: $JULIEN_MORRIS_MODEL_DISPLAY, reasoning effort: $JULIEN_MORRIS_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MORRIS_MODEL" "$JULIEN_MORRIS_LAUNCH_EFFORT" write
   julien_morris_status=$?
+  julien_session_finished Morris
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
   [ "$julien_morris_status" -eq 0 ] || return "$julien_morris_status"
   [ -f "$JULIEN_REVISION_FILE" ] || return 1
   rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
   validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED" || return 1
-  validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN"
+  validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" || return 1
+  run_lifecycle "Morris proposal ready: $JULIEN_REVISION_FILE"
 }
 
 julien_run_review() {
@@ -2498,9 +2887,11 @@ LEMURS_REVIEW: approve|revise|escalate
 LEMURS_FEEDBACK: concise evidence-based review
 LEMURS_USER_DECISION: exact decision required from the user, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-review.XXXXXX") || die "cannot create Julien output capture"
-  say "Starting Julien review for $JULIEN_PLAN $JULIEN_TASK_ID..."
+  run_lifecycle "Julien review $JULIEN_REVIEW_ATTEMPT/$JULIEN_REVIEW_ATTEMPT_TOTAL for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
+  run_lifecycle "Julien session started: $JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
   julien_review_status=$?
+  julien_session_finished Julien
   JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   JULIEN_REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   JULIEN_REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
@@ -2522,6 +2913,8 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
   JULIEN_REVIEW_HISTORY="$JULIEN_REVIEW_HISTORY
 
 - Round $JULIEN_REVIEW_RESPONSES: $JULIEN_REVIEW_RESULT — $JULIEN_REVIEW_FEEDBACK"
+  run_lifecycle "Julien review outcome: $JULIEN_REVIEW_RESULT"
+  run_lifecycle "Julien feedback: $JULIEN_REVIEW_FEEDBACK"
 }
 
 julien_apply_revision() {
@@ -2557,6 +2950,7 @@ cmd_julien() {
   JULIEN_MAX_RETRIES=3
   JULIEN_MAX_BLOCKER_CYCLES=10
   JULIEN_REVIEW_ROUNDS=1
+  julien_verbose=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --latest) julien_latest=1; shift ;;
@@ -2619,6 +3013,7 @@ cmd_julien() {
         JULIEN_REVIEW_ROUNDS=$2
         shift 2
         ;;
+      --verbose) julien_verbose=1; shift ;;
       --commit) die "lemurs julien does not support --commit" ;;
       --*) die "unknown Julien option: $1" ;;
       *)
@@ -2690,8 +3085,33 @@ cmd_julien() {
   else
     JULIEN_MORT_EFFORT_DISPLAY=$JULIEN_MORT_EFFORT
   fi
-  MORT_OUTPUT_FILE="$ROOT/.lemurs/.mort-output.autonomous.$$"
-  : >"$MORT_OUTPUT_FILE" || die "cannot create Mort follower output stream"
+  if [ "$JULIEN_MORRIS_MODEL" = default ]; then JULIEN_MORRIS_MODEL_DISPLAY="provider default"; else JULIEN_MORRIS_MODEL_DISPLAY=$JULIEN_MORRIS_MODEL; fi
+  if [ "$JULIEN_MORRIS_EFFORT" = default ]; then
+    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_MORRIS_LAUNCH_EFFORT" != default ]; then
+      JULIEN_MORRIS_EFFORT_DISPLAY="model default ($JULIEN_MORRIS_LAUNCH_EFFORT)"
+    else
+      JULIEN_MORRIS_EFFORT_DISPLAY="provider configured/default"
+    fi
+  else
+    JULIEN_MORRIS_EFFORT_DISPLAY=$JULIEN_MORRIS_EFFORT
+  fi
+  if [ "$JULIEN_JULIEN_MODEL" = default ]; then JULIEN_JULIEN_MODEL_DISPLAY="provider default"; else JULIEN_JULIEN_MODEL_DISPLAY=$JULIEN_JULIEN_MODEL; fi
+  if [ "$JULIEN_JULIEN_EFFORT" = default ]; then
+    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_JULIEN_LAUNCH_EFFORT" != default ]; then
+      JULIEN_JULIEN_EFFORT_DISPLAY="model default ($JULIEN_JULIEN_LAUNCH_EFFORT)"
+    else
+      JULIEN_JULIEN_EFFORT_DISPLAY="provider configured/default"
+    fi
+  else
+    JULIEN_JULIEN_EFFORT_DISPLAY=$JULIEN_JULIEN_EFFORT
+  fi
+  RUN_EVENT_FILE="$ROOT/.lemurs/.run-events.autonomous.$$"
+  : >"$RUN_EVENT_FILE" || die "cannot create autonomous run event stream"
+  RUN_DIRECT_VERBOSE=$julien_verbose
+  reset_run_totals
+  RUN_STARTED_EPOCH=$(date +%s)
+  RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  run_lifecycle "Plan: $JULIEN_PLAN"
   JULIEN_CURRENT_TASK=""
   JULIEN_RETRY_COUNT=0
   JULIEN_BLOCKER_CYCLES=0
@@ -2703,6 +3123,7 @@ cmd_julien() {
   while :; do
     if ! select_task "$JULIEN_PLAN_FILE"; then
       [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ] || die "active plan contains no unfinished task"
+      julien_run_summary completed
       release_lock
       cleanup_mort
       say "Plan completed: $JULIEN_PLAN"
@@ -2710,6 +3131,7 @@ cmd_julien() {
     fi
     JULIEN_TASK_ID=$TASK_ID
     JULIEN_TASK_TITLE=$TASK_TITLE
+    task_position "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" || die "cannot determine task position"
     if [ "$JULIEN_CURRENT_TASK" != "$JULIEN_TASK_ID" ]; then
       JULIEN_CURRENT_TASK=$JULIEN_TASK_ID
       JULIEN_RETRY_COUNT=0
@@ -2719,6 +3141,8 @@ cmd_julien() {
     fi
 
     if [ "$TASK_STATUS" = pending ]; then
+      JULIEN_MORT_ATTEMPT=$((JULIEN_RETRY_COUNT + 1))
+      JULIEN_MORT_ATTEMPT_TOTAL=$((JULIEN_MAX_RETRIES + 1))
       julien_run_mort_turn
       case "$JULIEN_MORT_OUTCOME" in
         done)
@@ -2728,7 +3152,7 @@ cmd_julien() {
         retry)
           JULIEN_RETRY_COUNT=$((JULIEN_RETRY_COUNT + 1))
           if [ "$JULIEN_RETRY_COUNT" -le "$JULIEN_MAX_RETRIES" ]; then
-            warn "retrying $JULIEN_TASK_ID ($JULIEN_RETRY_COUNT of $JULIEN_MAX_RETRIES)"
+            run_lifecycle "Next: retry Mort for $JULIEN_TASK_ID ($((JULIEN_RETRY_COUNT + 1))/$((JULIEN_MAX_RETRIES + 1)))"
             continue
           fi
           JULIEN_BLOCKER_DETAILS=$JULIEN_MORT_DETAILS
@@ -2749,6 +3173,8 @@ cmd_julien() {
       fi
     fi
     JULIEN_BLOCKER_DETAILS=$JULIEN_MORT_DETAILS
+    run_lifecycle "Blocker detected: $JULIEN_TASK_ID"
+    [ -n "$JULIEN_BLOCKER_DETAILS" ] && run_lifecycle "Blocker details: $JULIEN_BLOCKER_DETAILS"
     JULIEN_REPEATED_BLOCKER=0
     if [ -n "$JULIEN_PREVIOUS_BLOCKER_DETAILS" ] && [ "$JULIEN_BLOCKER_DETAILS" = "$JULIEN_PREVIOUS_BLOCKER_DETAILS" ]; then
       JULIEN_REPEATED_BLOCKER=1
@@ -2760,6 +3186,7 @@ cmd_julien() {
       return 1
     fi
     JULIEN_BLOCKER_CYCLES=$((JULIEN_BLOCKER_CYCLES + 1))
+    run_lifecycle "Blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
     if [ ! -f "$JULIEN_REVISION_FILE" ]; then
       cp "$JULIEN_PLAN_FILE" "$JULIEN_REVISION_FILE" || die "cannot create recovery revision"
     fi
@@ -2773,6 +3200,8 @@ cmd_julien() {
     fi
 
     while :; do
+      JULIEN_REVIEW_ATTEMPT=$((JULIEN_REVIEW_RESPONSES + 1))
+      JULIEN_REVIEW_ATTEMPT_TOTAL=$((JULIEN_REVIEW_ROUNDS + 1))
       julien_run_review
       case "$JULIEN_REVIEW_RESULT" in
         approve)
@@ -2790,7 +3219,8 @@ cmd_julien() {
           fi
           JULIEN_PREVIOUS_BLOCKER_DETAILS=$JULIEN_BLOCKER_DETAILS
           JULIEN_RETRY_COUNT=0
-          say "Recovery revision approved: $JULIEN_PLAN $JULIEN_TASK_ID"
+          run_lifecycle "Recovery revision approved: $JULIEN_PLAN $JULIEN_TASK_ID"
+          run_lifecycle "Next: resume Mort for $JULIEN_TASK_ID"
           break
           ;;
         revise)
@@ -2801,6 +3231,7 @@ cmd_julien() {
             return 1
           fi
           JULIEN_REVIEW_RESPONSES=$((JULIEN_REVIEW_RESPONSES + 1))
+          run_lifecycle "Next: request Morris response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS"
           if ! julien_run_morris_recovery; then
             julien_escalate "Morris failed to answer Julien's requested revision." "$JULIEN_REVIEW_FEEDBACK" "Decide how to revise the retained recovery proposal for $JULIEN_TASK_ID."
             release_lock
@@ -2822,7 +3253,7 @@ cmd_julien() {
 main() {
   command_name=${1:-}
   case "$command_name" in
-    init|config|morris|mort|julien|list-plans|delete-plan)
+    init|config|morris|mort|julien|follow|list-plans|delete-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -2839,6 +3270,7 @@ main() {
     morris) shift; cmd_morris "$@" ;;
     mort) shift; cmd_mort "$@" ;;
     julien) shift; cmd_julien "$@" ;;
+    follow) shift; require_initialized; cmd_follow "$@" ;;
     list-plans) shift; cmd_list_plans "$@" ;;
     delete-plan) shift; cmd_delete_plan "$@" ;;
     *) die "unknown command: $command_name" ;;

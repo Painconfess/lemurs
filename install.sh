@@ -34,7 +34,8 @@ fi
 
 BIN_DIR="$PREFIX/bin"
 INSTRUCTION_DIR="$PREFIX/share/lemurs/instructions"
-mkdir -p "$BIN_DIR" "$INSTRUCTION_DIR" || die "cannot create installation directories"
+LIB_DIR="$PREFIX/share/lemurs/lib"
+mkdir -p "$BIN_DIR" "$INSTRUCTION_DIR" "$LIB_DIR" || die "cannot create installation directories"
 
 install_file() {
   source_file=$1
@@ -51,5 +52,7 @@ for instruction_name in morris.md mort.md julien.md plan.md; do
   [ -f "$SCRIPT_DIR/instructions/$instruction_name" ] || die "instructions/$instruction_name is missing"
   install_file "$SCRIPT_DIR/instructions/$instruction_name" "$INSTRUCTION_DIR/$instruction_name" 644
 done
+[ -f "$SCRIPT_DIR/lib/jsonl-decode.awk" ] || die "lib/jsonl-decode.awk is missing"
+install_file "$SCRIPT_DIR/lib/jsonl-decode.awk" "$LIB_DIR/jsonl-decode.awk" 644
 
 printf 'Installed lemurs %s to %s\n' "$("$BIN_DIR/lemurs" --version | awk '{ print $2 }')" "$PREFIX"
