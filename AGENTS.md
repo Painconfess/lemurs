@@ -1,1 +1,1 @@
-Do not update lemurs version unless user (Julien) asks for it.
+Do not update lemurs version unless the user asks for it.
