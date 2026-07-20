@@ -4,11 +4,11 @@
 
 set -u
 
-LEMURS_VERSION="1.8.1"
+LEMURS_VERSION="1.9.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
-LOCK_DIR=""
+LOCK_DIRS=()
 ROOT=""
 RESOLVED_VALUE=""
 RESOLVED_SOURCE=""
@@ -425,11 +425,16 @@ command_help() {
 }
 
 release_lock() {
-  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
-    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-  fi
-  LOCK_DIR=""
+  lock_index=${#LOCK_DIRS[@]}
+  while [ "$lock_index" -gt 0 ]; do
+    lock_index=$((lock_index - 1))
+    held_lock=${LOCK_DIRS[$lock_index]}
+    if [ -d "$held_lock" ]; then
+      rm -f "$held_lock/pid" 2>/dev/null || true
+      rmdir "$held_lock" 2>/dev/null || true
+    fi
+  done
+  LOCK_DIRS=()
 }
 
 stop_follow_children() {
@@ -534,11 +539,31 @@ trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
   requested_lock=$1
-  if ! mkdir "$requested_lock" 2>/dev/null; then
+  if ! try_acquire_lock "$requested_lock"; then
     die "state is locked by another Lemurs process: $requested_lock"
   fi
-  LOCK_DIR=$requested_lock
-  printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+}
+
+try_acquire_lock() {
+  requested_lock=$1
+  if ! mkdir "$requested_lock" 2>/dev/null; then
+    return 1
+  fi
+  if ! printf '%s\n' "$$" >"$requested_lock/pid" 2>/dev/null; then
+    rmdir "$requested_lock" 2>/dev/null || true
+    return 1
+  fi
+  LOCK_DIRS[${#LOCK_DIRS[@]}]=$requested_lock
+}
+
+acquire_plan_lock() {
+  requested_plan=$1
+  plan_lock_parent="$ROOT/.lemurs/.locks/plans"
+  mkdir -p "$plan_lock_parent" || die "cannot create plan lock directory"
+  plan_lock_dir="$plan_lock_parent/$requested_plan"
+  if ! try_acquire_lock "$plan_lock_dir"; then
+    die "plan '$requested_plan' is locked by another Lemurs process: $plan_lock_dir"
+  fi
 }
 
 require_git_root() {
@@ -1611,6 +1636,7 @@ cmd_delete_plan() {
   delete_plan_dir="$ROOT/.lemurs/plans/$delete_plan"
   [ -d "$delete_plan_dir" ] || die "plan not found: $delete_plan"
   acquire_lock "$ROOT/.lemurs/.lock"
+  acquire_plan_lock "$delete_plan"
   [ -d "$delete_plan_dir" ] || die "plan not found: $delete_plan"
   if [ "$delete_yes" -ne 1 ] && ! confirm "Delete plan '$delete_plan' and all of its retained data? This cannot be undone."; then
     release_lock
@@ -1972,7 +1998,7 @@ cmd_morris() {
     fi
   fi
   plan_dir="$ROOT/.lemurs/plans/$morris_plan"
-  acquire_lock "$ROOT/.lemurs/.lock"
+  acquire_plan_lock "$morris_plan"
   if [ "$morris_new" -eq 1 ]; then
     create_draft "$morris_plan"
   fi
@@ -2028,6 +2054,13 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
   candidate_status=$(plan_status "$meeting_file")
   if [ "$candidate_status" = delete-requested ]; then
     if confirm "Delete plan '$morris_plan' and all of its retained data? This cannot be undone."; then
+      if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
+        rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Morris candidate status"
+        warn "cannot delete plan '$morris_plan' while repository execution is locked; the plan was retained"
+        release_lock
+        say "Plan kept: $morris_plan"
+        return 1
+      fi
       remove_plan_directory "$morris_plan"
       release_lock
       say "Plan deleted: $morris_plan"
@@ -2490,6 +2523,7 @@ cmd_mort() {
   plan_file="$plan_dir/plan.md"
   [ -f "$plan_file" ] || die "plan not found: $mort_plan"
   acquire_lock "$ROOT/.lemurs/.lock"
+  acquire_plan_lock "$mort_plan"
   current_status=$(plan_status "$plan_file")
   [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
   validate_active_plan "$plan_file" "$mort_plan" || die "active plan failed validation"
@@ -3174,6 +3208,7 @@ cmd_julien() {
   JULIEN_REVISION_FILE="$JULIEN_PLAN_DIR/revision.md"
   [ -f "$JULIEN_PLAN_FILE" ] || die "plan not found: $JULIEN_PLAN"
   acquire_lock "$ROOT/.lemurs/.lock"
+  acquire_plan_lock "$JULIEN_PLAN"
   [ "$(plan_status "$JULIEN_PLAN_FILE")" = active ] || die "Julien accepts active plans only"
   validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" || die "active plan failed validation"
   JULIEN_CREATED_PRESENT=0

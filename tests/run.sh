@@ -77,6 +77,20 @@ selected_task=$(printf '%s\n' "$prompt" | awk '
   selected && /^### T[0-9][0-9][0-9] / { print $2; exit }
 ')
 
+mock_pause() {
+  pause_role=$1
+  [ -z "${MOCK_WAIT_ROLE:-}" ] || [ "$MOCK_WAIT_ROLE" = "$pause_role" ] || return 0
+  [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ] || return 0
+  if [ -n "${MOCK_READY_FILE:-}" ]; then
+    : >"$MOCK_READY_FILE"
+  fi
+  if [ -n "${MOCK_RELEASE_FILE:-}" ]; then
+    while [ ! -f "$MOCK_RELEASE_FILE" ]; do
+      sleep 0.05
+    done
+  fi
+}
+
 sequence_value() {
   sequence_key=$1
   sequence_default=$2
@@ -101,6 +115,7 @@ sequence_value() {
 
 case "$prompt" in
   *"--- Julien independent review ---"*)
+    mock_pause julien-review
     mock_review=$(sequence_value MOCK_REVIEW_SEQUENCE "${MOCK_REVIEW:-approve}")
     printf 'LEMURS_REVIEW: %s\n' "$mock_review"
     printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_REVIEW_FEEDBACK:-proposal is evidence-backed and in scope}"
@@ -112,6 +127,7 @@ case "$prompt" in
     exit "${MOCK_REVIEW_EXIT:-0}"
     ;;
   *"--- Julien recovery ---"*)
+    mock_pause morris-recovery
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     case "${MOCK_RECOVERY_ACTION:-unblock}" in
       unblock)
@@ -133,6 +149,7 @@ case "$prompt" in
     exit "${MOCK_RECOVERY_EXIT:-0}"
     ;;
   *"--- Living plan ---"*)
+    mock_pause morris
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
     case "${MOCK_ACTION:-save}" in
@@ -259,14 +276,7 @@ if [ -n "${MOCK_PROGRESS:-}" ]; then
     printf '%s\n' "$MOCK_PROGRESS"
   fi
 fi
-if [ -n "${MOCK_READY_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ]; }; then
-  : >"$MOCK_READY_FILE"
-fi
-if [ -n "${MOCK_RELEASE_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ]; }; then
-  while [ ! -f "$MOCK_RELEASE_FILE" ]; do
-    sleep 0.05
-  done
-fi
+mock_pause mort
 if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
   if [ "$structured_output" = 1 ]; then
     printf '{"type":"assistant","message":"%s"}\n' "$MOCK_FINISH_PROGRESS"
@@ -624,7 +634,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.8.1" || return 1
+  assert_equals "$installed_version" "lemurs 1.9.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
@@ -1383,6 +1393,7 @@ test_created_metadata_is_immutable() {
     fail "failed Morris session unexpectedly succeeded"
     return 1
   fi
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/creation-time" ] || fail "failed Morris retained its plan lock" || return 1
   plan_file="$TEST_REPO/.lemurs/plans/creation-time/plan.md"
   created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file")
   updated=$(sed -n 's/^updated:[[:space:]]*//p' "$plan_file")
@@ -1535,6 +1546,8 @@ test_retry_malformed_and_interruption() {
     fail "malformed agent result succeeded"
     return 1
   fi
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed Mort retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/retryable" ] || fail "failed Mort retained its plan lock" || return 1
   plan_file="$TEST_REPO/.lemurs/plans/retryable/plan.md"
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   first_report=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | sed -n '1p')
@@ -1543,6 +1556,8 @@ test_retry_malformed_and_interruption() {
     fail "interrupted agent result succeeded"
     return 1
   fi
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "provider failure retained Mort's repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/retryable" ] || fail "provider failure retained Mort's plan lock" || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model unavailable/model" || return 1
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | wc -l | tr -d ' ')
@@ -2321,7 +2336,8 @@ test_julien_blocker_recovery_and_review_round() {
   grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain exact input telemetry" || return 1
   grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain exact cached telemetry" || return 1
   grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain context fallback" || return 1
-  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Julien retained the repository lock"
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Julien retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/recovered-plan" ] || fail "Julien retained the plan lock" || return 1
 }
 
 test_julien_escalation_and_existing_blocker() {
@@ -2345,6 +2361,8 @@ test_julien_escalation_and_existing_blocker() {
   assert_contains "$review_file" "unrelated product expansion" || return 1
   assert_contains "$review_file" "Choose local or remote storage." || return 1
   assert_contains "$MOCK_LOG" "--sandbox read-only" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "escalated Julien retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/needs-decision" ] || fail "escalated Julien retained its plan lock" || return 1
 
   activate_plan no-review-round || return 1
   round_state="$TEST_REPO/round-state"
@@ -2394,6 +2412,7 @@ test_julien_repeated_blocker_and_provider_failures() {
   failed_review=$(find "$TEST_REPO/.lemurs/plans/failed-review/reviews" -type f -name '*.md' | sed -n '1p')
   assert_contains "$failed_review" "failed or returned malformed" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed Julien review retained the lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/failed-review" ] || fail "failed Julien review retained the plan lock" || return 1
 
   activate_plan malformed-recovery || return 1
   malformed_state="$TEST_REPO/malformed-state"
@@ -2460,6 +2479,205 @@ test_julien_role_configuration_and_overrides() {
   activate_plan latest-julien || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien --latest >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/latest-julien/plan.md" "status: completed"
+}
+
+test_mort_allows_different_plan_morris() {
+  new_repo "Mort plan concurrency"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan execution-plan || return 1
+  activate_plan deletion-active || return 1
+  execution_ready="$TEST_REPO/execution-ready"
+  execution_release="$TEST_REPO/execution-release"
+  interruption_ready="$TEST_REPO/interruption-ready"
+  interruption_release="$TEST_REPO/interruption-release"
+  active_pid=""
+  mort_concurrency_cleanup() {
+    : >"$execution_release"
+    : >"$interruption_release"
+    if [ -n "$active_pid" ]; then
+      wait "$active_pid" 2>/dev/null || true
+    fi
+  }
+  trap mort_concurrency_cleanup EXIT
+
+  env HOME="$TEST_HOME" MOCK_READY_FILE="$execution_ready" MOCK_RELEASE_FILE="$execution_release" \
+    MOCK_WAIT_ROLE=mort "$LEMURS" mort execution-plan >/dev/null 2>&1 &
+  active_pid=$!
+  wait_for_file "$execution_ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/execution-plan" || return 1
+  repository_owner=$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")
+  plan_owner=$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/execution-plan/pid")
+  assert_equals "$repository_owner" "$active_pid" || return 1
+  assert_equals "$plan_owner" "$active_pid" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new parallel-planning >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/parallel-planning/plan.md" "status: draft" || return 1
+  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" morris execution-plan 2>&1); then
+    fail "Morris opened the plan owned by Mort"
+    return 1
+  fi
+  assert_output_contains "$same_plan_output" "plan 'execution-plan' is locked by another Lemurs process" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+    fail "project configuration ignored Mort's repository lock"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien deletion-active >/dev/null 2>&1; then
+    fail "Julien ran concurrently with Mort"
+    return 1
+  fi
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$active_pid" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" delete-plan deletion-active --yes >/dev/null 2>&1; then
+    fail "direct deletion ignored Mort's repository lock"
+    return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/plans/deletion-active" || return 1
+
+  if deletion_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete \
+    "$LEMURS" morris deletion-active 2>&1); then
+    fail "Morris deleted a plan without the repository lock"
+    return 1
+  fi
+  assert_output_contains "$deletion_output" "cannot delete plan 'deletion-active' while repository execution is locked" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/deletion-active/plan.md" "status: active" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/deletion-active/revision.md" "status: draft" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/deletion-active/revision.md" "status: delete-requested" || return 1
+
+  if draft_deletion_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete \
+    "$LEMURS" morris --new deletion-draft 2>&1); then
+    fail "Morris deleted a new draft without the repository lock"
+    return 1
+  fi
+  assert_output_contains "$draft_deletion_output" "Plan kept: deletion-draft" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/deletion-draft/plan.md" "status: draft" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/deletion-draft/plan.md" "status: delete-requested" || return 1
+
+  : >"$execution_release"
+  wait "$active_pid" || return 1
+  active_pid=""
+  assert_contains "$TEST_REPO/.lemurs/plans/execution-plan/plan.md" "status: completed" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Mort retained the repository lock after completion" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/execution-plan" ] || fail "Mort retained its plan lock after completion" || return 1
+
+  activate_plan interrupted-execution || return 1
+  env HOME="$TEST_HOME" MOCK_READY_FILE="$interruption_ready" MOCK_RELEASE_FILE="$interruption_release" \
+    MOCK_WAIT_ROLE=mort "$LEMURS" mort interrupted-execution >/dev/null 2>&1 &
+  active_pid=$!
+  wait_for_file "$interruption_ready" || return 1
+  kill -TERM "$active_pid" || return 1
+  : >"$interruption_release"
+  if wait "$active_pid"; then
+    fail "interrupted Mort completed successfully"
+    return 1
+  fi
+  active_pid=""
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "interrupted Mort retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/interrupted-execution" ] || fail "interrupted Mort retained its plan lock" || return 1
+  trap - EXIT
+}
+
+test_julien_allows_different_plan_morris_during_recovery() {
+  new_repo "Julien plan concurrency"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan recovery-plan || return 1
+  activate_plan competing-execution || return 1
+  recovery_ready="$TEST_REPO/recovery-ready"
+  recovery_release="$TEST_REPO/recovery-release"
+  recovery_state="$TEST_REPO/recovery-state"
+  julien_pid=""
+  julien_concurrency_cleanup() {
+    : >"$recovery_release"
+    if [ -n "$julien_pid" ]; then
+      wait "$julien_pid" 2>/dev/null || true
+    fi
+  }
+  trap julien_concurrency_cleanup EXIT
+
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_REVIEW=approve MOCK_READY_FILE="$recovery_ready" MOCK_RELEASE_FILE="$recovery_release" \
+    MOCK_WAIT_ROLE=morris-recovery "$LEMURS" julien recovery-plan >/dev/null 2>&1 &
+  julien_pid=$!
+  wait_for_file "$recovery_ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/recovery-plan" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/recovery-plan/plan.md" "### T001 [blocked]" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/recovery-plan/revision.md" "status: draft" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$julien_pid" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/recovery-plan/pid")" "$julien_pid" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new recovery-side-plan >/dev/null || return 1
+  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" morris recovery-plan 2>&1); then
+    fail "Morris opened the plan owned by Julien"
+    return 1
+  fi
+  assert_output_contains "$same_plan_output" "plan 'recovery-plan' is locked by another Lemurs process" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+    fail "project configuration ignored Julien's repository lock"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" mort competing-execution >/dev/null 2>&1; then
+    fail "Mort ran concurrently with Julien"
+    return 1
+  fi
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$julien_pid" || return 1
+
+  : >"$recovery_release"
+  wait "$julien_pid" || return 1
+  julien_pid=""
+  trap - EXIT
+  assert_contains "$TEST_REPO/.lemurs/plans/recovery-plan/plan.md" "status: completed" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/recovery-plan/revision.md" ] || fail "Julien retained an applied recovery revision" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Julien retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/recovery-plan" ] || fail "Julien retained its plan lock" || return 1
+}
+
+test_morris_meetings_lock_only_their_plan() {
+  new_repo "Morris plan concurrency"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  meeting_ready="$TEST_REPO/meeting-ready"
+  meeting_release="$TEST_REPO/meeting-release"
+  morris_pid=""
+  morris_concurrency_cleanup() {
+    : >"$meeting_release"
+    if [ -n "$morris_pid" ]; then
+      wait "$morris_pid" 2>/dev/null || true
+    fi
+  }
+  trap morris_concurrency_cleanup EXIT
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_READY_FILE="$meeting_ready" MOCK_RELEASE_FILE="$meeting_release" \
+    MOCK_WAIT_ROLE=morris "$LEMURS" morris --new meeting-one >/dev/null 2>&1 &
+  morris_pid=$!
+  wait_for_file "$meeting_ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/meeting-one" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/meeting-one/pid")" "$morris_pid" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Morris claimed the repository execution lock" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new meeting-two >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/meeting-two/plan.md" "status: draft" || return 1
+  if same_meeting_output=$(HOME="$TEST_HOME" "$LEMURS" morris meeting-one 2>&1); then
+    fail "a second Morris meeting opened the locked plan"
+    return 1
+  fi
+  assert_output_contains "$same_meeting_output" "plan 'meeting-one' is locked by another Lemurs process" || return 1
+  if deletion_output=$(HOME="$TEST_HOME" "$LEMURS" delete-plan meeting-one --yes 2>&1); then
+    fail "direct deletion ignored Morris's plan lock"
+    return 1
+  fi
+  assert_output_contains "$deletion_output" "plan 'meeting-one' is locked by another Lemurs process" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed deletion retained the repository lock" || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "project configuration retained the repository lock" || return 1
+
+  : >"$meeting_release"
+  wait "$morris_pid" || return 1
+  morris_pid=""
+  trap - EXIT
+  assert_contains "$TEST_REPO/.lemurs/plans/meeting-one/plan.md" "status: draft" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/meeting-one" ] || fail "Morris retained its plan lock" || return 1
 }
 
 test_lock_rejects_concurrent_change() {
@@ -2572,6 +2790,9 @@ run_test "Julien recovers blockers through one Morris review response" test_juli
 run_test "Julien escalates decisions and enforces recovery limits" test_julien_escalation_and_existing_blocker
 run_test "Julien rejects repeated blockers and retains provider failures" test_julien_repeated_blocker_and_provider_failures
 run_test "Julien role configuration, provider overrides, and latest selection" test_julien_role_configuration_and_overrides
+run_test "Mort permits different-plan Morris and cleans repository and plan locks" test_mort_allows_different_plan_morris
+run_test "Julien permits different-plan Morris throughout blocker recovery" test_julien_allows_different_plan_morris_during_recovery
+run_test "Morris meetings lock only their target plans" test_morris_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
