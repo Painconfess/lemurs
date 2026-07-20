@@ -20,6 +20,7 @@ function json_string(raw,    out,i,c,n,h) {
         else if (h == "2026") out = out "..."
         else if (h == "00e9" || h == "00E9") out = out "é"
         else if (h == "03bb" || h == "03BB") out = out "λ"
+        else if (h == "2603") out = out "☃"
         else out = out "\\u" h
       } else {
         out = out n
@@ -61,6 +62,202 @@ function json_get_number(line, key,    pattern,value) {
   return value
 }
 
+function json_top_string(line, key,    i,c,esc,in_string,depth,start,raw) {
+  depth = 0
+  in_string = 0
+  esc = 0
+  for (i = 1; i <= length(line); i++) {
+    c = substr(line, i, 1)
+    if (in_string) {
+      if (esc) {
+        esc = 0
+      } else if (c == "\\") {
+        esc = 1
+      } else if (c == "\"") {
+        in_string = 0
+      }
+    } else if (c == "\"") {
+      if (depth == 1 && substr(line, i + 1, length(key)) == key && substr(line, i + length(key) + 1, 1) == "\"") {
+        i += length(key) + 2
+        while (i <= length(line) && substr(line, i, 1) ~ /[[:space:]]/) i++
+        if (substr(line, i, 1) != ":") continue
+        i++
+        while (i <= length(line) && substr(line, i, 1) ~ /[[:space:]]/) i++
+        if (substr(line, i, 1) != "\"") continue
+        start = i + 1
+        raw = ""
+        esc = 0
+        for (i = start; i <= length(line); i++) {
+          c = substr(line, i, 1)
+          if (esc) {
+            raw = raw "\\" c
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
+            return json_string(raw)
+          } else {
+            raw = raw c
+          }
+        }
+        return ""
+      }
+      in_string = 1
+    } else if (c == "{") {
+      depth++
+    } else if (c == "}") {
+      depth--
+    }
+  }
+  return ""
+}
+
+function json_after_object(line, key,    pattern,start,depth,i,c,esc,in_string) {
+  pattern = "\"" key "\"[[:space:]]*:[[:space:]]*\\{"
+  if (!match(line, pattern)) return ""
+  start = RSTART + RLENGTH - 1
+  depth = 0
+  esc = 0
+  in_string = 0
+  for (i = start; i <= length(line); i++) {
+    c = substr(line, i, 1)
+    if (in_string) {
+      if (esc) esc = 0
+      else if (c == "\\") esc = 1
+      else if (c == "\"") in_string = 0
+    } else if (c == "\"") {
+      in_string = 1
+    } else if (c == "{") {
+      depth++
+    } else if (c == "}") {
+      depth--
+      if (depth == 0) return substr(line, start, i - start + 1)
+    }
+  }
+  return ""
+}
+
+function json_after_array(line, key,    pattern,start,depth,i,c,esc,in_string) {
+  pattern = "\"" key "\"[[:space:]]*:[[:space:]]*\\["
+  if (!match(line, pattern)) return ""
+  start = RSTART + RLENGTH - 1
+  depth = 0
+  esc = 0
+  in_string = 0
+  for (i = start; i <= length(line); i++) {
+    c = substr(line, i, 1)
+    if (in_string) {
+      if (esc) esc = 0
+      else if (c == "\\") esc = 1
+      else if (c == "\"") in_string = 0
+    } else if (c == "\"") {
+      in_string = 1
+    } else if (c == "[") {
+      depth++
+    } else if (c == "]") {
+      depth--
+      if (depth == 0) return substr(line, start, i - start + 1)
+    }
+  }
+  return ""
+}
+
+function balanced_value(line, start, open_char, close_char,    depth,i,c,esc,in_string) {
+  depth = 0
+  esc = 0
+  in_string = 0
+  for (i = start; i <= length(line); i++) {
+    c = substr(line, i, 1)
+    if (in_string) {
+      if (esc) esc = 0
+      else if (c == "\\") esc = 1
+      else if (c == "\"") in_string = 0
+    } else if (c == "\"") {
+      in_string = 1
+    } else if (c == open_char) {
+      depth++
+    } else if (c == close_char) {
+      depth--
+      if (depth == 0) return substr(line, start, i - start + 1)
+    }
+  }
+  return ""
+}
+
+function json_top_object(line, key,    i,c,esc,in_string,depth,start) {
+  depth = 0
+  in_string = 0
+  esc = 0
+  for (i = 1; i <= length(line); i++) {
+    c = substr(line, i, 1)
+    if (in_string) {
+      if (esc) esc = 0
+      else if (c == "\\") esc = 1
+      else if (c == "\"") in_string = 0
+    } else if (c == "\"") {
+      if (depth == 1 && substr(line, i + 1, length(key)) == key && substr(line, i + length(key) + 1, 1) == "\"") {
+        i += length(key) + 2
+        while (i <= length(line) && substr(line, i, 1) ~ /[[:space:]]/) i++
+        if (substr(line, i, 1) != ":") continue
+        i++
+        while (i <= length(line) && substr(line, i, 1) ~ /[[:space:]]/) i++
+        if (substr(line, i, 1) != "{") continue
+        start = i
+        return balanced_value(line, start, "{", "}")
+      }
+      in_string = 1
+    } else if (c == "{") {
+      depth++
+    } else if (c == "}") {
+      depth--
+    }
+  }
+  return ""
+}
+
+function json_balanced(line,    i,c,esc,in_string,object_depth,array_depth) {
+  object_depth = 0
+  array_depth = 0
+  esc = 0
+  in_string = 0
+  for (i = 1; i <= length(line); i++) {
+    c = substr(line, i, 1)
+    if (in_string) {
+      if (esc) esc = 0
+      else if (c == "\\") esc = 1
+      else if (c == "\"") in_string = 0
+    } else if (c == "\"") {
+      in_string = 1
+    } else if (c == "{") {
+      object_depth++
+    } else if (c == "}") {
+      object_depth--
+      if (object_depth < 0) return 0
+    } else if (c == "[") {
+      array_depth++
+    } else if (c == "]") {
+      array_depth--
+      if (array_depth < 0) return 0
+    }
+  }
+  return !in_string && object_depth == 0 && array_depth == 0
+}
+
+function item_text_value(item,    value,content) {
+  value = json_get_string(item, "text")
+  if (value == "") value = json_get_string(item, "message")
+  if (value == "") value = json_get_string(item, "content")
+  if (value == "") value = json_get_string(item, "result")
+  if (value == "") {
+    content = json_after_array(item, "content")
+    if (content != "") {
+      value = json_get_string(content, "text")
+      if (value == "") value = json_get_string(content, "content")
+    }
+  }
+  return value
+}
+
 function emit_text(kind, value) {
   if (value != "") {
     gsub(/\r/, "", value)
@@ -69,41 +266,87 @@ function emit_text(kind, value) {
   }
 }
 
+function has_role_contract(value) {
+  return value ~ /(^|\\n|\n)LEMURS_OUTCOME:[[:space:]]*(done|blocked|retry)(\\n|\n|$)/
+}
+
 {
-  if ($0 !~ /^[[:space:]]*\{/) {
+  if ($0 !~ /^[[:space:]]*\{/ || !json_balanced($0)) {
     printf "malformed\tline %d\n", NR
     fflush()
     next
   }
-  type = json_get_string($0, "type")
-  subtype = json_get_string($0, "subtype")
-  event = json_get_string($0, "event")
+  type = json_top_string($0, "type")
+  subtype = json_top_string($0, "subtype")
+  event = json_top_string($0, "event")
+  item = json_top_object($0, "item")
+  item_type = json_get_string(item, "type")
+  item_status = json_get_string(item, "status")
+  item_error = json_after_object(item, "error")
+  usage = json_top_object($0, "usage")
+  error = json_top_object($0, "error")
 
-  text = json_get_string($0, "text")
-  if (text == "") text = json_get_string($0, "message")
-  if (text == "") text = json_get_string($0, "content")
-  if (text == "") text = json_get_string($0, "result")
-  if (text == "") text = json_get_string($0, "final_response")
+  text = json_top_string($0, "text")
+  if (text == "") text = json_top_string($0, "message")
+  if (text == "") text = json_top_string($0, "content")
+  if (text == "") text = json_top_string($0, "result")
+  if (text == "") text = json_top_string($0, "final_response")
+  if (text == "" && error != "") text = json_get_string(error, "message")
+  if (text == "" && error != "") text = json_get_string(error, "text")
 
-  if (type == "assistant" || type == "assistant_message" || type == "agent_message" || type == "message") emit_text("narration", text)
+  if (type == "assistant" || type == "assistant_message" || type == "agent_message" || type == "message") {
+    if (!has_role_contract(text)) emit_text("narration", text)
+    emit_text("final", text)
+  }
+  if (type == "item.completed" && (item_type == "agent_message" || item_type == "assistant_message" || item_type == "message")) {
+    item_text = item_text_value(item)
+    if (!has_role_contract(item_text)) emit_text("narration", item_text)
+    emit_text("final", item_text)
+  }
   if (type == "tool_start" || type == "tool_use" || type == "exec.start" || event == "tool_start") emit_text("tool", text)
   if (type == "tool_result" || type == "tool_completion" || type == "exec.complete" || event == "tool_completion") emit_text("tool", text)
-  if (type == "result" || type == "final" || type == "turn.completed" || subtype == "success" || subtype == "error") emit_text("final", text)
+  if ((type == "item.started" || type == "item.completed") && (item_type == "command_execution" || item_type == "file_change" || item_type == "tool_call" || item_type == "function_call" || item_type == "mcp_tool_call" || item_type == "web_search" || item_type == "exec_command" || item_type == "apply_patch")) {
+    item_text = ""
+    if (item_type == "file_change") {
+      changes = json_after_array(item, "changes")
+      change_kind = json_get_string(changes, "kind")
+      change_path = json_get_string(changes, "path")
+      if (change_kind != "" && change_path != "") item_text = change_kind " " change_path
+      else if (change_path != "") item_text = change_path
+    }
+    if (item_text == "") item_text = json_get_string(item, "command")
+    if (item_text == "") item_text = json_get_string(item, "name")
+    if (item_text == "") item_text = json_get_string(item, "tool")
+    if (item_text == "") item_text = json_get_string(item, "query")
+    if (item_text == "") item_text = json_get_string(item, "text")
+    if (item_text == "") item_text = json_get_string(item, "message")
+    if (item_text == "" && item_error != "") item_text = json_get_string(item_error, "message")
+    if (item_text == "" && item_status != "") item_text = item_type " " item_status
+    emit_text("tool", item_text)
+  }
+  if (type == "result" || type == "final" || subtype == "success" || subtype == "error") emit_text("final", text)
+  if (type == "turn.completed" && text != "") emit_text("final", text)
+  if (type == "turn.failed") emit_text("final", text)
 
-  status = json_get_string($0, "status")
-  if (status != "") {
+  status = json_top_string($0, "status")
+  if (status == "" && type == "turn.completed") status = "success"
+  if (status == "" && type == "turn.failed") status = "failed"
+  if (status == "" && type == "error") status = "failed"
+  if (status != "" && (type == "turn.completed" || type == "turn.failed" || type == "error" || type == "result" || type == "final")) {
     printf "status\t%s\n", status
     fflush()
   }
 
-  input = json_get_number($0, "input_tokens")
-  cached = json_get_number($0, "cached_input_tokens")
-  output = json_get_number($0, "output_tokens")
-  creation = json_get_number($0, "cache_creation_input_tokens")
-  read = json_get_number($0, "cache_read_input_tokens")
-  context = json_get_number($0, "contextWindow")
-  if (context == "") context = json_get_number($0, "context_window")
-  if (input != "" || cached != "" || output != "" || creation != "" || read != "" || context != "") {
+  usage_source = usage
+  if (usage_source == "") usage_source = $0
+  input = json_get_number(usage_source, "input_tokens")
+  cached = json_get_number(usage_source, "cached_input_tokens")
+  output = json_get_number(usage_source, "output_tokens")
+  creation = json_get_number(usage_source, "cache_creation_input_tokens")
+  read = json_get_number(usage_source, "cache_read_input_tokens")
+  context = json_get_number(usage_source, "contextWindow")
+  if (context == "") context = json_get_number(usage_source, "context_window")
+  if ((type == "turn.completed" || type == "turn.failed" || type == "result" || type == "final") && (input != "" || cached != "" || output != "" || creation != "" || read != "" || context != "")) {
     printf "usage\t%s\t%s\t%s\t%s\t%s\t%s\n", input, cached, output, creation, read, context
     fflush()
   }

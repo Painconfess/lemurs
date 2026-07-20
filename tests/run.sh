@@ -242,6 +242,14 @@ if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_DIR/$selected_task.txt"
 fi
 
+codex_nested=0
+if [ "${MOCK_CODEX_NESTED:-0}" = 1 ] && [ "$provider" = codex ] && [ "$structured_output" = 1 ]; then
+  codex_nested=1
+  printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"hidden reasoning must not render"}}'
+  printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Mort nested narration with caf\u00e9 and \u03bb"}}'
+  printf '%s\n' '{"type":"item.started","item":{"type":"command_execution","status":"in_progress","command":"bash -n bin/lemurs"}}'
+fi
+
 if [ -n "${MOCK_PROGRESS:-}" ]; then
   if [ "$structured_output" = 1 ]; then
     printf '{"type":"assistant","message":"%s"}\n' "$MOCK_PROGRESS"
@@ -263,6 +271,17 @@ if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
   else
     printf '%s\n' "$MOCK_FINISH_PROGRESS"
   fi
+fi
+
+if [ "$codex_nested" -eq 1 ]; then
+  printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","status":"completed","command":"bash -n bin/lemurs"}}'
+  printf '%s\n' '{"type":"item.started","item":{"type":"file_change","status":"in_progress","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}'
+  printf '%s\n' '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}'
+  nested_response=$(printf 'Mort completed the task.\nLEMURS_OUTCOME: %s\nLEMURS_SUMMARY: %s\nLEMURS_VERIFICATION: %s\nLEMURS_DETAILS: %s\n' "$mock_outcome" "${MOCK_SUMMARY:-nested codex contract}" "${MOCK_VERIFICATION:-nested fixture passed}" "${MOCK_DETAILS:-none}")
+  escaped_nested_response=$(printf '%s' "$nested_response" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s%s", (NR == 1 ? "" : "\\n"), $0 }')
+  printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$escaped_nested_response"
+  printf '%s\n' '{"type":"turn.completed","status":"success","usage":{"input_tokens":42,"cached_input_tokens":7,"output_tokens":9},"item":{"status":"completed"}}'
+  exit "$mock_exit"
 fi
 
 if [ "${MOCK_ECHO_CONTRACT:-0}" = 1 ]; then
@@ -971,6 +990,100 @@ test_claude_starts_morris_without_synthetic_prompt() {
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Morris received a synthetic visible prompt"
 }
 
+test_jsonl_decoder_provider_fixtures() {
+  decoder="$PROJECT_DIR/lib/jsonl-decode.awk"
+  fixture="$TEST_TMP/jsonl-provider-fixtures.jsonl"
+  decoded="$TEST_TMP/jsonl-provider-fixtures.out"
+  cat >"$fixture" <<'EOF'
+{"type":"item.completed","item":{"type":"reasoning","text":"hidden thought"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"First caf\u00e9 \u03bb"}}
+{"usage":{"item":{"type":"wrong"},"input_tokens":77},"type":"item.completed","item":{"type":"agent_message","content":[{"type":"output_text","text":"Second message with snowman \u2603"}]}}
+{"type":"item.started","item":{"type":"command_execution","status":"in_progress","command":"printf hi"}}
+{"type":"item.completed","item":{"type":"command_execution","status":"completed","command":"printf hi"}}
+{"type":"item.started","item":{"type":"function_call","status":"in_progress","name":"apply_patch"}}
+{"type":"item.completed","item":{"type":"exec_command","status":"failed","error":{"message":"command failed cleanly"}}}
+{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}
+{"input_tokens":999,"item":{"status":"completed","input_tokens":888},"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":1},"status":"success"}
+{"type":"item.completed","item":{"type":"agent_message","text":"Finished normally.\nLEMURS_OUTCOME: done\nLEMURS_SUMMARY: final message\nLEMURS_VERIFICATION: ok\nLEMURS_DETAILS: none"}}
+{"type":"turn.completed","status":"success","usage":{"input_tokens":12,"cached_input_tokens":3,"output_tokens":4},"item":{"status":"completed"}}
+{"item":{"status":"completed","error":{"message":"nested item error must not win"}},"type":"turn.failed","status":"failed","error":{"message":"provider failed"}}
+{"type":"assistant","message":"Claude narration with tab\tand quote \"ok\""}
+{"type":"result","subtype":"success","result":"Claude final","total_cost_usd":0,"usage":{"input_tokens":5,"cache_creation_input_tokens":6,"cache_read_input_tokens":7,"output_tokens":8,"context_window":20}}
+not json
+{"type":"item.completed","item":{"type":"agent_message","text":"unterminated"}
+{"type":"unknown.event","message":"raw json should not leak"}
+EOF
+  awk -f "$decoder" "$fixture" >"$decoded" || return 1
+  assert_contains "$decoded" "narration	First café λ" || return 1
+  assert_contains "$decoded" "narration	Second message with snowman ☃" || return 1
+  assert_contains "$decoded" "tool	printf hi" || return 1
+  assert_contains "$decoded" "tool	apply_patch" || return 1
+  assert_contains "$decoded" "tool	command failed cleanly" || return 1
+  assert_contains "$decoded" "tool	update lib/jsonl-decode.awk" || return 1
+  assert_contains "$decoded" "final	Finished normally.\nLEMURS_OUTCOME: done" || return 1
+  assert_contains "$decoded" "status	success" || return 1
+  assert_contains "$decoded" "status	failed" || return 1
+  assert_contains "$decoded" "usage	2		1" || return 1
+  assert_contains "$decoded" "usage	12	3	4" || return 1
+  assert_contains "$decoded" "final	provider failed" || return 1
+  assert_contains "$decoded" 'narration	Claude narration with tab\tand quote "ok"' || return 1
+  assert_contains "$decoded" "final	Claude final" || return 1
+  assert_contains "$decoded" "usage	5		8	6	7	20" || return 1
+  assert_contains "$decoded" "malformed	line 15" || return 1
+  assert_contains "$decoded" "malformed	line 16" || return 1
+  assert_not_contains "$decoded" "hidden thought" || return 1
+  assert_not_contains "$decoded" "raw json should not leak" || return 1
+  assert_not_contains "$decoded" "usage	999" || return 1
+  assert_not_contains "$decoded" "usage	77" || return 1
+  assert_not_contains "$decoded" "status	completed" || return 1
+  assert_not_contains "$decoded" "nested item error must not win" || return 1
+}
+
+test_codex_nested_autonomous_session_normalization() {
+  new_repo "codex-nested-session"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan codex-nested-session || return 1
+  output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 "$LEMURS" mort codex-nested-session --autonomous --verbose) || return 1
+  assert_output_contains "$output" "Mort nested narration with café and λ" || return 1
+  assert_output_contains "$output" "bash -n bin/lemurs" || return 1
+  assert_output_contains "$output" "Mort outcome: done" || return 1
+  outcome_count=$(printf '%s\n' "$output" | grep -Foc "LEMURS_OUTCOME: done")
+  assert_equals "$outcome_count" 0 || return 1
+  assert_output_not_contains "$output" "hidden reasoning" || return 1
+  assert_output_not_contains "$output" '{"type":' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/codex-nested-session/plan.md" "### T001 [done]" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/codex-nested-session/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" "nested codex contract" || return 1
+  assert_contains "$report_file" 'Input tokens: `42`' || return 1
+  assert_contains "$report_file" 'Cached input tokens: `7`' || return 1
+  assert_contains "$report_file" 'Output tokens: `9`' || return 1
+
+  new_repo "codex-nested-blocked"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan codex-nested-blocked || return 1
+  if blocked_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=blocked MOCK_DETAILS='nested blocker' "$LEMURS" mort codex-nested-blocked --autonomous --verbose 2>&1); then
+    fail "nested Codex blocked outcome completed the plan"
+    return 1
+  fi
+  assert_output_contains "$blocked_output" "Mort outcome: blocked" || return 1
+  assert_output_not_contains "$blocked_output" "malformed or missing outcome data" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/codex-nested-blocked/plan.md" "### T001 [blocked]" || return 1
+
+  new_repo "codex-nested-retry"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan codex-nested-retry || return 1
+  if retry_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=retry MOCK_DETAILS='nested retry' "$LEMURS" mort codex-nested-retry --autonomous --verbose 2>&1); then
+    fail "nested Codex retry outcome completed the plan"
+    return 1
+  fi
+  assert_output_contains "$retry_output" "Mort outcome: retry" || return 1
+  assert_output_not_contains "$retry_output" "malformed or missing outcome data" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/codex-nested-retry/plan.md" "### T001 [pending]" || return 1
+}
+
 test_morris_plan_deletion_request() {
   new_repo "morris-delete"
   cd "$TEST_REPO" || return 1
@@ -1624,6 +1737,113 @@ test_mort_follow_spans_julien_recovery() {
   assert_equals "$follow_exit" 130
 }
 
+test_julien_first_follow_replays_nested_mort() {
+  new_repo "julien-first-follow"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan julien-first-follow || return 1
+
+  ready_file="$TEST_REPO/julien-first-ready"
+  release_file="$TEST_REPO/julien-first-release"
+  concise_output="$TEST_REPO/concise-follower.out"
+  concise_status="$TEST_REPO/concise-follower.err"
+  verbose_output="$TEST_REPO/verbose-follower.out"
+  verbose_status="$TEST_REPO/verbose-follower.err"
+  julien_output="$TEST_REPO/julien.out"
+  julien_status="$TEST_REPO/julien.err"
+  follow_tmp="$TEST_REPO/follow-tmp"
+  mkdir -p "$follow_tmp"
+  : >"$concise_output"
+  : >"$concise_status"
+  : >"$verbose_output"
+  : >"$verbose_status"
+  julien_pid=""
+  concise_pid=""
+  verbose_pid=""
+  julien_first_cleanup() {
+    : >"$release_file"
+    if [ -n "$concise_pid" ]; then
+      kill -TERM "$concise_pid" 2>/dev/null || true
+      wait "$concise_pid" 2>/dev/null || true
+    fi
+    if [ -n "$verbose_pid" ]; then
+      kill -TERM "$verbose_pid" 2>/dev/null || true
+      wait "$verbose_pid" 2>/dev/null || true
+    fi
+    if [ -n "$julien_pid" ]; then
+      wait "$julien_pid" 2>/dev/null || true
+    fi
+  }
+  trap julien_first_cleanup EXIT
+
+  env HOME="$TEST_HOME" TMPDIR="$follow_tmp" MOCK_CODEX_NESTED=1 MOCK_READY_FILE="$ready_file" \
+    MOCK_RELEASE_FILE="$release_file" MOCK_WAIT_TASK=T001 \
+    "$LEMURS" julien --latest >"$julien_output" 2>"$julien_status" &
+  julien_pid=$!
+  wait_for_file "$ready_file" || return 1
+  kill -0 "$julien_pid" 2>/dev/null || fail "Julien exited before followers attached" || return 1
+
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" TMPDIR="$follow_tmp" "$LEMURS" follow >"$concise_output" 2>"$concise_status"
+  ) &
+  concise_pid=$!
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" TMPDIR="$follow_tmp" "$LEMURS" follow --verbose >"$verbose_output" 2>"$verbose_status"
+  ) &
+  verbose_pid=$!
+
+  wait_for_contains "$concise_status" "following autonomous run" || return 1
+  wait_for_contains "$verbose_status" "following autonomous run" || return 1
+  wait_for_contains "$concise_output" "Plan: julien-first-follow" || return 1
+  wait_for_contains "$concise_output" "Mort session started:" || return 1
+  wait_for_contains "$verbose_output" "Mort nested narration with café and λ" || return 1
+  wait_for_contains "$verbose_output" "bash -n bin/lemurs" || return 1
+  assert_not_contains "$concise_output" "Mort nested narration with café and λ" || return 1
+  assert_not_contains "$concise_output" "bash -n bin/lemurs" || return 1
+
+  : >"$release_file"
+  wait "$julien_pid" || return 1
+  julien_pid=""
+  wait_for_contains "$concise_output" "Mort outcome: done" || return 1
+  wait_for_contains "$verbose_output" "Mort outcome: done" || return 1
+  wait_for_contains "$concise_status" "autonomous run finished" || return 1
+  wait_for_contains "$verbose_status" "autonomous run finished" || return 1
+
+  for followed_output in "$concise_output" "$verbose_output"; do
+    assert_equals "$(grep -Fc -- "Plan: julien-first-follow" "$followed_output")" 1 || return 1
+    assert_equals "$(grep -Fc -- "Mort attempt 1/4 for task 1/1" "$followed_output")" 1 || return 1
+    assert_equals "$(grep -Fc -- "Mort session started:" "$followed_output")" 1 || return 1
+    assert_equals "$(grep -Fc -- "Mort outcome: done" "$followed_output")" 1 || return 1
+    assert_not_contains "$followed_output" 'LEMURS_OUTCOME:' || return 1
+    assert_not_contains "$followed_output" 'hidden reasoning' || return 1
+    assert_not_contains "$followed_output" '{"type":' || return 1
+  done
+  assert_equals "$(grep -Fc -- "Mort nested narration with café and λ" "$verbose_output")" 1 || return 1
+  assert_equals "$(grep -Fc -- "bash -n bin/lemurs" "$verbose_output")" 2 || return 1
+  assert_equals "$(grep -Fc -- "update lib/jsonl-decode.awk" "$verbose_output")" 2 || return 1
+  assert_not_contains "$concise_output" "update lib/jsonl-decode.awk" || return 1
+
+  kill -TERM "$concise_pid" || return 1
+  wait "$concise_pid"
+  concise_exit=$?
+  concise_pid=""
+  kill -TERM "$verbose_pid" || return 1
+  wait "$verbose_pid"
+  verbose_exit=$?
+  verbose_pid=""
+  assert_equals "$concise_exit" 130 || return 1
+  assert_equals "$verbose_exit" 130 || return 1
+  trap - EXIT
+
+  assert_contains "$TEST_REPO/.lemurs/plans/julien-first-follow/plan.md" "status: completed" || return 1
+  remaining_streams=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.run-events.autonomous.*' | wc -l | tr -d ' ')
+  assert_equals "$remaining_streams" 0 || return 1
+  remaining_follow_dirs=$(find "$follow_tmp" -maxdepth 1 -type d -name 'lemurs-follow.*' | wc -l | tr -d ' ')
+  assert_equals "$remaining_follow_dirs" 0
+}
+
 test_revision_preserves_completed_tasks() {
   new_repo "immutable-revision"
   cd "$TEST_REPO" || return 1
@@ -2019,6 +2239,8 @@ run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noni
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
 run_test "Claude Morris uses hidden guidance without a synthetic prompt" test_claude_starts_morris_without_synthetic_prompt
+run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
+run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morris_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
@@ -2035,6 +2257,7 @@ run_test "Mort follow streams sequential autonomous runs continuously" test_mort
 run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup
 run_test "Mort follow spans every Mort portion of a Julien recovery" test_mort_follow_spans_julien_recovery
+run_test "Julien-first followers replay and follow nested Mort output" test_julien_first_follow_replays_nested_mort
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
 run_test "Morris uses one in-session approval and normalizes retained revisions" test_revision_candidates_and_single_approval
 run_test "Julien completes directly, retries, and enforces retry limits" test_julien_direct_completion_retries_and_limits
