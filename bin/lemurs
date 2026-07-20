@@ -33,6 +33,14 @@ SESSION_CONTEXT_REMAINING="unavailable"
 SESSION_STARTED_AT=""
 SESSION_FINISHED_AT=""
 SESSION_ELAPSED_SECONDS="unavailable"
+AUTOMATIC_COMMIT_ENABLED=0
+AUTOMATIC_COMMIT_RESULT=""
+AUTOMATIC_COMMIT_HASH=""
+AUTOMATIC_COMMIT_PHASE=""
+AUTOMATIC_COMMIT_DIAGNOSTIC=""
+AUTOMATIC_COMMIT_TITLE=""
+AUTOMATIC_COMMIT_REASON=""
+AUTOMATIC_COMMIT_OUTPUT_FILE=""
 
 say() {
   printf '%s\n' "$*"
@@ -241,7 +249,10 @@ Accepted values and defaults:
   By default, Mort executes every remaining task in order, opening a fresh
   provider session and retaining a separate report for each task.
   --commit uses the task title as the commit message and requires a clean
-  worktree. Without --commit, Mort does not create commits.
+  worktree at invocation start. Automatic commits are best effort: Git failures
+  leave the task done and retain changes for a possible later combined commit.
+  Commit-enabled reports record every result. Without --commit, Mort does not
+  create commits or add automatic-commit report metadata.
 
 Examples:
   lemurs mort email-registration
@@ -314,6 +325,7 @@ Options:
   --max-retries N                  Retry one Mort task up to N times (default 3).
   --max-blocker-cycles N           Recover one task up to N times (default 10).
   --review-rounds N                Allow N Morris response rounds (default 1).
+  --commit                         Commit after each successful task.
   --verbose                        Include provider narration and tool progress.
   -h, --help                       Show this help page.
 
@@ -323,8 +335,14 @@ Accepted values and defaults:
           project, global, then provider-default behavior independently.
   EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
   N       A non-negative integer. Limits reset on every explicit invocation.
-  Julien always runs autonomously, does not support --commit, and escalates
-  decisions that would change the approved product goal or scope.
+  Julien always runs autonomously and escalates decisions that would change
+  the approved product goal or scope. --commit requires a clean worktree at
+  invocation start and creates best-effort task-title commits after done. Git
+  failures leave the task done, retain the index and worktree, and do not alter
+  retries, recovery, progression, cleanup, or final status. Retry, blocked,
+  Morris, and review turns are not committed; a later successful task commit
+  may include their retained edits. Commit-enabled Mort reports record every
+  result, while lifecycle output and followers show attempted commit results.
   Mort attempts are shown as current/(max-retries + 1), Morris recovery starts
   with proposal and then response current/review-rounds, and Julien reviews are
   shown as current/(review-rounds + 1).
@@ -334,6 +352,7 @@ Accepted values and defaults:
 
 Examples:
   lemurs julien email-registration
+  lemurs julien email-registration --commit
   lemurs julien --latest --review-rounds 1
   lemurs julien email-registration --mort-model default --julien-model gpt-5.4
   lemurs julien email-registration --verbose
@@ -463,6 +482,10 @@ cleanup_mort() {
     rm -f "$SESSION_STDERR_FILE"
   fi
   SESSION_STDERR_FILE=""
+  if [ -n "$AUTOMATIC_COMMIT_OUTPUT_FILE" ]; then
+    rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
+  fi
+  AUTOMATIC_COMMIT_OUTPUT_FILE=""
 }
 
 run_event_emit() {
@@ -2137,6 +2160,24 @@ write_run_report() {
     if [ "$report_outcome" != done ]; then
       printf '\n## %s Details\n\n%s\n' "$(printf '%s' "$report_outcome" | awk '{ print toupper(substr($0,1,1)) substr($0,2) }')" "$report_details"
     fi
+    if [ "$AUTOMATIC_COMMIT_ENABLED" -eq 1 ]; then
+      printf '\n## Automatic Commit\n\n'
+      printf -- '- Result: `%s`\n' "$AUTOMATIC_COMMIT_RESULT"
+      case "$AUTOMATIC_COMMIT_RESULT" in
+        created)
+          printf -- '- Hash: `%s`\n' "$AUTOMATIC_COMMIT_HASH"
+          printf -- '- Title: `%s`\n' "$AUTOMATIC_COMMIT_TITLE"
+          ;;
+        failed)
+          printf -- '- Phase: `%s`\n' "$AUTOMATIC_COMMIT_PHASE"
+          printf -- '- Diagnostic:\n\n'
+          printf '%s\n' "$AUTOMATIC_COMMIT_DIAGNOSTIC" | awk '{ print "    " $0 }'
+          ;;
+        "not attempted")
+          printf -- '- Reason: `%s`\n' "$AUTOMATIC_COMMIT_REASON"
+          ;;
+      esac
+    fi
   } >"$report_tmp" || {
     rm -f "$report_tmp"
     die "cannot write Mort run report"
@@ -2180,17 +2221,74 @@ update_task_state() {
   mv -f "$state_tmp" "$state_file"
 }
 
-commit_task_changes() {
-  commit_title=$1
-  if ! git -C "$ROOT" add -A; then
-    warn "could not stage changes for $TASK_ID"
+reset_automatic_commit_result() {
+  AUTOMATIC_COMMIT_ENABLED=$1
+  AUTOMATIC_COMMIT_RESULT=""
+  AUTOMATIC_COMMIT_HASH=""
+  AUTOMATIC_COMMIT_PHASE=""
+  AUTOMATIC_COMMIT_DIAGNOSTIC=""
+  AUTOMATIC_COMMIT_TITLE=""
+  AUTOMATIC_COMMIT_REASON=""
+  if [ "$AUTOMATIC_COMMIT_ENABLED" -eq 1 ]; then
+    AUTOMATIC_COMMIT_RESULT="not attempted"
+  fi
+}
+
+automatic_commit_not_attempted() {
+  AUTOMATIC_COMMIT_RESULT="not attempted"
+  AUTOMATIC_COMMIT_REASON=$1
+}
+
+automatic_commit_failed() {
+  failed_task=$1
+  failed_phase=$2
+  failed_diagnostic=$3
+  AUTOMATIC_COMMIT_RESULT=failed
+  AUTOMATIC_COMMIT_PHASE=$failed_phase
+  AUTOMATIC_COMMIT_DIAGNOSTIC=$failed_diagnostic
+  warn "automatic commit failed during $failed_phase for $failed_task; task remains done"
+  printf '%s\n' "$failed_diagnostic" | awk '{ print "    " $0 }' >&2
+  run_lifecycle "Automatic commit: failed during $failed_phase; task remains done"
+}
+
+automatic_commit_task() {
+  commit_task=$1
+  commit_title=$2
+  AUTOMATIC_COMMIT_TITLE=$commit_title
+  AUTOMATIC_COMMIT_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-git.XXXXXX") || die "cannot create automatic commit output capture"
+  if ! git -C "$ROOT" add -A >"$AUTOMATIC_COMMIT_OUTPUT_FILE" 2>&1; then
+    commit_diagnostic=$(sed 's/\r$//' "$AUTOMATIC_COMMIT_OUTPUT_FILE")
+    [ -n "$commit_diagnostic" ] || commit_diagnostic="git add -A exited nonzero without diagnostic output."
+    rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
+    AUTOMATIC_COMMIT_OUTPUT_FILE=""
+    automatic_commit_failed "$commit_task" staging "$commit_diagnostic"
     return 1
   fi
-  if ! git -C "$ROOT" commit --allow-empty -m "$commit_title"; then
-    warn "could not commit changes for $TASK_ID"
+  if ! git -C "$ROOT" commit --allow-empty -m "$commit_title" >"$AUTOMATIC_COMMIT_OUTPUT_FILE" 2>&1; then
+    commit_diagnostic=$(sed 's/\r$//' "$AUTOMATIC_COMMIT_OUTPUT_FILE")
+    [ -n "$commit_diagnostic" ] || commit_diagnostic="git commit exited nonzero without diagnostic output."
+    rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
+    AUTOMATIC_COMMIT_OUTPUT_FILE=""
+    automatic_commit_failed "$commit_task" commit "$commit_diagnostic"
     return 1
   fi
-  say "Committed task: $commit_title"
+  if ! git -C "$ROOT" rev-parse --verify HEAD >"$AUTOMATIC_COMMIT_OUTPUT_FILE" 2>&1; then
+    commit_diagnostic=$(sed 's/\r$//' "$AUTOMATIC_COMMIT_OUTPUT_FILE")
+    [ -n "$commit_diagnostic" ] || commit_diagnostic="git rev-parse --verify HEAD exited nonzero without diagnostic output."
+    rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
+    AUTOMATIC_COMMIT_OUTPUT_FILE=""
+    automatic_commit_failed "$commit_task" commit "$commit_diagnostic"
+    return 1
+  fi
+  IFS= read -r AUTOMATIC_COMMIT_HASH <"$AUTOMATIC_COMMIT_OUTPUT_FILE" || AUTOMATIC_COMMIT_HASH=""
+  rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
+  AUTOMATIC_COMMIT_OUTPUT_FILE=""
+  if [ -z "$AUTOMATIC_COMMIT_HASH" ]; then
+    automatic_commit_failed "$commit_task" commit "git rev-parse --verify HEAD returned an empty commit hash."
+    return 1
+  fi
+  AUTOMATIC_COMMIT_RESULT=created
+  run_lifecycle "Automatic commit: created $AUTOMATIC_COMMIT_HASH - $AUTOMATIC_COMMIT_TITLE"
 }
 
 follow_owner_active() {
@@ -2284,6 +2382,7 @@ cmd_follow() {
 
 cmd_mort() {
   require_initialized
+  reset_automatic_commit_result 0
   mort_plan=""
   mort_agent=""
   mort_mode=""
@@ -2394,8 +2493,13 @@ cmd_mort() {
   current_status=$(plan_status "$plan_file")
   [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
   validate_active_plan "$plan_file" "$mort_plan" || die "active plan failed validation"
+  if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    die "--commit requires a clean Git worktree so unrelated changes are not included"
+  fi
   select_task "$plan_file" || die "active plan contains no unfinished task"
   if [ "$TASK_STATUS" = blocked ]; then
+    reset_automatic_commit_result "$mort_commit"
+    [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted blocked
     REPORT_SESSION_STARTED_AT="not run"
     REPORT_SESSION_FINISHED_AT="not run"
     REPORT_SESSION_ELAPSED_SECONDS="not run"
@@ -2411,10 +2515,7 @@ cmd_mort() {
     say "Report: $LAST_REPORT"
     return 1
   fi
-  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-    if [ "$mort_commit" -eq 1 ]; then
-      die "--commit requires a clean Git worktree so unrelated changes are not included"
-    fi
+  if [ "$mort_commit" -eq 0 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     warn "the Git worktree is dirty; Mort will preserve existing changes"
   fi
   if [ "$mort_agent" = codex ] && [ "$mort_reasoning_effort" = default ]; then
@@ -2452,6 +2553,8 @@ cmd_mort() {
       return 0
     fi
     if [ "$TASK_STATUS" = blocked ]; then
+      reset_automatic_commit_result "$mort_commit"
+      [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted blocked
       REPORT_SESSION_STARTED_AT="not run"
       REPORT_SESSION_FINISHED_AT="not run"
       REPORT_SESSION_ELAPSED_SECONDS="not run"
@@ -2469,8 +2572,9 @@ cmd_mort() {
       return 1
     fi
     if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-      die "--commit requires a clean Git worktree before each task"
+      warn "the Git worktree is dirty before $TASK_ID; a later automatic commit may include retained changes"
     fi
+    reset_automatic_commit_result "$mort_commit"
 
     task_text=$(task_section "$plan_file" "$TASK_ID")
     task_position "$plan_file" "$TASK_ID" || die "cannot determine task position"
@@ -2551,11 +2655,12 @@ LEMURS_DETAILS: blocker or retry details, or none"
     fi
     rm -f "$MORT_TASK_OUTPUT_FILE"
     MORT_TASK_OUTPUT_FILE=""
-    if [ "$result_outcome" = done ] && [ "$mort_commit" -eq 1 ]; then
-      if ! commit_task_changes "$TASK_TITLE"; then
-        result_outcome=retry
-        result_details="Automatic commit failed after the task reported success. The task remains pending; review the Git worktree and index before retrying."
-      fi
+    if [ "$mort_commit" -eq 1 ]; then
+      case "$result_outcome" in
+        done) automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true ;;
+        blocked) automatic_commit_not_attempted blocked ;;
+        retry) automatic_commit_not_attempted retry ;;
+      esac
     fi
     if [ "$mort_mode" = autonomous ]; then
       REPORT_SESSION_STARTED_AT=$(session_value_or_unavailable SESSION_STARTED_AT)
@@ -2743,6 +2848,7 @@ julien_escalate() {
 }
 
 julien_run_mort_turn() {
+  reset_automatic_commit_result "$JULIEN_COMMIT"
   task_text=$(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
   build_base_prompt mort "$JULIEN_AGENT"
   PROMPT="$PROMPT
@@ -2793,6 +2899,13 @@ LEMURS_DETAILS: blocker or retry details, or none"
   fi
   rm -f "$MORT_TASK_OUTPUT_FILE"
   MORT_TASK_OUTPUT_FILE=""
+  if [ "$JULIEN_COMMIT" -eq 1 ]; then
+    case "$JULIEN_MORT_OUTCOME" in
+      done) automatic_commit_task "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" || true ;;
+      blocked) automatic_commit_not_attempted blocked ;;
+      retry) automatic_commit_not_attempted retry ;;
+    esac
+  fi
   julien_set_report_session_from_current
   write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$parsed_summary" "$parsed_verification" "$JULIEN_MORT_DETAILS"
   if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
@@ -2938,6 +3051,7 @@ julien_apply_revision() {
 
 cmd_julien() {
   require_initialized
+  reset_automatic_commit_result 0
   JULIEN_PLAN=""
   JULIEN_AGENT=""
   julien_latest=0
@@ -2950,6 +3064,7 @@ cmd_julien() {
   JULIEN_MAX_RETRIES=3
   JULIEN_MAX_BLOCKER_CYCLES=10
   JULIEN_REVIEW_ROUNDS=1
+  JULIEN_COMMIT=0
   julien_verbose=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -3014,7 +3129,7 @@ cmd_julien() {
         shift 2
         ;;
       --verbose) julien_verbose=1; shift ;;
-      --commit) die "lemurs julien does not support --commit" ;;
+      --commit) JULIEN_COMMIT=1; shift ;;
       --*) die "unknown Julien option: $1" ;;
       *)
         [ -z "$JULIEN_PLAN" ] || die "only one plan may be selected"
@@ -3064,7 +3179,10 @@ cmd_julien() {
   JULIEN_CREATED_PRESENT=0
   JULIEN_CREATED=""
   if JULIEN_CREATED=$(frontmatter_value "$JULIEN_PLAN_FILE" created 2>/dev/null); then JULIEN_CREATED_PRESENT=1; fi
-  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+  if [ "$JULIEN_COMMIT" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    die "--commit requires a clean Git worktree so unrelated changes are not included"
+  fi
+  if [ "$JULIEN_COMMIT" -eq 0 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     warn "the Git worktree is dirty; Mort will preserve existing changes"
   fi
   JULIEN_MORT_LAUNCH_EFFORT=$JULIEN_MORT_EFFORT

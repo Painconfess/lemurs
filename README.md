@@ -34,10 +34,13 @@ lemurs julien email-registration
 
 `init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Morris recovery sessions receive outbound network access within the workspace-write sandbox. Interactive Morris retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
-Pass `--commit` to create a commit after every successfully completed task, using the task title as the commit message. Mort requires a clean worktree with this option so unrelated changes cannot be included; it stages all changes produced by the task and creates an empty commit when the task has no file changes. Without `--commit`, Mort does not create commits.
+Pass `--commit` to Mort or Julien to request a commit after every successfully completed task, using the task title as the commit message. A commit-enabled invocation requires a clean worktree before any provider session starts. Lemurs stages with `git add -A`, uses `git commit --allow-empty`, and records the full commit hash, so tasks without file changes still get a commit.
+
+Automatic commits are best effort. A staging or commit failure warns but leaves the task `done`, preserves the index and worktree, and does not stop later tasks or turn an otherwise successful command into a failure. A later successful automatic commit may therefore combine its task with retained edits from an earlier retry, blocker, or Git failure. Commit-enabled Mort reports include an `Automatic Commit` section recording `created`, `failed`, or `not attempted`; reports from runs without `--commit` remain unchanged. Detailed Git diagnostics go to stderr and the report, while lifecycle output and followers receive only the concise created/failed result.
 
 ```bash
 lemurs mort email-registration --commit
+lemurs julien email-registration --commit
 ```
 
 ## Commands
@@ -111,13 +114,14 @@ showing plan and task ordinals, role boundaries, outcomes, session telemetry,
 retained report paths, and a final run summary:
 
 ```text
-Run started: plan email-registration
-Task 1/3 T001 Add the registration service operation
-Mort session started: 2026-07-19T22:30:00Z
+Plan: email-registration
+Task 1/3: T001 - Add the registration service operation
+Mort session started: codex (model: provider default, reasoning effort: model default)
+Mort session finished: status success, elapsed 5s, input 12345, cached 2000, output 856, context remaining unavailable
+Automatic commit: created 0123456789abcdef0123456789abcdef01234567 - Add the registration service operation
 Mort outcome: done
 Report: .lemurs/plans/email-registration/runs/20260719T223005Z-T001.md
-Mort session finished: status success, elapsed 5s, input 12.3k, cached 2.0k, output 856, context remaining unavailable
-Run finished: done; elapsed 5s; sessions: 1; input tokens: 12345; cached input tokens: 2000; output tokens: 856
+Run summary: completed in 5s; sessions: 1; input tokens: 12345; cached input tokens: 2000; output tokens: 856
 ```
 
 Pass `--verbose` to autonomous Mort or Julien to add decoded provider narration
@@ -173,12 +177,13 @@ Run Julien on an active plan when implementation should continue through recover
 
 ```bash
 lemurs julien email-registration
+lemurs julien email-registration --commit
 lemurs julien --latest --max-retries 3 --max-blocker-cycles 10 --review-rounds 1
 ```
 
 Julien always runs autonomously. Each Mort task attempt, Morris recovery proposal, and Julien review gets a fresh provider session. On `retry`, Mort is retried up to the configured per-invocation limit. On `blocked`, Morris receives the approved plan, task, latest report, retained draft revision, and prior Julien reviews. Morris leaves a draft recovery revision; Julien reviews it read-only and may approve, request a bounded response, or escalate.
 
-Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, and writes an actionable report under `.lemurs/plans/PLAN/reviews/`. Limits reset whenever Julien is explicitly invoked again. Julien does not support `--commit`; dirty worktrees use Mort's normal warn-and-preserve behavior.
+Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, and writes an actionable report under `.lemurs/plans/PLAN/reviews/`. Limits reset whenever Julien is explicitly invoked again. With `--commit`, Julien commits only a Mort attempt that eventually returns `done`; retry and blocked attempts, Morris recovery sessions, and Julien reviews never trigger a commit. A Git failure does not change retry counters, recovery policy, task progression, final status, or cleanup. Without `--commit`, dirty worktrees retain the existing warn-and-preserve behavior and no automatic-commit report section is added.
 
 Without a plan argument, Morris, Mort, Julien, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 

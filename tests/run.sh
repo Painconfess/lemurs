@@ -4,6 +4,7 @@ set -u
 
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
 LEMURS="$PROJECT_DIR/bin/lemurs"
+REAL_GIT=$(command -v git)
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-tests.XXXXXX") || exit 1
 MOCK_BIN="$TEST_TMP/mock bin"
 MOCK_LOG="$TEST_TMP/provider.log"
@@ -239,6 +240,7 @@ if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
 fi
 if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
+  mkdir -p "$MOCK_IMPLEMENT_DIR"
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_DIR/$selected_task.txt"
 fi
 
@@ -315,8 +317,41 @@ cp "$MOCK_BIN/provider-mock" "$MOCK_BIN/codex"
 cp "$MOCK_BIN/provider-mock" "$MOCK_BIN/claude"
 chmod +x "$MOCK_BIN/codex" "$MOCK_BIN/claude"
 
+cat >"$MOCK_BIN/git" <<'MOCK_GIT'
+#!/usr/bin/env bash
+set -u
+
+git_operation=""
+for git_argument in "$@"; do
+  case "$git_argument" in
+    add|commit) git_operation=$git_argument; break ;;
+  esac
+done
+
+mock_git_phase=${MOCK_GIT_FAIL_PHASE:-}
+mock_git_should_fail=0
+case "$mock_git_phase:$git_operation" in
+  staging:add|commit:commit) mock_git_should_fail=1 ;;
+esac
+if [ "$mock_git_should_fail" -eq 1 ] && [ -n "${MOCK_GIT_FAIL_ONCE_FILE:-}" ]; then
+  if [ -e "$MOCK_GIT_FAIL_ONCE_FILE" ]; then
+    mock_git_should_fail=0
+  else
+    : >"$MOCK_GIT_FAIL_ONCE_FILE"
+  fi
+fi
+if [ "$mock_git_should_fail" -eq 1 ]; then
+  printf 'mock git %s stdout\n' "$mock_git_phase"
+  printf 'mock git %s diagnostic\n' "$mock_git_phase" >&2
+  exit 86
+fi
+exec "${REAL_GIT:?}" "$@"
+MOCK_GIT
+
+chmod +x "$MOCK_BIN/git"
+
 export PATH="$MOCK_BIN:$PATH"
-export MOCK_LOG
+export MOCK_LOG REAL_GIT
 
 fail() {
   printf '    %s\n' "$*" >&2
@@ -390,6 +425,13 @@ new_repo() {
 
 init_repo() {
   HOME="$TEST_HOME" "$LEMURS" init --agent codex >/dev/null
+}
+
+prepare_commit_repo() {
+  git config user.name "Lemurs Test" || return 1
+  git config user.email "lemurs-test@example.invalid" || return 1
+  git add .gitignore || return 1
+  git commit -qm "Initialize repository" || return 1
 }
 
 activate_plan() {
@@ -535,7 +577,9 @@ test_command_specific_help() {
   assert_output_contains "$julien_help" "$effort_values" || return 1
   assert_output_contains "$julien_help" "--review-rounds N" || return 1
   assert_output_contains "$julien_help" "--max-blocker-cycles N" || return 1
-  assert_output_contains "$julien_help" "does not support --commit" || return 1
+  assert_output_contains "$julien_help" "--commit" || return 1
+  assert_output_contains "$julien_help" "requires a clean worktree" || return 1
+  assert_output_contains "$julien_help" "best-effort task-title commits" || return 1
   assert_output_contains "$julien_help" "current/(max-retries + 1)" || return 1
   assert_output_contains "$julien_help" "response current/review-rounds" || return 1
   assert_output_contains "$julien_help" "current/(review-rounds + 1)" || return 1
@@ -1140,6 +1184,10 @@ test_mort_order_reports_and_completion() {
   grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous cached tokens were not retained exactly" || return 1
   grep -Fq -- 'Output tokens: `56`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous output tokens were not retained exactly" || return 1
   grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous unavailable context was not retained" || return 1
+  if grep -Fq -- '## Automatic Commit' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md; then
+    fail "non-commit reports gained automatic commit metadata"
+    return 1
+  fi
   remaining_captures=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' | wc -l | tr -d ' ')
   if [ "$remaining_captures" -ne 0 ]; then
     find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' >&2
@@ -1187,10 +1235,7 @@ test_mort_commit_flag() {
   new_repo "mort-commit"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  git config user.name "Lemurs Test" || return 1
-  git config user.email "lemurs-test@example.invalid" || return 1
-  git add .gitignore || return 1
-  git commit -qm "Initialize repository" || return 1
+  prepare_commit_repo || return 1
   activate_plan commit-tasks 2 || return 1
   mkdir -p "$TEST_REPO/implementation"
 
@@ -1202,8 +1247,18 @@ test_mort_commit_flag() {
   git ls-files --error-unmatch implementation/T001.txt >/dev/null 2>&1 || fail "the first task changes were not committed" || return 1
   git ls-files --error-unmatch implementation/T002.txt >/dev/null 2>&1 || fail "the second task changes were not committed" || return 1
   [ -z "$(git status --porcelain)" ] || fail "--commit left task changes uncommitted" || return 1
-  assert_output_contains "$commit_output" "Committed task: Implement the first objective" || return 1
-  assert_output_contains "$commit_output" "Committed task: Implement the second objective" || return 1
+  assert_output_contains "$commit_output" "Automatic commit: created" || return 1
+  assert_output_contains "$commit_output" "- Implement the first objective" || return 1
+  assert_output_contains "$commit_output" "- Implement the second objective" || return 1
+  first_hash=$(git log --format='%H|%s' | awk -F'|' '$2 == "Implement the first objective" { print $1; exit }')
+  second_hash=$(git log --format='%H|%s' | awk -F'|' '$2 == "Implement the second objective" { print $1; exit }')
+  first_report=$(find "$TEST_REPO/.lemurs/plans/commit-tasks/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  second_report=$(find "$TEST_REPO/.lemurs/plans/commit-tasks/runs" -type f -name '*-T002*.md' | sed -n '1p')
+  assert_contains "$first_report" '## Automatic Commit' || return 1
+  assert_contains "$first_report" 'Result: `created`' || return 1
+  assert_contains "$first_report" "Hash: \`$first_hash\`" || return 1
+  assert_contains "$first_report" 'Title: `Implement the first objective`' || return 1
+  assert_contains "$second_report" "Hash: \`$second_hash\`" || return 1
 
   activate_plan blocked-commit || return 1
   commit_count=$(git rev-list --count HEAD) || return 1
@@ -1221,6 +1276,90 @@ test_mort_commit_flag() {
     return 1
   fi
   assert_not_contains "$MOCK_LOG" "PROVIDER="
+}
+
+test_mort_commit_nonattempts_and_failures() {
+  new_repo "mort-commit-nonattempts"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+
+  activate_plan commit-blocked || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort commit-blocked --commit >/dev/null 2>&1; then
+    fail "commit-enabled blocked task succeeded"
+    return 1
+  fi
+  blocked_report=$(find "$TEST_REPO/.lemurs/plans/commit-blocked/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$blocked_report" 'Result: `not attempted`' || return 1
+  assert_contains "$blocked_report" 'Reason: `blocked`' || return 1
+
+  activate_plan commit-retry || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" mort commit-retry --commit >/dev/null 2>&1; then
+    fail "commit-enabled retry task succeeded"
+    return 1
+  fi
+  retry_report=$(find "$TEST_REPO/.lemurs/plans/commit-retry/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$retry_report" 'Result: `not attempted`' || return 1
+  assert_contains "$retry_report" 'Reason: `retry`' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+
+  activate_plan commit-interactive || return 1
+  interactive_output=$(printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort commit-interactive --interactive --commit) || return 1
+  assert_output_contains "$interactive_output" "Automatic commit: created" || return 1
+  interactive_report=$(find "$TEST_REPO/.lemurs/plans/commit-interactive/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$interactive_report" 'Result: `created`' || return 1
+
+  new_repo "mort-staging-failure"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan staging-failure || return 1
+  mkdir -p "$TEST_REPO/implementation"
+  staging_stdout="$TEST_HOME/staging.out"
+  staging_stderr="$TEST_HOME/staging.err"
+  env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" MOCK_GIT_FAIL_PHASE=staging \
+    "$LEMURS" mort staging-failure --commit >"$staging_stdout" 2>"$staging_stderr" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/staging-failure/plan.md" 'status: completed' || return 1
+  assert_contains "$staging_stdout" 'Automatic commit: failed during staging; task remains done' || return 1
+  assert_not_contains "$staging_stdout" 'mock git staging' || return 1
+  assert_contains "$staging_stderr" 'automatic commit failed during staging for T001; task remains done' || return 1
+  assert_contains "$staging_stderr" 'mock git staging stdout' || return 1
+  assert_contains "$staging_stderr" 'mock git staging diagnostic' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+  [ -n "$(git status --porcelain)" ] || fail "staging failure did not retain worktree changes" || return 1
+  staging_report=$(find "$TEST_REPO/.lemurs/plans/staging-failure/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$staging_report" 'Result: `failed`' || return 1
+  assert_contains "$staging_report" 'Phase: `staging`' || return 1
+  assert_contains "$staging_report" '    mock git staging stdout' || return 1
+  assert_contains "$staging_report" '    mock git staging diagnostic' || return 1
+
+  new_repo "mort-combined-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan combined-commit 2 || return 1
+  mkdir -p "$TEST_REPO/implementation"
+  commit_once="$TEST_HOME/commit-failed"
+  combined_stdout="$TEST_HOME/combined.out"
+  combined_stderr="$TEST_HOME/combined.err"
+  env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" MOCK_GIT_FAIL_PHASE=commit \
+    MOCK_GIT_FAIL_ONCE_FILE="$commit_once" "$LEMURS" mort combined-commit --commit >"$combined_stdout" 2>"$combined_stderr" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/combined-commit/plan.md" 'status: completed' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 2 || return 1
+  assert_equals "$(git log -1 --format=%s)" 'Implement the second objective' || return 1
+  git ls-files --error-unmatch implementation/T001.txt >/dev/null 2>&1 || fail "combined commit omitted retained T001 changes" || return 1
+  git ls-files --error-unmatch implementation/T002.txt >/dev/null 2>&1 || fail "combined commit omitted T002 changes" || return 1
+  [ -z "$(git status --porcelain)" ] || fail "later successful commit did not consume retained changes" || return 1
+  assert_contains "$combined_stdout" 'Automatic commit: failed during commit; task remains done' || return 1
+  assert_contains "$combined_stdout" 'Automatic commit: created' || return 1
+  assert_not_contains "$combined_stdout" 'mock git commit' || return 1
+  assert_contains "$combined_stderr" 'mock git commit diagnostic' || return 1
+  assert_contains "$combined_stderr" 'the Git worktree is dirty before T002' || return 1
+  failed_report=$(find "$TEST_REPO/.lemurs/plans/combined-commit/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  created_report=$(find "$TEST_REPO/.lemurs/plans/combined-commit/runs" -type f -name '*-T002*.md' | sed -n '1p')
+  assert_contains "$failed_report" 'Phase: `commit`' || return 1
+  assert_contains "$failed_report" '    mock git commit diagnostic' || return 1
+  assert_contains "$created_report" 'Result: `created`'
 }
 
 test_latest_uses_updated_time() {
@@ -1973,9 +2112,174 @@ test_julien_direct_completion_retries_and_limits() {
     fail "Julien accepted a negative limit"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" julien retry-limit --commit >/dev/null 2>&1; then
-    fail "Julien accepted --commit"
+}
+
+test_julien_commit_workflows() {
+  new_repo "julien-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-commit 2 || return 1
+  mkdir -p "$TEST_REPO/implementation"
+
+  direct_output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" "$LEMURS" julien julien-commit --commit) || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/julien-commit/plan.md" 'status: completed' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 3 || return 1
+  assert_equals "$(git log -1 --format=%s)" 'Implement the second objective' || return 1
+  assert_output_contains "$direct_output" 'Automatic commit: created' || return 1
+  assert_equals "$(printf '%s\n' "$direct_output" | grep -Fc -- 'Automatic commit: created')" 2 || return 1
+  for julien_task in T001 T002; do
+    julien_report=$(find "$TEST_REPO/.lemurs/plans/julien-commit/runs" -type f -name "*-$julien_task*.md" | sed -n '1p')
+    assert_contains "$julien_report" 'Result: `created`' || return 1
+    assert_contains "$julien_report" 'Title: `Implement the' || return 1
+  done
+
+  activate_plan julien-empty || return 1
+  empty_before=$(git rev-list --count HEAD)
+  env HOME="$TEST_HOME" "$LEMURS" julien julien-empty --commit >/dev/null || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((empty_before + 1))" || return 1
+  assert_equals "$(git show --format= --name-only HEAD | sed -n '/./p' | wc -l | tr -d ' ')" 0 || return 1
+
+  activate_plan julien-retry-commit || return 1
+  retry_state="$TEST_HOME/julien-retry-state"
+  retry_file="$TEST_REPO/retry-implementation.txt"
+  retry_before=$(git rev-list --count HEAD)
+  retry_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    MOCK_IMPLEMENT_FILE="$retry_file" "$LEMURS" julien julien-retry-commit --commit --max-retries 1) || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((retry_before + 1))" || return 1
+  assert_equals "$(printf '%s\n' "$retry_output" | grep -Fc -- 'Automatic commit: created')" 1 || return 1
+  retry_reports="$TEST_REPO/.lemurs/plans/julien-retry-commit/runs"
+  grep -Fl -- 'Reason: `retry`' "$retry_reports"/*.md >/dev/null || fail "Julien retry report did not record a non-attempt" || return 1
+  grep -Fl -- 'Result: `created`' "$retry_reports"/*.md >/dev/null || fail "eventual Julien success did not record its commit" || return 1
+
+  activate_plan julien-recovered-commit || return 1
+  recovery_state="$TEST_HOME/julien-recovery-state"
+  recovery_file="$TEST_REPO/recovery-implementation.txt"
+  recovery_before=$(git rev-list --count HEAD)
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_IMPLEMENT_FILE="$recovery_file" MOCK_REVIEW=approve "$LEMURS" julien julien-recovered-commit --commit >/dev/null || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((recovery_before + 1))" || return 1
+  recovery_reports="$TEST_REPO/.lemurs/plans/julien-recovered-commit/runs"
+  grep -Fl -- 'Reason: `blocked`' "$recovery_reports"/*.md >/dev/null || fail "Julien blocker report did not record a non-attempt" || return 1
+  grep -Fl -- 'Result: `created`' "$recovery_reports"/*.md >/dev/null || fail "recovered Julien task did not commit once" || return 1
+
+  new_repo "julien-dirty-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-dirty-commit || return 1
+  printf '%s\n' unrelated >"$TEST_REPO/unrelated.txt"
+  : >"$MOCK_LOG"
+  if HOME="$TEST_HOME" "$LEMURS" julien julien-dirty-commit --commit >/dev/null 2>&1; then
+    fail "Julien --commit accepted a dirty worktree"
+    return 1
   fi
+  assert_not_contains "$MOCK_LOG" 'PROVIDER=' || return 1
+
+  new_repo "julien-escalated-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-escalated-commit || return 1
+  escalation_before=$(git rev-list --count HEAD)
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_REVIEW=escalate \
+    MOCK_IMPLEMENT_FILE="$TEST_REPO/escalated-implementation.txt" "$LEMURS" julien julien-escalated-commit --commit >/dev/null 2>&1; then
+    fail "Julien commit escalation unexpectedly succeeded"
+    return 1
+  fi
+  assert_equals "$(git rev-list --count HEAD)" "$escalation_before" || return 1
+  escalation_report=$(find "$TEST_REPO/.lemurs/plans/julien-escalated-commit/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$escalation_report" 'Reason: `blocked`' || return 1
+  [ -n "$(git status --porcelain)" ] || fail "Julien escalation did not retain Mort edits"
+}
+
+test_julien_commit_failures_reach_followers() {
+  new_repo "julien-commit-follow"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-commit-follow 2 || return 1
+
+  direct_output="$TEST_HOME/julien-direct.out"
+  direct_status="$TEST_HOME/julien-direct.err"
+  concise_output="$TEST_HOME/julien-concise.out"
+  concise_status="$TEST_HOME/julien-concise.err"
+  verbose_output="$TEST_HOME/julien-verbose.out"
+  verbose_status="$TEST_HOME/julien-verbose.err"
+  ready_file="$TEST_HOME/julien-ready"
+  release_file="$TEST_HOME/julien-release"
+  commit_once="$TEST_HOME/julien-commit-failed"
+  concise_pid=""
+  verbose_pid=""
+  julien_pid=""
+  julien_commit_follow_cleanup() {
+    : >"$release_file"
+    if [ -n "$concise_pid" ]; then
+      kill -TERM "$concise_pid" 2>/dev/null || true
+      wait "$concise_pid" 2>/dev/null || true
+    fi
+    if [ -n "$verbose_pid" ]; then
+      kill -TERM "$verbose_pid" 2>/dev/null || true
+      wait "$verbose_pid" 2>/dev/null || true
+    fi
+    if [ -n "$julien_pid" ]; then
+      wait "$julien_pid" 2>/dev/null || true
+    fi
+  }
+  trap julien_commit_follow_cleanup EXIT
+
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" "$LEMURS" follow >"$concise_output" 2>"$concise_status"
+  ) &
+  concise_pid=$!
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" "$LEMURS" follow --verbose >"$verbose_output" 2>"$verbose_status"
+  ) &
+  verbose_pid=$!
+  wait_for_contains "$concise_status" 'waiting for autonomous runs' || return 1
+  wait_for_contains "$verbose_status" 'waiting for autonomous runs' || return 1
+
+  env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/followed-implementation.txt" \
+    MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" MOCK_WAIT_TASK=T001 \
+    MOCK_GIT_FAIL_PHASE=commit MOCK_GIT_FAIL_ONCE_FILE="$commit_once" \
+    "$LEMURS" julien julien-commit-follow --commit >"$direct_output" 2>"$direct_status" &
+  julien_pid=$!
+  wait_for_file "$ready_file" || return 1
+  wait_for_contains "$concise_output" 'Mort session started:' || return 1
+  : >"$release_file"
+  wait "$julien_pid" || return 1
+  julien_pid=""
+  wait_for_contains "$concise_output" 'Automatic commit: created' || return 1
+  wait_for_contains "$verbose_output" 'Automatic commit: created' || return 1
+  wait_for_contains "$concise_status" 'autonomous run finished' || return 1
+  wait_for_contains "$verbose_status" 'autonomous run finished' || return 1
+
+  kill -TERM "$concise_pid" "$verbose_pid" || return 1
+  wait "$concise_pid"
+  concise_exit=$?
+  wait "$verbose_pid"
+  verbose_exit=$?
+  concise_pid=""
+  verbose_pid=""
+  assert_equals "$concise_exit" 130 || return 1
+  assert_equals "$verbose_exit" 130 || return 1
+  created_event=$(grep -F -- 'Automatic commit: created' "$direct_output" | sed -n '1p')
+  failed_event='Automatic commit: failed during commit; task remains done'
+  [ -n "$created_event" ] || fail "direct Julien output omitted the created commit event" || return 1
+  for lifecycle_output in "$direct_output" "$concise_output" "$verbose_output"; do
+    assert_equals "$(grep -Fxc -- "$failed_event" "$lifecycle_output")" 1 || return 1
+    assert_equals "$(grep -Fxc -- "$created_event" "$lifecycle_output")" 1 || return 1
+    assert_not_contains "$lifecycle_output" 'mock git commit' || return 1
+  done
+  assert_contains "$direct_status" 'mock git commit stdout' || return 1
+  assert_contains "$direct_status" 'mock git commit diagnostic' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 2 || return 1
+  git ls-files --error-unmatch followed-implementation.txt >/dev/null 2>&1 || fail "later Julien commit omitted retained changes" || return 1
+  failed_report=$(find "$TEST_REPO/.lemurs/plans/julien-commit-follow/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$failed_report" 'Phase: `commit`' || return 1
+  assert_contains "$failed_report" '    mock git commit diagnostic'
 }
 
 test_julien_blocker_recovery_and_review_round() {
@@ -2245,6 +2549,7 @@ run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morr
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "--commit creates one task-titled commit per successful task" test_mort_commit_flag
+run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
@@ -2261,6 +2566,8 @@ run_test "Julien-first followers replay and follow nested Mort output" test_juli
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
 run_test "Morris uses one in-session approval and normalizes retained revisions" test_revision_candidates_and_single_approval
 run_test "Julien completes directly, retries, and enforces retry limits" test_julien_direct_completion_retries_and_limits
+run_test "Julien commits only eventual successful Mort attempts" test_julien_commit_workflows
+run_test "Julien automatic commit failures stream identically to followers" test_julien_commit_failures_reach_followers
 run_test "Julien recovers blockers through one Morris review response" test_julien_blocker_recovery_and_review_round
 run_test "Julien escalates decisions and enforces recovery limits" test_julien_escalation_and_existing_blocker
 run_test "Julien rejects repeated blockers and retains provider failures" test_julien_repeated_blocker_and_provider_failures
