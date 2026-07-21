@@ -128,6 +128,22 @@ case "$prompt" in
     ;;
   *"--- Julien recovery ---"*)
     mock_pause morris-recovery
+    if [ -n "${MOCK_FORBIDDEN_RECOVERY_MODEL:-}" ]; then
+      case "$prompt" in
+        *"- Model: \`${MOCK_FORBIDDEN_RECOVERY_MODEL}\`"*)
+          printf '%s\n' 'Mort model leaked into Morris recovery prompt' >&2
+          exit 93
+          ;;
+      esac
+    fi
+    if [ -n "${MOCK_FORBIDDEN_RECOVERY_EFFORT:-}" ]; then
+      case "$prompt" in
+        *"- Reasoning effort: \`${MOCK_FORBIDDEN_RECOVERY_EFFORT}\`"*)
+          printf '%s\n' 'Mort reasoning effort leaked into Morris recovery prompt' >&2
+          exit 94
+          ;;
+      esac
+    fi
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     case "${MOCK_RECOVERY_ACTION:-unblock}" in
       unblock)
@@ -145,6 +161,10 @@ case "$prompt" in
         sed -e 's/^status: .*/status: draft/' -e 's/^created: .*/created: 2000-01-01T00:00:00Z/' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
+      mutate_task_complexity)
+        sed -e 's/^status: .*/status: draft/' -e 's/^task_complexity: .*/task_complexity: extreme/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
     esac
     exit "${MOCK_RECOVERY_EXIT:-0}"
     ;;
@@ -156,11 +176,13 @@ case "$prompt" in
       activate)
         plan_title=$(printf '%s\n' "$plan_name" | awk -F- '{ for (i=1;i<=NF;i++) printf "%s%s", (i==1?"":" "), (i==1?toupper(substr($i,1,1)) substr($i,2):$i); print "" }')
         plan_created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file" | sed -n '1p')
+        plan_task_complexity_line=$(sed -n 's/^task_complexity:[[:space:]]*/task_complexity: /p' "$plan_file" | sed -n '1p')
         cat >"$plan_file" <<EOF
 ---
 lemurs: 1
 name: $plan_name
 status: active
+$plan_task_complexity_line
 created: $plan_created
 updated: 2026-07-17T10:30:00Z
 ---
@@ -217,6 +239,26 @@ EOF
         ;;
       mutate_created)
         sed 's/^created: .*/created: 2000-01-01T00:00:00Z/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      mutate_task_complexity)
+        sed 's/^task_complexity: .*/task_complexity: extreme/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      lower_profile)
+        sed -e 's/^status: .*/status: active/' \
+          -e 's/### T002 \[pending\] Finish remaining work/### T002 [pending] Finish the targeted mechanism/' \
+          -e 's/- Change: Implement remaining behavior\./- Change: Implement only the targeted mechanism./' \
+          -e 's/- Done when: Remaining behavior works\./- Done when: The targeted mechanism works./' \
+          -e 's/- Verify: Run focused tests\./- Verify: Run the mechanism-focused tests./' \
+          "$plan_file" >"$plan_file.tmp"
+        cat >>"$plan_file.tmp" <<'EOF'
+
+### T003 [pending] Verify the independent integration seam
+- Change: Cover the separately testable integration behavior.
+- Done when: The integration seam behaves as specified.
+- Verify: Run the focused integration tests.
+EOF
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
       request_delete)
@@ -1419,6 +1461,205 @@ test_created_metadata_is_immutable() {
     return 1
   fi
   assert_contains "$immutable_file" "created: $immutable_created"
+}
+
+test_task_complexity_profiles_and_lifecycle() {
+  new_repo "task complexity profiles"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  morris_help=$(HOME="$TEST_HOME" "$LEMURS" morris --help) || return 1
+  init_help=$(HOME="$TEST_HOME" "$LEMURS" init --help) || return 1
+  mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
+  julien_help=$(HOME="$TEST_HOME" "$LEMURS" julien --help) || return 1
+  assert_output_contains "$morris_help" "--task-complexity COMPLEXITY" || return 1
+  assert_output_contains "$morris_help" "low, normal, high" || return 1
+  assert_output_contains "$morris_help" "independent of provider models and reasoning" || return 1
+  assert_output_not_contains "$init_help" "--task-complexity" || return 1
+  assert_output_not_contains "$mort_help" "--task-complexity" || return 1
+  assert_output_not_contains "$julien_help" "--task-complexity" || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --task-complexity low --new profile-low >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/profile-low/plan.md" "task_complexity: low" || return 1
+  assert_contains "$MOCK_LOG" "Effective task complexity profile: low" || return 1
+  assert_contains "$MOCK_LOG" "Low upper bound: one targeted behavior or mechanism" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new profile-normal --task-complexity normal >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" "task_complexity: normal" || return 1
+  assert_contains "$MOCK_LOG" "Normal upper bound: a cohesive implementation objective" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new profile-high --task-complexity high >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/profile-high/plan.md" "task_complexity: high" || return 1
+  assert_contains "$MOCK_LOG" "High upper bound: broader, tightly coupled work is allowed" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new profile-default >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/profile-default/plan.md" "task_complexity: normal" || return 1
+
+  sed 's/^updated: .*/updated: 2099-01-01T00:00:00Z/' "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" >"$TEST_REPO/.lemurs/plans/profile-normal/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/profile-normal/plan.md.tmp" "$TEST_REPO/.lemurs/plans/profile-normal/plan.md"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --latest --task-complexity high >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" "task_complexity: high" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris profile-low >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/profile-low/plan.md" "task_complexity: low" || return 1
+
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" "$LEMURS" morris --new invalid-profile --task-complexity extreme >/dev/null 2>&1; then
+    fail "invalid task complexity created a plan"
+    return 1
+  fi
+  [ ! -e "$TEST_REPO/.lemurs/plans/invalid-profile" ] || fail "invalid task complexity mutated plan storage" || return 1
+  assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
+  cp "$TEST_REPO/.lemurs/plans/profile-default/plan.md" "$TEST_HOME/profile-default.before"
+  if env HOME="$TEST_HOME" "$LEMURS" morris profile-default --task-complexity >/dev/null 2>&1; then
+    fail "missing task complexity value was accepted"
+    return 1
+  fi
+  cmp -s "$TEST_HOME/profile-default.before" "$TEST_REPO/.lemurs/plans/profile-default/plan.md" || fail "missing task complexity value changed an existing plan" || return 1
+  assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris profile-low >/dev/null || return 1
+  profile_plan="$TEST_REPO/.lemurs/plans/profile-low/plan.md"
+  profile_revision="$TEST_REPO/.lemurs/plans/profile-low/revision.md"
+  assert_contains "$profile_plan" "status: active" || return 1
+  assert_contains "$profile_plan" "task_complexity: low" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris profile-low --task-complexity normal >/dev/null || return 1
+  assert_contains "$profile_plan" "task_complexity: low" || return 1
+  assert_contains "$profile_revision" "task_complexity: normal" || return 1
+  if env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_EXIT=17 "$LEMURS" morris --task-complexity high profile-low >/dev/null 2>&1; then
+    fail "failed Morris profile revision unexpectedly succeeded"
+    return 1
+  fi
+  assert_contains "$profile_plan" "task_complexity: low" || return 1
+  assert_contains "$profile_revision" "task_complexity: high" || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris profile-low >/dev/null || return 1
+  assert_contains "$profile_revision" "task_complexity: high" || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris profile-low >/dev/null || return 1
+  assert_contains "$profile_plan" "task_complexity: high" || return 1
+  [ ! -e "$profile_revision" ] || fail "approved profile revision was retained" || return 1
+
+  if env HOME="$TEST_HOME" MOCK_ACTION=mutate_task_complexity "$LEMURS" morris profile-low --task-complexity low >/dev/null 2>&1; then
+    fail "Morris changed Lemurs-owned task complexity metadata"
+    return 1
+  fi
+  assert_contains "$profile_plan" "task_complexity: high" || return 1
+  assert_contains "$profile_revision" "task_complexity: low" || return 1
+  assert_not_contains "$profile_revision" "task_complexity: extreme" || return 1
+
+  write_active_plan legacy-complexity 2026-07-17T09:00:00Z
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort legacy-complexity >/dev/null || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/legacy-complexity/plan.md" "task_complexity:" || return 1
+
+  write_active_plan invalid-active-complexity 2026-07-17T09:30:00Z
+  invalid_active="$TEST_REPO/.lemurs/plans/invalid-active-complexity/plan.md"
+  sed '/^status: active$/a\
+task_complexity: extreme' "$invalid_active" >"$invalid_active.tmp" || return 1
+  mv -f "$invalid_active.tmp" "$invalid_active"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invalid-active-complexity >/dev/null 2>&1; then
+    fail "Mort accepted invalid task complexity metadata"
+    return 1
+  fi
+  assert_contains "$invalid_active" "### T001 [pending]" || return 1
+}
+
+test_task_complexity_lowering_preserves_completed_tasks() {
+  new_repo "task complexity lowering"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  plan_dir="$TEST_REPO/.lemurs/plans/lower-complexity"
+  mkdir -p "$plan_dir/runs"
+  cat >"$plan_dir/plan.md" <<'EOF'
+---
+lemurs: 1
+name: lower-complexity
+status: active
+task_complexity: normal
+updated: 2026-07-17T10:00:00Z
+---
+
+# Lower complexity
+
+## Goal
+Finish work while preserving completed behavior.
+
+## Acceptance Criteria
+- Completed and remaining behavior is covered.
+
+## Scope
+- Includes: narrowing unfinished work.
+- Excludes: changing completed work.
+
+## Decisions
+- Preserve stable task history.
+
+## Tasks
+
+### T001 [done] Preserve immutable completed behavior
+- Change: Keep immutable completed behavior.
+- Done when: Completed behavior remains.
+- Verify: Compare the completed task section.
+
+### T002 [pending] Finish remaining work
+- Change: Implement remaining behavior.
+- Done when: Remaining behavior works.
+- Verify: Run focused tests.
+EOF
+  awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$plan_dir/plan.md" >"$TEST_HOME/completed.before"
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=lower_profile "$LEMURS" morris lower-complexity --task-complexity low >/dev/null || return 1
+  awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$plan_dir/plan.md" >"$TEST_HOME/completed.after"
+  cmp -s "$TEST_HOME/completed.before" "$TEST_HOME/completed.after" || fail "lowering changed a completed task section" || return 1
+  assert_contains "$plan_dir/plan.md" "task_complexity: low" || return 1
+  assert_contains "$plan_dir/plan.md" "### T002 [pending] Finish the targeted mechanism" || return 1
+  assert_contains "$plan_dir/plan.md" "### T003 [pending] Verify the independent integration seam" || return 1
+  assert_contains "$MOCK_LOG" "Review every unfinished task against the lower upper bound" || return 1
+  assert_contains "$MOCK_LOG" "Completed task sections must remain byte-for-byte unchanged" || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris lower-complexity --task-complexity high >/dev/null || return 1
+  assert_contains "$plan_dir/revision.md" "task_complexity: high" || return 1
+  assert_contains "$MOCK_LOG" "do not merge existing tasks merely because the profile is higher" || return 1
+}
+
+test_task_complexity_julien_recovery() {
+  new_repo "task complexity recovery"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS=2 "$LEMURS" morris --new recovery-complexity --task-complexity low >/dev/null || return 1
+  : >"$MOCK_LOG"
+  recovery_state="$TEST_HOME/recovery-complexity-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_REVIEW=approve MOCK_FORBIDDEN_RECOVERY_MODEL=mort/private-model MOCK_FORBIDDEN_RECOVERY_EFFORT=high \
+    "$LEMURS" julien recovery-complexity --mort-model mort/private-model --mort-reasoning-effort high >/dev/null || return 1
+  recovery_plan="$TEST_REPO/.lemurs/plans/recovery-complexity/plan.md"
+  assert_contains "$recovery_plan" "status: completed" || return 1
+  assert_contains "$recovery_plan" "task_complexity: low" || return 1
+  assert_contains "$MOCK_LOG" "Effective task complexity profile: low" || return 1
+  assert_contains "$MOCK_LOG" "Reject any recovery that exceeds or silently raises" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new corrupted-recovery --task-complexity normal >/dev/null || return 1
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_RECOVERY_ACTION=mutate_task_complexity MOCK_REVIEW=approve \
+    "$LEMURS" julien corrupted-recovery >/dev/null 2>&1; then
+    fail "Julien accepted changed task complexity metadata"
+    return 1
+  fi
+  corrupted_dir="$TEST_REPO/.lemurs/plans/corrupted-recovery"
+  assert_contains "$corrupted_dir/plan.md" "task_complexity: normal" || return 1
+  assert_contains "$corrupted_dir/revision.md" "task_complexity: normal" || return 1
+  assert_not_contains "$corrupted_dir/revision.md" "task_complexity: extreme" || return 1
+  assert_not_contains "$MOCK_LOG" "--- Julien independent review ---" || return 1
+
+  write_active_plan legacy-recovery-complexity 2026-07-17T09:00:00Z
+  : >"$MOCK_LOG"
+  legacy_state="$TEST_HOME/legacy-recovery-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$legacy_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done MOCK_REVIEW=approve \
+    "$LEMURS" julien legacy-recovery-complexity >/dev/null || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/legacy-recovery-complexity/plan.md" "task_complexity:" || return 1
+  assert_contains "$MOCK_LOG" "Effective task complexity profile: normal" || return 1
 }
 
 test_list_plans_order_filters_and_errors() {
@@ -2770,6 +3011,9 @@ run_test "--commit creates one task-titled commit per successful task" test_mort
 run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
+run_test "Morris task-complexity profiles validate and persist through the plan lifecycle" test_task_complexity_profiles_and_lifecycle
+run_test "lowering task complexity narrows unfinished work and preserves completed tasks" test_task_complexity_lowering_preserves_completed_tasks
+run_test "Julien recovery preserves and enforces approved task complexity" test_task_complexity_julien_recovery
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
 run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery
 run_test "later blockers and retries stop whole-plan execution" test_mort_stops_on_later_blocker_and_retry
