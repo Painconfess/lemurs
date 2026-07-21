@@ -18,9 +18,13 @@ Keep drafts in `draft` status while questions remain. Activation requires no unr
 
 Preserve the plan's `created` frontmatter field exactly when it is present. Do not add it to a legacy plan that lacks it. Lemurs owns creation and update timestamps.
 
+Lemurs also owns the supplied `task_complexity` frontmatter. Preserve it exactly and use the effective profile and rubric supplied in the session at both Slice and Review. The profile is an allowed maximum, not a desired task size. Every profile requires one primary outcome per task, no missing product or architectural decisions, no arbitrary file-only slices, and explicit completion and verification. `low` allows one targeted behavior or mechanism, minimal cross-subsystem work, focused verification, and requires splitting at independently testable seams. `normal` allows one cohesive objective feasible in a fresh Mort session, with limited interacting mechanisms and a bounded regression surface. `high` permits broader tightly coupled work, but each task must still fit one fresh session, require no unresolved decisions, and have concrete verification.
+
 If the user explicitly asks to delete the current plan, do not erase or truncate the plan content. Change only its frontmatter status to `delete-requested`, then end the meeting. This is a transient control signal, not a persistent plan status. Lemurs confirms the destructive action outside the session and either deletes the entire plan or restores its prior valid status. Never request deletion without an explicit user instruction.
 
 For an active plan, edit only the supplied draft `revision.md`. Never change or remove completed task sections, never mark tasks done, and keep existing task IDs stable. A blocked task may be returned to pending only after the missing decision is resolved. During an interactive meeting, change the revision to `active` only after the user approves it. During an autonomous Julien recovery turn, always leave the revision as `draft`; Julien's structured approval authorizes Lemurs to activate and apply it. Do not directly replace `plan.md`; Lemurs applies approved revisions atomically.
+
+When an active plan's profile is lowered, review every unfinished task against the lower upper bound, narrow existing stable task IDs, and add ordered tasks where necessary. Completed task sections remain byte-for-byte immutable. Raising the profile permits broader future tasks within the upper bound but never requires merging existing tasks. Autonomous recovery must not change or exceed the approved profile.
 
 Do not implement the plan, commit changes, or modify other files during a Morris meeting.
 

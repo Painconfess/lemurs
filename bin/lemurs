@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.9.0"
+LEMURS_VERSION="1.10.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -185,23 +185,30 @@ Arguments:
   PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
 
 Options:
-  --new PLAN    Create a new draft plan.
-  --latest      Open the most recently updated eligible plan.
-  --agent AGENT Use codex or claude for this meeting.
-  --model MODEL Override the provider model for this meeting.
+  --new PLAN                    Create a new draft plan.
+  --latest                      Open the most recently updated eligible plan.
+  --task-complexity COMPLEXITY  Set the plan's task-splitting upper bound.
+  --agent AGENT                 Use codex or claude for this meeting.
+  --model MODEL                 Override the provider model for this meeting.
   --reasoning-effort EFFORT
-                Override reasoning effort for this meeting.
-  -h, --help    Show this help page.
+                                Override reasoning effort for this meeting.
+  -h, --help                    Show this help page.
 
 Accepted values and defaults:
   AGENT  codex, claude. Resolution uses the invocation option, project setting,
          global setting, then detection of Codex followed by Claude Code.
   MODEL  A provider model name or default.
   EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
+  COMPLEXITY low, normal, high. New plans default to normal. Existing plans
+             preserve their stored value when the option is omitted, and
+             legacy plans without one behave as normal. This per-plan task
+             upper bound is independent of provider models and reasoning.
   PLAN   Morris accepts draft and active plans. A new plan starts as draft.
 
 Examples:
   lemurs morris --new email-registration
+  lemurs morris --new email-registration --task-complexity low
+  lemurs morris email-registration --task-complexity normal
   lemurs morris email-registration --agent claude
   lemurs morris email-registration --model default
   lemurs morris --latest
@@ -747,8 +754,144 @@ title_from_name() {
   }'
 }
 
+validate_task_complexity_value() {
+  case "$1" in
+    low|normal|high) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_task_complexity_metadata() {
+  complexity_file=$1
+  complexity_prefix=$2
+  complexity_count=$(awk '
+    NR == 1 && $0 == "---" { front = 1; next }
+    front && $0 == "---" { exit }
+    front && /^task_complexity:[[:space:]]*/ { count++ }
+    END { print count + 0 }
+  ' "$complexity_file")
+  if [ "$complexity_count" -gt 1 ]; then
+    printf '%s: task_complexity must appear at most once\n' "$complexity_prefix" >&2
+    return 1
+  fi
+  if [ "$complexity_count" -eq 1 ]; then
+    complexity_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null || true)
+    if ! validate_task_complexity_value "$complexity_value"; then
+      printf '%s: task_complexity must be low, normal, or high\n' "$complexity_prefix" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+effective_task_complexity() {
+  if effective_complexity=$(frontmatter_value "$1" task_complexity 2>/dev/null); then
+    printf '%s\n' "$effective_complexity"
+  else
+    printf '%s\n' normal
+  fi
+}
+
+set_task_complexity() {
+  complexity_file=$1
+  complexity_value=$2
+  complexity_tmp="$complexity_file.tmp.$$"
+  awk -v complexity="$complexity_value" '
+    NR == 1 { front = 1 }
+    front && /^task_complexity:[[:space:]]*/ {
+      if (!written) print "task_complexity: " complexity
+      written = 1
+      next
+    }
+    front && NR > 1 && $0 == "---" {
+      if (!written) print "task_complexity: " complexity
+      front = 0
+    }
+    { print }
+  ' "$complexity_file" >"$complexity_tmp" || {
+    rm -f "$complexity_tmp"
+    return 1
+  }
+  mv -f "$complexity_tmp" "$complexity_file"
+}
+
+restore_task_complexity() {
+  complexity_file=$1
+  expected_present=$2
+  expected_value=$3
+  if [ "$expected_present" -eq 1 ]; then
+    set_task_complexity "$complexity_file" "$expected_value"
+    return
+  fi
+  complexity_tmp="$complexity_file.tmp.$$"
+  awk '
+    NR == 1 { front = 1 }
+    front && /^task_complexity:[[:space:]]*/ { next }
+    front && NR > 1 && $0 == "---" { front = 0 }
+    { print }
+  ' "$complexity_file" >"$complexity_tmp" || {
+    rm -f "$complexity_tmp"
+    return 1
+  }
+  mv -f "$complexity_tmp" "$complexity_file"
+}
+
+validate_task_complexity_unchanged() {
+  complexity_file=$1
+  expected_present=$2
+  expected_value=$3
+  validate_task_complexity_metadata "$complexity_file" "lemurs: warning" || return 1
+  actual_present=0
+  actual_value=normal
+  if captured_complexity_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null); then
+    actual_present=1
+    actual_value=$captured_complexity_value
+  fi
+  if [ "$actual_present" -ne "$expected_present" ] || [ "$actual_value" != "$expected_value" ]; then
+    warn "task_complexity is Lemurs-owned metadata and must be preserved"
+    return 1
+  fi
+  return 0
+}
+
+task_complexity_rank() {
+  case "$1" in
+    low) printf '%s\n' 1 ;;
+    normal) printf '%s\n' 2 ;;
+    high) printf '%s\n' 3 ;;
+  esac
+}
+
+task_complexity_rubric() {
+  complexity_profile=$1
+  cat <<EOF
+Effective task complexity profile: $complexity_profile
+This is a maximum task size, not a target. Every task in every profile must have one primary outcome, no missing product or architecture decisions, no arbitrary file-only slicing, and explicit completion and verification.
+EOF
+  case "$complexity_profile" in
+    low)
+      printf '%s\n' "Low upper bound: one targeted behavior or mechanism, minimal cross-subsystem work, focused verification, and mandatory splitting at independently testable seams."
+      ;;
+    normal)
+      printf '%s\n' "Normal upper bound: a cohesive implementation objective that remains feasible in one fresh Mort session, with limited interacting mechanisms and a bounded regression surface."
+      ;;
+    high)
+      printf '%s\n' "High upper bound: broader, tightly coupled work is allowed, but it must still fit one fresh Mort session, require no unresolved decisions, and have concrete verification."
+      ;;
+  esac
+}
+
+morris_recovery_report() {
+  awk '
+    /^- Model:[[:space:]]/ { next }
+    /^- Reasoning effort:[[:space:]]/ { next }
+    { print }
+  ' "$1"
+}
+
 create_draft() {
   plan_name=$1
+  plan_task_complexity=$2
   plan_dir="$ROOT/.lemurs/plans/$plan_name"
   [ ! -e "$plan_dir" ] || die "plan already exists: $plan_name"
   mkdir -p "$plan_dir/runs" || die "cannot create plan directory"
@@ -759,6 +902,7 @@ create_draft() {
 lemurs: 1
 name: $plan_name
 status: draft
+task_complexity: $plan_task_complexity
 created: $plan_time
 updated: $plan_time
 ---
@@ -970,6 +1114,7 @@ task_section() {
 validate_active_plan() {
   candidate=$1
   expected_name=$2
+  validate_task_complexity_metadata "$candidate" "plan validation" || return 1
   if candidate_created=$(frontmatter_value "$candidate" created 2>/dev/null); then
     if ! valid_utc_timestamp "$candidate_created"; then
       printf '%s\n' "plan validation: created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format" >&2
@@ -1057,6 +1202,7 @@ validate_active_plan() {
 validate_draft_identity() {
   draft_file=$1
   draft_name=$2
+  validate_task_complexity_metadata "$draft_file" "lemurs: warning" || return 1
   draft_schema=$(frontmatter_value "$draft_file" lemurs 2>/dev/null || true)
   draft_file_name=$(frontmatter_value "$draft_file" name 2>/dev/null || true)
   draft_status=$(frontmatter_value "$draft_file" status 2>/dev/null || true)
@@ -1933,6 +2079,7 @@ cmd_morris() {
   morris_agent=""
   morris_model=""
   morris_reasoning_effort=""
+  morris_task_complexity_option=""
   morris_new=0
   morris_latest=0
   while [ "$#" -gt 0 ]; do
@@ -1944,6 +2091,12 @@ cmd_morris() {
         shift 2
         ;;
       --latest) morris_latest=1; shift ;;
+      --task-complexity)
+        [ "$#" -ge 2 ] || die "--task-complexity requires a value"
+        validate_task_complexity_value "$2" || die "--task-complexity must be low, normal, or high"
+        morris_task_complexity_option=$2
+        shift 2
+        ;;
       --agent)
         [ "$#" -ge 2 ] || die "--agent requires a value"
         morris_agent=$2
@@ -2000,9 +2153,12 @@ cmd_morris() {
   plan_dir="$ROOT/.lemurs/plans/$morris_plan"
   acquire_plan_lock "$morris_plan"
   if [ "$morris_new" -eq 1 ]; then
-    create_draft "$morris_plan"
+    morris_new_task_complexity=${morris_task_complexity_option:-normal}
+    create_draft "$morris_plan" "$morris_new_task_complexity"
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $morris_plan (use --new to create it)"
+  validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "plan has invalid task_complexity metadata"
+  morris_approved_task_complexity=$(effective_task_complexity "$plan_dir/plan.md")
   morris_created_present=0
   morris_created=""
   if morris_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null); then
@@ -2013,20 +2169,48 @@ cmd_morris() {
     draft)
       meeting_file="$plan_dir/plan.md"
       meeting_kind=draft
+      if [ -n "$morris_task_complexity_option" ]; then
+        set_task_complexity "$meeting_file" "$morris_task_complexity_option" || die "cannot update task complexity"
+      fi
       ;;
     active)
       meeting_file="$plan_dir/revision.md"
       meeting_kind=revision
       if [ ! -f "$meeting_file" ]; then
         cp "$plan_dir/plan.md" "$meeting_file" || die "cannot create safe revision"
+      else
+        validate_task_complexity_metadata "$meeting_file" "lemurs" || die "revision has invalid task_complexity metadata"
       fi
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot normalize revision candidate"
+      if [ -n "$morris_task_complexity_option" ]; then
+        set_task_complexity "$meeting_file" "$morris_task_complexity_option" || die "cannot update revision task complexity"
+      fi
       ;;
     completed) die "completed plans are immutable" ;;
     *) die "plan has invalid status: $current_status" ;;
   esac
+  validate_task_complexity_metadata "$meeting_file" "lemurs" || die "candidate has invalid task_complexity metadata"
+  morris_task_complexity_present=0
+  morris_task_complexity=$(effective_task_complexity "$meeting_file")
+  if frontmatter_value "$meeting_file" task_complexity >/dev/null 2>&1; then
+    morris_task_complexity_present=1
+  fi
+  morris_complexity_transition=""
+  if [ "$meeting_kind" = revision ]; then
+    morris_approved_complexity_rank=$(task_complexity_rank "$morris_approved_task_complexity")
+    morris_candidate_complexity_rank=$(task_complexity_rank "$morris_task_complexity")
+    if [ "$morris_candidate_complexity_rank" -lt "$morris_approved_complexity_rank" ]; then
+      morris_complexity_transition="This candidate lowers the approved profile from $morris_approved_task_complexity to $morris_task_complexity. Review every unfinished task against the lower upper bound, narrow existing stable task IDs, and add ordered tasks where independently testable seams require them. Completed task sections must remain byte-for-byte unchanged."
+    elif [ "$morris_candidate_complexity_rank" -gt "$morris_approved_complexity_rank" ]; then
+      morris_complexity_transition="This candidate raises the approved profile from $morris_approved_task_complexity to $morris_task_complexity. Broader future tasks are permitted within the new upper bound, but do not merge existing tasks merely because the profile is higher."
+    fi
+  fi
   build_base_prompt morris "$morris_agent"
   PROMPT="$PROMPT
+
+--- Task complexity ---
+$(task_complexity_rubric "$morris_task_complexity")
+${morris_complexity_transition:-Preserve this profile while slicing and reviewing the plan.}
 
 --- Living plan ---
 Plan name: $morris_plan
@@ -2040,10 +2224,18 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
   run_morris_agent "$morris_agent" "$morris_model" "$morris_launch_reasoning_effort"
   morris_status=$?
   if [ "$morris_status" -ne 0 ]; then
+    restore_task_complexity "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "Morris exited with status $morris_status; the living draft or revision was retained"
     release_lock
     return "$morris_status"
+  fi
+  if ! validate_task_complexity_unchanged "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity"; then
+    restore_task_complexity "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity" 2>/dev/null || true
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+    warn "candidate was retained for the next Morris session"
+    release_lock
+    return 1
   fi
   if ! validate_created_unchanged "$meeting_file" "$morris_created_present" "$morris_created"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
@@ -2952,6 +3144,7 @@ LEMURS_DETAILS: blocker or retry details, or none"
 }
 
 julien_run_morris_recovery() {
+  validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" || return 1
   rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
   build_base_prompt morris "$JULIEN_AGENT"
   PROMPT="$PROMPT
@@ -2963,6 +3156,10 @@ Blocked task: $JULIEN_TASK_ID — $JULIEN_TASK_TITLE
 Blocker cycle: $JULIEN_BLOCKER_CYCLES of $JULIEN_MAX_BLOCKER_CYCLES
 Review response round: $JULIEN_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
 
+--- Task complexity ---
+$(task_complexity_rubric "$JULIEN_TASK_COMPLEXITY")
+Autonomous recovery must preserve this approved profile and keep every revised or added task within its upper bound.
+
 --- Active plan ---
 $(sed -n '1,$p' "$JULIEN_PLAN_FILE")
 
@@ -2970,7 +3167,7 @@ $(sed -n '1,$p' "$JULIEN_PLAN_FILE")
 $(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
 
 --- Latest Mort report ---
-$(if [ -f "$JULIEN_BLOCKER_REPORT" ]; then sed -n '1,$p' "$JULIEN_BLOCKER_REPORT"; else printf '%s\n' 'No retained Mort report is available.'; fi)
+$(if [ -f "$JULIEN_BLOCKER_REPORT" ]; then morris_recovery_report "$JULIEN_BLOCKER_REPORT"; else printf '%s\n' 'No retained Mort report is available.'; fi)
 
 --- Living plan ---
 Plan name: $JULIEN_PLAN
@@ -2982,7 +3179,7 @@ $(sed -n '1,$p' "$JULIEN_REVISION_FILE")
 --- Prior Julien reviews ---
 ${JULIEN_REVIEW_HISTORY:-None.}
 
-This is an autonomous recovery turn. Diagnose the evidenced blocker and edit only revision.md into the narrowest recovery proposal consistent with the already approved goal, acceptance criteria, and scope. Preserve completed work, stable task IDs, created metadata, and verification strength. Do not make a new product or scope decision, implement code, or ask the user questions. Leave the candidate status as draft. Julien will review it independently."
+This is an autonomous recovery turn. Diagnose the evidenced blocker and edit only revision.md into the narrowest recovery proposal consistent with the already approved goal, acceptance criteria, scope, and task-complexity upper bound. Preserve completed work, stable task IDs, created metadata, task_complexity metadata, and verification strength. Do not make a new product or scope decision, implement code, or ask the user questions. Leave the candidate status as draft. Julien will review it independently."
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-morris.XXXXXX") || die "cannot create Morris output capture"
   if [ "$JULIEN_REVIEW_RESPONSES" -eq 0 ]; then
     run_lifecycle "Morris proposal for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
@@ -2995,9 +3192,16 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   julien_session_finished Morris
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
-  [ "$julien_morris_status" -eq 0 ] || return "$julien_morris_status"
+  if [ "$julien_morris_status" -ne 0 ]; then
+    restore_task_complexity "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" 2>/dev/null || true
+    return "$julien_morris_status"
+  fi
   [ -f "$JULIEN_REVISION_FILE" ] || return 1
   rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
+  if ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY"; then
+    restore_task_complexity "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" 2>/dev/null || true
+    return 1
+  fi
   validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED" || return 1
   validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" || return 1
   run_lifecycle "Morris proposal ready: $JULIEN_REVISION_FILE"
@@ -3008,6 +3212,9 @@ julien_run_review() {
   PROMPT="$PROMPT
 
 --- Julien independent review ---
+
+--- Approved task complexity ---
+$(task_complexity_rubric "$JULIEN_TASK_COMPLEXITY")
 
 --- Approved active plan ---
 $(sed -n '1,$p' "$JULIEN_PLAN_FILE")
@@ -3027,7 +3234,7 @@ ${JULIEN_REVIEW_HISTORY:-None.}
 Review round: $JULIEN_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
 Repeated identical blocker evidence: $JULIEN_REPEATED_BLOCKER
 
-Review read-only and independently. Do not modify any file. Approve only when evidence shows the draft is the narrowest in-scope recovery, preserves the approved goal, completed work, acceptance strength, and verification requirements, and resolves the blocker without inventing a preference. Request revision when Morris can correct an evidenced defect within the remaining response-round budget. Escalate any new product preference, scope broadening, weakened acceptance or verification, unsupported proposal, repeated unresolved blocker, or exhausted limit.
+Review read-only and independently. Do not modify any file. Approve only when evidence shows the draft is the narrowest in-scope recovery, preserves the approved goal, completed work, acceptance strength, verification requirements, and exact task_complexity metadata, and resolves the blocker without inventing a preference. Reject any recovery that exceeds or silently raises the approved task-complexity upper bound. Request revision when Morris can correct an evidenced defect within the remaining response-round budget. Escalate any new product preference, scope broadening, weakened acceptance or verification, unsupported proposal, repeated unresolved blocker, or exhausted limit.
 
 End with exactly these three single-line fields:
 LEMURS_REVIEW: approve|revise|escalate
@@ -3066,6 +3273,9 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
 
 julien_apply_revision() {
   if ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED"; then
+    return 1
+  fi
+  if ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY"; then
     return 1
   fi
   rewrite_metadata "$JULIEN_REVISION_FILE" active "$(utc_iso)" || return 1
@@ -3214,6 +3424,9 @@ cmd_julien() {
   JULIEN_CREATED_PRESENT=0
   JULIEN_CREATED=""
   if JULIEN_CREATED=$(frontmatter_value "$JULIEN_PLAN_FILE" created 2>/dev/null); then JULIEN_CREATED_PRESENT=1; fi
+  JULIEN_TASK_COMPLEXITY_PRESENT=0
+  JULIEN_TASK_COMPLEXITY=$(effective_task_complexity "$JULIEN_PLAN_FILE")
+  if frontmatter_value "$JULIEN_PLAN_FILE" task_complexity >/dev/null 2>&1; then JULIEN_TASK_COMPLEXITY_PRESENT=1; fi
   if [ "$JULIEN_COMMIT" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     die "--commit requires a clean Git worktree so unrelated changes are not included"
   fi

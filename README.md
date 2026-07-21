@@ -28,11 +28,21 @@ lemurs --version
 cd path/to/git-repository
 lemurs init --agent codex --mort-mode autonomous \
   --mort-model default --mort-reasoning-effort default
-lemurs morris --new email-registration
+lemurs morris --new email-registration --task-complexity normal
 lemurs julien email-registration
 ```
 
 `init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Morris recovery sessions receive outbound network access within the workspace-write sandbox. Interactive Morris retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
+
+Morris stores a per-plan task-complexity upper bound that controls how aggressively implementation work is split. New plans default to `normal`; choose `low`, `normal`, or `high` for a new or existing draft or active plan:
+
+```bash
+lemurs morris --new email-registration --task-complexity low
+lemurs morris email-registration --task-complexity normal
+lemurs morris --latest --task-complexity high
+```
+
+`low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Morris, or Julien provider models and reasoning effort. Existing plans preserve their profile when the option is omitted; legacy schema-1 plans without the field behave as `normal`.
 
 Pass `--commit` to Mort or Julien to request a commit after every successfully completed task, using the task title as the commit message. A commit-enabled invocation requires a clean worktree before any provider session starts. Lemurs stages with `git add -A`, uses `git commit --allow-empty`, and records the full commit hash, so tasks without file changes still get a commit.
 
