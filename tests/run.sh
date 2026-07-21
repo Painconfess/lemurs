@@ -4,6 +4,7 @@ set -u
 
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
 LEMURS="$PROJECT_DIR/bin/lemurs"
+REAL_GIT=$(command -v git)
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-tests.XXXXXX") || exit 1
 MOCK_BIN="$TEST_TMP/mock bin"
 MOCK_LOG="$TEST_TMP/provider.log"
@@ -44,6 +45,7 @@ prompt=""
 visible_prompt=""
 hidden_prompt_next=0
 hidden_prompt_option=""
+structured_output=0
 for argument in "$@"; do
   if [ "$hidden_prompt_next" -eq 1 ]; then
     if [ "$hidden_prompt_option" = --append-system-prompt ]; then
@@ -63,6 +65,7 @@ for argument in "$@"; do
       ;;
   esac
   case "$argument" in
+    --json|--output-format|stream-json|--verbose) structured_output=1 ;;
     *"--- Living plan ---"*|*"--- Active plan ---"*) prompt=$argument ;;
     *) visible_prompt=$argument ;;
   esac
@@ -73,6 +76,20 @@ selected_task=$(printf '%s\n' "$prompt" | awk '
   /^--- Selected task ---$/ { selected = 1; next }
   selected && /^### T[0-9][0-9][0-9] / { print $2; exit }
 ')
+
+mock_pause() {
+  pause_role=$1
+  [ -z "${MOCK_WAIT_ROLE:-}" ] || [ "$MOCK_WAIT_ROLE" = "$pause_role" ] || return 0
+  [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ] || return 0
+  if [ -n "${MOCK_READY_FILE:-}" ]; then
+    : >"$MOCK_READY_FILE"
+  fi
+  if [ -n "${MOCK_RELEASE_FILE:-}" ]; then
+    while [ ! -f "$MOCK_RELEASE_FILE" ]; do
+      sleep 0.05
+    done
+  fi
+}
 
 sequence_value() {
   sequence_key=$1
@@ -98,6 +115,7 @@ sequence_value() {
 
 case "$prompt" in
   *"--- Julien independent review ---"*)
+    mock_pause julien-review
     mock_review=$(sequence_value MOCK_REVIEW_SEQUENCE "${MOCK_REVIEW:-approve}")
     printf 'LEMURS_REVIEW: %s\n' "$mock_review"
     printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_REVIEW_FEEDBACK:-proposal is evidence-backed and in scope}"
@@ -109,6 +127,7 @@ case "$prompt" in
     exit "${MOCK_REVIEW_EXIT:-0}"
     ;;
   *"--- Julien recovery ---"*)
+    mock_pause morris-recovery
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     case "${MOCK_RECOVERY_ACTION:-unblock}" in
       unblock)
@@ -130,6 +149,7 @@ case "$prompt" in
     exit "${MOCK_RECOVERY_EXIT:-0}"
     ;;
   *"--- Living plan ---"*)
+    mock_pause morris
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
     case "${MOCK_ACTION:-save}" in
@@ -237,35 +257,67 @@ if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
 fi
 if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
+  mkdir -p "$MOCK_IMPLEMENT_DIR"
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_DIR/$selected_task.txt"
 fi
 
+codex_nested=0
+if [ "${MOCK_CODEX_NESTED:-0}" = 1 ] && [ "$provider" = codex ] && [ "$structured_output" = 1 ]; then
+  codex_nested=1
+  printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"hidden reasoning must not render"}}'
+  printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Mort nested narration with caf\u00e9 and \u03bb"}}'
+  printf '%s\n' '{"type":"item.started","item":{"type":"command_execution","status":"in_progress","command":"bash -n bin/lemurs"}}'
+fi
+
 if [ -n "${MOCK_PROGRESS:-}" ]; then
-  printf '%s\n' "$MOCK_PROGRESS"
+  if [ "$structured_output" = 1 ]; then
+    printf '{"type":"assistant","message":"%s"}\n' "$MOCK_PROGRESS"
+  else
+    printf '%s\n' "$MOCK_PROGRESS"
+  fi
 fi
-if [ -n "${MOCK_READY_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ]; }; then
-  : >"$MOCK_READY_FILE"
-fi
-if [ -n "${MOCK_RELEASE_FILE:-}" ] && { [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ]; }; then
-  while [ ! -f "$MOCK_RELEASE_FILE" ]; do
-    sleep 0.05
-  done
-fi
+mock_pause mort
 if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
-  printf '%s\n' "$MOCK_FINISH_PROGRESS"
+  if [ "$structured_output" = 1 ]; then
+    printf '{"type":"assistant","message":"%s"}\n' "$MOCK_FINISH_PROGRESS"
+  else
+    printf '%s\n' "$MOCK_FINISH_PROGRESS"
+  fi
+fi
+
+if [ "$codex_nested" -eq 1 ]; then
+  printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution","status":"completed","command":"bash -n bin/lemurs"}}'
+  printf '%s\n' '{"type":"item.started","item":{"type":"file_change","status":"in_progress","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}'
+  printf '%s\n' '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}'
+  nested_response=$(printf 'Mort completed the task.\nLEMURS_OUTCOME: %s\nLEMURS_SUMMARY: %s\nLEMURS_VERIFICATION: %s\nLEMURS_DETAILS: %s\n' "$mock_outcome" "${MOCK_SUMMARY:-nested codex contract}" "${MOCK_VERIFICATION:-nested fixture passed}" "${MOCK_DETAILS:-none}")
+  escaped_nested_response=$(printf '%s' "$nested_response" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s%s", (NR == 1 ? "" : "\\n"), $0 }')
+  printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$escaped_nested_response"
+  printf '%s\n' '{"type":"turn.completed","status":"success","usage":{"input_tokens":42,"cached_input_tokens":7,"output_tokens":9},"item":{"status":"completed"}}'
+  exit "$mock_exit"
 fi
 
 if [ "${MOCK_ECHO_CONTRACT:-0}" = 1 ]; then
-  printf '%s\n' 'LEMURS_OUTCOME: done|blocked|retry'
+  if [ "$structured_output" = 1 ]; then
+    printf '%s\n' '{"type":"assistant","message":"LEMURS_OUTCOME: done|blocked|retry"}'
+  else
+    printf '%s\n' 'LEMURS_OUTCOME: done|blocked|retry'
+  fi
 fi
 
 if [ "$mock_malformed" = 1 ]; then
-  printf '%s\n' 'agent returned without the result contract'
+  if [ "$structured_output" = 1 ]; then
+    printf '%s\n' '{"type":"result","status":"success","result":"agent returned without the result contract"}'
+  else
+    printf '%s\n' 'agent returned without the result contract'
+  fi
 else
-  printf 'LEMURS_OUTCOME: %s\n' "$mock_outcome"
-  printf 'LEMURS_SUMMARY: %s\n' "${MOCK_SUMMARY:-implemented selected task}"
-  printf 'LEMURS_VERIFICATION: %s\n' "${MOCK_VERIFICATION:-focused tests passed}"
-  printf 'LEMURS_DETAILS: %s\n' "${MOCK_DETAILS:-none}"
+  contract=$(printf 'LEMURS_OUTCOME: %s\nLEMURS_SUMMARY: %s\nLEMURS_VERIFICATION: %s\nLEMURS_DETAILS: %s\n' "$mock_outcome" "${MOCK_SUMMARY:-implemented selected task}" "${MOCK_VERIFICATION:-focused tests passed}" "${MOCK_DETAILS:-none}")
+  if [ "$structured_output" = 1 ]; then
+    escaped_contract=$(printf '%s' "$contract" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s%s", (NR == 1 ? "" : "\\n"), $0 }')
+    printf '{"type":"turn.completed","status":"success","result":"%s","input_tokens":1234,"cached_input_tokens":200,"output_tokens":56}\n' "$escaped_contract"
+  else
+    printf '%s' "$contract"
+  fi
 fi
 exit "$mock_exit"
 MOCK
@@ -275,8 +327,41 @@ cp "$MOCK_BIN/provider-mock" "$MOCK_BIN/codex"
 cp "$MOCK_BIN/provider-mock" "$MOCK_BIN/claude"
 chmod +x "$MOCK_BIN/codex" "$MOCK_BIN/claude"
 
+cat >"$MOCK_BIN/git" <<'MOCK_GIT'
+#!/usr/bin/env bash
+set -u
+
+git_operation=""
+for git_argument in "$@"; do
+  case "$git_argument" in
+    add|commit) git_operation=$git_argument; break ;;
+  esac
+done
+
+mock_git_phase=${MOCK_GIT_FAIL_PHASE:-}
+mock_git_should_fail=0
+case "$mock_git_phase:$git_operation" in
+  staging:add|commit:commit) mock_git_should_fail=1 ;;
+esac
+if [ "$mock_git_should_fail" -eq 1 ] && [ -n "${MOCK_GIT_FAIL_ONCE_FILE:-}" ]; then
+  if [ -e "$MOCK_GIT_FAIL_ONCE_FILE" ]; then
+    mock_git_should_fail=0
+  else
+    : >"$MOCK_GIT_FAIL_ONCE_FILE"
+  fi
+fi
+if [ "$mock_git_should_fail" -eq 1 ]; then
+  printf 'mock git %s stdout\n' "$mock_git_phase"
+  printf 'mock git %s diagnostic\n' "$mock_git_phase" >&2
+  exit 86
+fi
+exec "${REAL_GIT:?}" "$@"
+MOCK_GIT
+
+chmod +x "$MOCK_BIN/git"
+
 export PATH="$MOCK_BIN:$PATH"
-export MOCK_LOG
+export MOCK_LOG REAL_GIT
 
 fail() {
   printf '    %s\n' "$*" >&2
@@ -350,6 +435,13 @@ new_repo() {
 
 init_repo() {
   HOME="$TEST_HOME" "$LEMURS" init --agent codex >/dev/null
+}
+
+prepare_commit_repo() {
+  git config user.name "Lemurs Test" || return 1
+  git config user.email "lemurs-test@example.invalid" || return 1
+  git add .gitignore || return 1
+  git commit -qm "Initialize repository" || return 1
 }
 
 activate_plan() {
@@ -426,6 +518,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "morris       Create or revise a plan with a coding agent." || return 1
   assert_output_contains "$root_help" "mort         Execute remaining tasks in an active plan." || return 1
   assert_output_contains "$root_help" "julien       Execute a plan with autonomous blocker recovery." || return 1
+  assert_output_contains "$root_help" "follow       Follow autonomous Mort and Julien runs." || return 1
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan and its retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
@@ -434,7 +527,7 @@ test_command_specific_help() {
   assert_output_not_contains "$root_help" "--mort-model" || return 1
   assert_output_not_contains "$root_help" "Configuration keys" || return 1
 
-  for help_command in init config morris mort julien list-plans delete-plan; do
+  for help_command in init config morris mort julien follow list-plans delete-plan; do
     case "$help_command" in
       init)
         help_purpose="Initialize Lemurs in a Git repository."
@@ -455,6 +548,10 @@ test_command_specific_help() {
       julien)
         help_purpose="Execute an active plan with autonomous blocker recovery."
         help_usage="lemurs julien [PLAN] [OPTIONS]"
+        ;;
+      follow)
+        help_purpose="Follow autonomous Mort and Julien runs."
+        help_usage="lemurs follow [--verbose]"
         ;;
       list-plans)
         help_purpose="List plans and optionally filter them by status."
@@ -482,6 +579,7 @@ test_command_specific_help() {
   init_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" init --help) || return 1
   mort_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" mort --help) || return 1
   julien_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" julien --help) || return 1
+  follow_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" follow --help) || return 1
   config_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" config --help) || return 1
   effort_values="default, none, minimal, low, medium, high, xhigh, max, ultra"
   assert_output_contains "$init_help" "$effort_values" || return 1
@@ -489,7 +587,12 @@ test_command_specific_help() {
   assert_output_contains "$julien_help" "$effort_values" || return 1
   assert_output_contains "$julien_help" "--review-rounds N" || return 1
   assert_output_contains "$julien_help" "--max-blocker-cycles N" || return 1
-  assert_output_contains "$julien_help" "does not support --commit" || return 1
+  assert_output_contains "$julien_help" "--commit" || return 1
+  assert_output_contains "$julien_help" "requires a clean worktree" || return 1
+  assert_output_contains "$julien_help" "best-effort task-title commits" || return 1
+  assert_output_contains "$julien_help" "current/(max-retries + 1)" || return 1
+  assert_output_contains "$julien_help" "response current/review-rounds" || return 1
+  assert_output_contains "$julien_help" "current/(review-rounds + 1)" || return 1
   assert_output_contains "$init_help" "default uses the selected model's advertised default" || return 1
   assert_output_contains "$mort_help" "default uses the selected model's advertised default" || return 1
   assert_output_contains "$init_help" "selected provider and model" || return 1
@@ -503,6 +606,9 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "stays active across plans and fresh sessions until Ctrl-C" || return 1
   assert_output_contains "$mort_help" "Watcher status is" || return 1
   assert_output_contains "$mort_help" "Interactive" || return 1
+  assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
+  assert_output_contains "$follow_help" "JSON events, hidden reasoning, and thinking content are never" || return 1
+  assert_output_contains "$follow_help" "messages are written to stderr" || return 1
 
   assert_output_contains "$config_help" "agent" || return 1
   assert_output_contains "$config_help" "codex, claude" || return 1
@@ -526,11 +632,14 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
+  assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.8.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.9.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
+  printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
+  assert_contains "$install_prefix/share/lemurs/lib/jsonl-decode.awk" "function json_string"
 }
 
 test_init_and_config_precedence() {
@@ -579,7 +688,7 @@ test_mort_model_config_and_precedence() {
   write_active_plan global-model 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-model) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model global/model" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model global/model" || return 1
   case "$global_output" in *"model: global/model"*) ;; *) fail "global model was not included in startup output"; return 1 ;; esac
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-model project/model >/dev/null || return 1
@@ -590,12 +699,12 @@ test_mort_model_config_and_precedence() {
   write_active_plan project-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-model >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model project/model" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model project/model" || return 1
 
   write_active_plan invocation-model 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-model --model invocation/model) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model invocation/model" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/model" || return 1
   case "$invocation_output" in *"model: invocation/model"*) ;; *) fail "invocation model was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `invocation/model`'
@@ -609,7 +718,7 @@ test_mort_model_launch_paths_and_morris_isolation() {
   write_active_plan codex-autonomous-model 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --agent codex --autonomous --model o3 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model o3" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
 
   write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
@@ -623,7 +732,7 @@ test_mort_model_launch_paths_and_morris_isolation() {
   write_active_plan claude-autonomous-model 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --agent claude --autonomous --model sonnet >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model sonnet -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet -p" || return 1
 
   write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -711,7 +820,7 @@ test_mort_reasoning_effort_config_and_precedence() {
   write_active_plan global-reasoning 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-reasoning) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=xhigh" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=xhigh" || return 1
   case "$global_output" in *"reasoning effort: xhigh"*) ;; *) fail "global reasoning effort was not included in startup output"; return 1 ;; esac
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort medium >/dev/null || return 1
@@ -722,12 +831,12 @@ test_mort_reasoning_effort_config_and_precedence() {
   write_active_plan project-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-reasoning >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=medium" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=medium" || return 1
 
   write_active_plan invocation-reasoning 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-reasoning --reasoning-effort low) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=low" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   case "$invocation_output" in *"reasoning effort: low"*) ;; *) fail "invocation reasoning effort was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `low`'
@@ -741,7 +850,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   write_active_plan codex-autonomous-reasoning 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-reasoning --agent codex --autonomous --model o3 --reasoning-effort high >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model o3 -c model_reasoning_effort=high" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3 -c model_reasoning_effort=high" || return 1
 
   write_active_plan codex-interactive-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
@@ -751,7 +860,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   write_active_plan claude-autonomous-reasoning 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --agent claude --autonomous --model sonnet --reasoning-effort high >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model sonnet --effort high -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet --effort high -p" || return 1
 
   write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -772,7 +881,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   write_active_plan provider-default-reasoning 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
   default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default-reasoning --agent codex --autonomous) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec -c model_reasoning_effort=low" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   case "$default_output" in *"reasoning effort: model default (low)"*) ;; *) fail "model-default reasoning effort was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/provider-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
@@ -935,6 +1044,100 @@ test_claude_starts_morris_without_synthetic_prompt() {
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Morris received a synthetic visible prompt"
 }
 
+test_jsonl_decoder_provider_fixtures() {
+  decoder="$PROJECT_DIR/lib/jsonl-decode.awk"
+  fixture="$TEST_TMP/jsonl-provider-fixtures.jsonl"
+  decoded="$TEST_TMP/jsonl-provider-fixtures.out"
+  cat >"$fixture" <<'EOF'
+{"type":"item.completed","item":{"type":"reasoning","text":"hidden thought"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"First caf\u00e9 \u03bb"}}
+{"usage":{"item":{"type":"wrong"},"input_tokens":77},"type":"item.completed","item":{"type":"agent_message","content":[{"type":"output_text","text":"Second message with snowman \u2603"}]}}
+{"type":"item.started","item":{"type":"command_execution","status":"in_progress","command":"printf hi"}}
+{"type":"item.completed","item":{"type":"command_execution","status":"completed","command":"printf hi"}}
+{"type":"item.started","item":{"type":"function_call","status":"in_progress","name":"apply_patch"}}
+{"type":"item.completed","item":{"type":"exec_command","status":"failed","error":{"message":"command failed cleanly"}}}
+{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}
+{"input_tokens":999,"item":{"status":"completed","input_tokens":888},"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":1},"status":"success"}
+{"type":"item.completed","item":{"type":"agent_message","text":"Finished normally.\nLEMURS_OUTCOME: done\nLEMURS_SUMMARY: final message\nLEMURS_VERIFICATION: ok\nLEMURS_DETAILS: none"}}
+{"type":"turn.completed","status":"success","usage":{"input_tokens":12,"cached_input_tokens":3,"output_tokens":4},"item":{"status":"completed"}}
+{"item":{"status":"completed","error":{"message":"nested item error must not win"}},"type":"turn.failed","status":"failed","error":{"message":"provider failed"}}
+{"type":"assistant","message":"Claude narration with tab\tand quote \"ok\""}
+{"type":"result","subtype":"success","result":"Claude final","total_cost_usd":0,"usage":{"input_tokens":5,"cache_creation_input_tokens":6,"cache_read_input_tokens":7,"output_tokens":8,"context_window":20}}
+not json
+{"type":"item.completed","item":{"type":"agent_message","text":"unterminated"}
+{"type":"unknown.event","message":"raw json should not leak"}
+EOF
+  awk -f "$decoder" "$fixture" >"$decoded" || return 1
+  assert_contains "$decoded" "narration	First café λ" || return 1
+  assert_contains "$decoded" "narration	Second message with snowman ☃" || return 1
+  assert_contains "$decoded" "tool	printf hi" || return 1
+  assert_contains "$decoded" "tool	apply_patch" || return 1
+  assert_contains "$decoded" "tool	command failed cleanly" || return 1
+  assert_contains "$decoded" "tool	update lib/jsonl-decode.awk" || return 1
+  assert_contains "$decoded" "final	Finished normally.\nLEMURS_OUTCOME: done" || return 1
+  assert_contains "$decoded" "status	success" || return 1
+  assert_contains "$decoded" "status	failed" || return 1
+  assert_contains "$decoded" "usage	2		1" || return 1
+  assert_contains "$decoded" "usage	12	3	4" || return 1
+  assert_contains "$decoded" "final	provider failed" || return 1
+  assert_contains "$decoded" 'narration	Claude narration with tab\tand quote "ok"' || return 1
+  assert_contains "$decoded" "final	Claude final" || return 1
+  assert_contains "$decoded" "usage	5		8	6	7	20" || return 1
+  assert_contains "$decoded" "malformed	line 15" || return 1
+  assert_contains "$decoded" "malformed	line 16" || return 1
+  assert_not_contains "$decoded" "hidden thought" || return 1
+  assert_not_contains "$decoded" "raw json should not leak" || return 1
+  assert_not_contains "$decoded" "usage	999" || return 1
+  assert_not_contains "$decoded" "usage	77" || return 1
+  assert_not_contains "$decoded" "status	completed" || return 1
+  assert_not_contains "$decoded" "nested item error must not win" || return 1
+}
+
+test_codex_nested_autonomous_session_normalization() {
+  new_repo "codex-nested-session"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan codex-nested-session || return 1
+  output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 "$LEMURS" mort codex-nested-session --autonomous --verbose) || return 1
+  assert_output_contains "$output" "Mort nested narration with café and λ" || return 1
+  assert_output_contains "$output" "bash -n bin/lemurs" || return 1
+  assert_output_contains "$output" "Mort outcome: done" || return 1
+  outcome_count=$(printf '%s\n' "$output" | grep -Foc "LEMURS_OUTCOME: done")
+  assert_equals "$outcome_count" 0 || return 1
+  assert_output_not_contains "$output" "hidden reasoning" || return 1
+  assert_output_not_contains "$output" '{"type":' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/codex-nested-session/plan.md" "### T001 [done]" || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/codex-nested-session/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" "nested codex contract" || return 1
+  assert_contains "$report_file" 'Input tokens: `42`' || return 1
+  assert_contains "$report_file" 'Cached input tokens: `7`' || return 1
+  assert_contains "$report_file" 'Output tokens: `9`' || return 1
+
+  new_repo "codex-nested-blocked"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan codex-nested-blocked || return 1
+  if blocked_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=blocked MOCK_DETAILS='nested blocker' "$LEMURS" mort codex-nested-blocked --autonomous --verbose 2>&1); then
+    fail "nested Codex blocked outcome completed the plan"
+    return 1
+  fi
+  assert_output_contains "$blocked_output" "Mort outcome: blocked" || return 1
+  assert_output_not_contains "$blocked_output" "malformed or missing outcome data" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/codex-nested-blocked/plan.md" "### T001 [blocked]" || return 1
+
+  new_repo "codex-nested-retry"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan codex-nested-retry || return 1
+  if retry_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=retry MOCK_DETAILS='nested retry' "$LEMURS" mort codex-nested-retry --autonomous --verbose 2>&1); then
+    fail "nested Codex retry outcome completed the plan"
+    return 1
+  fi
+  assert_output_contains "$retry_output" "Mort outcome: retry" || return 1
+  assert_output_not_contains "$retry_output" "malformed or missing outcome data" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/codex-nested-retry/plan.md" "### T001 [pending]" || return 1
+}
+
 test_morris_plan_deletion_request() {
   new_repo "morris-delete"
   cd "$TEST_REPO" || return 1
@@ -981,10 +1184,30 @@ test_mort_order_reports_and_completion() {
   assert_equals "$report_count" 2 || return 1
   assert_output_contains "$mort_output" "Mort outcome: done" || return 1
   assert_output_contains "$mort_output" "Plan completed: ordered" || return 1
+  assert_output_contains "$mort_output" "Plan: ordered" || return 1
+  assert_output_contains "$mort_output" "Task 1/2: T001 - Implement the first objective" || return 1
+  assert_output_contains "$mort_output" "Task 2/2: T002 - Implement the second objective" || return 1
+  assert_output_contains "$mort_output" "Mort session finished: status success, elapsed" || return 1
+  assert_output_contains "$mort_output" "Run summary: completed in" || return 1
+  assert_output_contains "$mort_output" "sessions: 2; input tokens: 2468; cached input tokens: 400; output tokens: 112" || return 1
+  grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous input tokens were not retained exactly" || return 1
+  grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous cached tokens were not retained exactly" || return 1
+  grep -Fq -- 'Output tokens: `56`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous output tokens were not retained exactly" || return 1
+  grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous unavailable context was not retained" || return 1
+  if grep -Fq -- '## Automatic Commit' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md; then
+    fail "non-commit reports gained automatic commit metadata"
+    return 1
+  fi
   remaining_captures=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' | wc -l | tr -d ' ')
   if [ "$remaining_captures" -ne 0 ]; then
     find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.mort-output.*' >&2
     fail "Mort follower output stream was not cleaned up"
+    return 1
+  fi
+  remaining_event_streams=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.run-events.*' | wc -l | tr -d ' ')
+  if [ "$remaining_event_streams" -ne 0 ]; then
+    find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.run-events.*' >&2
+    fail "autonomous run event stream was not cleaned up"
     return 1
   fi
   remaining_task_temps=$(find "$TEST_REPO/mort-tmp" -type f -name 'lemurs-mort-task.*' | wc -l | tr -d ' ')
@@ -1012,19 +1235,17 @@ test_mort_one_task_composes_with_execution_options() {
   assert_equals "$report_count" 1 || return 1
   assert_output_not_contains "$one_task_output" "Plan completed:" || return 1
 
-  completion_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort single-step --one-task --autonomous) || return 1
+  completion_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_PROGRESS=visible-verbose-progress "$LEMURS" mort single-step --one-task --autonomous --verbose) || return 1
   assert_contains "$plan_file" "status: completed" || return 1
   assert_output_contains "$completion_output" "Plan completed: single-step"
+  assert_output_contains "$completion_output" "visible-verbose-progress"
 }
 
 test_mort_commit_flag() {
   new_repo "mort-commit"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  git config user.name "Lemurs Test" || return 1
-  git config user.email "lemurs-test@example.invalid" || return 1
-  git add .gitignore || return 1
-  git commit -qm "Initialize repository" || return 1
+  prepare_commit_repo || return 1
   activate_plan commit-tasks 2 || return 1
   mkdir -p "$TEST_REPO/implementation"
 
@@ -1036,8 +1257,18 @@ test_mort_commit_flag() {
   git ls-files --error-unmatch implementation/T001.txt >/dev/null 2>&1 || fail "the first task changes were not committed" || return 1
   git ls-files --error-unmatch implementation/T002.txt >/dev/null 2>&1 || fail "the second task changes were not committed" || return 1
   [ -z "$(git status --porcelain)" ] || fail "--commit left task changes uncommitted" || return 1
-  assert_output_contains "$commit_output" "Committed task: Implement the first objective" || return 1
-  assert_output_contains "$commit_output" "Committed task: Implement the second objective" || return 1
+  assert_output_contains "$commit_output" "Automatic commit: created" || return 1
+  assert_output_contains "$commit_output" "- Implement the first objective" || return 1
+  assert_output_contains "$commit_output" "- Implement the second objective" || return 1
+  first_hash=$(git log --format='%H|%s' | awk -F'|' '$2 == "Implement the first objective" { print $1; exit }')
+  second_hash=$(git log --format='%H|%s' | awk -F'|' '$2 == "Implement the second objective" { print $1; exit }')
+  first_report=$(find "$TEST_REPO/.lemurs/plans/commit-tasks/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  second_report=$(find "$TEST_REPO/.lemurs/plans/commit-tasks/runs" -type f -name '*-T002*.md' | sed -n '1p')
+  assert_contains "$first_report" '## Automatic Commit' || return 1
+  assert_contains "$first_report" 'Result: `created`' || return 1
+  assert_contains "$first_report" "Hash: \`$first_hash\`" || return 1
+  assert_contains "$first_report" 'Title: `Implement the first objective`' || return 1
+  assert_contains "$second_report" "Hash: \`$second_hash\`" || return 1
 
   activate_plan blocked-commit || return 1
   commit_count=$(git rev-list --count HEAD) || return 1
@@ -1055,6 +1286,90 @@ test_mort_commit_flag() {
     return 1
   fi
   assert_not_contains "$MOCK_LOG" "PROVIDER="
+}
+
+test_mort_commit_nonattempts_and_failures() {
+  new_repo "mort-commit-nonattempts"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+
+  activate_plan commit-blocked || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort commit-blocked --commit >/dev/null 2>&1; then
+    fail "commit-enabled blocked task succeeded"
+    return 1
+  fi
+  blocked_report=$(find "$TEST_REPO/.lemurs/plans/commit-blocked/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$blocked_report" 'Result: `not attempted`' || return 1
+  assert_contains "$blocked_report" 'Reason: `blocked`' || return 1
+
+  activate_plan commit-retry || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" mort commit-retry --commit >/dev/null 2>&1; then
+    fail "commit-enabled retry task succeeded"
+    return 1
+  fi
+  retry_report=$(find "$TEST_REPO/.lemurs/plans/commit-retry/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$retry_report" 'Result: `not attempted`' || return 1
+  assert_contains "$retry_report" 'Reason: `retry`' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+
+  activate_plan commit-interactive || return 1
+  interactive_output=$(printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort commit-interactive --interactive --commit) || return 1
+  assert_output_contains "$interactive_output" "Automatic commit: created" || return 1
+  interactive_report=$(find "$TEST_REPO/.lemurs/plans/commit-interactive/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$interactive_report" 'Result: `created`' || return 1
+
+  new_repo "mort-staging-failure"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan staging-failure || return 1
+  mkdir -p "$TEST_REPO/implementation"
+  staging_stdout="$TEST_HOME/staging.out"
+  staging_stderr="$TEST_HOME/staging.err"
+  env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" MOCK_GIT_FAIL_PHASE=staging \
+    "$LEMURS" mort staging-failure --commit >"$staging_stdout" 2>"$staging_stderr" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/staging-failure/plan.md" 'status: completed' || return 1
+  assert_contains "$staging_stdout" 'Automatic commit: failed during staging; task remains done' || return 1
+  assert_not_contains "$staging_stdout" 'mock git staging' || return 1
+  assert_contains "$staging_stderr" 'automatic commit failed during staging for T001; task remains done' || return 1
+  assert_contains "$staging_stderr" 'mock git staging stdout' || return 1
+  assert_contains "$staging_stderr" 'mock git staging diagnostic' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+  [ -n "$(git status --porcelain)" ] || fail "staging failure did not retain worktree changes" || return 1
+  staging_report=$(find "$TEST_REPO/.lemurs/plans/staging-failure/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$staging_report" 'Result: `failed`' || return 1
+  assert_contains "$staging_report" 'Phase: `staging`' || return 1
+  assert_contains "$staging_report" '    mock git staging stdout' || return 1
+  assert_contains "$staging_report" '    mock git staging diagnostic' || return 1
+
+  new_repo "mort-combined-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan combined-commit 2 || return 1
+  mkdir -p "$TEST_REPO/implementation"
+  commit_once="$TEST_HOME/commit-failed"
+  combined_stdout="$TEST_HOME/combined.out"
+  combined_stderr="$TEST_HOME/combined.err"
+  env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" MOCK_GIT_FAIL_PHASE=commit \
+    MOCK_GIT_FAIL_ONCE_FILE="$commit_once" "$LEMURS" mort combined-commit --commit >"$combined_stdout" 2>"$combined_stderr" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/combined-commit/plan.md" 'status: completed' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 2 || return 1
+  assert_equals "$(git log -1 --format=%s)" 'Implement the second objective' || return 1
+  git ls-files --error-unmatch implementation/T001.txt >/dev/null 2>&1 || fail "combined commit omitted retained T001 changes" || return 1
+  git ls-files --error-unmatch implementation/T002.txt >/dev/null 2>&1 || fail "combined commit omitted T002 changes" || return 1
+  [ -z "$(git status --porcelain)" ] || fail "later successful commit did not consume retained changes" || return 1
+  assert_contains "$combined_stdout" 'Automatic commit: failed during commit; task remains done' || return 1
+  assert_contains "$combined_stdout" 'Automatic commit: created' || return 1
+  assert_not_contains "$combined_stdout" 'mock git commit' || return 1
+  assert_contains "$combined_stderr" 'mock git commit diagnostic' || return 1
+  assert_contains "$combined_stderr" 'the Git worktree is dirty before T002' || return 1
+  failed_report=$(find "$TEST_REPO/.lemurs/plans/combined-commit/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  created_report=$(find "$TEST_REPO/.lemurs/plans/combined-commit/runs" -type f -name '*-T002*.md' | sed -n '1p')
+  assert_contains "$failed_report" 'Phase: `commit`' || return 1
+  assert_contains "$failed_report" '    mock git commit diagnostic' || return 1
+  assert_contains "$created_report" 'Result: `created`'
 }
 
 test_latest_uses_updated_time() {
@@ -1078,6 +1393,7 @@ test_created_metadata_is_immutable() {
     fail "failed Morris session unexpectedly succeeded"
     return 1
   fi
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/creation-time" ] || fail "failed Morris retained its plan lock" || return 1
   plan_file="$TEST_REPO/.lemurs/plans/creation-time/plan.md"
   created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file")
   updated=$(sed -n 's/^updated:[[:space:]]*//p' "$plan_file")
@@ -1179,6 +1495,8 @@ test_blocker_and_morris_recovery() {
   assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
   blocked_reports=$(find "$TEST_REPO/.lemurs/plans/blocked-work/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$blocked_reports" 2 || return 1
+  grep -Fq -- 'Started: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run telemetry" || return 1
+  grep -Fq -- 'Input tokens: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run tokens" || return 1
   revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris blocked-work) || return 1
   assert_output_not_contains "$revision_output" "Approve and apply this revision?" || return 1
   assert_output_not_contains "$revision_output" "Approve and activate this plan?" || return 1
@@ -1228,6 +1546,8 @@ test_retry_malformed_and_interruption() {
     fail "malformed agent result succeeded"
     return 1
   fi
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed Mort retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/retryable" ] || fail "failed Mort retained its plan lock" || return 1
   plan_file="$TEST_REPO/.lemurs/plans/retryable/plan.md"
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   first_report=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | sed -n '1p')
@@ -1236,7 +1556,9 @@ test_retry_malformed_and_interruption() {
     fail "interrupted agent result succeeded"
     return 1
   fi
-  assert_contains "$MOCK_LOG" "ARGS=exec --model unavailable/model" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "provider failure retained Mort's repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/retryable" ] || fail "provider failure retained Mort's plan lock" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model unavailable/model" || return 1
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
@@ -1256,6 +1578,11 @@ test_interactive_confirmation() {
   report_count=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
   grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md
+  grep -Fq -- 'Input tokens: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || fail "interactive telemetry did not remain unavailable" || return 1
+  if printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive --verbose >/dev/null 2>&1; then
+    fail "interactive Mort accepted --verbose"
+    return 1
+  fi
 }
 
 test_mort_follow_validation() {
@@ -1278,6 +1605,11 @@ test_mort_follow_validation() {
     fi
     assert_output_contains "$invalid_output" "--follow cannot be combined with a plan, --latest, or Mort execution options" || return 1
   done
+  if follow_invalid_output=$(HOME="$TEST_HOME" "$LEMURS" follow selected-plan 2>&1); then
+    fail "lemurs follow accepted a plan argument"
+    return 1
+  fi
+  assert_output_contains "$follow_invalid_output" "lemurs follow does not accept a plan or execution arguments" || return 1
 }
 
 test_mort_follow_streams_continuously() {
@@ -1303,7 +1635,7 @@ EOF
   : >"$follow_output"
   : >"$follow_status"
   : >"$tail_log"
-  printf '%s\n' stale-autonomous-output >"$TEST_REPO/.lemurs/.mort-output.autonomous.999999"
+  printf '%s\n' "transcript	stale-autonomous-output" >"$TEST_REPO/.lemurs/.run-events.autonomous.999999"
   printf '%s\n' stale-interactive-output >"$TEST_REPO/.lemurs/.mort-output.interactive.999999"
 
   interactive_release="$TEST_REPO/release-interactive"
@@ -1328,10 +1660,10 @@ EOF
   (
     trap - INT
     exec env HOME="$TEST_HOME" PATH="$follow_bin:$PATH" SYSTEM_TAIL="$system_tail" MOCK_TAIL_LOG="$tail_log" \
-      "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+      "$LEMURS" follow --verbose >"$follow_output" 2>"$follow_status"
   ) &
   follow_pid=$!
-  wait_for_contains "$follow_status" "waiting for autonomous Mort runs" || return 1
+  wait_for_contains "$follow_status" "waiting for autonomous runs" || return 1
   [ ! -d "$TEST_REPO/.lemurs/.lock" ] || fail "the Mort follower acquired the repository lock" || return 1
   sleep 0.2
   assert_not_contains "$follow_output" stale-autonomous-output || return 1
@@ -1383,10 +1715,59 @@ EOF
   follow_exit=$?
   follow_pid=""
   assert_equals "$follow_exit" 130 || return 1
-  assert_contains "$follow_status" "following autonomous Mort run" || return 1
-  assert_contains "$follow_status" "autonomous Mort run finished; waiting for the next run" || return 1
+  assert_contains "$follow_status" "following autonomous run" || return 1
+  assert_contains "$follow_status" "autonomous run finished; waiting for the next run" || return 1
   followed_invocations=$(grep -c -- '-n +1 -f' "$tail_log")
   assert_equals "$followed_invocations" 2 || return 1
+}
+
+test_follow_concise_suppresses_transcript() {
+  new_repo "concise-follow"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan concise-follow || return 1
+  follow_output="$TEST_REPO/concise-follower.out"
+  follow_status="$TEST_REPO/concise-follower.err"
+  ready_file="$TEST_REPO/concise-ready"
+  release_file="$TEST_REPO/concise-release"
+  : >"$follow_output"
+  : >"$follow_status"
+  follow_pid=""
+  mort_pid=""
+  concise_cleanup() {
+    : >"$release_file"
+    if [ -n "$follow_pid" ]; then
+      kill -TERM "$follow_pid" 2>/dev/null || true
+      wait "$follow_pid" 2>/dev/null || true
+    fi
+    if [ -n "$mort_pid" ]; then
+      wait "$mort_pid" 2>/dev/null || true
+    fi
+  }
+  trap concise_cleanup EXIT
+
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" "$LEMURS" follow >"$follow_output" 2>"$follow_status"
+  ) &
+  follow_pid=$!
+  wait_for_contains "$follow_status" "waiting for autonomous runs" || return 1
+  env HOME="$TEST_HOME" MOCK_PROGRESS=concise-hidden-progress MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" \
+    "$LEMURS" mort concise-follow --autonomous >"$TEST_REPO/mort.out" 2>"$TEST_REPO/mort.err" &
+  mort_pid=$!
+  wait_for_file "$ready_file" || return 1
+  sleep 0.2
+  assert_not_contains "$follow_output" concise-hidden-progress || return 1
+  : >"$release_file"
+  wait "$mort_pid" || return 1
+  mort_pid=""
+  wait_for_contains "$follow_output" "Mort outcome: done" || return 1
+  assert_not_contains "$follow_output" concise-hidden-progress || return 1
+  kill -TERM "$follow_pid" || return 1
+  wait "$follow_pid"
+  follow_exit=$?
+  follow_pid=""
+  assert_equals "$follow_exit" 130 || return 1
 }
 
 test_mort_follow_ctrl_c_cleanup() {
@@ -1426,7 +1807,7 @@ EOF
   owner_pid=$!
   mkdir "$TEST_REPO/.lemurs/.lock" || return 1
   printf '%s\n' "$owner_pid" >"$TEST_REPO/.lemurs/.lock/pid"
-  printf '%s\n' ctrl-c-live-progress >"$TEST_REPO/.lemurs/.mort-output.autonomous.$owner_pid"
+  printf '%s\n' "transcript	ctrl-c-live-progress" >"$TEST_REPO/.lemurs/.run-events.autonomous.$owner_pid"
 
   (
     wait_for_file "$follower_pid_file" || exit 1
@@ -1438,7 +1819,7 @@ EOF
 
   bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' signal-launcher "$follower_pid_file" \
     env HOME="$TEST_HOME" PATH="$follow_bin:$PATH" SYSTEM_TAIL="$system_tail" MOCK_TAIL_LOG="$tail_log" \
-    "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+    "$LEMURS" follow --verbose >"$follow_output" 2>"$follow_status"
   follow_exit=$?
   wait "$signal_helper_pid" || return 1
   signal_helper_pid=""
@@ -1454,7 +1835,7 @@ EOF
   kill "$owner_pid" 2>/dev/null || true
   wait "$owner_pid" 2>/dev/null || true
   owner_pid=""
-  rm -f "$TEST_REPO/.lemurs/.lock/pid" "$TEST_REPO/.lemurs/.mort-output.autonomous.$finished_owner_pid"
+  rm -f "$TEST_REPO/.lemurs/.lock/pid" "$TEST_REPO/.lemurs/.run-events.autonomous.$finished_owner_pid"
   rmdir "$TEST_REPO/.lemurs/.lock" || return 1
 }
 
@@ -1486,10 +1867,10 @@ test_mort_follow_spans_julien_recovery() {
 
   (
     trap - INT
-    exec env HOME="$TEST_HOME" "$LEMURS" mort --follow >"$follow_output" 2>"$follow_status"
+    exec env HOME="$TEST_HOME" "$LEMURS" follow --verbose >"$follow_output" 2>"$follow_status"
   ) &
   follow_pid=$!
-  wait_for_contains "$follow_status" "waiting for autonomous Mort runs" || return 1
+  wait_for_contains "$follow_status" "waiting for autonomous runs" || return 1
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
     MOCK_PROGRESS=julien-mort-progress MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" \
     MOCK_REVIEW=approve "$LEMURS" julien followed-julien >"$TEST_REPO/julien.out" 2>"$TEST_REPO/julien.err" &
@@ -1499,15 +1880,122 @@ test_mort_follow_spans_julien_recovery() {
   : >"$release_file"
   wait "$julien_pid" || return 1
   julien_pid=""
-  wait_for_contains "$follow_output" "LEMURS_OUTCOME: done" || return 1
-  wait_for_contains "$follow_status" "autonomous Mort run finished" || return 1
-  assert_contains "$follow_output" "LEMURS_OUTCOME: blocked" || return 1
+  wait_for_contains "$follow_output" "Mort outcome: done" || return 1
+  wait_for_contains "$follow_status" "autonomous run finished" || return 1
+  assert_contains "$follow_output" "Mort outcome: blocked" || return 1
   assert_not_contains "$follow_output" "LEMURS_REVIEW:" || return 1
   kill -TERM "$follow_pid" || return 1
   wait "$follow_pid"
   follow_exit=$?
   follow_pid=""
   assert_equals "$follow_exit" 130
+}
+
+test_julien_first_follow_replays_nested_mort() {
+  new_repo "julien-first-follow"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan julien-first-follow || return 1
+
+  ready_file="$TEST_REPO/julien-first-ready"
+  release_file="$TEST_REPO/julien-first-release"
+  concise_output="$TEST_REPO/concise-follower.out"
+  concise_status="$TEST_REPO/concise-follower.err"
+  verbose_output="$TEST_REPO/verbose-follower.out"
+  verbose_status="$TEST_REPO/verbose-follower.err"
+  julien_output="$TEST_REPO/julien.out"
+  julien_status="$TEST_REPO/julien.err"
+  follow_tmp="$TEST_REPO/follow-tmp"
+  mkdir -p "$follow_tmp"
+  : >"$concise_output"
+  : >"$concise_status"
+  : >"$verbose_output"
+  : >"$verbose_status"
+  julien_pid=""
+  concise_pid=""
+  verbose_pid=""
+  julien_first_cleanup() {
+    : >"$release_file"
+    if [ -n "$concise_pid" ]; then
+      kill -TERM "$concise_pid" 2>/dev/null || true
+      wait "$concise_pid" 2>/dev/null || true
+    fi
+    if [ -n "$verbose_pid" ]; then
+      kill -TERM "$verbose_pid" 2>/dev/null || true
+      wait "$verbose_pid" 2>/dev/null || true
+    fi
+    if [ -n "$julien_pid" ]; then
+      wait "$julien_pid" 2>/dev/null || true
+    fi
+  }
+  trap julien_first_cleanup EXIT
+
+  env HOME="$TEST_HOME" TMPDIR="$follow_tmp" MOCK_CODEX_NESTED=1 MOCK_READY_FILE="$ready_file" \
+    MOCK_RELEASE_FILE="$release_file" MOCK_WAIT_TASK=T001 \
+    "$LEMURS" julien --latest >"$julien_output" 2>"$julien_status" &
+  julien_pid=$!
+  wait_for_file "$ready_file" || return 1
+  kill -0 "$julien_pid" 2>/dev/null || fail "Julien exited before followers attached" || return 1
+
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" TMPDIR="$follow_tmp" "$LEMURS" follow >"$concise_output" 2>"$concise_status"
+  ) &
+  concise_pid=$!
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" TMPDIR="$follow_tmp" "$LEMURS" follow --verbose >"$verbose_output" 2>"$verbose_status"
+  ) &
+  verbose_pid=$!
+
+  wait_for_contains "$concise_status" "following autonomous run" || return 1
+  wait_for_contains "$verbose_status" "following autonomous run" || return 1
+  wait_for_contains "$concise_output" "Plan: julien-first-follow" || return 1
+  wait_for_contains "$concise_output" "Mort session started:" || return 1
+  wait_for_contains "$verbose_output" "Mort nested narration with café and λ" || return 1
+  wait_for_contains "$verbose_output" "bash -n bin/lemurs" || return 1
+  assert_not_contains "$concise_output" "Mort nested narration with café and λ" || return 1
+  assert_not_contains "$concise_output" "bash -n bin/lemurs" || return 1
+
+  : >"$release_file"
+  wait "$julien_pid" || return 1
+  julien_pid=""
+  wait_for_contains "$concise_output" "Mort outcome: done" || return 1
+  wait_for_contains "$verbose_output" "Mort outcome: done" || return 1
+  wait_for_contains "$concise_status" "autonomous run finished" || return 1
+  wait_for_contains "$verbose_status" "autonomous run finished" || return 1
+
+  for followed_output in "$concise_output" "$verbose_output"; do
+    assert_equals "$(grep -Fc -- "Plan: julien-first-follow" "$followed_output")" 1 || return 1
+    assert_equals "$(grep -Fc -- "Mort attempt 1/4 for task 1/1" "$followed_output")" 1 || return 1
+    assert_equals "$(grep -Fc -- "Mort session started:" "$followed_output")" 1 || return 1
+    assert_equals "$(grep -Fc -- "Mort outcome: done" "$followed_output")" 1 || return 1
+    assert_not_contains "$followed_output" 'LEMURS_OUTCOME:' || return 1
+    assert_not_contains "$followed_output" 'hidden reasoning' || return 1
+    assert_not_contains "$followed_output" '{"type":' || return 1
+  done
+  assert_equals "$(grep -Fc -- "Mort nested narration with café and λ" "$verbose_output")" 1 || return 1
+  assert_equals "$(grep -Fc -- "bash -n bin/lemurs" "$verbose_output")" 2 || return 1
+  assert_equals "$(grep -Fc -- "update lib/jsonl-decode.awk" "$verbose_output")" 2 || return 1
+  assert_not_contains "$concise_output" "update lib/jsonl-decode.awk" || return 1
+
+  kill -TERM "$concise_pid" || return 1
+  wait "$concise_pid"
+  concise_exit=$?
+  concise_pid=""
+  kill -TERM "$verbose_pid" || return 1
+  wait "$verbose_pid"
+  verbose_exit=$?
+  verbose_pid=""
+  assert_equals "$concise_exit" 130 || return 1
+  assert_equals "$verbose_exit" 130 || return 1
+  trap - EXIT
+
+  assert_contains "$TEST_REPO/.lemurs/plans/julien-first-follow/plan.md" "status: completed" || return 1
+  remaining_streams=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type f -name '.run-events.autonomous.*' | wc -l | tr -d ' ')
+  assert_equals "$remaining_streams" 0 || return 1
+  remaining_follow_dirs=$(find "$follow_tmp" -maxdepth 1 -type d -name 'lemurs-follow.*' | wc -l | tr -d ' ')
+  assert_equals "$remaining_follow_dirs" 0
 }
 
 test_revision_preserves_completed_tasks() {
@@ -1593,36 +2081,220 @@ test_julien_direct_completion_retries_and_limits() {
   assert_contains "$TEST_REPO/.lemurs/plans/julien-direct/plan.md" "status: completed" || return 1
   direct_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
   assert_equals "$direct_sessions" 2 || return 1
+  assert_output_contains "$direct_output" "Plan: julien-direct" || return 1
+  assert_output_contains "$direct_output" "Mort attempt 1/4 for task 1/2: T001" || return 1
+  assert_output_contains "$direct_output" "Mort attempt 1/4 for task 2/2: T002" || return 1
+  assert_output_contains "$direct_output" "Run summary: completed in" || return 1
+  assert_output_contains "$direct_output" "sessions: 2; input tokens: 2468; cached input tokens: 400; output tokens: 112" || return 1
   assert_output_contains "$direct_output" "Plan completed: julien-direct" || return 1
 
   activate_plan julien-retry || return 1
   retry_state="$TEST_REPO/retry-state"
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,retry,done \
-    "$LEMURS" julien julien-retry --max-retries 2 >/dev/null || return 1
+  retry_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,retry,done \
+    "$LEMURS" julien julien-retry --max-retries 2) || return 1
   retry_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
   assert_equals "$retry_sessions" 3 || return 1
+  assert_output_contains "$retry_output" "Mort attempt 1/3 for task 1/1: T001" || return 1
+  assert_output_contains "$retry_output" "Next: retry Mort for T001 (2/3)" || return 1
+  assert_output_contains "$retry_output" "Mort attempt 3/3 for task 1/1: T001" || return 1
+  assert_output_contains "$retry_output" "Run summary: completed in" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/julien-retry/plan.md" "status: completed" || return 1
 
   activate_plan retry-limit || return 1
   : >"$MOCK_LOG"
-  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" julien retry-limit --max-retries 0 >/dev/null 2>&1; then
+  limit_output="$TEST_REPO/retry-limit.out"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" julien retry-limit --max-retries 0 >"$limit_output" 2>&1; then
     fail "Julien succeeded after exhausting its retry limit"
     return 1
   fi
+  assert_contains "$limit_output" "Mort attempt 1/1 for task 1/1: T001" || return 1
+  assert_contains "$limit_output" "Julien escalation: Mort retry limit exhausted." || return 1
+  assert_contains "$limit_output" "Run summary: escalated in" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/retry-limit/plan.md" "### T001 [pending]" || return 1
   limit_report=$(find "$TEST_REPO/.lemurs/plans/retry-limit/reviews" -type f -name '*.md' | sed -n '1p')
   assert_file "$limit_report" || return 1
   assert_contains "$limit_report" "Mort retry limit exhausted" || return 1
   assert_contains "$limit_report" "User decision required" || return 1
 
+  activate_plan julien-verbose || return 1
+  verbose_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_PROGRESS=julien-visible-progress "$LEMURS" julien julien-verbose --verbose) || return 1
+  assert_output_contains "$verbose_output" "julien-visible-progress" || return 1
+  assert_output_contains "$verbose_output" "Mort session finished: status success" || return 1
+  assert_output_not_contains "$verbose_output" '"type"' || return 1
+
   if HOME="$TEST_HOME" "$LEMURS" julien retry-limit --max-retries -1 >/dev/null 2>&1; then
     fail "Julien accepted a negative limit"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" julien retry-limit --commit >/dev/null 2>&1; then
-    fail "Julien accepted --commit"
+}
+
+test_julien_commit_workflows() {
+  new_repo "julien-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-commit 2 || return 1
+  mkdir -p "$TEST_REPO/implementation"
+
+  direct_output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" "$LEMURS" julien julien-commit --commit) || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/julien-commit/plan.md" 'status: completed' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 3 || return 1
+  assert_equals "$(git log -1 --format=%s)" 'Implement the second objective' || return 1
+  assert_output_contains "$direct_output" 'Automatic commit: created' || return 1
+  assert_equals "$(printf '%s\n' "$direct_output" | grep -Fc -- 'Automatic commit: created')" 2 || return 1
+  for julien_task in T001 T002; do
+    julien_report=$(find "$TEST_REPO/.lemurs/plans/julien-commit/runs" -type f -name "*-$julien_task*.md" | sed -n '1p')
+    assert_contains "$julien_report" 'Result: `created`' || return 1
+    assert_contains "$julien_report" 'Title: `Implement the' || return 1
+  done
+
+  activate_plan julien-empty || return 1
+  empty_before=$(git rev-list --count HEAD)
+  env HOME="$TEST_HOME" "$LEMURS" julien julien-empty --commit >/dev/null || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((empty_before + 1))" || return 1
+  assert_equals "$(git show --format= --name-only HEAD | sed -n '/./p' | wc -l | tr -d ' ')" 0 || return 1
+
+  activate_plan julien-retry-commit || return 1
+  retry_state="$TEST_HOME/julien-retry-state"
+  retry_file="$TEST_REPO/retry-implementation.txt"
+  retry_before=$(git rev-list --count HEAD)
+  retry_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    MOCK_IMPLEMENT_FILE="$retry_file" "$LEMURS" julien julien-retry-commit --commit --max-retries 1) || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((retry_before + 1))" || return 1
+  assert_equals "$(printf '%s\n' "$retry_output" | grep -Fc -- 'Automatic commit: created')" 1 || return 1
+  retry_reports="$TEST_REPO/.lemurs/plans/julien-retry-commit/runs"
+  grep -Fl -- 'Reason: `retry`' "$retry_reports"/*.md >/dev/null || fail "Julien retry report did not record a non-attempt" || return 1
+  grep -Fl -- 'Result: `created`' "$retry_reports"/*.md >/dev/null || fail "eventual Julien success did not record its commit" || return 1
+
+  activate_plan julien-recovered-commit || return 1
+  recovery_state="$TEST_HOME/julien-recovery-state"
+  recovery_file="$TEST_REPO/recovery-implementation.txt"
+  recovery_before=$(git rev-list --count HEAD)
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_IMPLEMENT_FILE="$recovery_file" MOCK_REVIEW=approve "$LEMURS" julien julien-recovered-commit --commit >/dev/null || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((recovery_before + 1))" || return 1
+  recovery_reports="$TEST_REPO/.lemurs/plans/julien-recovered-commit/runs"
+  grep -Fl -- 'Reason: `blocked`' "$recovery_reports"/*.md >/dev/null || fail "Julien blocker report did not record a non-attempt" || return 1
+  grep -Fl -- 'Result: `created`' "$recovery_reports"/*.md >/dev/null || fail "recovered Julien task did not commit once" || return 1
+
+  new_repo "julien-dirty-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-dirty-commit || return 1
+  printf '%s\n' unrelated >"$TEST_REPO/unrelated.txt"
+  : >"$MOCK_LOG"
+  if HOME="$TEST_HOME" "$LEMURS" julien julien-dirty-commit --commit >/dev/null 2>&1; then
+    fail "Julien --commit accepted a dirty worktree"
+    return 1
   fi
+  assert_not_contains "$MOCK_LOG" 'PROVIDER=' || return 1
+
+  new_repo "julien-escalated-commit"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-escalated-commit || return 1
+  escalation_before=$(git rev-list --count HEAD)
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_REVIEW=escalate \
+    MOCK_IMPLEMENT_FILE="$TEST_REPO/escalated-implementation.txt" "$LEMURS" julien julien-escalated-commit --commit >/dev/null 2>&1; then
+    fail "Julien commit escalation unexpectedly succeeded"
+    return 1
+  fi
+  assert_equals "$(git rev-list --count HEAD)" "$escalation_before" || return 1
+  escalation_report=$(find "$TEST_REPO/.lemurs/plans/julien-escalated-commit/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$escalation_report" 'Reason: `blocked`' || return 1
+  [ -n "$(git status --porcelain)" ] || fail "Julien escalation did not retain Mort edits"
+}
+
+test_julien_commit_failures_reach_followers() {
+  new_repo "julien-commit-follow"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan julien-commit-follow 2 || return 1
+
+  direct_output="$TEST_HOME/julien-direct.out"
+  direct_status="$TEST_HOME/julien-direct.err"
+  concise_output="$TEST_HOME/julien-concise.out"
+  concise_status="$TEST_HOME/julien-concise.err"
+  verbose_output="$TEST_HOME/julien-verbose.out"
+  verbose_status="$TEST_HOME/julien-verbose.err"
+  ready_file="$TEST_HOME/julien-ready"
+  release_file="$TEST_HOME/julien-release"
+  commit_once="$TEST_HOME/julien-commit-failed"
+  concise_pid=""
+  verbose_pid=""
+  julien_pid=""
+  julien_commit_follow_cleanup() {
+    : >"$release_file"
+    if [ -n "$concise_pid" ]; then
+      kill -TERM "$concise_pid" 2>/dev/null || true
+      wait "$concise_pid" 2>/dev/null || true
+    fi
+    if [ -n "$verbose_pid" ]; then
+      kill -TERM "$verbose_pid" 2>/dev/null || true
+      wait "$verbose_pid" 2>/dev/null || true
+    fi
+    if [ -n "$julien_pid" ]; then
+      wait "$julien_pid" 2>/dev/null || true
+    fi
+  }
+  trap julien_commit_follow_cleanup EXIT
+
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" "$LEMURS" follow >"$concise_output" 2>"$concise_status"
+  ) &
+  concise_pid=$!
+  (
+    trap - INT
+    exec env HOME="$TEST_HOME" "$LEMURS" follow --verbose >"$verbose_output" 2>"$verbose_status"
+  ) &
+  verbose_pid=$!
+  wait_for_contains "$concise_status" 'waiting for autonomous runs' || return 1
+  wait_for_contains "$verbose_status" 'waiting for autonomous runs' || return 1
+
+  env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/followed-implementation.txt" \
+    MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" MOCK_WAIT_TASK=T001 \
+    MOCK_GIT_FAIL_PHASE=commit MOCK_GIT_FAIL_ONCE_FILE="$commit_once" \
+    "$LEMURS" julien julien-commit-follow --commit >"$direct_output" 2>"$direct_status" &
+  julien_pid=$!
+  wait_for_file "$ready_file" || return 1
+  wait_for_contains "$concise_output" 'Mort session started:' || return 1
+  : >"$release_file"
+  wait "$julien_pid" || return 1
+  julien_pid=""
+  wait_for_contains "$concise_output" 'Automatic commit: created' || return 1
+  wait_for_contains "$verbose_output" 'Automatic commit: created' || return 1
+  wait_for_contains "$concise_status" 'autonomous run finished' || return 1
+  wait_for_contains "$verbose_status" 'autonomous run finished' || return 1
+
+  kill -TERM "$concise_pid" "$verbose_pid" || return 1
+  wait "$concise_pid"
+  concise_exit=$?
+  wait "$verbose_pid"
+  verbose_exit=$?
+  concise_pid=""
+  verbose_pid=""
+  assert_equals "$concise_exit" 130 || return 1
+  assert_equals "$verbose_exit" 130 || return 1
+  created_event=$(grep -F -- 'Automatic commit: created' "$direct_output" | sed -n '1p')
+  failed_event='Automatic commit: failed during commit; task remains done'
+  [ -n "$created_event" ] || fail "direct Julien output omitted the created commit event" || return 1
+  for lifecycle_output in "$direct_output" "$concise_output" "$verbose_output"; do
+    assert_equals "$(grep -Fxc -- "$failed_event" "$lifecycle_output")" 1 || return 1
+    assert_equals "$(grep -Fxc -- "$created_event" "$lifecycle_output")" 1 || return 1
+    assert_not_contains "$lifecycle_output" 'mock git commit' || return 1
+  done
+  assert_contains "$direct_status" 'mock git commit stdout' || return 1
+  assert_contains "$direct_status" 'mock git commit diagnostic' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 2 || return 1
+  git ls-files --error-unmatch followed-implementation.txt >/dev/null 2>&1 || fail "later Julien commit omitted retained changes" || return 1
+  failed_report=$(find "$TEST_REPO/.lemurs/plans/julien-commit-follow/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$failed_report" 'Phase: `commit`' || return 1
+  assert_contains "$failed_report" '    mock git commit diagnostic'
 }
 
 test_julien_blocker_recovery_and_review_round() {
@@ -1648,8 +2320,24 @@ test_julien_blocker_recovery_and_review_round() {
   assert_equals "$morris_sessions" 5 || return 1
   assert_contains "$MOCK_LOG" "Prior Julien reviews" || return 1
   assert_contains "$MOCK_LOG" "Round 0: revise" || return 1
+  assert_output_contains "$recovery_output" "Mort attempt 1/4 for task 1/2: T001" || return 1
+  assert_output_contains "$recovery_output" "Blocker detected: T001" || return 1
+  assert_output_contains "$recovery_output" "Blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Morris proposal for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Julien review 1/2 for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Julien review outcome: revise" || return 1
+  assert_output_contains "$recovery_output" "Next: request Morris response 1/1" || return 1
+  assert_output_contains "$recovery_output" "Morris response 1/1 for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Julien review 2/2 for blocker cycle 1/10: T001" || return 1
   assert_output_contains "$recovery_output" "Recovery revision approved: recovered-plan T001" || return 1
-  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Julien retained the repository lock"
+  assert_output_contains "$recovery_output" "Mort attempt 1/4 for task 2/2: T002" || return 1
+  assert_output_contains "$recovery_output" "sessions: 7; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  assert_output_contains "$recovery_output" "Recovery revision approved: recovered-plan T001" || return 1
+  grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain exact input telemetry" || return 1
+  grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain exact cached telemetry" || return 1
+  grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/recovered-plan/runs/"*.md || fail "Julien Mort reports did not retain context fallback" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Julien retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/recovered-plan" ] || fail "Julien retained the plan lock" || return 1
 }
 
 test_julien_escalation_and_existing_blocker() {
@@ -1673,6 +2361,8 @@ test_julien_escalation_and_existing_blocker() {
   assert_contains "$review_file" "unrelated product expansion" || return 1
   assert_contains "$review_file" "Choose local or remote storage." || return 1
   assert_contains "$MOCK_LOG" "--sandbox read-only" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "escalated Julien retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/needs-decision" ] || fail "escalated Julien retained its plan lock" || return 1
 
   activate_plan no-review-round || return 1
   round_state="$TEST_REPO/round-state"
@@ -1722,6 +2412,7 @@ test_julien_repeated_blocker_and_provider_failures() {
   failed_review=$(find "$TEST_REPO/.lemurs/plans/failed-review/reviews" -type f -name '*.md' | sed -n '1p')
   assert_contains "$failed_review" "failed or returned malformed" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed Julien review retained the lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/failed-review" ] || fail "failed Julien review retained the plan lock" || return 1
 
   activate_plan malformed-recovery || return 1
   malformed_state="$TEST_REPO/malformed-state"
@@ -1767,9 +2458,9 @@ test_julien_role_configuration_and_overrides() {
     --mort-model invocation/mort --mort-reasoning-effort high \
     --morris-model invocation/morris --morris-reasoning-effort medium \
     --julien-model invocation/julien --julien-reasoning-effort low >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model invocation/mort -c model_reasoning_effort=high" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --model invocation/morris -c model_reasoning_effort=medium" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --sandbox read-only --model invocation/julien -c model_reasoning_effort=low" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/mort -c model_reasoning_effort=high" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/morris -c model_reasoning_effort=medium" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/julien -c model_reasoning_effort=low" || return 1
   assert_contains "$MOCK_LOG" "refer to yourself as Julien" || return 1
   assert_contains "$MOCK_LOG" "Do not modify any file" || return 1
 
@@ -1781,13 +2472,212 @@ test_julien_role_configuration_and_overrides() {
     --mort-model claude/mort --mort-reasoning-effort high \
     --morris-model claude/morris --morris-reasoning-effort medium \
     --julien-model claude/julien --julien-reasoning-effort low >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model claude/mort --effort high -p" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model claude/morris --effort medium -p" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--permission-mode plan --model claude/julien --effort low -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/mort --effort high -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/morris --effort medium -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode plan --model claude/julien --effort low -p" || return 1
 
   activate_plan latest-julien || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien --latest >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/latest-julien/plan.md" "status: completed"
+}
+
+test_mort_allows_different_plan_morris() {
+  new_repo "Mort plan concurrency"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan execution-plan || return 1
+  activate_plan deletion-active || return 1
+  execution_ready="$TEST_REPO/execution-ready"
+  execution_release="$TEST_REPO/execution-release"
+  interruption_ready="$TEST_REPO/interruption-ready"
+  interruption_release="$TEST_REPO/interruption-release"
+  active_pid=""
+  mort_concurrency_cleanup() {
+    : >"$execution_release"
+    : >"$interruption_release"
+    if [ -n "$active_pid" ]; then
+      wait "$active_pid" 2>/dev/null || true
+    fi
+  }
+  trap mort_concurrency_cleanup EXIT
+
+  env HOME="$TEST_HOME" MOCK_READY_FILE="$execution_ready" MOCK_RELEASE_FILE="$execution_release" \
+    MOCK_WAIT_ROLE=mort "$LEMURS" mort execution-plan >/dev/null 2>&1 &
+  active_pid=$!
+  wait_for_file "$execution_ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/execution-plan" || return 1
+  repository_owner=$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")
+  plan_owner=$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/execution-plan/pid")
+  assert_equals "$repository_owner" "$active_pid" || return 1
+  assert_equals "$plan_owner" "$active_pid" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new parallel-planning >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/parallel-planning/plan.md" "status: draft" || return 1
+  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" morris execution-plan 2>&1); then
+    fail "Morris opened the plan owned by Mort"
+    return 1
+  fi
+  assert_output_contains "$same_plan_output" "plan 'execution-plan' is locked by another Lemurs process" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+    fail "project configuration ignored Mort's repository lock"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien deletion-active >/dev/null 2>&1; then
+    fail "Julien ran concurrently with Mort"
+    return 1
+  fi
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$active_pid" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" delete-plan deletion-active --yes >/dev/null 2>&1; then
+    fail "direct deletion ignored Mort's repository lock"
+    return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/plans/deletion-active" || return 1
+
+  if deletion_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete \
+    "$LEMURS" morris deletion-active 2>&1); then
+    fail "Morris deleted a plan without the repository lock"
+    return 1
+  fi
+  assert_output_contains "$deletion_output" "cannot delete plan 'deletion-active' while repository execution is locked" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/deletion-active/plan.md" "status: active" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/deletion-active/revision.md" "status: draft" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/deletion-active/revision.md" "status: delete-requested" || return 1
+
+  if draft_deletion_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete \
+    "$LEMURS" morris --new deletion-draft 2>&1); then
+    fail "Morris deleted a new draft without the repository lock"
+    return 1
+  fi
+  assert_output_contains "$draft_deletion_output" "Plan kept: deletion-draft" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/deletion-draft/plan.md" "status: draft" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/deletion-draft/plan.md" "status: delete-requested" || return 1
+
+  : >"$execution_release"
+  wait "$active_pid" || return 1
+  active_pid=""
+  assert_contains "$TEST_REPO/.lemurs/plans/execution-plan/plan.md" "status: completed" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Mort retained the repository lock after completion" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/execution-plan" ] || fail "Mort retained its plan lock after completion" || return 1
+
+  activate_plan interrupted-execution || return 1
+  env HOME="$TEST_HOME" MOCK_READY_FILE="$interruption_ready" MOCK_RELEASE_FILE="$interruption_release" \
+    MOCK_WAIT_ROLE=mort "$LEMURS" mort interrupted-execution >/dev/null 2>&1 &
+  active_pid=$!
+  wait_for_file "$interruption_ready" || return 1
+  kill -TERM "$active_pid" || return 1
+  : >"$interruption_release"
+  if wait "$active_pid"; then
+    fail "interrupted Mort completed successfully"
+    return 1
+  fi
+  active_pid=""
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "interrupted Mort retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/interrupted-execution" ] || fail "interrupted Mort retained its plan lock" || return 1
+  trap - EXIT
+}
+
+test_julien_allows_different_plan_morris_during_recovery() {
+  new_repo "Julien plan concurrency"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan recovery-plan || return 1
+  activate_plan competing-execution || return 1
+  recovery_ready="$TEST_REPO/recovery-ready"
+  recovery_release="$TEST_REPO/recovery-release"
+  recovery_state="$TEST_REPO/recovery-state"
+  julien_pid=""
+  julien_concurrency_cleanup() {
+    : >"$recovery_release"
+    if [ -n "$julien_pid" ]; then
+      wait "$julien_pid" 2>/dev/null || true
+    fi
+  }
+  trap julien_concurrency_cleanup EXIT
+
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_REVIEW=approve MOCK_READY_FILE="$recovery_ready" MOCK_RELEASE_FILE="$recovery_release" \
+    MOCK_WAIT_ROLE=morris-recovery "$LEMURS" julien recovery-plan >/dev/null 2>&1 &
+  julien_pid=$!
+  wait_for_file "$recovery_ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/recovery-plan" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/recovery-plan/plan.md" "### T001 [blocked]" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/recovery-plan/revision.md" "status: draft" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$julien_pid" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/recovery-plan/pid")" "$julien_pid" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new recovery-side-plan >/dev/null || return 1
+  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" morris recovery-plan 2>&1); then
+    fail "Morris opened the plan owned by Julien"
+    return 1
+  fi
+  assert_output_contains "$same_plan_output" "plan 'recovery-plan' is locked by another Lemurs process" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+    fail "project configuration ignored Julien's repository lock"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" mort competing-execution >/dev/null 2>&1; then
+    fail "Mort ran concurrently with Julien"
+    return 1
+  fi
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$julien_pid" || return 1
+
+  : >"$recovery_release"
+  wait "$julien_pid" || return 1
+  julien_pid=""
+  trap - EXIT
+  assert_contains "$TEST_REPO/.lemurs/plans/recovery-plan/plan.md" "status: completed" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/recovery-plan/revision.md" ] || fail "Julien retained an applied recovery revision" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Julien retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/recovery-plan" ] || fail "Julien retained its plan lock" || return 1
+}
+
+test_morris_meetings_lock_only_their_plan() {
+  new_repo "Morris plan concurrency"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  meeting_ready="$TEST_REPO/meeting-ready"
+  meeting_release="$TEST_REPO/meeting-release"
+  morris_pid=""
+  morris_concurrency_cleanup() {
+    : >"$meeting_release"
+    if [ -n "$morris_pid" ]; then
+      wait "$morris_pid" 2>/dev/null || true
+    fi
+  }
+  trap morris_concurrency_cleanup EXIT
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_READY_FILE="$meeting_ready" MOCK_RELEASE_FILE="$meeting_release" \
+    MOCK_WAIT_ROLE=morris "$LEMURS" morris --new meeting-one >/dev/null 2>&1 &
+  morris_pid=$!
+  wait_for_file "$meeting_ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/meeting-one" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/meeting-one/pid")" "$morris_pid" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Morris claimed the repository execution lock" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new meeting-two >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/meeting-two/plan.md" "status: draft" || return 1
+  if same_meeting_output=$(HOME="$TEST_HOME" "$LEMURS" morris meeting-one 2>&1); then
+    fail "a second Morris meeting opened the locked plan"
+    return 1
+  fi
+  assert_output_contains "$same_meeting_output" "plan 'meeting-one' is locked by another Lemurs process" || return 1
+  if deletion_output=$(HOME="$TEST_HOME" "$LEMURS" delete-plan meeting-one --yes 2>&1); then
+    fail "direct deletion ignored Morris's plan lock"
+    return 1
+  fi
+  assert_output_contains "$deletion_output" "plan 'meeting-one' is locked by another Lemurs process" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed deletion retained the repository lock" || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "project configuration retained the repository lock" || return 1
+
+  : >"$meeting_release"
+  wait "$morris_pid" || return 1
+  morris_pid=""
+  trap - EXIT
+  assert_contains "$TEST_REPO/.lemurs/plans/meeting-one/plan.md" "status: draft" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/meeting-one" ] || fail "Morris retained its plan lock" || return 1
 }
 
 test_lock_rejects_concurrent_change() {
@@ -1871,10 +2761,13 @@ run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noni
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
 run_test "Claude Morris uses hidden guidance without a synthetic prompt" test_claude_starts_morris_without_synthetic_prompt
+run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
+run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morris_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "--commit creates one task-titled commit per successful task" test_mort_commit_flag
+run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
@@ -1884,15 +2777,22 @@ run_test "malformed output and interruptions remain pending" test_retry_malforme
 run_test "interactive Mort confirmation" test_interactive_confirmation
 run_test "Mort follow rejects execution arguments" test_mort_follow_validation
 run_test "Mort follow streams sequential autonomous runs continuously" test_mort_follow_streams_continuously
+run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup
 run_test "Mort follow spans every Mort portion of a Julien recovery" test_mort_follow_spans_julien_recovery
+run_test "Julien-first followers replay and follow nested Mort output" test_julien_first_follow_replays_nested_mort
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
 run_test "Morris uses one in-session approval and normalizes retained revisions" test_revision_candidates_and_single_approval
 run_test "Julien completes directly, retries, and enforces retry limits" test_julien_direct_completion_retries_and_limits
+run_test "Julien commits only eventual successful Mort attempts" test_julien_commit_workflows
+run_test "Julien automatic commit failures stream identically to followers" test_julien_commit_failures_reach_followers
 run_test "Julien recovers blockers through one Morris review response" test_julien_blocker_recovery_and_review_round
 run_test "Julien escalates decisions and enforces recovery limits" test_julien_escalation_and_existing_blocker
 run_test "Julien rejects repeated blockers and retains provider failures" test_julien_repeated_blocker_and_provider_failures
 run_test "Julien role configuration, provider overrides, and latest selection" test_julien_role_configuration_and_overrides
+run_test "Mort permits different-plan Morris and cleans repository and plan locks" test_mort_allows_different_plan_morris
+run_test "Julien permits different-plan Morris throughout blocker recovery" test_julien_allows_different_plan_morris_during_recovery
+run_test "Morris meetings lock only their target plans" test_morris_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"

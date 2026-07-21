@@ -34,15 +34,18 @@ lemurs julien email-registration
 
 `init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Morris recovery sessions receive outbound network access within the workspace-write sandbox. Interactive Morris retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
-Pass `--commit` to create a commit after every successfully completed task, using the task title as the commit message. Mort requires a clean worktree with this option so unrelated changes cannot be included; it stages all changes produced by the task and creates an empty commit when the task has no file changes. Without `--commit`, Mort does not create commits.
+Pass `--commit` to Mort or Julien to request a commit after every successfully completed task, using the task title as the commit message. A commit-enabled invocation requires a clean worktree before any provider session starts. Lemurs stages with `git add -A`, uses `git commit --allow-empty`, and records the full commit hash, so tasks without file changes still get a commit.
+
+Automatic commits are best effort. A staging or commit failure warns but leaves the task `done`, preserves the index and worktree, and does not stop later tasks or turn an otherwise successful command into a failure. A later successful automatic commit may therefore combine its task with retained edits from an earlier retry, blocker, or Git failure. Commit-enabled Mort reports include an `Automatic Commit` section recording `created`, `failed`, or `not attempted`; reports from runs without `--commit` remain unchanged. Detailed Git diagnostics go to stderr and the report, while lifecycle output and followers receive only the concise created/failed result.
 
 ```bash
 lemurs mort email-registration --commit
+lemurs julien email-registration --commit
 ```
 
 ## Commands
 
-`lemurs --help` prints a compact catalog of the seven top-level commands. Use
+`lemurs --help` prints a compact catalog of the top-level commands. Use
 command-specific help for complete usage forms, arguments, options, accepted
 values, defaults, and examples:
 
@@ -52,6 +55,7 @@ lemurs config --help
 lemurs morris --help
 lemurs mort --help
 lemurs julien --help
+lemurs follow --help
 lemurs list-plans --help
 lemurs delete-plan --help
 ```
@@ -101,33 +105,89 @@ lemurs config set julien-reasoning-effort high
 
 All three roles share the configured `agent` provider. `lemurs morris --model` and `--reasoning-effort` override Morris for one interactive meeting. `lemurs julien` accepts role-prefixed overrides such as `--mort-model`, `--morris-model`, `--julien-model`, and their reasoning-effort counterparts. Every role uses invocation, project, global, then its provider-aware default precedence.
 
+## Autonomous terminal output
+
+Autonomous Mort and Julien write lifecycle and transcript output to stdout.
+Connection, waiting, warning, and deprecation messages go to stderr. Concise
+output is the default; it suppresses provider narration and tool progress while
+showing plan and task ordinals, role boundaries, outcomes, session telemetry,
+retained report paths, and a final run summary:
+
+```text
+Plan: email-registration
+Task 1/3: T001 - Add the registration service operation
+Mort session started: codex (model: provider default, reasoning effort: model default)
+Mort session finished: status success, elapsed 5s, input 12345, cached 2000, output 856, context remaining unavailable
+Automatic commit: created 0123456789abcdef0123456789abcdef01234567 - Add the registration service operation
+Mort outcome: done
+Report: .lemurs/plans/email-registration/runs/20260719T223005Z-T001.md
+Run summary: completed in 5s; sessions: 1; input tokens: 12345; cached input tokens: 2000; output tokens: 856
+```
+
+Pass `--verbose` to autonomous Mort or Julien to add decoded provider narration
+and readable tool progress to the same lifecycle output. Verbose output never
+prints provider JSON events, hidden reasoning, or thinking content. Interactive
+Mort is unchanged and rejects `--verbose` because the interactive provider
+terminal is already live.
+
+Julien adds collaboration counters at role boundaries. Mort attempts are shown
+as `current/(max-retries + 1)`, blocker cycles as `current/max`, Morris recovery
+starts with `proposal` and then uses `response current/review-rounds`, and
+Julien reviews are shown as `current/(review-rounds + 1)`.
+
+Every fresh autonomous provider session records exact start and finish
+timestamps, elapsed seconds, provider status, final response, total input tokens,
+cached-input subset, output tokens, and current context remaining when the
+provider exposes trustworthy fields. Unsupported, malformed, or older fields are
+rendered as `unavailable`. Lemurs never infers context remaining from a model
+window by subtracting cumulative processed input. A task that was already
+blocked before Mort would launch a provider records `not run` in its retained
+report instead. Successful run totals aggregate token categories only when every
+started session provides that category; context remaining is not aggregated.
+
+TTY decoration is conservative. Capable UTF-8 terminals may receive restrained
+color and status symbols; `NO_COLOR`, redirected output, `TERM=dumb`, and
+non-UTF-8 locales use deterministic ASCII with no ANSI control sequences. The
+installation remains dependency-free beyond Bash and awk: `install.sh` installs
+the executable, built-in instructions, and bundled JSONL decoder under
+`share/lemurs/`.
+
+## Following Runs
+
+`lemurs follow` replays the active autonomous Mort or Julien run from its first
+event, follows Mort, Morris, and Julien live, stays open for later runs, and
+supports multiple simultaneous followers:
+
+```bash
+# Terminal 1
+lemurs follow --verbose
+
+# Terminal 2
+lemurs julien email-registration
+```
+
+`lemurs mort --follow [--verbose]` remains as a compatibility alias for
+`lemurs follow [--verbose]`. It prints a deprecation warning to stderr and
+rejects Mort execution arguments such as `--one-task`, `--commit`, model
+overrides, or a plan name.
+
 ## Autonomous recovery with Julien
 
 Run Julien on an active plan when implementation should continue through recoverable blockers without another interactive planning meeting:
 
 ```bash
 lemurs julien email-registration
+lemurs julien email-registration --commit
 lemurs julien --latest --max-retries 3 --max-blocker-cycles 10 --review-rounds 1
 ```
 
 Julien always runs autonomously. Each Mort task attempt, Morris recovery proposal, and Julien review gets a fresh provider session. On `retry`, Mort is retried up to the configured per-invocation limit. On `blocked`, Morris receives the approved plan, task, latest report, retained draft revision, and prior Julien reviews. Morris leaves a draft recovery revision; Julien reviews it read-only and may approve, request a bounded response, or escalate.
 
-Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, and writes an actionable report under `.lemurs/plans/PLAN/reviews/`. Limits reset whenever Julien is explicitly invoked again. Julien does not support `--commit`; dirty worktrees use Mort's normal warn-and-preserve behavior.
-
-To watch autonomous Mort progress live, keep a follower open in a second terminal:
-
-```bash
-# Terminal 1: stays active until Ctrl-C
-lemurs mort --follow
-
-# Terminal 2: run all remaining tasks, each in a fresh session
-lemurs mort email-registration
-lemurs mort --latest
-```
-
-The follower waits when no task is running, streams the full autonomous Mort invocation across all of its fresh task sessions, and then waits for the next repository-wide run regardless of plan or provider. A Julien invocation retains the same stream across all Mort portions of its recovery cycles; Morris and Julien review output is not included. The follower does not acquire the repository lock, so execution and multiple followers can run normally. Watcher status goes to stderr and Mort output goes to stdout. Interactive Mort sessions are excluded because they already display progress directly and their captured terminal output is unsuitable for following. `--follow` is standalone and cannot be combined with `--one-task` or other execution options.
+Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, and writes an actionable report under `.lemurs/plans/PLAN/reviews/`. Limits reset whenever Julien is explicitly invoked again. With `--commit`, Julien commits only a Mort attempt that eventually returns `done`; retry and blocked attempts, Morris recovery sessions, and Julien reviews never trigger a commit. A Git failure does not change retry counters, recovery policy, task progression, final status, or cleanup. Without `--commit`, dirty worktrees retain the existing warn-and-preserve behavior and no automatic-commit report section is added.
 
 Without a plan argument, Morris, Mort, Julien, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
+
+Lock contention is fail-fast. Morris locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. Mort and Julien hold both the repository execution lock and their target plan lock for their complete run: they remain mutually exclusive across the repository, and Morris cannot open the plan they are executing. Initialization, project configuration, and direct plan deletion also require the repository lock; direct deletion additionally locks its target plan. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Morris-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
 
 `list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
 
