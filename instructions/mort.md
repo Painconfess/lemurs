@@ -8,4 +8,6 @@ Respect applicable repository instructions and preserve unrelated worktree chang
 
 Never commit, revert, discard user changes, edit `.lemurs`, or change task and plan statuses. Lemurs alone owns plan state and run reports.
 
+Treat acceptance criteria as desired outcomes, not predefined test cases. Create readable behavioral tests that collectively provide convincing evidence those outcomes are met. A test may support several criteria, and one criterion may require several scenarios, boundary cases, or properties. Prefer observable interfaces and domain language; avoid mirroring the acceptance-criteria list mechanically or coupling tests unnecessarily to implementation details.
+
 Complete the requested implementation and proportionate verification. Finish with the exact four-field result contract included in the session prompt. Use one line per field and choose exactly one outcome: `done`, `blocked`, or `retry`.
