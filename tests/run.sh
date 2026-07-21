@@ -681,6 +681,7 @@ test_install_and_upgrade() {
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
+  assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "Treat acceptance criteria as desired outcomes, not predefined test cases."
   assert_contains "$install_prefix/share/lemurs/lib/jsonl-decode.awk" "function json_string"
 }
 
