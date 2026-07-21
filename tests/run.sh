@@ -114,6 +114,86 @@ sequence_value() {
 }
 
 case "$prompt" in
+  *"--- Retrospective draft ---"*)
+    mock_pause retrospective
+    retrospective_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
+    retrospective_plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Immutable plan file: //p' | sed -n '1p')
+    retrospective_plan=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
+    case "${MOCK_RETROSPECTIVE_ACTION:-save}" in
+      complete)
+        retrospective_created=$(sed -n 's/^created:[[:space:]]*//p' "$retrospective_file" | sed -n '1p')
+        retrospective_verdict=${MOCK_RETROSPECTIVE_VERDICT:-achieved}
+        retrospective_confidence=${MOCK_RETROSPECTIVE_CONFIDENCE:-high}
+        retrospective_achieved=${MOCK_RETROSPECTIVE_ACHIEVED:-2}
+        retrospective_partial=${MOCK_RETROSPECTIVE_PARTIAL:-0}
+        retrospective_missed=${MOCK_RETROSPECTIVE_MISSED:-0}
+        retrospective_unclear=${MOCK_RETROSPECTIVE_UNCLEAR:-0}
+        cat >"$retrospective_file" <<EOF
+---
+lemurs: 1
+plan: $retrospective_plan
+status: completed
+created: $retrospective_created
+updated: 2026-07-22T10:00:00Z
+verdict: $retrospective_verdict
+confidence: $retrospective_confidence
+---
+
+# Retrospective: $retrospective_plan
+
+## At a glance
+
+- Verdict: \`$retrospective_verdict\`
+- Confidence: \`$retrospective_confidence\`
+- Goal result: ${MOCK_RETROSPECTIVE_GOAL_RESULT:-The evidenced goal result matches the verdict.}
+- Execution: 1 completed task, 1 Mort report, and 0 recorded plan revisions.
+- Next step: ${MOCK_RETROSPECTIVE_NEXT_STEP:-No action.}
+
+## Outcome
+
+- Acceptance: $retrospective_achieved achieved, $retrospective_partial partial, $retrospective_missed missed, $retrospective_unclear unclear.
+- Exceptions: ${MOCK_RETROSPECTIVE_EXCEPTIONS:-None.}
+
+## How execution changed
+
+${MOCK_RETROSPECTIVE_CHANGES:-No material deviation affected the outcome.}
+
+## Lessons
+
+- Keep: Evidence-linked verification.
+- Change: Preserve completion evidence consistently.
+
+## Next step
+
+${MOCK_RETROSPECTIVE_NEXT_STEP:-No action.}
+EOF
+        if [ "${MOCK_RETROSPECTIVE_EVIDENCE_GAP:-0}" = 1 ]; then
+          cat >>"$retrospective_file" <<'EOF'
+
+## Evidence gaps
+
+- The legacy plan lacks an activation baseline and completion checkpoint.
+EOF
+        fi
+        ;;
+      malformed)
+        sed 's/^verdict: .*/verdict: maybe/' "$retrospective_file" >"$retrospective_file.tmp"
+        mv -f "$retrospective_file.tmp" "$retrospective_file"
+        ;;
+      save) ;;
+    esac
+    if [ "${MOCK_RETROSPECTIVE_MUTATE_PLAN:-0}" = 1 ]; then
+      printf '%s\n' 'unexpected retrospective plan mutation' >>"$retrospective_plan_file"
+    fi
+    if [ -n "${MOCK_RETROSPECTIVE_MUTATE_FILE:-}" ]; then
+      printf '%s\n' 'unexpected retrospective source mutation' >>"$MOCK_RETROSPECTIVE_MUTATE_FILE"
+    fi
+    if [ -n "${MOCK_RETROSPECTIVE_FOLLOWUP_DIR:-}" ]; then
+      mkdir -p "$MOCK_RETROSPECTIVE_FOLLOWUP_DIR"
+      printf '%s\n' 'unexpected follow-up plan' >"$MOCK_RETROSPECTIVE_FOLLOWUP_DIR/plan.md"
+    fi
+    exit "${MOCK_RETROSPECTIVE_EXIT:-0}"
+    ;;
   *"--- Julien independent review ---"*)
     mock_pause julien-review
     mock_review=$(sequence_value MOCK_REVIEW_SEQUENCE "${MOCK_REVIEW:-approve}")
@@ -166,12 +246,27 @@ case "$prompt" in
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
     esac
+    printf 'LEMURS_RECOVERY: %s\n' "${MOCK_RECOVERY_RESULT:-proposed}"
+    printf 'LEMURS_SUMMARY: %s\n' "${MOCK_RECOVERY_SUMMARY:-narrow recovery proposal}"
+    printf 'LEMURS_DETAILS: %s\n' "${MOCK_RECOVERY_DETAILS:-none}"
     exit "${MOCK_RECOVERY_EXIT:-0}"
     ;;
   *"--- Living plan ---"*)
     mock_pause morris
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
+    revision_summary=$(printf '%s\n' "$prompt" | sed -n 's/^Maintain a concise change summary and rationale in: //p' | sed -n '1p')
+    if [ -n "$revision_summary" ]; then
+      cat >"$revision_summary" <<'EOF'
+## Change summary
+
+Morris narrowed the unfinished recovery task.
+
+## Rationale
+
+The retained blocker evidence required a smaller implementation seam.
+EOF
+    fi
     case "${MOCK_ACTION:-save}" in
       activate)
         plan_title=$(printf '%s\n' "$plan_name" | awk -F- '{ for (i=1;i<=NF;i++) printf "%s%s", (i==1?"":" "), (i==1?toupper(substr($i,1,1)) substr($i,2):$i); print "" }')
@@ -492,6 +587,13 @@ activate_plan() {
   env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS="$activate_tasks" "$LEMURS" morris --new "$activate_name" >/dev/null
 }
 
+complete_plan() {
+  complete_name=$1
+  complete_tasks=${2:-1}
+  activate_plan "$complete_name" "$complete_tasks" || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort "$complete_name" --autonomous >/dev/null
+}
+
 write_active_plan() {
   manual_name=$1
   manual_time=$2
@@ -557,7 +659,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "lemurs COMMAND [OPTIONS]" || return 1
   assert_output_contains "$root_help" "init         Initialize Lemurs in a Git repository." || return 1
   assert_output_contains "$root_help" "config       Show, get, or set Lemurs configuration." || return 1
-  assert_output_contains "$root_help" "morris       Create or revise a plan with a coding agent." || return 1
+  assert_output_contains "$root_help" "morris       Create, revise, or retrospect on a plan with a coding agent." || return 1
   assert_output_contains "$root_help" "mort         Execute remaining tasks in an active plan." || return 1
   assert_output_contains "$root_help" "julien       Execute a plan with autonomous blocker recovery." || return 1
   assert_output_contains "$root_help" "follow       Follow autonomous Mort and Julien runs." || return 1
@@ -580,7 +682,7 @@ test_command_specific_help() {
         help_usage="lemurs config --global set KEY VALUE"
         ;;
       morris)
-        help_purpose="Create or revise a plan with a coding agent."
+        help_purpose="Create, revise, or retrospect on a plan with a coding agent."
         help_usage="lemurs morris --new PLAN"
         ;;
       mort)
@@ -673,6 +775,7 @@ test_install_and_upgrade() {
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_file "$install_prefix/bin/lemurs" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
+  assert_file "$install_prefix/share/lemurs/instructions/retrospective.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
@@ -1474,6 +1577,8 @@ test_task_complexity_profiles_and_lifecycle() {
   mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
   julien_help=$(HOME="$TEST_HOME" "$LEMURS" julien --help) || return 1
   assert_output_contains "$morris_help" "--task-complexity COMPLEXITY" || return 1
+  assert_output_contains "$morris_help" "--retrospective" || return 1
+  assert_output_contains "$morris_help" "completed plans only" || return 1
   assert_output_contains "$morris_help" "low, normal, high" || return 1
   assert_output_contains "$morris_help" "independent of provider models and reasoning" || return 1
   assert_output_not_contains "$init_help" "--task-complexity" || return 1
@@ -2974,6 +3079,272 @@ test_lock_rejects_concurrent_change() {
   assert_equals "$leftover_streams" 0
 }
 
+test_retrospective_selection_options_and_prompt() {
+  new_repo "retrospective-selection"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new draft-plan >/dev/null || return 1
+  activate_plan active-plan || return 1
+  complete_plan completed-old || return 1
+  complete_plan completed-latest || return 1
+  sed 's/^updated: .*/updated: 2026-07-22T23:59:59Z/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" morris --latest --retrospective \
+    --agent claude --model retrospective/model --reasoning-effort high >/dev/null || return 1
+  assert_file "$TEST_REPO/.lemurs/plans/completed-latest/retrospective.md" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" ] || fail "retrospective --latest selected the wrong completed plan" || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
+  assert_contains "$MOCK_LOG" "--model retrospective/model" || return 1
+  assert_contains "$MOCK_LOG" "--effort high" || return 1
+  assert_contains "$MOCK_LOG" "Inspect evidence before asking the user questions" || return 1
+  assert_contains "$MOCK_LOG" "Open the discussion with a provisional verdict" || return 1
+  assert_contains "$MOCK_LOG" "Run only focused checks needed" || return 1
+  assert_contains "$MOCK_LOG" "Never create, activate, or edit a follow-up plan" || return 1
+  assert_contains "$MOCK_LOG" "ask the user explicitly to approve" || return 1
+
+  if HOME="$TEST_HOME" "$LEMURS" morris active-plan --retrospective >/dev/null 2>&1; then
+    fail "retrospective accepted an active plan"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" morris draft-plan --retrospective >/dev/null 2>&1; then
+    fail "retrospective accepted a draft plan"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" morris --new invalid-retro --retrospective >/dev/null 2>&1; then
+    fail "retrospective accepted --new"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" morris completed-old --retrospective --task-complexity low >/dev/null 2>&1; then
+    fail "retrospective accepted --task-complexity"
+    return 1
+  fi
+
+  if command -v script >/dev/null 2>&1; then
+    rm -f "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md"
+    case "$(uname -s)" in
+      Darwin)
+        (sleep 0.2; printf 'completed-old\n'; sleep 0.2) | script -q /dev/null env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" morris --retrospective >/dev/null || return 1
+        ;;
+      *)
+        (sleep 0.2; printf 'completed-old\n'; sleep 0.2) | script -q -c "env HOME=$TEST_HOME MOCK_RETROSPECTIVE_ACTION=save $LEMURS morris --retrospective" /dev/null >/dev/null || return 1
+        ;;
+    esac
+    assert_file "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" || return 1
+  fi
+}
+
+test_retrospective_drafts_verdicts_and_archives() {
+  new_repo "retrospective-lifecycle"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan audited-plan || return 1
+  plan_file="$TEST_REPO/.lemurs/plans/audited-plan/plan.md"
+  plan_before="$TEST_REPO/plan-before"
+  cp "$plan_file" "$plan_before" || return 1
+
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" morris audited-plan --retrospective >/dev/null || return 1
+  draft="$TEST_REPO/.lemurs/plans/audited-plan/retrospective.md"
+  assert_file "$draft" || return 1
+  assert_contains "$draft" "status: draft" || return 1
+  created_before=$(sed -n 's/^created: //p' "$draft")
+
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=partially-achieved MOCK_RETROSPECTIVE_CONFIDENCE=medium \
+    MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_PARTIAL=1 MOCK_RETROSPECTIVE_MISSED=0 MOCK_RETROSPECTIVE_UNCLEAR=0 \
+    MOCK_RETROSPECTIVE_EXCEPTIONS='One acceptance criterion remains partial; see [completion](../history/completion.md).' \
+    MOCK_RETROSPECTIVE_NEXT_STEP='Create a separate plan to close the remaining verification gap.' \
+    "$LEMURS" morris audited-plan --retrospective >/dev/null || return 1
+  [ ! -e "$draft" ] || fail "approved retrospective draft was not archived" || return 1
+  first_archive=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -name '*.md' | sed -n '1p')
+  assert_file "$first_archive" || return 1
+  assert_contains "$first_archive" "verdict: partially-achieved" || return 1
+  assert_contains "$first_archive" "1 achieved, 1 partial, 0 missed, 0 unclear." || return 1
+  assert_contains "$first_archive" "../history/completion.md" || return 1
+  assert_equals "$(sed -n 's/^created: //p' "$first_archive")" "$created_before" || return 1
+  cmp -s "$plan_before" "$plan_file" || fail "retrospective changed the completed plan" || return 1
+
+  for verdict_case in achieved not-achieved inconclusive; do
+    case "$verdict_case" in
+      achieved) confidence_case=high; achieved_case=2; partial_case=0; missed_case=0; unclear_case=0 ;;
+      not-achieved) confidence_case=high; achieved_case=0; partial_case=0; missed_case=2; unclear_case=0 ;;
+      inconclusive) confidence_case=low; achieved_case=0; partial_case=0; missed_case=0; unclear_case=2 ;;
+    esac
+    env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+      MOCK_RETROSPECTIVE_VERDICT="$verdict_case" MOCK_RETROSPECTIVE_CONFIDENCE="$confidence_case" \
+      MOCK_RETROSPECTIVE_ACHIEVED="$achieved_case" MOCK_RETROSPECTIVE_PARTIAL="$partial_case" \
+      MOCK_RETROSPECTIVE_MISSED="$missed_case" MOCK_RETROSPECTIVE_UNCLEAR="$unclear_case" \
+      "$LEMURS" morris audited-plan --retrospective >/dev/null || return 1
+  done
+  archive_count=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$archive_count" 4 || return 1
+  unique_archive_count=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -name '*.md' -exec basename {} \; | sort -u | wc -l | tr -d ' ')
+  assert_equals "$unique_archive_count" 4 || return 1
+  writable_archive_count=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -perm -200 | wc -l | tr -d ' ')
+  assert_equals "$writable_archive_count" 0 || return 1
+
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=malformed "$LEMURS" morris audited-plan --retrospective >/dev/null 2>&1 && {
+    fail "malformed retrospective was accepted"
+    return 1
+  }
+  assert_file "$draft" || return 1
+}
+
+test_retrospective_immutability_changes_and_locks() {
+  new_repo "retrospective-safety"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  printf '%s\n' baseline >tracked.txt
+  git config user.name "Lemurs Test" || return 1
+  git config user.email "lemurs-test@example.invalid" || return 1
+  git add .gitignore tracked.txt || return 1
+  git commit -qm "Initialize retrospective safety fixture" || return 1
+  complete_plan locked-retro || return 1
+  activate_plan competing-active || return 1
+  plan_file="$TEST_REPO/.lemurs/plans/locked-retro/plan.md"
+  plan_before="$TEST_REPO/locked-plan-before"
+  cp "$plan_file" "$plan_before" || return 1
+
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_MUTATE_PLAN=1 \
+    "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1; then
+    fail "retrospective plan mutation was accepted"
+    return 1
+  fi
+  cmp -s "$plan_before" "$plan_file" || fail "mutated completed plan was not restored" || return 1
+  assert_file "$TEST_REPO/.lemurs/plans/locked-retro/retrospective.md" || return 1
+
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_MUTATE_FILE="$TEST_REPO/tracked.txt" \
+    "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1; then
+    fail "unexpected tracked-worktree mutation was accepted"
+    return 1
+  fi
+  assert_contains "$TEST_REPO/tracked.txt" "unexpected retrospective source mutation" || return 1
+
+  followup_dir="$TEST_REPO/.lemurs/plans/unapproved-followup"
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_FOLLOWUP_DIR="$followup_dir" \
+    "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1; then
+    fail "unexpected follow-up plan creation was accepted"
+    return 1
+  fi
+  assert_file "$followup_dir/plan.md" || return 1
+
+  ready="$TEST_REPO/retrospective-ready"
+  release="$TEST_REPO/retrospective-release"
+  retrospective_pid=""
+  retrospective_lock_cleanup() {
+    : >"$release"
+    [ -z "$retrospective_pid" ] || wait "$retrospective_pid" 2>/dev/null || true
+  }
+  trap retrospective_lock_cleanup EXIT
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_READY_FILE="$ready" MOCK_RELEASE_FILE="$release" \
+    MOCK_WAIT_ROLE=retrospective "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1 &
+  retrospective_pid=$!
+  wait_for_file "$ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/locked-retro" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" mort competing-active >/dev/null 2>&1; then
+    fail "Mort ignored a retrospective repository lock"
+    return 1
+  fi
+  : >"$release"
+  wait "$retrospective_pid" || return 1
+  retrospective_pid=""
+  trap - EXIT
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "retrospective retained repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/locked-retro" ] || fail "retrospective retained plan lock" || return 1
+}
+
+test_connected_revision_and_completion_history() {
+  new_repo "connected-history"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan interactive-history 2 || return 1
+  activation="$TEST_REPO/.lemurs/plans/interactive-history/history/activation.md"
+  assert_file "$activation" || return 1
+  assert_contains "$activation" "### T001 [pending]" || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort interactive-history --one-task --autonomous >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris interactive-history >/dev/null || return 1
+  interactive_revision=$(find "$TEST_REPO/.lemurs/plans/interactive-history/history/revisions" -mindepth 1 -maxdepth 1 -type d | sed -n '1p')
+  assert_file "$interactive_revision/before.md" || return 1
+  assert_file "$interactive_revision/proposal-1.md" || return 1
+  assert_file "$interactive_revision/applied.md" || return 1
+  assert_contains "$interactive_revision/record.md" 'Source: `interactive-morris`' || return 1
+  assert_contains "$interactive_revision/record.md" "Morris narrowed the unfinished recovery task." || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_IMPLEMENT_FILE="$TEST_REPO/uncommitted-delivery.txt" \
+    "$LEMURS" mort interactive-history --autonomous >/dev/null || return 1
+  completion="$TEST_REPO/.lemurs/plans/interactive-history/history/completion.md"
+  assert_file "$completion" || return 1
+  assert_contains "$completion" 'Worktree: `dirty`' || return 1
+  assert_contains "$completion" "Exact uncommitted delivery cannot be reconstructed from Git alone" || return 1
+  assert_contains "$completion" "Completing report" || return 1
+
+  rm -f "$TEST_REPO/uncommitted-delivery.txt"
+  complete_plan julien-history || return 1
+  # Re-open this fixture only to exercise a full recovery trail.
+  sed -e 's/status: completed/status: active/' -e 's/### T001 \[done\]/### T001 [pending]/' \
+    "$TEST_REPO/.lemurs/plans/julien-history/plan.md" >"$TEST_REPO/.lemurs/plans/julien-history/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/julien-history/plan.md.tmp" "$TEST_REPO/.lemurs/plans/julien-history/plan.md"
+  rm -f "$TEST_REPO/.lemurs/plans/julien-history/history/completion.md"
+  state_dir="$TEST_REPO/julien-history-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_REVIEW_SEQUENCE=revise,approve "$LEMURS" julien julien-history --review-rounds 1 >/dev/null || return 1
+  julien_revision=$(find "$TEST_REPO/.lemurs/plans/julien-history/history/revisions" -mindepth 1 -maxdepth 1 -type d | sed -n '1p')
+  assert_file "$julien_revision/proposal-1.md" || return 1
+  assert_file "$julien_revision/proposal-2.md" || return 1
+  assert_file "$julien_revision/review-1.md" || return 1
+  assert_file "$julien_revision/review-2.md" || return 1
+  assert_file "$julien_revision/applied.md" || return 1
+  assert_contains "$julien_revision/record.md" "Triggering Mort report" || return 1
+  assert_contains "$julien_revision/record.md" "narrow recovery proposal" || return 1
+  assert_contains "$julien_revision/record.md" 'Result: `applied`' || return 1
+
+  activate_plan julien-escalation-history || return 1
+  escalation_state="$TEST_REPO/julien-escalation-state"
+  if env HOME="$TEST_HOME" MOCK_STATE_DIR="$escalation_state" MOCK_OUTCOME=blocked MOCK_REVIEW=escalate \
+    "$LEMURS" julien julien-escalation-history >/dev/null 2>&1; then
+    fail "Julien escalation history fixture unexpectedly completed"
+    return 1
+  fi
+  escalation_revision=$(find "$TEST_REPO/.lemurs/plans/julien-escalation-history/history/revisions" -mindepth 1 -maxdepth 1 -type d | sed -n '1p')
+  assert_file "$escalation_revision/proposal-1.md" || return 1
+  assert_file "$escalation_revision/review-1.md" || return 1
+  [ ! -e "$escalation_revision/applied.md" ] || fail "escalated recovery recorded an applied snapshot" || return 1
+  assert_contains "$escalation_revision/record.md" 'Result: `escalated`' || return 1
+  assert_contains "$escalation_revision/record.md" ".lemurs/plans/julien-escalation-history/reviews/" || return 1
+}
+
+test_completion_commits_drift_and_legacy_retrospective() {
+  new_repo "completion-evidence"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan committed-completion || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort committed-completion --autonomous --commit >/dev/null || return 1
+  checkpoint="$TEST_REPO/.lemurs/plans/committed-completion/history/completion.md"
+  assert_contains "$checkpoint" 'Worktree: `clean`' || return 1
+  assert_contains "$checkpoint" '- Commit: `' || return 1
+  checkpoint_head=$(sed -n 's/^- Git HEAD: `\([^`]*\)`.*/\1/p' "$checkpoint")
+  printf '%s\n' later >later.txt
+  git add later.txt || return 1
+  git commit -qm "Later repository drift" || return 1
+  current_head=$(git rev-parse HEAD) || return 1
+  [ "$checkpoint_head" != "$current_head" ] || fail "completion checkpoint moved with later Git drift" || return 1
+
+  write_active_plan legacy-completed 2026-07-22T12:00:00Z
+  sed -e 's/status: active/status: completed/' -e 's/### T001 \[pending\]/### T001 [done]/' \
+    "$TEST_REPO/.lemurs/plans/legacy-completed/plan.md" >"$TEST_REPO/.lemurs/plans/legacy-completed/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/legacy-completed/plan.md.tmp" "$TEST_REPO/.lemurs/plans/legacy-completed/plan.md"
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete MOCK_RETROSPECTIVE_VERDICT=inconclusive \
+    MOCK_RETROSPECTIVE_CONFIDENCE=low MOCK_RETROSPECTIVE_ACHIEVED=0 MOCK_RETROSPECTIVE_UNCLEAR=1 \
+    MOCK_RETROSPECTIVE_EVIDENCE_GAP=1 "$LEMURS" morris legacy-completed --retrospective >/dev/null || return 1
+  legacy_archive=$(find "$TEST_REPO/.lemurs/plans/legacy-completed/retrospectives" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$legacy_archive" "legacy plan lacks an activation baseline" || return 1
+  assert_contains "$MOCK_LOG" "No connected history or retained reports are available; this is a legacy best-effort review." || return 1
+  assert_contains "$MOCK_LOG" "Distinguish the recorded completion checkpoint from later repository drift" || return 1
+}
+
 run_test() {
   test_name=$1
   shift
@@ -3039,6 +3410,11 @@ run_test "Mort permits different-plan Morris and cleans repository and plan lock
 run_test "Julien permits different-plan Morris throughout blocker recovery" test_julien_allows_different_plan_morris_during_recovery
 run_test "Morris meetings lock only their target plans" test_morris_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
+run_test "retrospective selection, option conflicts, overrides, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
+run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
+run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
+run_test "activation, Morris, Julien, escalation, and completion history stays connected" test_connected_revision_and_completion_history
+run_test "completion commits, later drift, and legacy retrospective evidence are explicit" test_completion_commits_drift_and_legacy_retrospective
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

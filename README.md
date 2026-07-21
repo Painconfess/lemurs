@@ -4,6 +4,8 @@ Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execut
 
 Morris runs structured planning meetings inside a Git repository. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Julien adds an autonomous recovery cycle: it runs Mort, asks Morris for a narrow recovery revision when a task blocks, reviews that proposal independently, and resumes execution only after an evidence-backed approval. Plans and retained reports live in the gitignored `.lemurs/` directory.
 
+After a plan completes, `lemurs morris PLAN --retrospective` runs an evidence-led review of whether the goal was actually achieved. The completed plan stays immutable regardless of the verdict.
+
 ## Install
 
 Lemurs supports Bash 3.2 (including the Bash shipped with macOS) and is designed to remain portable to Windows Git Bash.
@@ -43,6 +45,36 @@ lemurs morris --latest --task-complexity high
 ```
 
 `low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Morris, or Julien provider models and reasoning effort. Existing plans preserve their profile when the option is omitted; legacy schema-1 plans without the field behave as `normal`.
+
+## Completed-plan retrospectives
+
+Run Morris in retrospective mode with an explicit completed plan or the most recently updated completed plan:
+
+```bash
+lemurs morris email-registration --retrospective
+lemurs morris --latest --retrospective --model default --reasoning-effort high
+```
+
+Retrospective selection is completed-only. This mode rejects `--new` and `--task-complexity`, holds both the repository execution lock and target plan lock, and uses the normal Morris agent, model, reasoning-effort configuration, and override precedence.
+
+Morris inspects the plan history and implementation before opening with a provisional verdict. It focuses discussion on acceptance exceptions, consequential revisions, blockers, uncertain decisions, and evidence gaps; focused checks are run only when retained evidence is missing, stale, or contradictory. It distinguishes the completion checkpoint from later Git drift and asks for explicit approval before finalizing. A draft is resumable at `.lemurs/plans/PLAN/retrospective.md`. After approval, Lemurs validates it and archives a read-only, collision-safe timestamped report under `.lemurs/plans/PLAN/retrospectives/`. A later invocation starts an independent retrospective.
+
+Verdicts are `achieved`, `partially-achieved`, `not-achieved`, or `inconclusive`, with `high`, `medium`, or `low` confidence. A partial or failed verdict never reopens the completed plan and never creates a follow-up plan automatically; remaining work is only a brief for a separately requested plan.
+
+Connected plan evidence begins at activation:
+
+```text
+history/activation.md
+history/revisions/REVISION-ID/
+  before.md
+  proposal-N.md
+  review-N.md
+  applied.md
+  record.md
+history/completion.md
+```
+
+Interactive Morris revisions retain a material change summary and rationale. Julien recovery records link the triggering Mort report and retain each Morris proposal, Julien verdict and feedback item, and the applied snapshot or escalation outcome. Completion checkpoints record time, Git HEAD, worktree state, and relevant report and commit references. A dirty completion checkpoint explicitly notes that Git alone cannot reconstruct the exact uncommitted delivery. Legacy completed plans remain reviewable on a best-effort basis with their missing history called out.
 
 Pass `--commit` to Mort or Julien to request a commit after every successfully completed task, using the task title as the commit message. A commit-enabled invocation requires a clean worktree before any provider session starts. Lemurs stages with `git add -A`, uses `git commit --allow-empty`, and records the full commit hash, so tasks without file changes still get a commit.
 
@@ -197,7 +229,7 @@ Approval is limited to evidenced changes within the approved goal and scope. New
 
 Without a plan argument, Morris, Mort, Julien, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
-Lock contention is fail-fast. Morris locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. Mort and Julien hold both the repository execution lock and their target plan lock for their complete run: they remain mutually exclusive across the repository, and Morris cannot open the plan they are executing. Initialization, project configuration, and direct plan deletion also require the repository lock; direct deletion additionally locks its target plan. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Morris-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
+Lock contention is fail-fast. Normal Morris planning locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. A Morris retrospective holds both the repository execution lock and its target plan lock so the audited repository state cannot change through Mort or Julien during the meeting. Mort and Julien also hold both locks for their complete run: they remain mutually exclusive across the repository, and Morris cannot open the plan they are executing. Initialization, project configuration, and direct plan deletion require the repository lock; direct deletion additionally locks its target plan. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Morris-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
 
 `list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
 
