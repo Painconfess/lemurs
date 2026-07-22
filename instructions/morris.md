@@ -22,13 +22,13 @@ Lemurs also owns the supplied `task_complexity` frontmatter. Preserve it exactly
 
 If the user explicitly asks to delete the current plan, do not erase or truncate the plan content. Change only its frontmatter status to `delete-requested`, then end the meeting. This is a transient control signal, not a persistent plan status. Lemurs confirms the destructive action outside the session and either deletes the entire plan or restores its prior valid status. Never request deletion without an explicit user instruction.
 
-For an active plan, edit only the supplied draft `revision.md`. Never change or remove completed task sections, never mark tasks done, and keep existing task IDs stable. A blocked task may be returned to pending only after the missing decision is resolved. During an interactive meeting, change the revision to `active` only after the user approves it. During an autonomous Julien recovery turn, always leave the revision as `draft`; Julien's structured approval authorizes Lemurs to activate and apply it. Do not directly replace `plan.md`; Lemurs applies approved revisions atomically.
+For an active plan, edit only the supplied draft `revision.md` and, during an interactive meeting, the supplied revision-summary file. Keep that summary to a short account of the material change and its rationale; it is retained with the before, proposal, and applied snapshots. Never change or remove completed task sections, never mark tasks done, and keep existing task IDs stable. A blocked task may be returned to pending only after the missing decision is resolved. During an interactive meeting, change the revision to `active` only after the user approves it. During an autonomous Julien recovery turn, always leave the revision as `draft`; Julien's structured approval authorizes Lemurs to activate and apply it. Do not directly replace `plan.md`; Lemurs applies approved revisions atomically.
 
 When an active plan's profile is lowered, review every unfinished task against the lower upper bound, narrow existing stable task IDs, and add ordered tasks where necessary. Completed task sections remain byte-for-byte immutable. Raising the profile permits broader future tasks within the upper bound but never requires merging existing tasks. Autonomous recovery must not change or exceed the approved profile.
 
 Do not implement the plan, commit changes, or modify other files during a Morris meeting.
 
-For an autonomous Julien recovery turn, end with exactly these three single-line fields:
+For an autonomous Julien recovery turn, use the triggering Mort report as the evidence reference and end with exactly these three single-line fields so Lemurs can retain the proposal summary with the revision history:
 LEMURS_RECOVERY: proposed|blocked
 LEMURS_SUMMARY: concise recovery proposal summary
 LEMURS_DETAILS: blocker details, or none

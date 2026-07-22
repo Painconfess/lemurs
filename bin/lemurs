@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="1.10.0"
+LEMURS_VERSION="1.11.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -41,6 +41,15 @@ AUTOMATIC_COMMIT_DIAGNOSTIC=""
 AUTOMATIC_COMMIT_TITLE=""
 AUTOMATIC_COMMIT_REASON=""
 AUTOMATIC_COMMIT_OUTPUT_FILE=""
+RETROSPECTIVE_PLAN_BACKUP=""
+RETROSPECTIVE_REPORT_BACKUP=""
+RETROSPECTIVE_TRACKED_BEFORE=""
+RETROSPECTIVE_TRACKED_AFTER=""
+RETROSPECTIVE_CONTROL_BEFORE=""
+RETROSPECTIVE_CONTROL_AFTER=""
+RETROSPECTIVE_PLAN_FILE=""
+RETROSPECTIVE_REPORT_FILE=""
+RETROSPECTIVE_KEEP_REPORT=0
 
 say() {
   printf '%s\n' "$*"
@@ -63,7 +72,7 @@ Usage:
 Commands:
   init         Initialize Lemurs in a Git repository.
   config       Show, get, or set Lemurs configuration.
-  morris       Create or revise a plan with a coding agent.
+  morris       Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
   julien       Execute a plan with autonomous blocker recovery.
   follow       Follow autonomous Mort and Julien runs.
@@ -174,12 +183,13 @@ EOF
 
 help_morris() {
   cat <<'EOF'
-Create or revise a plan with a coding agent.
+Create, revise, or retrospect on a plan with a coding agent.
 
 Usage:
   lemurs morris [PLAN] [OPTIONS]
   lemurs morris --new PLAN [OPTIONS]
   lemurs morris --latest [OPTIONS]
+  lemurs morris [PLAN|--latest] --retrospective [OPTIONS]
 
 Arguments:
   PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
@@ -187,6 +197,7 @@ Arguments:
 Options:
   --new PLAN                    Create a new draft plan.
   --latest                      Open the most recently updated eligible plan.
+  --retrospective               Review a completed plan and save a retrospective.
   --task-complexity COMPLEXITY  Set the plan's task-splitting upper bound.
   --agent AGENT                 Use codex or claude for this meeting.
   --model MODEL                 Override the provider model for this meeting.
@@ -203,7 +214,9 @@ Accepted values and defaults:
              preserve their stored value when the option is omitted, and
              legacy plans without one behave as normal. This per-plan task
              upper bound is independent of provider models and reasoning.
-  PLAN   Morris accepts draft and active plans. A new plan starts as draft.
+  PLAN   Morris accepts draft and active plans normally. Retrospective mode
+         accepts completed plans only, and its chooser and --latest selection
+         are limited to completed plans.
 
 Examples:
   lemurs morris --new email-registration
@@ -212,6 +225,8 @@ Examples:
   lemurs morris email-registration --agent claude
   lemurs morris email-registration --model default
   lemurs morris --latest
+  lemurs morris email-registration --retrospective
+  lemurs morris --latest --retrospective
 EOF
 }
 
@@ -500,6 +515,38 @@ cleanup_mort() {
   AUTOMATIC_COMMIT_OUTPUT_FILE=""
 }
 
+cleanup_retrospective() {
+  if [ -n "$RETROSPECTIVE_PLAN_BACKUP" ] && [ -f "$RETROSPECTIVE_PLAN_BACKUP" ] && [ -n "$RETROSPECTIVE_PLAN_FILE" ]; then
+    if [ ! -f "$RETROSPECTIVE_PLAN_FILE" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$RETROSPECTIVE_PLAN_FILE"; then
+      retrospective_cleanup_replacement="$RETROSPECTIVE_PLAN_FILE.replacement.$$"
+      if cp "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_cleanup_replacement" 2>/dev/null && mv -f "$retrospective_cleanup_replacement" "$RETROSPECTIVE_PLAN_FILE" 2>/dev/null; then
+        warn "restored immutable plan.md while cleaning up the retrospective"
+      else
+        rm -f "$retrospective_cleanup_replacement" 2>/dev/null || true
+        warn "could not restore immutable plan.md while cleaning up the retrospective"
+      fi
+    fi
+  fi
+  if [ "$RETROSPECTIVE_KEEP_REPORT" -eq 1 ] && [ -n "$RETROSPECTIVE_REPORT_BACKUP" ] && [ -f "$RETROSPECTIVE_REPORT_BACKUP" ] && [ -n "$RETROSPECTIVE_REPORT_FILE" ] && [ ! -f "$RETROSPECTIVE_REPORT_FILE" ]; then
+    cp "$RETROSPECTIVE_REPORT_BACKUP" "$RETROSPECTIVE_REPORT_FILE" 2>/dev/null || warn "could not restore the removed retrospective draft while cleaning up"
+  fi
+  for retrospective_temp in "$RETROSPECTIVE_PLAN_BACKUP" "$RETROSPECTIVE_REPORT_BACKUP" \
+    "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER" \
+    "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER"; do
+    [ -n "$retrospective_temp" ] || continue
+    rm -f "$retrospective_temp"
+  done
+  RETROSPECTIVE_PLAN_BACKUP=""
+  RETROSPECTIVE_REPORT_BACKUP=""
+  RETROSPECTIVE_TRACKED_BEFORE=""
+  RETROSPECTIVE_TRACKED_AFTER=""
+  RETROSPECTIVE_CONTROL_BEFORE=""
+  RETROSPECTIVE_CONTROL_AFTER=""
+  RETROSPECTIVE_PLAN_FILE=""
+  RETROSPECTIVE_REPORT_FILE=""
+  RETROSPECTIVE_KEEP_REPORT=0
+}
+
 run_event_emit() {
   event_kind=$1
   shift
@@ -537,11 +584,12 @@ render_run_events() {
 signal_exit() {
   cleanup_follow
   cleanup_mort
+  cleanup_retrospective
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1279,6 +1327,224 @@ rewrite_metadata() {
   mv -f "$metadata_tmp" "$metadata_file"
 }
 
+new_revision_history() {
+  history_plan_dir=$1
+  history_source=$2
+  history_task=${3:-}
+  history_trigger_report=${4:-}
+  history_parent="$history_plan_dir/history/revisions"
+  mkdir -p "$history_parent" || die "cannot create plan revision history"
+  history_stamp=$(utc_stamp)
+  history_id=$history_stamp
+  history_number=1
+  while [ -e "$history_parent/$history_id" ]; do
+    history_id="$history_stamp-$history_number"
+    history_number=$((history_number + 1))
+  done
+  HISTORY_REVISION_ID=$history_id
+  HISTORY_REVISION_DIR="$history_parent/$history_id"
+  mkdir "$HISTORY_REVISION_DIR" || die "cannot create plan revision history"
+  cp "$history_plan_dir/plan.md" "$HISTORY_REVISION_DIR/before.md" || die "cannot save pre-revision plan snapshot"
+  {
+    printf '# Plan revision %s\n\n' "$HISTORY_REVISION_ID"
+    printf -- '- Plan: `%s`\n' "$(basename -- "$history_plan_dir")"
+    printf -- '- Source: `%s`\n' "$history_source"
+    printf -- '- Started: `%s`\n' "$(utc_iso)"
+    [ -z "$history_task" ] || printf -- '- Task: `%s`\n' "$history_task"
+    if [ -n "$history_trigger_report" ]; then
+      printf -- '- Triggering Mort report: [`%s`](../../../runs/%s)\n' "$(basename -- "$history_trigger_report")" "$(basename -- "$history_trigger_report")"
+    else
+      printf -- '- Triggering Mort report: none\n'
+    fi
+  } >"$HISTORY_REVISION_DIR/record.md" || die "cannot create plan revision record"
+  chmod 444 "$HISTORY_REVISION_DIR/before.md" 2>/dev/null || true
+}
+
+save_activation_snapshot() {
+  activation_plan_dir=$1
+  activation_history="$activation_plan_dir/history"
+  mkdir -p "$activation_history" || die "cannot create plan history"
+  if [ ! -e "$activation_history/activation.md" ]; then
+    cp "$activation_plan_dir/plan.md" "$activation_history/activation.md" || die "cannot save activation snapshot"
+    chmod 444 "$activation_history/activation.md" 2>/dev/null || true
+  fi
+}
+
+write_interactive_revision_record() {
+  interactive_history_dir=$1
+  interactive_outcome=$2
+  interactive_summary_file=$3
+  {
+    printf '\n- Finished: `%s`\n' "$(utc_iso)"
+    printf -- '- Outcome: `%s`\n' "$interactive_outcome"
+    if [ -f "$interactive_summary_file" ]; then
+      printf '\n'
+      sed -n '1,$p' "$interactive_summary_file"
+    else
+      printf '\n## Change summary\n\nNot recorded.\n\n## Rationale\n\nNot recorded.\n'
+    fi
+  } >>"$interactive_history_dir/record.md" || die "cannot finish plan revision record"
+  chmod 444 "$interactive_history_dir"/*.md 2>/dev/null || true
+}
+
+begin_interactive_revision_history() {
+  interactive_plan_dir=$1
+  new_revision_history "$interactive_plan_dir" interactive-morris "" ""
+  MORRIS_HISTORY_DIR=$HISTORY_REVISION_DIR
+  MORRIS_HISTORY_ID=$HISTORY_REVISION_ID
+  MORRIS_REVISION_SUMMARY="$interactive_plan_dir/revision-summary.md"
+  cat >"$MORRIS_REVISION_SUMMARY" <<'EOF'
+## Change summary
+
+Not recorded yet.
+
+## Rationale
+
+Not recorded yet.
+EOF
+}
+
+save_interactive_revision_proposal() {
+  interactive_proposal=$1
+  [ -n "${MORRIS_HISTORY_DIR:-}" ] || return 0
+  [ -f "$interactive_proposal" ] || return 0
+  cp "$interactive_proposal" "$MORRIS_HISTORY_DIR/proposal-1.md" || die "cannot save Morris proposal history"
+}
+
+finish_interactive_revision_history() {
+  interactive_outcome=$1
+  [ -n "${MORRIS_HISTORY_DIR:-}" ] || return 0
+  write_interactive_revision_record "$MORRIS_HISTORY_DIR" "$interactive_outcome" "$MORRIS_REVISION_SUMMARY"
+  rm -f "$MORRIS_REVISION_SUMMARY"
+}
+
+begin_julien_revision_history() {
+  new_revision_history "$JULIEN_PLAN_DIR" julien-recovery "$JULIEN_TASK_ID" "$JULIEN_BLOCKER_REPORT"
+  JULIEN_HISTORY_DIR=$HISTORY_REVISION_DIR
+  JULIEN_HISTORY_ID=$HISTORY_REVISION_ID
+  JULIEN_HISTORY_PROPOSALS=0
+  JULIEN_HISTORY_REVIEWS=0
+  JULIEN_HISTORY_FINISHED=0
+  {
+    printf '\n## Recovery context\n\n'
+    printf -- '- Blocker cycle: `%s` of `%s`\n' "$JULIEN_BLOCKER_CYCLES" "$JULIEN_MAX_BLOCKER_CYCLES"
+    printf -- '- Blocker details: %s\n' "$JULIEN_BLOCKER_DETAILS"
+  } >>"$JULIEN_HISTORY_DIR/record.md" || die "cannot record Julien recovery context"
+}
+
+record_julien_morris_proposal() {
+  proposal_file=$1
+  proposal_outcome=$2
+  proposal_summary=$3
+  proposal_details=$4
+  [ -n "${JULIEN_HISTORY_DIR:-}" ] || return 0
+  JULIEN_HISTORY_PROPOSALS=$((JULIEN_HISTORY_PROPOSALS + 1))
+  proposal_name="proposal-$JULIEN_HISTORY_PROPOSALS.md"
+  if [ -f "$proposal_file" ]; then
+    cp "$proposal_file" "$JULIEN_HISTORY_DIR/$proposal_name" || die "cannot save Morris recovery proposal"
+    chmod 444 "$JULIEN_HISTORY_DIR/$proposal_name" 2>/dev/null || true
+  fi
+  {
+    [ "$JULIEN_HISTORY_PROPOSALS" -ne 1 ] || printf '\n## Morris proposals\n'
+    printf '\n### Proposal %s\n\n' "$JULIEN_HISTORY_PROPOSALS"
+    [ ! -f "$JULIEN_HISTORY_DIR/$proposal_name" ] || printf -- '- Snapshot: [%s](%s)\n' "$proposal_name" "$proposal_name"
+    printf -- '- Result: `%s`\n' "$proposal_outcome"
+    printf -- '- Summary: %s\n' "$proposal_summary"
+    printf -- '- Details: %s\n' "$proposal_details"
+  } >>"$JULIEN_HISTORY_DIR/record.md" || die "cannot record Morris recovery proposal"
+}
+
+record_julien_review() {
+  review_verdict=$1
+  review_feedback=$2
+  review_decision=$3
+  [ -n "${JULIEN_HISTORY_DIR:-}" ] || return 0
+  JULIEN_HISTORY_REVIEWS=$((JULIEN_HISTORY_REVIEWS + 1))
+  review_name="review-$JULIEN_HISTORY_REVIEWS.md"
+  {
+    printf '# Julien review %s\n\n' "$JULIEN_HISTORY_REVIEWS"
+    printf -- '- Verdict: `%s`\n' "$review_verdict"
+    printf -- '- Feedback: %s\n' "$review_feedback"
+    printf -- '- User decision: %s\n' "$review_decision"
+  } >"$JULIEN_HISTORY_DIR/$review_name" || die "cannot save Julien review history"
+  chmod 444 "$JULIEN_HISTORY_DIR/$review_name" 2>/dev/null || true
+  {
+    [ "$JULIEN_HISTORY_REVIEWS" -ne 1 ] || printf '\n## Julien reviews\n'
+    printf '\n- [Review %s](%s): `%s` — %s\n' "$JULIEN_HISTORY_REVIEWS" "$review_name" "$review_verdict" "$review_feedback"
+  } >>"$JULIEN_HISTORY_DIR/record.md" || die "cannot link Julien review history"
+}
+
+finish_julien_revision_history() {
+  recovery_outcome=$1
+  recovery_reference=${2:-}
+  [ -n "${JULIEN_HISTORY_DIR:-}" ] || return 0
+  [ "${JULIEN_HISTORY_FINISHED:-0}" -eq 0 ] || return 0
+  {
+    printf '\n## Outcome\n\n'
+    printf -- '- Result: `%s`\n' "$recovery_outcome"
+    printf -- '- Finished: `%s`\n' "$(utc_iso)"
+    if [ -n "$recovery_reference" ]; then
+      printf -- '- Reference: `%s`\n' "$recovery_reference"
+    fi
+  } >>"$JULIEN_HISTORY_DIR/record.md" || die "cannot finish Julien recovery history"
+  chmod 444 "$JULIEN_HISTORY_DIR"/*.md 2>/dev/null || true
+  JULIEN_HISTORY_FINISHED=1
+}
+
+write_completion_checkpoint() {
+  completion_plan_dir=$1
+  completion_plan=$2
+  completion_report=${3:-}
+  completion_file="$completion_plan_dir/history/completion.md"
+  [ ! -e "$completion_file" ] || return 0
+  mkdir -p "$completion_plan_dir/history" || return 1
+  completion_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
+  [ -n "$completion_head" ] || completion_head=unavailable
+  completion_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
+  if [ -n "$completion_worktree" ]; then
+    completion_state=dirty
+  else
+    completion_state=clean
+  fi
+  completion_tmp="$completion_file.tmp.$$"
+  {
+    printf '# Completion checkpoint\n\n'
+    printf -- '- Plan: `%s`\n' "$completion_plan"
+    printf -- '- Completed: `%s`\n' "$(utc_iso)"
+    printf -- '- Git HEAD: `%s`\n' "$completion_head"
+    printf -- '- Worktree: `%s`\n' "$completion_state"
+    if [ -n "$completion_worktree" ]; then
+      printf '\n## Worktree state\n\n~~~text\n%s\n~~~\n' "$completion_worktree"
+      printf '\nExact uncommitted delivery cannot be reconstructed from Git alone. Retained reports and the current worktree provide only best-effort evidence.\n'
+    fi
+    printf '\n## Relevant evidence\n\n'
+    if [ -n "$completion_report" ]; then
+      printf -- '- Completing report: [%s](../runs/%s)\n' "$(basename -- "$completion_report")" "$(basename -- "$completion_report")"
+    fi
+    completion_found=0
+    for completion_run in "$completion_plan_dir/runs/"*.md; do
+      [ -f "$completion_run" ] || continue
+      completion_found=1
+      printf -- '- Mort report: [%s](../runs/%s)\n' "$(basename -- "$completion_run")" "$(basename -- "$completion_run")"
+    done
+    for completion_review in "$completion_plan_dir/reviews/"*.md; do
+      [ -f "$completion_review" ] || continue
+      completion_found=1
+      printf -- '- Escalation report: [%s](../reviews/%s)\n' "$(basename -- "$completion_review")" "$(basename -- "$completion_review")"
+    done
+    for completion_run in "$completion_plan_dir/runs/"*.md; do
+      [ -f "$completion_run" ] || continue
+      awk '/^- Hash: `[^`]+`/ { value=$0; sub(/^- Hash: `/, "", value); sub(/`.*/, "", value); print "- Commit: `" value "`" }' "$completion_run"
+    done
+    [ "$completion_found" -eq 1 ] || printf -- '- No retained execution reports were available.\n'
+  } >"$completion_tmp" || {
+    rm -f "$completion_tmp"
+    return 1
+  }
+  mv -f "$completion_tmp" "$completion_file" || return 1
+  chmod 444 "$completion_file" 2>/dev/null || true
+}
+
 instruction_dir() {
   if [ -n "${LEMURS_INSTRUCTIONS_DIR:-}" ] && [ -d "$LEMURS_INSTRUCTIONS_DIR" ]; then
     printf '%s\n' "$LEMURS_INSTRUCTIONS_DIR"
@@ -1391,6 +1657,295 @@ run_morris_agent() {
       claude --model "$selected_model" --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT"
     fi
   fi
+}
+
+build_retrospective_prompt() {
+  selected_agent=$1
+  installed_dir=$(instruction_dir)
+  PROMPT=""
+  append_file_to_prompt "Lemurs retrospective instructions" "$installed_dir/retrospective.md"
+  append_repository_instructions "$selected_agent"
+}
+
+retrospective_counts() {
+  counts_plan_dir=$1
+  RETROSPECTIVE_TASK_COUNT=$(awk '/^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / { count++ } END { print count + 0 }' "$counts_plan_dir/plan.md")
+  RETROSPECTIVE_RUN_COUNT=$(find "$counts_plan_dir/runs" -type f -name '*.md' 2>/dev/null | wc -l | tr -d ' ')
+  RETROSPECTIVE_REVISION_COUNT=$(find "$counts_plan_dir/history/revisions" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
+  RETROSPECTIVE_ACCEPTANCE_COUNT=$(awk '
+    $0 == "## Acceptance Criteria" { capture = 1; next }
+    capture && /^## / { exit }
+    capture && /^-[[:space:]]+/ { count++ }
+    END { print count + 0 }
+  ' "$counts_plan_dir/plan.md")
+}
+
+create_retrospective_draft() {
+  retrospective_plan_dir=$1
+  retrospective_plan=$2
+  retrospective_file="$retrospective_plan_dir/retrospective.md"
+  retrospective_counts "$retrospective_plan_dir"
+  retrospective_time=$(utc_iso)
+  retrospective_title=$(title_from_name "$retrospective_plan")
+  cat >"$retrospective_file" <<EOF
+---
+lemurs: 1
+plan: $retrospective_plan
+status: draft
+created: $retrospective_time
+updated: $retrospective_time
+verdict: inconclusive
+confidence: low
+---
+
+# Retrospective: $retrospective_title
+
+## At a glance
+
+- Verdict: \`inconclusive\`
+- Confidence: \`low\`
+- Goal result: Assessment in progress.
+- Execution: $RETROSPECTIVE_TASK_COUNT completed tasks, $RETROSPECTIVE_RUN_COUNT Mort reports, and $RETROSPECTIVE_REVISION_COUNT recorded plan revisions.
+- Next step: Complete the evidence review with Morris.
+
+## Outcome
+
+- Acceptance: 0 achieved, 0 partial, 0 missed, $RETROSPECTIVE_ACCEPTANCE_COUNT unclear.
+- Exceptions: Assessment in progress.
+
+## How execution changed
+
+Assessment in progress.
+
+## Lessons
+
+- Keep: Assessment in progress.
+- Change: Assessment in progress.
+
+## Next step
+
+No action has been approved. If work remains, describe a concise brief for a separately created plan; do not create it here.
+
+## Evidence gaps
+
+- Evidence review is not complete.
+EOF
+}
+
+validate_retrospective_report() {
+  retrospective_file=$1
+  retrospective_plan=$2
+  retrospective_created=$3
+  retrospective_schema=$(frontmatter_value "$retrospective_file" lemurs 2>/dev/null || true)
+  retrospective_file_plan=$(frontmatter_value "$retrospective_file" plan 2>/dev/null || true)
+  retrospective_status=$(frontmatter_value "$retrospective_file" status 2>/dev/null || true)
+  retrospective_file_created=$(frontmatter_value "$retrospective_file" created 2>/dev/null || true)
+  retrospective_updated=$(frontmatter_value "$retrospective_file" updated 2>/dev/null || true)
+  retrospective_verdict=$(frontmatter_value "$retrospective_file" verdict 2>/dev/null || true)
+  retrospective_confidence=$(frontmatter_value "$retrospective_file" confidence 2>/dev/null || true)
+  [ "$retrospective_schema" = 1 ] || { warn "retrospective lemurs schema must be 1"; return 1; }
+  [ "$retrospective_file_plan" = "$retrospective_plan" ] || { warn "retrospective plan metadata must match its plan directory"; return 1; }
+  case "$retrospective_status" in draft|completed) ;; *) warn "retrospective status must be draft or completed"; return 1 ;; esac
+  [ "$retrospective_file_created" = "$retrospective_created" ] || { warn "retrospective created timestamp is immutable"; return 1; }
+  valid_utc_timestamp "$retrospective_file_created" || { warn "retrospective created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"; return 1; }
+  valid_utc_timestamp "$retrospective_updated" || { warn "retrospective updated timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"; return 1; }
+  case "$retrospective_verdict" in achieved|partially-achieved|not-achieved|inconclusive) ;; *) warn "retrospective verdict is invalid"; return 1 ;; esac
+  case "$retrospective_confidence" in high|medium|low) ;; *) warn "retrospective confidence is invalid"; return 1 ;; esac
+  retrospective_body_verdict=$(awk '/^- Verdict:[[:space:]]/ { value=$0; sub(/^- Verdict:[[:space:]]*`?/, "", value); sub(/`?[[:space:]]*$/, "", value); print value; exit }' "$retrospective_file")
+  retrospective_body_confidence=$(awk '/^- Confidence:[[:space:]]/ { value=$0; sub(/^- Confidence:[[:space:]]*`?/, "", value); sub(/`?[[:space:]]*$/, "", value); print value; exit }' "$retrospective_file")
+  [ "$retrospective_body_verdict" = "$retrospective_verdict" ] || { warn "retrospective body verdict must match frontmatter"; return 1; }
+  [ "$retrospective_body_confidence" = "$retrospective_confidence" ] || { warn "retrospective body confidence must match frontmatter"; return 1; }
+  awk '
+    $0 == "## At a glance" { glance++ }
+    $0 == "## Outcome" { outcome++ }
+    $0 == "## How execution changed" { changed++ }
+    $0 == "## Lessons" { lessons++ }
+    $0 == "## Next step" { next_step++ }
+    /^- Verdict:[[:space:]]/ { body_verdict++ }
+    /^- Confidence:[[:space:]]/ { body_confidence++ }
+    /^- Goal result:[[:space:]]/ { goal_result++ }
+    /^- Execution:[[:space:]]/ { execution++ }
+    /^- Next step:[[:space:]]/ { glance_next++ }
+    /^- Acceptance:[[:space:]]*[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ { acceptance++ }
+    END {
+      if (glance == 1 && outcome == 1 && changed == 1 && lessons == 1 && next_step == 1 &&
+          body_verdict == 1 && body_confidence == 1 && goal_result == 1 && execution == 1 && glance_next == 1 && acceptance == 1) exit 0
+      print "lemurs: warning: retrospective must retain the required progressive-disclosure sections and summary fields" > "/dev/stderr"
+      exit 1
+    }
+  ' "$retrospective_file"
+}
+
+capture_tracked_worktree_state() {
+  tracked_output=$1
+  {
+    git -C "$ROOT" status --porcelain=v1 --untracked-files=no 2>/dev/null || true
+    git -C "$ROOT" diff --no-ext-diff --binary 2>/dev/null || true
+    git -C "$ROOT" diff --no-ext-diff --cached --binary 2>/dev/null || true
+  } >"$tracked_output"
+}
+
+capture_plan_control_state() {
+  control_output=$1
+  control_draft=$2
+  {
+    find "$ROOT/.lemurs/plans" -type d -print 2>/dev/null | LC_ALL=C sort
+    find "$ROOT/.lemurs/plans" -type f -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_file; do
+      [ "$control_file" != "$control_draft" ] || continue
+      cksum "$control_file"
+    done
+  } >"$control_output"
+}
+
+retrospective_evidence_inventory() {
+  evidence_plan_dir=$1
+  evidence_list=$(find "$evidence_plan_dir/history" "$evidence_plan_dir/runs" "$evidence_plan_dir/reviews" -type f -name '*.md' 2>/dev/null | LC_ALL=C sort)
+  if [ -z "$evidence_list" ]; then
+    printf '%s\n' '- No connected history or retained reports are available; this is a legacy best-effort review.'
+    return
+  fi
+  printf '%s\n' "$evidence_list" | while IFS= read -r evidence_file; do
+    evidence_relative=${evidence_file#"$evidence_plan_dir/"}
+    printf -- '- `%s` (archive link: `../%s`)\n' "$evidence_relative" "$evidence_relative"
+  done
+}
+
+archive_retrospective() {
+  retrospective_plan_dir=$1
+  retrospective_source=$2
+  retrospective_archive_dir="$retrospective_plan_dir/retrospectives"
+  mkdir -p "$retrospective_archive_dir" || return 1
+  retrospective_stamp=$(utc_stamp)
+  retrospective_archive="$retrospective_archive_dir/$retrospective_stamp.md"
+  retrospective_number=1
+  while [ -e "$retrospective_archive" ]; do
+    retrospective_archive="$retrospective_archive_dir/$retrospective_stamp-$retrospective_number.md"
+    retrospective_number=$((retrospective_number + 1))
+  done
+  retrospective_archive_tmp="$retrospective_archive.tmp.$$"
+  cp "$retrospective_source" "$retrospective_archive_tmp" || return 1
+  chmod 444 "$retrospective_archive_tmp" 2>/dev/null || true
+  mv -f "$retrospective_archive_tmp" "$retrospective_archive" || return 1
+  RETROSPECTIVE_ARCHIVE=$retrospective_archive
+}
+
+cmd_morris_retrospective() {
+  retrospective_plan=$1
+  retrospective_agent=$2
+  retrospective_model=$3
+  retrospective_effort=$4
+  retrospective_plan_dir="$ROOT/.lemurs/plans/$retrospective_plan"
+  retrospective_plan_file="$retrospective_plan_dir/plan.md"
+  retrospective_file="$retrospective_plan_dir/retrospective.md"
+  [ -f "$retrospective_plan_file" ] || die "plan not found: $retrospective_plan"
+  acquire_lock "$ROOT/.lemurs/.lock"
+  acquire_plan_lock "$retrospective_plan"
+  [ "$(plan_status "$retrospective_plan_file")" = completed ] || die "Morris retrospective accepts completed plans only"
+  validate_active_plan "$retrospective_plan_file" "$retrospective_plan" || die "completed plan failed validation"
+  if [ ! -f "$retrospective_file" ]; then
+    create_retrospective_draft "$retrospective_plan_dir" "$retrospective_plan" || die "cannot create retrospective draft"
+  fi
+  retrospective_created=$(frontmatter_value "$retrospective_file" created 2>/dev/null || true)
+  validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created" || die "retrospective draft failed validation"
+
+  RETROSPECTIVE_PLAN_FILE=$retrospective_plan_file
+  RETROSPECTIVE_REPORT_FILE=$retrospective_file
+  RETROSPECTIVE_KEEP_REPORT=1
+  RETROSPECTIVE_PLAN_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-plan.XXXXXX") || die "cannot protect completed plan"
+  RETROSPECTIVE_REPORT_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-report.XXXXXX") || die "cannot protect retrospective draft"
+  RETROSPECTIVE_TRACKED_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-tracked-before.XXXXXX") || die "cannot capture worktree state"
+  RETROSPECTIVE_TRACKED_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-tracked-after.XXXXXX") || die "cannot capture worktree state"
+  RETROSPECTIVE_CONTROL_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-control-before.XXXXXX") || die "cannot capture Lemurs state"
+  RETROSPECTIVE_CONTROL_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-control-after.XXXXXX") || die "cannot capture Lemurs state"
+  cp "$retrospective_plan_file" "$RETROSPECTIVE_PLAN_BACKUP" || die "cannot protect completed plan"
+  cp "$retrospective_file" "$RETROSPECTIVE_REPORT_BACKUP" || die "cannot protect retrospective draft"
+  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_BEFORE"
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_BEFORE" "$retrospective_file"
+
+  retrospective_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
+  [ -n "$retrospective_head" ] || retrospective_head=unavailable
+  retrospective_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
+  [ -n "$retrospective_worktree" ] || retrospective_worktree=clean
+  build_retrospective_prompt "$retrospective_agent"
+  PROMPT="$PROMPT
+
+--- Completed plan under review ---
+Plan name: $retrospective_plan
+Immutable plan file: $retrospective_plan_file
+
+$(sed -n '1,$p' "$retrospective_plan_file")
+
+--- Retrospective draft ---
+Edit this file directly: $retrospective_file
+
+$(sed -n '1,$p' "$retrospective_file")
+
+--- Evidence inventory ---
+$(retrospective_evidence_inventory "$retrospective_plan_dir")
+
+--- Current repository state ---
+Git HEAD: $retrospective_head
+Worktree state:
+$retrospective_worktree
+
+This is a completed-plan retrospective meeting. Inspect the retained history, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Treat absent activation, revision, or completion history as a prominent evidence limitation for a legacy plan. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md. Never edit plan.md, source files, another plan, or create a follow-up plan. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+  say "Starting the retrospective with Morris for $retrospective_plan..."
+  run_morris_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
+  retrospective_agent_status=$?
+
+  retrospective_plan_changed=0
+  if [ ! -f "$retrospective_plan_file" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_plan_file"; then
+    retrospective_plan_changed=1
+    retrospective_replacement="$retrospective_plan_file.replacement.$$"
+    cp "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_replacement" && mv -f "$retrospective_replacement" "$retrospective_plan_file" || die "cannot restore immutable completed plan"
+    warn "Morris changed the immutable completed plan; plan.md was restored"
+  fi
+  if [ ! -f "$retrospective_file" ]; then
+    cp "$RETROSPECTIVE_REPORT_BACKUP" "$retrospective_file" || die "cannot restore retrospective draft"
+    warn "Morris removed the retrospective draft; the prior draft was restored"
+    retrospective_agent_status=1
+  fi
+  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_AFTER"
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_AFTER" "$retrospective_file"
+  retrospective_unexpected=0
+  if ! cmp -s "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER"; then
+    retrospective_unexpected=1
+    warn "Morris made unexpected tracked-worktree changes; they were preserved for inspection"
+    git -C "$ROOT" status --short --untracked-files=no >&2 2>/dev/null || true
+  fi
+  if ! cmp -s "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER"; then
+    retrospective_unexpected=1
+    warn "Morris changed Lemurs data outside retrospective.md; those changes were preserved for inspection"
+  fi
+  if [ "$retrospective_agent_status" -ne 0 ] || [ "$retrospective_plan_changed" -eq 1 ] || [ "$retrospective_unexpected" -eq 1 ]; then
+    warn "retrospective draft was retained for the next Morris session"
+    cleanup_retrospective
+    release_lock
+    [ "$retrospective_agent_status" -ne 0 ] && return "$retrospective_agent_status"
+    return 1
+  fi
+  if ! validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created"; then
+    warn "invalid retrospective draft was retained for recovery"
+    cleanup_retrospective
+    release_lock
+    return 1
+  fi
+  retrospective_status=$(frontmatter_value "$retrospective_file" status 2>/dev/null || true)
+  rewrite_metadata "$retrospective_file" "$retrospective_status" "$(utc_iso)" || die "cannot update retrospective timestamp"
+  if [ "$retrospective_status" = draft ]; then
+    cleanup_retrospective
+    release_lock
+    say "Retrospective draft saved: $retrospective_plan"
+    return 0
+  fi
+  validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created" || die "completed retrospective failed validation"
+  archive_retrospective "$retrospective_plan_dir" "$retrospective_file" || die "cannot archive completed retrospective"
+  rm -f "$retrospective_file" || die "cannot remove archived retrospective draft"
+  RETROSPECTIVE_KEEP_REPORT=0
+  retrospective_archive_display=${RETROSPECTIVE_ARCHIVE#"$ROOT"/}
+  cleanup_retrospective
+  release_lock
+  say "Retrospective archived: $retrospective_archive_display"
 }
 
 normalize_autonomous_session() {
@@ -1675,6 +2230,7 @@ latest_plan() {
     case "$command_kind" in
       mort|julien) [ "$latest_status" = active ] || continue ;;
       morris) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
+      morris-retrospective) [ "$latest_status" = completed ] || continue ;;
       delete-plan) ;;
     esac
     latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
@@ -1687,6 +2243,7 @@ latest_plan() {
   if [ -z "$latest_name" ]; then
     case "$command_kind" in
       morris) die "no draft or active plans found" ;;
+      morris-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
@@ -1700,6 +2257,7 @@ choose_plan_interactively() {
   found=0
   case "$command_kind" in
     morris) say "Draft and active plans:" ;;
+    morris-retrospective) say "Completed plans:" ;;
     mort|julien) say "Active plans:" ;;
     delete-plan) say "Plans:" ;;
   esac
@@ -1711,6 +2269,7 @@ choose_plan_interactively() {
     case "$command_kind" in
       mort|julien) [ "$choice_status" = active ] || continue ;;
       morris) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
+      morris-retrospective) [ "$choice_status" = completed ] || continue ;;
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
     esac
     found=1
@@ -1727,6 +2286,7 @@ choose_plan_interactively() {
   if [ "$found" -ne 1 ]; then
     case "$command_kind" in
       morris) ;;
+      morris-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
@@ -2082,6 +2642,10 @@ cmd_morris() {
   morris_task_complexity_option=""
   morris_new=0
   morris_latest=0
+  morris_retrospective=0
+  MORRIS_HISTORY_DIR=""
+  MORRIS_HISTORY_ID=""
+  MORRIS_REVISION_SUMMARY=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --new)
@@ -2091,6 +2655,7 @@ cmd_morris() {
         shift 2
         ;;
       --latest) morris_latest=1; shift ;;
+      --retrospective) morris_retrospective=1; shift ;;
       --task-complexity)
         [ "$#" -ge 2 ] || die "--task-complexity requires a value"
         validate_task_complexity_value "$2" || die "--task-complexity must be low, normal, or high"
@@ -2123,11 +2688,21 @@ cmd_morris() {
     esac
   done
   [ "$morris_new" -eq 0 ] || [ "$morris_latest" -eq 0 ] || die "--new and --latest cannot be combined"
+  [ "$morris_retrospective" -eq 0 ] || [ "$morris_new" -eq 0 ] || die "--retrospective cannot be combined with --new"
+  [ "$morris_retrospective" -eq 0 ] || [ -z "$morris_task_complexity_option" ] || die "--retrospective cannot be combined with --task-complexity"
   [ -z "$morris_plan" ] || [ "$morris_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
   if [ "$morris_latest" -eq 1 ]; then
-    morris_plan=$(latest_plan morris) || return 1
+    if [ "$morris_retrospective" -eq 1 ]; then
+      morris_plan=$(latest_plan morris-retrospective) || return 1
+    else
+      morris_plan=$(latest_plan morris) || return 1
+    fi
   elif [ -z "$morris_plan" ]; then
-    choose_plan_interactively morris
+    if [ "$morris_retrospective" -eq 1 ]; then
+      choose_plan_interactively morris-retrospective
+    else
+      choose_plan_interactively morris
+    fi
     morris_plan=$CHOSEN_PLAN
     morris_new=$CHOSEN_NEW
   fi
@@ -2149,6 +2724,10 @@ cmd_morris() {
     else
       warn "could not resolve the Codex model-default reasoning effort for Morris; Codex configuration may apply"
     fi
+  fi
+  if [ "$morris_retrospective" -eq 1 ]; then
+    cmd_morris_retrospective "$morris_plan" "$morris_agent" "$morris_model" "$morris_launch_reasoning_effort"
+    return "$?"
   fi
   plan_dir="$ROOT/.lemurs/plans/$morris_plan"
   acquire_plan_lock "$morris_plan"
@@ -2185,6 +2764,7 @@ cmd_morris() {
       if [ -n "$morris_task_complexity_option" ]; then
         set_task_complexity "$meeting_file" "$morris_task_complexity_option" || die "cannot update revision task complexity"
       fi
+      begin_interactive_revision_history "$plan_dir"
       ;;
     completed) die "completed plans are immutable" ;;
     *) die "plan has invalid status: $current_status" ;;
@@ -2216,6 +2796,7 @@ ${morris_complexity_transition:-Preserve this profile while slicing and reviewin
 Plan name: $morris_plan
 Meeting kind: $meeting_kind
 Edit this file directly: $meeting_file
+${MORRIS_REVISION_SUMMARY:+Maintain a concise change summary and rationale in: $MORRIS_REVISION_SUMMARY}
 
 $(sed -n '1,$p' "$meeting_file")
 
@@ -2223,9 +2804,13 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
   say "Starting the meeting with Morris for $morris_plan..."
   run_morris_agent "$morris_agent" "$morris_model" "$morris_launch_reasoning_effort"
   morris_status=$?
+  if [ "$meeting_kind" = revision ]; then
+    save_interactive_revision_proposal "$meeting_file"
+  fi
   if [ "$morris_status" -ne 0 ]; then
     restore_task_complexity "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history provider-failed
     warn "Morris exited with status $morris_status; the living draft or revision was retained"
     release_lock
     return "$morris_status"
@@ -2233,12 +2818,14 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
   if ! validate_task_complexity_unchanged "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity"; then
     restore_task_complexity "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-task-complexity
     warn "candidate was retained for the next Morris session"
     release_lock
     return 1
   fi
   if ! validate_created_unchanged "$meeting_file" "$morris_created_present" "$morris_created"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-created-metadata
     warn "candidate was retained for the next Morris session"
     release_lock
     return 1
@@ -2248,6 +2835,7 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     if confirm "Delete plan '$morris_plan' and all of its retained data? This cannot be undone."; then
       if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
         rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Morris candidate status"
+        [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
         warn "cannot delete plan '$morris_plan' while repository execution is locked; the plan was retained"
         release_lock
         say "Plan kept: $morris_plan"
@@ -2262,6 +2850,7 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore draft status"
     else
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore revision status"
+      finish_interactive_revision_history deletion-cancelled
     fi
     release_lock
     say "Plan kept: $morris_plan"
@@ -2269,16 +2858,19 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
   fi
   if [ "$candidate_status" = draft ]; then
     if ! validate_draft_identity "$meeting_file" "$morris_plan"; then
+      [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-draft
       warn "invalid draft was retained for recovery"
       release_lock
       return 1
     fi
     if [ "$meeting_kind" = revision ] && ! validate_revision_safety "$plan_dir/plan.md" "$meeting_file"; then
+      finish_interactive_revision_history unsafe-draft
       warn "unsafe revision was retained and not applied"
       release_lock
       return 1
     fi
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot update draft timestamp"
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history draft-retained
     release_lock
     if [ "$meeting_kind" = revision ]; then
       say "Revision draft saved: $morris_plan"
@@ -2290,18 +2882,21 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
   if [ "$candidate_status" != active ]; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "Morris candidate status must be draft, active, or delete-requested (found '${candidate_status:-missing}'); candidate retained"
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-status
     release_lock
     return 1
   fi
   if ! validate_active_plan "$meeting_file" "$morris_plan"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "candidate was retained for the next Morris session"
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-active-candidate
     release_lock
     return 1
   fi
   if [ "$meeting_kind" = revision ] && ! validate_revision_safety "$plan_dir/plan.md" "$meeting_file"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     warn "unsafe revision was retained and not applied"
+    finish_interactive_revision_history unsafe-active-candidate
     release_lock
     return 1
   fi
@@ -2310,9 +2905,12 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     replacement="$plan_dir/plan.md.replacement.$$"
     cp "$meeting_file" "$replacement" || die "cannot stage approved revision"
     mv -f "$replacement" "$plan_dir/plan.md" || die "cannot apply approved revision"
+    cp "$plan_dir/plan.md" "$MORRIS_HISTORY_DIR/applied.md" || die "cannot save applied revision history"
     rm -f "$meeting_file"
+    finish_interactive_revision_history applied
     say "Revision approved: $morris_plan"
   else
+    save_activation_snapshot "$plan_dir"
     say "Plan activated: $morris_plan"
   fi
   release_lock
@@ -2910,6 +3508,9 @@ LEMURS_DETAILS: blocker or retry details, or none"
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
     if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
       update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
+      if [ "$(plan_status "$plan_file")" = completed ]; then
+        write_completion_checkpoint "$plan_dir" "$mort_plan" "$LAST_REPORT" || die "cannot write completion checkpoint"
+      fi
     fi
     if [ "$mort_mode" = autonomous ]; then
       run_lifecycle "Mort outcome: $result_outcome"
@@ -3065,6 +3666,7 @@ julien_escalate() {
     rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" 2>/dev/null || true
   fi
   write_julien_escalation_report
+  finish_julien_revision_history escalated "${JULIEN_ESCALATION_REPORT#"$ROOT"/}"
   warn "Julien escalated $JULIEN_TASK_ID: $JULIEN_ESCALATION_REASON"
   run_lifecycle "Julien escalation: $JULIEN_ESCALATION_REASON"
   run_lifecycle "Next: $JULIEN_USER_DECISION"
@@ -3136,6 +3738,9 @@ LEMURS_DETAILS: blocker or retry details, or none"
   write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$parsed_summary" "$parsed_verification" "$JULIEN_MORT_DETAILS"
   if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
     update_task_state "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" "$JULIEN_MORT_OUTCOME" || die "cannot update plan task state"
+    if [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ]; then
+      write_completion_checkpoint "$JULIEN_PLAN_DIR" "$JULIEN_PLAN" "$LAST_REPORT" || die "cannot write completion checkpoint"
+    fi
   fi
   JULIEN_BLOCKER_REPORT=$LAST_REPORT
   run_lifecycle "Mort outcome: $JULIEN_MORT_OUTCOME"
@@ -3190,6 +3795,20 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MORRIS_MODEL" "$JULIEN_MORRIS_LAUNCH_EFFORT" write
   julien_morris_status=$?
   julien_session_finished Morris
+  julien_recovery_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RECOVERY:' 2>/dev/null || true)
+  julien_recovery_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+  julien_recovery_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  [ -n "$julien_recovery_summary" ] || julien_recovery_summary="No structured recovery summary was returned."
+  [ -n "$julien_recovery_details" ] || julien_recovery_details="No structured recovery details were returned."
+  if [ "$julien_morris_status" -ne 0 ]; then
+    julien_recovery_result=failed
+  else
+    case "$julien_recovery_result" in
+      proposed|blocked) ;;
+      *) julien_recovery_result=malformed ;;
+    esac
+  fi
+  record_julien_morris_proposal "$JULIEN_REVISION_FILE" "$julien_recovery_result" "$julien_recovery_summary" "$julien_recovery_details"
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
   if [ "$julien_morris_status" -ne 0 ]; then
@@ -3264,6 +3883,7 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
       JULIEN_REVIEW_USER_DECISION="Decide whether and how to revise the retained recovery proposal before rerunning Julien."
       ;;
   esac
+  record_julien_review "$JULIEN_REVIEW_RESULT" "$JULIEN_REVIEW_FEEDBACK" "$JULIEN_REVIEW_USER_DECISION"
   JULIEN_REVIEW_HISTORY="$JULIEN_REVIEW_HISTORY
 
 - Round $JULIEN_REVIEW_RESPONSES: $JULIEN_REVIEW_RESULT — $JULIEN_REVIEW_FEEDBACK"
@@ -3290,7 +3910,11 @@ julien_apply_revision() {
     return 1
   fi
   rm -f "$JULIEN_REVISION_FILE"
-  validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN"
+  validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" || return 1
+  if [ -n "${JULIEN_HISTORY_DIR:-}" ]; then
+    cp "$JULIEN_PLAN_FILE" "$JULIEN_HISTORY_DIR/applied.md" || return 1
+    chmod 444 "$JULIEN_HISTORY_DIR/applied.md" 2>/dev/null || true
+  fi
 }
 
 cmd_julien() {
@@ -3485,6 +4109,11 @@ cmd_julien() {
   JULIEN_REVIEW_HISTORY=""
   JULIEN_BLOCKER_REPORT=""
   JULIEN_BLOCKER_DETAILS=""
+  JULIEN_HISTORY_DIR=""
+  JULIEN_HISTORY_ID=""
+  JULIEN_HISTORY_PROPOSALS=0
+  JULIEN_HISTORY_REVIEWS=0
+  JULIEN_HISTORY_FINISHED=0
 
   while :; do
     if ! select_task "$JULIEN_PLAN_FILE"; then
@@ -3553,6 +4182,7 @@ cmd_julien() {
     fi
     JULIEN_BLOCKER_CYCLES=$((JULIEN_BLOCKER_CYCLES + 1))
     run_lifecycle "Blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
+    begin_julien_revision_history
     if [ ! -f "$JULIEN_REVISION_FILE" ]; then
       cp "$JULIEN_PLAN_FILE" "$JULIEN_REVISION_FILE" || die "cannot create recovery revision"
     fi
@@ -3585,6 +4215,7 @@ cmd_julien() {
           fi
           JULIEN_PREVIOUS_BLOCKER_DETAILS=$JULIEN_BLOCKER_DETAILS
           JULIEN_RETRY_COUNT=0
+          finish_julien_revision_history applied
           run_lifecycle "Recovery revision approved: $JULIEN_PLAN $JULIEN_TASK_ID"
           run_lifecycle "Next: resume Mort for $JULIEN_TASK_ID"
           break

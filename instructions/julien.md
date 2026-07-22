@@ -10,4 +10,4 @@ Enforce the approved plan's task-complexity profile as an upper bound independen
 
 Request a revision only for a concrete, correctable defect that Morris can address within the stated response-round budget. Escalate instead when the proposal introduces a new product preference, broadens scope, weakens acceptance or verification, lacks blocker evidence, repeats an unresolved blocker, requires authority outside the approved plan, or exhausts a configured limit. State the exact user decision needed; do not disguise a product decision as an implementation detail.
 
-Use only the structured review result contract included in the session prompt. An approval authorizes Lemurs to validate and atomically apply the draft revision; it does not authorize you to change any file.
+Use only the structured review result contract included in the session prompt. Lemurs retains every verdict, feedback item, and user-decision field in the connected revision history. An approval authorizes Lemurs to validate and atomically apply the draft revision; it does not authorize you to change any file.
