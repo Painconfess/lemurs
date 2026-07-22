@@ -72,7 +72,7 @@ Usage:
 Commands:
   init         Initialize Lemurs in a Git repository.
   config       Show, get, or set Lemurs configuration.
-  morris       Create, revise, or retrospect on a plan with a coding agent.
+  maurice      Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
   julien       Execute a plan with autonomous blocker recovery.
   follow       Follow autonomous Mort and Julien runs.
@@ -94,7 +94,7 @@ Initialize Lemurs in a Git repository.
 Usage:
   lemurs init [--agent AGENT] [--mort-mode MODE]
               [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
-              [--morris-model MODEL] [--morris-reasoning-effort EFFORT]
+              [--maurice-model MODEL] [--maurice-reasoning-effort EFFORT]
               [--julien-model MODEL] [--julien-reasoning-effort EFFORT]
 
 Arguments:
@@ -105,9 +105,9 @@ Options:
   --mort-mode MODE               Set the Mort session mode.
   --mort-model MODEL             Set the model used by Mort.
   --mort-reasoning-effort EFFORT Set the reasoning effort used by Mort.
-  --morris-model MODEL           Set the model used by Morris.
-  --morris-reasoning-effort EFFORT
-                                  Set the reasoning effort used by Morris.
+  --maurice-model MODEL          Set the model used by Maurice.
+  --maurice-reasoning-effort EFFORT
+                                 Set the reasoning effort used by Maurice.
   --julien-model MODEL           Set the model used by Julien.
   --julien-reasoning-effort EFFORT
                                   Set the reasoning effort used by Julien.
@@ -129,7 +129,7 @@ Examples:
   lemurs init --agent codex
   lemurs init --mort-mode interactive --mort-model default
   lemurs init --mort-reasoning-effort high
-  lemurs init --morris-model default --julien-reasoning-effort high
+  lemurs init --maurice-model default --julien-reasoning-effort high
 EOF
 }
 
@@ -166,10 +166,10 @@ Accepted values and defaults:
     uses the selected model's advertised default with Codex and preserves the
     provider's configured effort with Claude. Explicit value availability and
     compatibility depend on the selected provider and model.
-  morris_model, morris-model; julien_model, julien-model
+  maurice_model, maurice-model; julien_model, julien-model
     Provider model names or default, with the same precedence and provider
     behavior as mort_model.
-  morris_reasoning_effort, morris-reasoning-effort;
+  maurice_reasoning_effort, maurice-reasoning-effort;
   julien_reasoning_effort, julien-reasoning-effort
     The same accepted values and provider behavior as mort_reasoning_effort.
 
@@ -181,15 +181,15 @@ Examples:
 EOF
 }
 
-help_morris() {
+help_maurice() {
   cat <<'EOF'
 Create, revise, or retrospect on a plan with a coding agent.
 
 Usage:
-  lemurs morris [PLAN] [OPTIONS]
-  lemurs morris --new PLAN [OPTIONS]
-  lemurs morris --latest [OPTIONS]
-  lemurs morris [PLAN|--latest] --retrospective [OPTIONS]
+  lemurs maurice [PLAN] [OPTIONS]
+  lemurs maurice --new PLAN [OPTIONS]
+  lemurs maurice --latest [OPTIONS]
+  lemurs maurice [PLAN|--latest] --retro [OPTIONS]
 
 Arguments:
   PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
@@ -197,7 +197,7 @@ Arguments:
 Options:
   --new PLAN                    Create a new draft plan.
   --latest                      Open the most recently updated eligible plan.
-  --retrospective               Review a completed plan and save a retrospective.
+  --retro                       Review a completed plan and save a retrospective.
   --task-complexity COMPLEXITY  Set the plan's task-splitting upper bound.
   --agent AGENT                 Use codex or claude for this meeting.
   --model MODEL                 Override the provider model for this meeting.
@@ -214,19 +214,19 @@ Accepted values and defaults:
              preserve their stored value when the option is omitted, and
              legacy plans without one behave as normal. This per-plan task
              upper bound is independent of provider models and reasoning.
-  PLAN   Morris accepts draft and active plans normally. Retrospective mode
+  PLAN   Maurice accepts draft and active plans normally. Retrospective mode
          accepts completed plans only, and its chooser and --latest selection
          are limited to completed plans.
 
 Examples:
-  lemurs morris --new email-registration
-  lemurs morris --new email-registration --task-complexity low
-  lemurs morris email-registration --task-complexity normal
-  lemurs morris email-registration --agent claude
-  lemurs morris email-registration --model default
-  lemurs morris --latest
-  lemurs morris email-registration --retrospective
-  lemurs morris --latest --retrospective
+  lemurs maurice --new email-registration
+  lemurs maurice --new email-registration --task-complexity low
+  lemurs maurice email-registration --task-complexity normal
+  lemurs maurice email-registration --agent claude
+  lemurs maurice email-registration --model default
+  lemurs maurice --latest
+  lemurs maurice email-registration --retro
+  lemurs maurice --latest --retro
 EOF
 }
 
@@ -318,7 +318,7 @@ Examples:
   lemurs follow --verbose
 
 The follower replays the active autonomous run from its first event, follows
-Mort, Morris, and Julien live, then waits for later runs until Ctrl-C. Status
+Mort, Maurice, and Julien live, then waits for later runs until Ctrl-C. Status
 messages are written to stderr and rendered lifecycle or transcript output is
 written to stdout.
 EOF
@@ -340,13 +340,14 @@ Options:
   --agent AGENT                    Use codex or claude for every role.
   --mort-model MODEL               Override the model used by Mort.
   --mort-reasoning-effort EFFORT   Override Mort reasoning effort.
-  --morris-model MODEL             Override the model used by Morris.
-  --morris-reasoning-effort EFFORT Override Morris reasoning effort.
+  --maurice-model MODEL            Override the model used by Maurice.
+  --maurice-reasoning-effort EFFORT
+                                   Override Maurice reasoning effort.
   --julien-model MODEL             Override the model used by Julien.
   --julien-reasoning-effort EFFORT Override Julien reasoning effort.
   --max-retries N                  Retry one Mort task up to N times (default 3).
   --max-blocker-cycles N           Recover one task up to N times (default 10).
-  --review-rounds N                Allow N Morris response rounds (default 1).
+  --review-rounds N                Allow N Maurice response rounds (default 1).
   --commit                         Commit after each successful task.
   --verbose                        Include provider narration and tool progress.
   -h, --help                       Show this help page.
@@ -362,10 +363,10 @@ Accepted values and defaults:
   invocation start and creates best-effort task-title commits after done. Git
   failures leave the task done, retain the index and worktree, and do not alter
   retries, recovery, progression, cleanup, or final status. Retry, blocked,
-  Morris, and review turns are not committed; a later successful task commit
+  Maurice, and review turns are not committed; a later successful task commit
   may include their retained edits. Commit-enabled Mort reports record every
   result, while lifecycle output and followers show attempted commit results.
-  Mort attempts are shown as current/(max-retries + 1), Morris recovery starts
+  Mort attempts are shown as current/(max-retries + 1), Maurice recovery starts
   with proposal and then response current/review-rounds, and Julien reviews are
   shown as current/(review-rounds + 1).
   Concise output suppresses provider narration. --verbose adds decoded
@@ -437,7 +438,7 @@ command_help() {
   case "$1" in
     init) help_init ;;
     config) help_config ;;
-    morris) help_morris ;;
+    maurice) help_maurice ;;
     mort) help_mort ;;
     julien) help_julien ;;
     follow) help_follow ;;
@@ -646,8 +647,8 @@ normalize_key() {
     mort_mode|mort-mode) printf '%s\n' mort_mode ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
-    morris_model|morris-model) printf '%s\n' morris_model ;;
-    morris_reasoning_effort|morris-reasoning-effort) printf '%s\n' morris_reasoning_effort ;;
+    maurice_model|maurice-model) printf '%s\n' maurice_model ;;
+    maurice_reasoning_effort|maurice-reasoning-effort) printf '%s\n' maurice_reasoning_effort ;;
     julien_model|julien-model) printf '%s\n' julien_model ;;
     julien_reasoning_effort|julien-reasoning-effort) printf '%s\n' julien_reasoning_effort ;;
     *) die "unknown configuration key: $1" ;;
@@ -664,13 +665,13 @@ validate_setting() {
       case "$2" in autonomous|interactive) return 0 ;; esac
       die "mort_mode must be 'autonomous' or 'interactive'"
       ;;
-    mort_model|morris_model|julien_model)
+    mort_model|maurice_model|julien_model)
       case "$2" in
         ""|*$'\n'*|*$'\r'*) die "$1 must be a non-empty, single-line model name or 'default'" ;;
       esac
       return 0
       ;;
-    mort_reasoning_effort|morris_reasoning_effort|julien_reasoning_effort)
+    mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort)
       case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
       die "$1 must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
       ;;
@@ -753,8 +754,8 @@ resolve_setting() {
   fi
   case "$setting_key" in
     mort_mode) RESOLVED_VALUE=autonomous ;;
-    mort_model|morris_model|julien_model) RESOLVED_VALUE=default ;;
-    mort_reasoning_effort|morris_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
+    mort_model|maurice_model|julien_model) RESOLVED_VALUE=default ;;
+    mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -929,7 +930,7 @@ EOF
   esac
 }
 
-morris_recovery_report() {
+maurice_recovery_report() {
   awk '
     /^- Model:[[:space:]]/ { next }
     /^- Reasoning effort:[[:space:]]/ { next }
@@ -1301,7 +1302,7 @@ validate_revision_safety() {
         fi
       fi
     elif [ "$revised_state" = done ]; then
-      warn "Morris cannot mark task $stable_id done"
+      warn "Maurice cannot mark task $stable_id done"
       safe=0
     fi
   done <"$safety_dir/original"
@@ -1389,11 +1390,11 @@ write_interactive_revision_record() {
 
 begin_interactive_revision_history() {
   interactive_plan_dir=$1
-  new_revision_history "$interactive_plan_dir" interactive-morris "" ""
-  MORRIS_HISTORY_DIR=$HISTORY_REVISION_DIR
-  MORRIS_HISTORY_ID=$HISTORY_REVISION_ID
-  MORRIS_REVISION_SUMMARY="$interactive_plan_dir/revision-summary.md"
-  cat >"$MORRIS_REVISION_SUMMARY" <<'EOF'
+  new_revision_history "$interactive_plan_dir" interactive-maurice "" ""
+  MAURICE_HISTORY_DIR=$HISTORY_REVISION_DIR
+  MAURICE_HISTORY_ID=$HISTORY_REVISION_ID
+  MAURICE_REVISION_SUMMARY="$interactive_plan_dir/revision-summary.md"
+  cat >"$MAURICE_REVISION_SUMMARY" <<'EOF'
 ## Change summary
 
 Not recorded yet.
@@ -1406,16 +1407,16 @@ EOF
 
 save_interactive_revision_proposal() {
   interactive_proposal=$1
-  [ -n "${MORRIS_HISTORY_DIR:-}" ] || return 0
+  [ -n "${MAURICE_HISTORY_DIR:-}" ] || return 0
   [ -f "$interactive_proposal" ] || return 0
-  cp "$interactive_proposal" "$MORRIS_HISTORY_DIR/proposal-1.md" || die "cannot save Morris proposal history"
+  cp "$interactive_proposal" "$MAURICE_HISTORY_DIR/proposal-1.md" || die "cannot save Maurice proposal history"
 }
 
 finish_interactive_revision_history() {
   interactive_outcome=$1
-  [ -n "${MORRIS_HISTORY_DIR:-}" ] || return 0
-  write_interactive_revision_record "$MORRIS_HISTORY_DIR" "$interactive_outcome" "$MORRIS_REVISION_SUMMARY"
-  rm -f "$MORRIS_REVISION_SUMMARY"
+  [ -n "${MAURICE_HISTORY_DIR:-}" ] || return 0
+  write_interactive_revision_record "$MAURICE_HISTORY_DIR" "$interactive_outcome" "$MAURICE_REVISION_SUMMARY"
+  rm -f "$MAURICE_REVISION_SUMMARY"
 }
 
 begin_julien_revision_history() {
@@ -1432,7 +1433,7 @@ begin_julien_revision_history() {
   } >>"$JULIEN_HISTORY_DIR/record.md" || die "cannot record Julien recovery context"
 }
 
-record_julien_morris_proposal() {
+record_julien_maurice_proposal() {
   proposal_file=$1
   proposal_outcome=$2
   proposal_summary=$3
@@ -1441,17 +1442,17 @@ record_julien_morris_proposal() {
   JULIEN_HISTORY_PROPOSALS=$((JULIEN_HISTORY_PROPOSALS + 1))
   proposal_name="proposal-$JULIEN_HISTORY_PROPOSALS.md"
   if [ -f "$proposal_file" ]; then
-    cp "$proposal_file" "$JULIEN_HISTORY_DIR/$proposal_name" || die "cannot save Morris recovery proposal"
+    cp "$proposal_file" "$JULIEN_HISTORY_DIR/$proposal_name" || die "cannot save Maurice recovery proposal"
     chmod 444 "$JULIEN_HISTORY_DIR/$proposal_name" 2>/dev/null || true
   fi
   {
-    [ "$JULIEN_HISTORY_PROPOSALS" -ne 1 ] || printf '\n## Morris proposals\n'
+    [ "$JULIEN_HISTORY_PROPOSALS" -ne 1 ] || printf '\n## Maurice proposals\n'
     printf '\n### Proposal %s\n\n' "$JULIEN_HISTORY_PROPOSALS"
     [ ! -f "$JULIEN_HISTORY_DIR/$proposal_name" ] || printf -- '- Snapshot: [%s](%s)\n' "$proposal_name" "$proposal_name"
     printf -- '- Result: `%s`\n' "$proposal_outcome"
     printf -- '- Summary: %s\n' "$proposal_summary"
     printf -- '- Details: %s\n' "$proposal_details"
-  } >>"$JULIEN_HISTORY_DIR/record.md" || die "cannot record Morris recovery proposal"
+  } >>"$JULIEN_HISTORY_DIR/record.md" || die "cannot record Maurice recovery proposal"
 }
 
 record_julien_review() {
@@ -1630,7 +1631,7 @@ build_base_prompt() {
   append_repository_instructions "$selected_agent"
 }
 
-run_morris_agent() {
+run_maurice_agent() {
   selected_agent=$1
   selected_model=$2
   selected_reasoning_effort=$3
@@ -1706,7 +1707,7 @@ confidence: low
 - Confidence: \`low\`
 - Goal result: Assessment in progress.
 - Execution: $RETROSPECTIVE_TASK_COUNT completed tasks, $RETROSPECTIVE_RUN_COUNT Mort reports, and $RETROSPECTIVE_REVISION_COUNT recorded plan revisions.
-- Next step: Complete the evidence review with Morris.
+- Next step: Complete the evidence review with Maurice.
 
 ## Outcome
 
@@ -1829,7 +1830,7 @@ archive_retrospective() {
   RETROSPECTIVE_ARCHIVE=$retrospective_archive
 }
 
-cmd_morris_retrospective() {
+cmd_maurice_retrospective() {
   retrospective_plan=$1
   retrospective_agent=$2
   retrospective_model=$3
@@ -1840,7 +1841,7 @@ cmd_morris_retrospective() {
   [ -f "$retrospective_plan_file" ] || die "plan not found: $retrospective_plan"
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$retrospective_plan"
-  [ "$(plan_status "$retrospective_plan_file")" = completed ] || die "Morris retrospective accepts completed plans only"
+  [ "$(plan_status "$retrospective_plan_file")" = completed ] || die "Maurice retrospective accepts completed plans only"
   validate_active_plan "$retrospective_plan_file" "$retrospective_plan" || die "completed plan failed validation"
   if [ ! -f "$retrospective_file" ]; then
     create_retrospective_draft "$retrospective_plan_dir" "$retrospective_plan" || die "cannot create retrospective draft"
@@ -1889,8 +1890,8 @@ Worktree state:
 $retrospective_worktree
 
 This is a completed-plan retrospective meeting. Inspect the retained history, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Treat absent activation, revision, or completion history as a prominent evidence limitation for a legacy plan. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md. Never edit plan.md, source files, another plan, or create a follow-up plan. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
-  say "Starting the retrospective with Morris for $retrospective_plan..."
-  run_morris_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
+  say "Starting the retrospective with Maurice for $retrospective_plan..."
+  run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
 
   retrospective_plan_changed=0
@@ -1898,11 +1899,11 @@ This is a completed-plan retrospective meeting. Inspect the retained history, Mo
     retrospective_plan_changed=1
     retrospective_replacement="$retrospective_plan_file.replacement.$$"
     cp "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_replacement" && mv -f "$retrospective_replacement" "$retrospective_plan_file" || die "cannot restore immutable completed plan"
-    warn "Morris changed the immutable completed plan; plan.md was restored"
+    warn "Maurice changed the immutable completed plan; plan.md was restored"
   fi
   if [ ! -f "$retrospective_file" ]; then
     cp "$RETROSPECTIVE_REPORT_BACKUP" "$retrospective_file" || die "cannot restore retrospective draft"
-    warn "Morris removed the retrospective draft; the prior draft was restored"
+    warn "Maurice removed the retrospective draft; the prior draft was restored"
     retrospective_agent_status=1
   fi
   capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_AFTER"
@@ -1910,15 +1911,15 @@ This is a completed-plan retrospective meeting. Inspect the retained history, Mo
   retrospective_unexpected=0
   if ! cmp -s "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER"; then
     retrospective_unexpected=1
-    warn "Morris made unexpected tracked-worktree changes; they were preserved for inspection"
+    warn "Maurice made unexpected tracked-worktree changes; they were preserved for inspection"
     git -C "$ROOT" status --short --untracked-files=no >&2 2>/dev/null || true
   fi
   if ! cmp -s "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER"; then
     retrospective_unexpected=1
-    warn "Morris changed Lemurs data outside retrospective.md; those changes were preserved for inspection"
+    warn "Maurice changed Lemurs data outside retrospective.md; those changes were preserved for inspection"
   fi
   if [ "$retrospective_agent_status" -ne 0 ] || [ "$retrospective_plan_changed" -eq 1 ] || [ "$retrospective_unexpected" -eq 1 ]; then
-    warn "retrospective draft was retained for the next Morris session"
+    warn "retrospective draft was retained for the next Maurice session"
     cleanup_retrospective
     release_lock
     [ "$retrospective_agent_status" -ne 0 ] && return "$retrospective_agent_status"
@@ -2229,8 +2230,8 @@ latest_plan() {
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
       mort|julien) [ "$latest_status" = active ] || continue ;;
-      morris) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
-      morris-retrospective) [ "$latest_status" = completed ] || continue ;;
+      maurice) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
+      maurice-retrospective) [ "$latest_status" = completed ] || continue ;;
       delete-plan) ;;
     esac
     latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
@@ -2242,8 +2243,8 @@ latest_plan() {
   done
   if [ -z "$latest_name" ]; then
     case "$command_kind" in
-      morris) die "no draft or active plans found" ;;
-      morris-retrospective) die "no completed plans found" ;;
+      maurice) die "no draft or active plans found" ;;
+      maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
@@ -2256,8 +2257,8 @@ choose_plan_interactively() {
   [ -t 0 ] || die "non-interactive terminals require an explicit plan or --latest"
   found=0
   case "$command_kind" in
-    morris) say "Draft and active plans:" ;;
-    morris-retrospective) say "Completed plans:" ;;
+    maurice) say "Draft and active plans:" ;;
+    maurice-retrospective) say "Completed plans:" ;;
     mort|julien) say "Active plans:" ;;
     delete-plan) say "Plans:" ;;
   esac
@@ -2268,8 +2269,8 @@ choose_plan_interactively() {
     choice_status=$(plan_status "$choice_file")
     case "$command_kind" in
       mort|julien) [ "$choice_status" = active ] || continue ;;
-      morris) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
-      morris-retrospective) [ "$choice_status" = completed ] || continue ;;
+      maurice) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
+      maurice-retrospective) [ "$choice_status" = completed ] || continue ;;
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
     esac
     found=1
@@ -2280,13 +2281,13 @@ choose_plan_interactively() {
       say "  $choice_name [$choice_status]"
     fi
   done
-  if [ "$command_kind" = morris ]; then
+  if [ "$command_kind" = maurice ]; then
     say "  new PLAN - create a new draft"
   fi
   if [ "$found" -ne 1 ]; then
     case "$command_kind" in
-      morris) ;;
-      morris-retrospective) die "no completed plans found" ;;
+      maurice) ;;
+      maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
@@ -2295,7 +2296,7 @@ choose_plan_interactively() {
   IFS= read -r chosen_value || die "no plan selected"
   case "$chosen_value" in
     "new "*)
-      [ "$command_kind" = morris ] || die "only Morris can create plans"
+      [ "$command_kind" = maurice ] || die "only Maurice can create plans"
       CHOSEN_NEW=1
       CHOSEN_PLAN=${chosen_value#new }
       ;;
@@ -2438,8 +2439,8 @@ cmd_init() {
   init_mode=""
   init_model=""
   init_reasoning_effort=""
-  init_morris_model=""
-  init_morris_reasoning_effort=""
+  init_maurice_model=""
+  init_maurice_reasoning_effort=""
   init_julien_model=""
   init_julien_reasoning_effort=""
   while [ "$#" -gt 0 ]; do
@@ -2466,16 +2467,16 @@ cmd_init() {
         init_reasoning_effort=$2
         shift 2
         ;;
-      --morris-model)
-        [ "$#" -ge 2 ] || die "--morris-model requires a value"
-        validate_setting morris_model "$2"
-        init_morris_model=$2
+      --maurice-model)
+        [ "$#" -ge 2 ] || die "--maurice-model requires a value"
+        validate_setting maurice_model "$2"
+        init_maurice_model=$2
         shift 2
         ;;
-      --morris-reasoning-effort)
-        [ "$#" -ge 2 ] || die "--morris-reasoning-effort requires a value"
-        validate_setting morris_reasoning_effort "$2"
-        init_morris_reasoning_effort=$2
+      --maurice-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--maurice-reasoning-effort requires a value"
+        validate_setting maurice_reasoning_effort "$2"
+        init_maurice_reasoning_effort=$2
         shift 2
         ;;
       --julien-model)
@@ -2502,10 +2503,10 @@ cmd_init() {
   init_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$init_reasoning_effort"
   init_reasoning_effort=$RESOLVED_VALUE
-  resolve_setting morris_model "$init_morris_model"
-  init_morris_model=$RESOLVED_VALUE
-  resolve_setting morris_reasoning_effort "$init_morris_reasoning_effort"
-  init_morris_reasoning_effort=$RESOLVED_VALUE
+  resolve_setting maurice_model "$init_maurice_model"
+  init_maurice_model=$RESOLVED_VALUE
+  resolve_setting maurice_reasoning_effort "$init_maurice_reasoning_effort"
+  init_maurice_reasoning_effort=$RESOLVED_VALUE
   resolve_setting julien_model "$init_julien_model"
   init_julien_model=$RESOLVED_VALUE
   resolve_setting julien_reasoning_effort "$init_julien_reasoning_effort"
@@ -2514,8 +2515,8 @@ cmd_init() {
   validate_setting mort_mode "$init_mode"
   validate_setting mort_model "$init_model"
   validate_setting mort_reasoning_effort "$init_reasoning_effort"
-  validate_setting morris_model "$init_morris_model"
-  validate_setting morris_reasoning_effort "$init_morris_reasoning_effort"
+  validate_setting maurice_model "$init_maurice_model"
+  validate_setting maurice_reasoning_effort "$init_maurice_reasoning_effort"
   validate_setting julien_model "$init_julien_model"
   validate_setting julien_reasoning_effort "$init_julien_reasoning_effort"
   mkdir -p "$ROOT/.lemurs/plans" || die "cannot create .lemurs/plans"
@@ -2524,8 +2525,8 @@ cmd_init() {
   config_write "$ROOT/.lemurs/config" mort_mode "$init_mode"
   config_write "$ROOT/.lemurs/config" mort_model "$init_model"
   config_write "$ROOT/.lemurs/config" mort_reasoning_effort "$init_reasoning_effort"
-  config_write "$ROOT/.lemurs/config" morris_model "$init_morris_model"
-  config_write "$ROOT/.lemurs/config" morris_reasoning_effort "$init_morris_reasoning_effort"
+  config_write "$ROOT/.lemurs/config" maurice_model "$init_maurice_model"
+  config_write "$ROOT/.lemurs/config" maurice_reasoning_effort "$init_maurice_reasoning_effort"
   config_write "$ROOT/.lemurs/config" julien_model "$init_julien_model"
   config_write "$ROOT/.lemurs/config" julien_reasoning_effort "$init_julien_reasoning_effort"
   gitignore_file="$ROOT/.gitignore"
@@ -2541,8 +2542,8 @@ cmd_init() {
   say "mort_mode=$init_mode"
   say "mort_model=$init_model"
   say "mort_reasoning_effort=$init_reasoning_effort"
-  say "morris_model=$init_morris_model"
-  say "morris_reasoning_effort=$init_morris_reasoning_effort"
+  say "maurice_model=$init_maurice_model"
+  say "maurice_reasoning_effort=$init_maurice_reasoning_effort"
   say "julien_model=$init_julien_model"
   say "julien_reasoning_effort=$init_julien_reasoning_effort"
 }
@@ -2574,12 +2575,12 @@ cmd_config() {
     resolve_setting mort_reasoning_effort ""
     display_reasoning_effort=$RESOLVED_VALUE
     display_reasoning_effort_source=$RESOLVED_SOURCE
-    resolve_setting morris_model ""
-    display_morris_model=$RESOLVED_VALUE
-    display_morris_model_source=$RESOLVED_SOURCE
-    resolve_setting morris_reasoning_effort ""
-    display_morris_reasoning_effort=$RESOLVED_VALUE
-    display_morris_reasoning_effort_source=$RESOLVED_SOURCE
+    resolve_setting maurice_model ""
+    display_maurice_model=$RESOLVED_VALUE
+    display_maurice_model_source=$RESOLVED_SOURCE
+    resolve_setting maurice_reasoning_effort ""
+    display_maurice_reasoning_effort=$RESOLVED_VALUE
+    display_maurice_reasoning_effort_source=$RESOLVED_SOURCE
     resolve_setting julien_model ""
     display_julien_model=$RESOLVED_VALUE
     display_julien_model_source=$RESOLVED_SOURCE
@@ -2590,8 +2591,8 @@ cmd_config() {
     say "mort_mode=$display_mode ($display_mode_source)"
     say "mort_model=$display_model ($display_model_source)"
     say "mort_reasoning_effort=$display_reasoning_effort ($display_reasoning_effort_source)"
-    say "morris_model=$display_morris_model ($display_morris_model_source)"
-    say "morris_reasoning_effort=$display_morris_reasoning_effort ($display_morris_reasoning_effort_source)"
+    say "maurice_model=$display_maurice_model ($display_maurice_model_source)"
+    say "maurice_reasoning_effort=$display_maurice_reasoning_effort ($display_maurice_reasoning_effort_source)"
     say "julien_model=$display_julien_model ($display_julien_model_source)"
     say "julien_reasoning_effort=$display_julien_reasoning_effort ($display_julien_reasoning_effort_source)"
     return
@@ -2633,123 +2634,123 @@ cmd_config() {
   esac
 }
 
-cmd_morris() {
+cmd_maurice() {
   require_initialized
-  morris_plan=""
-  morris_agent=""
-  morris_model=""
-  morris_reasoning_effort=""
-  morris_task_complexity_option=""
-  morris_new=0
-  morris_latest=0
-  morris_retrospective=0
-  MORRIS_HISTORY_DIR=""
-  MORRIS_HISTORY_ID=""
-  MORRIS_REVISION_SUMMARY=""
+  maurice_plan=""
+  maurice_agent=""
+  maurice_model=""
+  maurice_reasoning_effort=""
+  maurice_task_complexity_option=""
+  maurice_new=0
+  maurice_latest=0
+  maurice_retrospective=0
+  MAURICE_HISTORY_DIR=""
+  MAURICE_HISTORY_ID=""
+  MAURICE_REVISION_SUMMARY=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --new)
         [ "$#" -ge 2 ] || die "--new requires a plan name"
-        morris_new=1
-        morris_plan=$2
+        maurice_new=1
+        maurice_plan=$2
         shift 2
         ;;
-      --latest) morris_latest=1; shift ;;
-      --retrospective) morris_retrospective=1; shift ;;
+      --latest) maurice_latest=1; shift ;;
+      --retro) maurice_retrospective=1; shift ;;
       --task-complexity)
         [ "$#" -ge 2 ] || die "--task-complexity requires a value"
         validate_task_complexity_value "$2" || die "--task-complexity must be low, normal, or high"
-        morris_task_complexity_option=$2
+        maurice_task_complexity_option=$2
         shift 2
         ;;
       --agent)
         [ "$#" -ge 2 ] || die "--agent requires a value"
-        morris_agent=$2
+        maurice_agent=$2
         shift 2
         ;;
       --model)
         [ "$#" -ge 2 ] || die "--model requires a value"
-        validate_setting morris_model "$2"
-        morris_model=$2
+        validate_setting maurice_model "$2"
+        maurice_model=$2
         shift 2
         ;;
       --reasoning-effort)
         [ "$#" -ge 2 ] || die "--reasoning-effort requires a value"
-        validate_setting morris_reasoning_effort "$2"
-        morris_reasoning_effort=$2
+        validate_setting maurice_reasoning_effort "$2"
+        maurice_reasoning_effort=$2
         shift 2
         ;;
-      --*) die "unknown Morris option: $1" ;;
+      --*) die "unknown Maurice option: $1" ;;
       *)
-        [ -z "$morris_plan" ] || die "only one plan may be selected"
-        morris_plan=$1
+        [ -z "$maurice_plan" ] || die "only one plan may be selected"
+        maurice_plan=$1
         shift
         ;;
     esac
   done
-  [ "$morris_new" -eq 0 ] || [ "$morris_latest" -eq 0 ] || die "--new and --latest cannot be combined"
-  [ "$morris_retrospective" -eq 0 ] || [ "$morris_new" -eq 0 ] || die "--retrospective cannot be combined with --new"
-  [ "$morris_retrospective" -eq 0 ] || [ -z "$morris_task_complexity_option" ] || die "--retrospective cannot be combined with --task-complexity"
-  [ -z "$morris_plan" ] || [ "$morris_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
-  if [ "$morris_latest" -eq 1 ]; then
-    if [ "$morris_retrospective" -eq 1 ]; then
-      morris_plan=$(latest_plan morris-retrospective) || return 1
+  [ "$maurice_new" -eq 0 ] || [ "$maurice_latest" -eq 0 ] || die "--new and --latest cannot be combined"
+  [ "$maurice_retrospective" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--retro cannot be combined with --new"
+  [ "$maurice_retrospective" -eq 0 ] || [ -z "$maurice_task_complexity_option" ] || die "--retro cannot be combined with --task-complexity"
+  [ -z "$maurice_plan" ] || [ "$maurice_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  if [ "$maurice_latest" -eq 1 ]; then
+    if [ "$maurice_retrospective" -eq 1 ]; then
+      maurice_plan=$(latest_plan maurice-retrospective) || return 1
     else
-      morris_plan=$(latest_plan morris) || return 1
+      maurice_plan=$(latest_plan maurice) || return 1
     fi
-  elif [ -z "$morris_plan" ]; then
-    if [ "$morris_retrospective" -eq 1 ]; then
-      choose_plan_interactively morris-retrospective
+  elif [ -z "$maurice_plan" ]; then
+    if [ "$maurice_retrospective" -eq 1 ]; then
+      choose_plan_interactively maurice-retrospective
     else
-      choose_plan_interactively morris
+      choose_plan_interactively maurice
     fi
-    morris_plan=$CHOSEN_PLAN
-    morris_new=$CHOSEN_NEW
+    maurice_plan=$CHOSEN_PLAN
+    maurice_new=$CHOSEN_NEW
   fi
-  validate_plan_name "$morris_plan"
-  [ -z "$morris_agent" ] || validate_setting agent "$morris_agent"
-  resolve_setting agent "$morris_agent"
-  morris_agent=$RESOLVED_VALUE
-  resolve_setting morris_model "$morris_model"
-  morris_model=$RESOLVED_VALUE
-  resolve_setting morris_reasoning_effort "$morris_reasoning_effort"
-  morris_reasoning_effort=$RESOLVED_VALUE
-  validate_setting agent "$morris_agent"
-  validate_setting morris_model "$morris_model"
-  validate_setting morris_reasoning_effort "$morris_reasoning_effort"
-  morris_launch_reasoning_effort=$morris_reasoning_effort
-  if [ "$morris_agent" = codex ] && [ "$morris_reasoning_effort" = default ]; then
-    if resolve_codex_default_reasoning_effort "$morris_model"; then
-      morris_launch_reasoning_effort=$CODEX_DEFAULT_REASONING_EFFORT
+  validate_plan_name "$maurice_plan"
+  [ -z "$maurice_agent" ] || validate_setting agent "$maurice_agent"
+  resolve_setting agent "$maurice_agent"
+  maurice_agent=$RESOLVED_VALUE
+  resolve_setting maurice_model "$maurice_model"
+  maurice_model=$RESOLVED_VALUE
+  resolve_setting maurice_reasoning_effort "$maurice_reasoning_effort"
+  maurice_reasoning_effort=$RESOLVED_VALUE
+  validate_setting agent "$maurice_agent"
+  validate_setting maurice_model "$maurice_model"
+  validate_setting maurice_reasoning_effort "$maurice_reasoning_effort"
+  maurice_launch_reasoning_effort=$maurice_reasoning_effort
+  if [ "$maurice_agent" = codex ] && [ "$maurice_reasoning_effort" = default ]; then
+    if resolve_codex_default_reasoning_effort "$maurice_model"; then
+      maurice_launch_reasoning_effort=$CODEX_DEFAULT_REASONING_EFFORT
     else
-      warn "could not resolve the Codex model-default reasoning effort for Morris; Codex configuration may apply"
+      warn "could not resolve the Codex model-default reasoning effort for Maurice; Codex configuration may apply"
     fi
   fi
-  if [ "$morris_retrospective" -eq 1 ]; then
-    cmd_morris_retrospective "$morris_plan" "$morris_agent" "$morris_model" "$morris_launch_reasoning_effort"
+  if [ "$maurice_retrospective" -eq 1 ]; then
+    cmd_maurice_retrospective "$maurice_plan" "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
     return "$?"
   fi
-  plan_dir="$ROOT/.lemurs/plans/$morris_plan"
-  acquire_plan_lock "$morris_plan"
-  if [ "$morris_new" -eq 1 ]; then
-    morris_new_task_complexity=${morris_task_complexity_option:-normal}
-    create_draft "$morris_plan" "$morris_new_task_complexity"
+  plan_dir="$ROOT/.lemurs/plans/$maurice_plan"
+  acquire_plan_lock "$maurice_plan"
+  if [ "$maurice_new" -eq 1 ]; then
+    maurice_new_task_complexity=${maurice_task_complexity_option:-normal}
+    create_draft "$maurice_plan" "$maurice_new_task_complexity"
   fi
-  [ -f "$plan_dir/plan.md" ] || die "plan not found: $morris_plan (use --new to create it)"
+  [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
   validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "plan has invalid task_complexity metadata"
-  morris_approved_task_complexity=$(effective_task_complexity "$plan_dir/plan.md")
-  morris_created_present=0
-  morris_created=""
-  if morris_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null); then
-    morris_created_present=1
+  maurice_approved_task_complexity=$(effective_task_complexity "$plan_dir/plan.md")
+  maurice_created_present=0
+  maurice_created=""
+  if maurice_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null); then
+    maurice_created_present=1
   fi
   current_status=$(plan_status "$plan_dir/plan.md")
   case "$current_status" in
     draft)
       meeting_file="$plan_dir/plan.md"
       meeting_kind=draft
-      if [ -n "$morris_task_complexity_option" ]; then
-        set_task_complexity "$meeting_file" "$morris_task_complexity_option" || die "cannot update task complexity"
+      if [ -n "$maurice_task_complexity_option" ]; then
+        set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update task complexity"
       fi
       ;;
     active)
@@ -2761,8 +2762,8 @@ cmd_morris() {
         validate_task_complexity_metadata "$meeting_file" "lemurs" || die "revision has invalid task_complexity metadata"
       fi
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot normalize revision candidate"
-      if [ -n "$morris_task_complexity_option" ]; then
-        set_task_complexity "$meeting_file" "$morris_task_complexity_option" || die "cannot update revision task complexity"
+      if [ -n "$maurice_task_complexity_option" ]; then
+        set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update revision task complexity"
       fi
       begin_interactive_revision_history "$plan_dir"
       ;;
@@ -2770,80 +2771,80 @@ cmd_morris() {
     *) die "plan has invalid status: $current_status" ;;
   esac
   validate_task_complexity_metadata "$meeting_file" "lemurs" || die "candidate has invalid task_complexity metadata"
-  morris_task_complexity_present=0
-  morris_task_complexity=$(effective_task_complexity "$meeting_file")
+  maurice_task_complexity_present=0
+  maurice_task_complexity=$(effective_task_complexity "$meeting_file")
   if frontmatter_value "$meeting_file" task_complexity >/dev/null 2>&1; then
-    morris_task_complexity_present=1
+    maurice_task_complexity_present=1
   fi
-  morris_complexity_transition=""
+  maurice_complexity_transition=""
   if [ "$meeting_kind" = revision ]; then
-    morris_approved_complexity_rank=$(task_complexity_rank "$morris_approved_task_complexity")
-    morris_candidate_complexity_rank=$(task_complexity_rank "$morris_task_complexity")
-    if [ "$morris_candidate_complexity_rank" -lt "$morris_approved_complexity_rank" ]; then
-      morris_complexity_transition="This candidate lowers the approved profile from $morris_approved_task_complexity to $morris_task_complexity. Review every unfinished task against the lower upper bound, narrow existing stable task IDs, and add ordered tasks where independently testable seams require them. Completed task sections must remain byte-for-byte unchanged."
-    elif [ "$morris_candidate_complexity_rank" -gt "$morris_approved_complexity_rank" ]; then
-      morris_complexity_transition="This candidate raises the approved profile from $morris_approved_task_complexity to $morris_task_complexity. Broader future tasks are permitted within the new upper bound, but do not merge existing tasks merely because the profile is higher."
+    maurice_approved_complexity_rank=$(task_complexity_rank "$maurice_approved_task_complexity")
+    maurice_candidate_complexity_rank=$(task_complexity_rank "$maurice_task_complexity")
+    if [ "$maurice_candidate_complexity_rank" -lt "$maurice_approved_complexity_rank" ]; then
+      maurice_complexity_transition="This candidate lowers the approved profile from $maurice_approved_task_complexity to $maurice_task_complexity. Review every unfinished task against the lower upper bound, narrow existing stable task IDs, and add ordered tasks where independently testable seams require them. Completed task sections must remain byte-for-byte unchanged."
+    elif [ "$maurice_candidate_complexity_rank" -gt "$maurice_approved_complexity_rank" ]; then
+      maurice_complexity_transition="This candidate raises the approved profile from $maurice_approved_task_complexity to $maurice_task_complexity. Broader future tasks are permitted within the new upper bound, but do not merge existing tasks merely because the profile is higher."
     fi
   fi
-  build_base_prompt morris "$morris_agent"
+  build_base_prompt maurice "$maurice_agent"
   PROMPT="$PROMPT
 
 --- Task complexity ---
-$(task_complexity_rubric "$morris_task_complexity")
-${morris_complexity_transition:-Preserve this profile while slicing and reviewing the plan.}
+$(task_complexity_rubric "$maurice_task_complexity")
+${maurice_complexity_transition:-Preserve this profile while slicing and reviewing the plan.}
 
 --- Living plan ---
-Plan name: $morris_plan
+Plan name: $maurice_plan
 Meeting kind: $meeting_kind
 Edit this file directly: $meeting_file
-${MORRIS_REVISION_SUMMARY:+Maintain a concise change summary and rationale in: $MORRIS_REVISION_SUMMARY}
+${MAURICE_REVISION_SUMMARY:+Maintain a concise change summary and rationale in: $MAURICE_REVISION_SUMMARY}
 
 $(sed -n '1,$p' "$meeting_file")
 
-This is a fresh Morris meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, inspect the repository before asking questions whose answers are discoverable there. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, ask the user to approve it during this meeting. Set its status to active only after that explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
-  say "Starting the meeting with Morris for $morris_plan..."
-  run_morris_agent "$morris_agent" "$morris_model" "$morris_launch_reasoning_effort"
-  morris_status=$?
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, inspect the repository before asking questions whose answers are discoverable there. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, ask the user to approve it during this meeting. Set its status to active only after that explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+  say "Starting the meeting with Maurice for $maurice_plan..."
+  run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
+  maurice_status=$?
   if [ "$meeting_kind" = revision ]; then
     save_interactive_revision_proposal "$meeting_file"
   fi
-  if [ "$morris_status" -ne 0 ]; then
-    restore_task_complexity "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity" 2>/dev/null || true
+  if [ "$maurice_status" -ne 0 ]; then
+    restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history provider-failed
-    warn "Morris exited with status $morris_status; the living draft or revision was retained"
+    warn "Maurice exited with status $maurice_status; the living draft or revision was retained"
     release_lock
-    return "$morris_status"
+    return "$maurice_status"
   fi
-  if ! validate_task_complexity_unchanged "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity"; then
-    restore_task_complexity "$meeting_file" "$morris_task_complexity_present" "$morris_task_complexity" 2>/dev/null || true
+  if ! validate_task_complexity_unchanged "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity"; then
+    restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-task-complexity
-    warn "candidate was retained for the next Morris session"
+    warn "candidate was retained for the next Maurice session"
     release_lock
     return 1
   fi
-  if ! validate_created_unchanged "$meeting_file" "$morris_created_present" "$morris_created"; then
+  if ! validate_created_unchanged "$meeting_file" "$maurice_created_present" "$maurice_created"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-created-metadata
-    warn "candidate was retained for the next Morris session"
+    warn "candidate was retained for the next Maurice session"
     release_lock
     return 1
   fi
   candidate_status=$(plan_status "$meeting_file")
   if [ "$candidate_status" = delete-requested ]; then
-    if confirm "Delete plan '$morris_plan' and all of its retained data? This cannot be undone."; then
+    if confirm "Delete plan '$maurice_plan' and all of its retained data? This cannot be undone."; then
       if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
-        rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Morris candidate status"
+        rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
         [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
-        warn "cannot delete plan '$morris_plan' while repository execution is locked; the plan was retained"
+        warn "cannot delete plan '$maurice_plan' while repository execution is locked; the plan was retained"
         release_lock
-        say "Plan kept: $morris_plan"
+        say "Plan kept: $maurice_plan"
         return 1
       fi
-      remove_plan_directory "$morris_plan"
+      remove_plan_directory "$maurice_plan"
       release_lock
-      say "Plan deleted: $morris_plan"
+      say "Plan deleted: $maurice_plan"
       return
     fi
     if [ "$meeting_kind" = draft ]; then
@@ -2853,11 +2854,11 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
       finish_interactive_revision_history deletion-cancelled
     fi
     release_lock
-    say "Plan kept: $morris_plan"
+    say "Plan kept: $maurice_plan"
     return
   fi
   if [ "$candidate_status" = draft ]; then
-    if ! validate_draft_identity "$meeting_file" "$morris_plan"; then
+    if ! validate_draft_identity "$meeting_file" "$maurice_plan"; then
       [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-draft
       warn "invalid draft was retained for recovery"
       release_lock
@@ -2873,22 +2874,22 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history draft-retained
     release_lock
     if [ "$meeting_kind" = revision ]; then
-      say "Revision draft saved: $morris_plan"
+      say "Revision draft saved: $maurice_plan"
     else
-      say "Draft saved: $morris_plan"
+      say "Draft saved: $maurice_plan"
     fi
     return
   fi
   if [ "$candidate_status" != active ]; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
-    warn "Morris candidate status must be draft, active, or delete-requested (found '${candidate_status:-missing}'); candidate retained"
+    warn "Maurice candidate status must be draft, active, or delete-requested (found '${candidate_status:-missing}'); candidate retained"
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-status
     release_lock
     return 1
   fi
-  if ! validate_active_plan "$meeting_file" "$morris_plan"; then
+  if ! validate_active_plan "$meeting_file" "$maurice_plan"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
-    warn "candidate was retained for the next Morris session"
+    warn "candidate was retained for the next Maurice session"
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-active-candidate
     release_lock
     return 1
@@ -2905,13 +2906,13 @@ This is a fresh Morris meeting. The plan name is only an identifier and never su
     replacement="$plan_dir/plan.md.replacement.$$"
     cp "$meeting_file" "$replacement" || die "cannot stage approved revision"
     mv -f "$replacement" "$plan_dir/plan.md" || die "cannot apply approved revision"
-    cp "$plan_dir/plan.md" "$MORRIS_HISTORY_DIR/applied.md" || die "cannot save applied revision history"
+    cp "$plan_dir/plan.md" "$MAURICE_HISTORY_DIR/applied.md" || die "cannot save applied revision history"
     rm -f "$meeting_file"
     finish_interactive_revision_history applied
-    say "Revision approved: $morris_plan"
+    say "Revision approved: $maurice_plan"
   else
     save_activation_snapshot "$plan_dir"
-    say "Plan activated: $morris_plan"
+    say "Plan activated: $maurice_plan"
   fi
   release_lock
 }
@@ -3332,7 +3333,7 @@ cmd_mort() {
     REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
     REPORT_SESSION_OUTPUT_TOKENS="not run"
     REPORT_SESSION_CONTEXT_REMAINING="not run"
-    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
+    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it."
     release_lock
     warn "$TASK_ID is blocked; later tasks will not be skipped"
     say "Mort outcome: blocked"
@@ -3387,7 +3388,7 @@ cmd_mort() {
       REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
       REPORT_SESSION_OUTPUT_TOKENS="not run"
       REPORT_SESSION_CONTEXT_REMAINING="not run"
-      write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs morris $mort_plan' to recover it."
+      write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it."
       warn "$TASK_ID is blocked; later tasks will not be skipped"
       say "Mort outcome: blocked"
       say "Report: $LAST_REPORT"
@@ -3637,7 +3638,7 @@ write_julien_escalation_report() {
     if [ -n "$JULIEN_BLOCKER_DETAILS" ]; then
       printf '\n%s\n' "$JULIEN_BLOCKER_DETAILS"
     fi
-    printf '\n## Morris proposal\n\n'
+    printf '\n## Maurice proposal\n\n'
     if [ -f "$JULIEN_REVISION_FILE" ]; then
       printf 'Retained at `%s`.\n\n~~~markdown\n' "$JULIEN_REVISION_FILE"
       sed -n '1,$p' "$JULIEN_REVISION_FILE"
@@ -3748,10 +3749,10 @@ LEMURS_DETAILS: blocker or retry details, or none"
   run_lifecycle "Report: $LAST_REPORT"
 }
 
-julien_run_morris_recovery() {
+julien_run_maurice_recovery() {
   validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" || return 1
   rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
-  build_base_prompt morris "$JULIEN_AGENT"
+  build_base_prompt maurice "$JULIEN_AGENT"
   PROMPT="$PROMPT
 
 --- Julien recovery ---
@@ -3772,7 +3773,7 @@ $(sed -n '1,$p' "$JULIEN_PLAN_FILE")
 $(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
 
 --- Latest Mort report ---
-$(if [ -f "$JULIEN_BLOCKER_REPORT" ]; then morris_recovery_report "$JULIEN_BLOCKER_REPORT"; else printf '%s\n' 'No retained Mort report is available.'; fi)
+$(if [ -f "$JULIEN_BLOCKER_REPORT" ]; then maurice_recovery_report "$JULIEN_BLOCKER_REPORT"; else printf '%s\n' 'No retained Mort report is available.'; fi)
 
 --- Living plan ---
 Plan name: $JULIEN_PLAN
@@ -3785,22 +3786,22 @@ $(sed -n '1,$p' "$JULIEN_REVISION_FILE")
 ${JULIEN_REVIEW_HISTORY:-None.}
 
 This is an autonomous recovery turn. Diagnose the evidenced blocker and edit only revision.md into the narrowest recovery proposal consistent with the already approved goal, acceptance criteria, scope, and task-complexity upper bound. Preserve completed work, stable task IDs, created metadata, task_complexity metadata, and verification strength. Do not make a new product or scope decision, implement code, or ask the user questions. Leave the candidate status as draft. Julien will review it independently."
-  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-morris.XXXXXX") || die "cannot create Morris output capture"
+  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-maurice.XXXXXX") || die "cannot create Maurice output capture"
   if [ "$JULIEN_REVIEW_RESPONSES" -eq 0 ]; then
-    run_lifecycle "Morris proposal for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
+    run_lifecycle "Maurice proposal for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
   else
-    run_lifecycle "Morris response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
+    run_lifecycle "Maurice response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
   fi
-  run_lifecycle "Morris session started: $JULIEN_AGENT (model: $JULIEN_MORRIS_MODEL_DISPLAY, reasoning effort: $JULIEN_MORRIS_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MORRIS_MODEL" "$JULIEN_MORRIS_LAUNCH_EFFORT" write
-  julien_morris_status=$?
-  julien_session_finished Morris
+  run_lifecycle "Maurice session started: $JULIEN_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  julien_maurice_status=$?
+  julien_session_finished Maurice
   julien_recovery_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RECOVERY:' 2>/dev/null || true)
   julien_recovery_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   julien_recovery_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
   [ -n "$julien_recovery_summary" ] || julien_recovery_summary="No structured recovery summary was returned."
   [ -n "$julien_recovery_details" ] || julien_recovery_details="No structured recovery details were returned."
-  if [ "$julien_morris_status" -ne 0 ]; then
+  if [ "$julien_maurice_status" -ne 0 ]; then
     julien_recovery_result=failed
   else
     case "$julien_recovery_result" in
@@ -3808,12 +3809,12 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
       *) julien_recovery_result=malformed ;;
     esac
   fi
-  record_julien_morris_proposal "$JULIEN_REVISION_FILE" "$julien_recovery_result" "$julien_recovery_summary" "$julien_recovery_details"
+  record_julien_maurice_proposal "$JULIEN_REVISION_FILE" "$julien_recovery_result" "$julien_recovery_summary" "$julien_recovery_details"
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
-  if [ "$julien_morris_status" -ne 0 ]; then
+  if [ "$julien_maurice_status" -ne 0 ]; then
     restore_task_complexity "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" 2>/dev/null || true
-    return "$julien_morris_status"
+    return "$julien_maurice_status"
   fi
   [ -f "$JULIEN_REVISION_FILE" ] || return 1
   rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
@@ -3823,7 +3824,7 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   fi
   validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED" || return 1
   validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" || return 1
-  run_lifecycle "Morris proposal ready: $JULIEN_REVISION_FILE"
+  run_lifecycle "Maurice proposal ready: $JULIEN_REVISION_FILE"
 }
 
 julien_run_review() {
@@ -3844,7 +3845,7 @@ $(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
 --- Latest Mort report ---
 $(if [ -f "$JULIEN_BLOCKER_REPORT" ]; then sed -n '1,$p' "$JULIEN_BLOCKER_REPORT"; else printf '%s\n' 'No retained Mort report is available.'; fi)
 
---- Morris draft recovery revision ---
+--- Maurice draft recovery revision ---
 $(sed -n '1,$p' "$JULIEN_REVISION_FILE")
 
 --- Prior Julien reviews ---
@@ -3853,7 +3854,7 @@ ${JULIEN_REVIEW_HISTORY:-None.}
 Review round: $JULIEN_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
 Repeated identical blocker evidence: $JULIEN_REPEATED_BLOCKER
 
-Review read-only and independently. Do not modify any file. Approve only when evidence shows the draft is the narrowest in-scope recovery, preserves the approved goal, completed work, acceptance strength, verification requirements, and exact task_complexity metadata, and resolves the blocker without inventing a preference. Reject any recovery that exceeds or silently raises the approved task-complexity upper bound. Request revision when Morris can correct an evidenced defect within the remaining response-round budget. Escalate any new product preference, scope broadening, weakened acceptance or verification, unsupported proposal, repeated unresolved blocker, or exhausted limit.
+Review read-only and independently. Do not modify any file. Approve only when evidence shows the draft is the narrowest in-scope recovery, preserves the approved goal, completed work, acceptance strength, verification requirements, and exact task_complexity metadata, and resolves the blocker without inventing a preference. Reject any recovery that exceeds or silently raises the approved task-complexity upper bound. Request revision when Maurice can correct an evidenced defect within the remaining response-round budget. Escalate any new product preference, scope broadening, weakened acceptance or verification, unsupported proposal, repeated unresolved blocker, or exhausted limit.
 
 End with exactly these three single-line fields:
 LEMURS_REVIEW: approve|revise|escalate
@@ -3925,8 +3926,8 @@ cmd_julien() {
   julien_latest=0
   julien_mort_model_option=""
   julien_mort_effort_option=""
-  julien_morris_model_option=""
-  julien_morris_effort_option=""
+  julien_maurice_model_option=""
+  julien_maurice_effort_option=""
   julien_julien_model_option=""
   julien_julien_effort_option=""
   JULIEN_MAX_RETRIES=3
@@ -3954,16 +3955,16 @@ cmd_julien() {
         julien_mort_effort_option=$2
         shift 2
         ;;
-      --morris-model)
-        [ "$#" -ge 2 ] || die "--morris-model requires a value"
-        validate_setting morris_model "$2"
-        julien_morris_model_option=$2
+      --maurice-model)
+        [ "$#" -ge 2 ] || die "--maurice-model requires a value"
+        validate_setting maurice_model "$2"
+        julien_maurice_model_option=$2
         shift 2
         ;;
-      --morris-reasoning-effort)
-        [ "$#" -ge 2 ] || die "--morris-reasoning-effort requires a value"
-        validate_setting morris_reasoning_effort "$2"
-        julien_morris_effort_option=$2
+      --maurice-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--maurice-reasoning-effort requires a value"
+        validate_setting maurice_reasoning_effort "$2"
+        julien_maurice_effort_option=$2
         shift 2
         ;;
       --julien-model)
@@ -4021,10 +4022,10 @@ cmd_julien() {
   JULIEN_MORT_MODEL=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$julien_mort_effort_option"
   JULIEN_MORT_EFFORT=$RESOLVED_VALUE
-  resolve_setting morris_model "$julien_morris_model_option"
-  JULIEN_MORRIS_MODEL=$RESOLVED_VALUE
-  resolve_setting morris_reasoning_effort "$julien_morris_effort_option"
-  JULIEN_MORRIS_EFFORT=$RESOLVED_VALUE
+  resolve_setting maurice_model "$julien_maurice_model_option"
+  JULIEN_MAURICE_MODEL=$RESOLVED_VALUE
+  resolve_setting maurice_reasoning_effort "$julien_maurice_effort_option"
+  JULIEN_MAURICE_EFFORT=$RESOLVED_VALUE
   resolve_setting julien_model "$julien_julien_model_option"
   JULIEN_JULIEN_MODEL=$RESOLVED_VALUE
   resolve_setting julien_reasoning_effort "$julien_julien_effort_option"
@@ -4032,8 +4033,8 @@ cmd_julien() {
   validate_setting agent "$JULIEN_AGENT"
   validate_setting mort_model "$JULIEN_MORT_MODEL"
   validate_setting mort_reasoning_effort "$JULIEN_MORT_EFFORT"
-  validate_setting morris_model "$JULIEN_MORRIS_MODEL"
-  validate_setting morris_reasoning_effort "$JULIEN_MORRIS_EFFORT"
+  validate_setting maurice_model "$JULIEN_MAURICE_MODEL"
+  validate_setting maurice_reasoning_effort "$JULIEN_MAURICE_EFFORT"
   validate_setting julien_model "$JULIEN_JULIEN_MODEL"
   validate_setting julien_reasoning_effort "$JULIEN_JULIEN_EFFORT"
 
@@ -4058,11 +4059,11 @@ cmd_julien() {
     warn "the Git worktree is dirty; Mort will preserve existing changes"
   fi
   JULIEN_MORT_LAUNCH_EFFORT=$JULIEN_MORT_EFFORT
-  JULIEN_MORRIS_LAUNCH_EFFORT=$JULIEN_MORRIS_EFFORT
+  JULIEN_MAURICE_LAUNCH_EFFORT=$JULIEN_MAURICE_EFFORT
   JULIEN_JULIEN_LAUNCH_EFFORT=$JULIEN_JULIEN_EFFORT
   if [ "$JULIEN_AGENT" = codex ]; then
     if [ "$JULIEN_MORT_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_MORT_MODEL"; then JULIEN_MORT_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
-    if [ "$JULIEN_MORRIS_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_MORRIS_MODEL"; then JULIEN_MORRIS_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
+    if [ "$JULIEN_MAURICE_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_MAURICE_MODEL"; then JULIEN_MAURICE_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
     if [ "$JULIEN_JULIEN_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_JULIEN_MODEL"; then JULIEN_JULIEN_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
   fi
   if [ "$JULIEN_MORT_MODEL" = default ]; then JULIEN_MORT_MODEL_DISPLAY="provider default"; else JULIEN_MORT_MODEL_DISPLAY=$JULIEN_MORT_MODEL; fi
@@ -4075,15 +4076,15 @@ cmd_julien() {
   else
     JULIEN_MORT_EFFORT_DISPLAY=$JULIEN_MORT_EFFORT
   fi
-  if [ "$JULIEN_MORRIS_MODEL" = default ]; then JULIEN_MORRIS_MODEL_DISPLAY="provider default"; else JULIEN_MORRIS_MODEL_DISPLAY=$JULIEN_MORRIS_MODEL; fi
-  if [ "$JULIEN_MORRIS_EFFORT" = default ]; then
-    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_MORRIS_LAUNCH_EFFORT" != default ]; then
-      JULIEN_MORRIS_EFFORT_DISPLAY="model default ($JULIEN_MORRIS_LAUNCH_EFFORT)"
+  if [ "$JULIEN_MAURICE_MODEL" = default ]; then JULIEN_MAURICE_MODEL_DISPLAY="provider default"; else JULIEN_MAURICE_MODEL_DISPLAY=$JULIEN_MAURICE_MODEL; fi
+  if [ "$JULIEN_MAURICE_EFFORT" = default ]; then
+    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_MAURICE_LAUNCH_EFFORT" != default ]; then
+      JULIEN_MAURICE_EFFORT_DISPLAY="model default ($JULIEN_MAURICE_LAUNCH_EFFORT)"
     else
-      JULIEN_MORRIS_EFFORT_DISPLAY="provider configured/default"
+      JULIEN_MAURICE_EFFORT_DISPLAY="provider configured/default"
     fi
   else
-    JULIEN_MORRIS_EFFORT_DISPLAY=$JULIEN_MORRIS_EFFORT
+    JULIEN_MAURICE_EFFORT_DISPLAY=$JULIEN_MAURICE_EFFORT
   fi
   if [ "$JULIEN_JULIEN_MODEL" = default ]; then JULIEN_JULIEN_MODEL_DISPLAY="provider default"; else JULIEN_JULIEN_MODEL_DISPLAY=$JULIEN_JULIEN_MODEL; fi
   if [ "$JULIEN_JULIEN_EFFORT" = default ]; then
@@ -4188,8 +4189,8 @@ cmd_julien() {
     fi
     rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || die "cannot normalize recovery revision"
     JULIEN_REVIEW_RESPONSES=0
-    if ! julien_run_morris_recovery; then
-      julien_escalate "Morris recovery failed or produced an invalid draft." "The autonomous Morris session did not produce a reviewable recovery revision." "Decide whether to edit or discard the retained revision before rerunning Julien."
+    if ! julien_run_maurice_recovery; then
+      julien_escalate "Maurice recovery failed or produced an invalid draft." "The autonomous Maurice session did not produce a reviewable recovery revision." "Decide whether to edit or discard the retained revision before rerunning Julien."
       release_lock
       cleanup_mort
       return 1
@@ -4228,9 +4229,9 @@ cmd_julien() {
             return 1
           fi
           JULIEN_REVIEW_RESPONSES=$((JULIEN_REVIEW_RESPONSES + 1))
-          run_lifecycle "Next: request Morris response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS"
-          if ! julien_run_morris_recovery; then
-            julien_escalate "Morris failed to answer Julien's requested revision." "$JULIEN_REVIEW_FEEDBACK" "Decide how to revise the retained recovery proposal for $JULIEN_TASK_ID."
+          run_lifecycle "Next: request Maurice response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS"
+          if ! julien_run_maurice_recovery; then
+            julien_escalate "Maurice failed to answer Julien's requested revision." "$JULIEN_REVIEW_FEEDBACK" "Decide how to revise the retained recovery proposal for $JULIEN_TASK_ID."
             release_lock
             cleanup_mort
             return 1
@@ -4250,7 +4251,7 @@ cmd_julien() {
 main() {
   command_name=${1:-}
   case "$command_name" in
-    init|config|morris|mort|julien|follow|list-plans|delete-plan)
+    init|config|maurice|mort|julien|follow|list-plans|delete-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -4264,7 +4265,7 @@ main() {
     --help|-h|help|"") usage ;;
     init) shift; cmd_init "$@" ;;
     config) shift; cmd_config "$@" ;;
-    morris) shift; cmd_morris "$@" ;;
+    maurice) shift; cmd_maurice "$@" ;;
     mort) shift; cmd_mort "$@" ;;
     julien) shift; cmd_julien "$@" ;;
     follow) shift; require_initialized; cmd_follow "$@" ;;

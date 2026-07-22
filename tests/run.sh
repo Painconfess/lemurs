@@ -207,11 +207,11 @@ EOF
     exit "${MOCK_REVIEW_EXIT:-0}"
     ;;
   *"--- Julien recovery ---"*)
-    mock_pause morris-recovery
+    mock_pause maurice-recovery
     if [ -n "${MOCK_FORBIDDEN_RECOVERY_MODEL:-}" ]; then
       case "$prompt" in
         *"- Model: \`${MOCK_FORBIDDEN_RECOVERY_MODEL}\`"*)
-          printf '%s\n' 'Mort model leaked into Morris recovery prompt' >&2
+          printf '%s\n' 'Mort model leaked into Maurice recovery prompt' >&2
           exit 93
           ;;
       esac
@@ -219,7 +219,7 @@ EOF
     if [ -n "${MOCK_FORBIDDEN_RECOVERY_EFFORT:-}" ]; then
       case "$prompt" in
         *"- Reasoning effort: \`${MOCK_FORBIDDEN_RECOVERY_EFFORT}\`"*)
-          printf '%s\n' 'Mort reasoning effort leaked into Morris recovery prompt' >&2
+          printf '%s\n' 'Mort reasoning effort leaked into Maurice recovery prompt' >&2
           exit 94
           ;;
       esac
@@ -252,7 +252,7 @@ EOF
     exit "${MOCK_RECOVERY_EXIT:-0}"
     ;;
   *"--- Living plan ---"*)
-    mock_pause morris
+    mock_pause maurice
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
     revision_summary=$(printf '%s\n' "$prompt" | sed -n 's/^Maintain a concise change summary and rationale in: //p' | sed -n '1p')
@@ -260,7 +260,7 @@ EOF
       cat >"$revision_summary" <<'EOF'
 ## Change summary
 
-Morris narrowed the unfinished recovery task.
+Maurice narrowed the unfinished recovery task.
 
 ## Rationale
 
@@ -584,7 +584,7 @@ prepare_commit_repo() {
 activate_plan() {
   activate_name=$1
   activate_tasks=${2:-1}
-  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS="$activate_tasks" "$LEMURS" morris --new "$activate_name" >/dev/null
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS="$activate_tasks" "$LEMURS" maurice --new "$activate_name" >/dev/null
 }
 
 complete_plan() {
@@ -659,7 +659,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "lemurs COMMAND [OPTIONS]" || return 1
   assert_output_contains "$root_help" "init         Initialize Lemurs in a Git repository." || return 1
   assert_output_contains "$root_help" "config       Show, get, or set Lemurs configuration." || return 1
-  assert_output_contains "$root_help" "morris       Create, revise, or retrospect on a plan with a coding agent." || return 1
+  assert_output_contains "$root_help" "maurice      Create, revise, or retrospect on a plan with a coding agent." || return 1
   assert_output_contains "$root_help" "mort         Execute remaining tasks in an active plan." || return 1
   assert_output_contains "$root_help" "julien       Execute a plan with autonomous blocker recovery." || return 1
   assert_output_contains "$root_help" "follow       Follow autonomous Mort and Julien runs." || return 1
@@ -671,7 +671,7 @@ test_command_specific_help() {
   assert_output_not_contains "$root_help" "--mort-model" || return 1
   assert_output_not_contains "$root_help" "Configuration keys" || return 1
 
-  for help_command in init config morris mort julien follow list-plans delete-plan; do
+  for help_command in init config maurice mort julien follow list-plans delete-plan; do
     case "$help_command" in
       init)
         help_purpose="Initialize Lemurs in a Git repository."
@@ -681,9 +681,9 @@ test_command_specific_help() {
         help_purpose="Show, get, or set Lemurs configuration."
         help_usage="lemurs config --global set KEY VALUE"
         ;;
-      morris)
+      maurice)
         help_purpose="Create, revise, or retrospect on a plan with a coding agent."
-        help_usage="lemurs morris --new PLAN"
+        help_usage="lemurs maurice --new PLAN"
         ;;
       mort)
         help_purpose="Execute remaining tasks in an active plan."
@@ -761,7 +761,7 @@ test_command_specific_help() {
   assert_output_contains "$config_help" "mort_model, mort-model" || return 1
   assert_output_contains "$config_help" "provider model name or default" || return 1
   assert_output_contains "$config_help" "mort_reasoning_effort, mort-reasoning-effort" || return 1
-  assert_output_contains "$config_help" "morris_model, morris-model" || return 1
+  assert_output_contains "$config_help" "maurice_model, maurice-model" || return 1
   assert_output_contains "$config_help" "julien_model, julien-model" || return 1
   assert_output_contains "$config_help" "$effort_values" || return 1
   [ ! -e "$help_dir/.lemurs" ] || fail "help created repository state" || return 1
@@ -774,7 +774,7 @@ test_install_and_upgrade() {
   install_prefix="$TEST_TMP/prefix with spaces"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   assert_file "$install_prefix/bin/lemurs" || return 1
-  assert_file "$install_prefix/share/lemurs/instructions/morris.md" || return 1
+  assert_file "$install_prefix/share/lemurs/instructions/maurice.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/retrospective.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
@@ -856,7 +856,7 @@ test_mort_model_config_and_precedence() {
   assert_contains "$report_file" 'Model: `invocation/model`'
 }
 
-test_mort_model_launch_paths_and_morris_isolation() {
+test_mort_model_launch_paths_and_maurice_isolation() {
   new_repo "model launch paths"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
@@ -889,7 +889,7 @@ test_mort_model_launch_paths_and_morris_isolation() {
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-model configured-but-mort-only >/dev/null || return 1
   : >"$MOCK_LOG"
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new no-morris-model --agent codex >/dev/null || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-model --agent codex >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   assert_not_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true"
 }
@@ -1016,9 +1016,9 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   assert_contains "$report_file" 'Reasoning effort: `xhigh`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set morris-reasoning-effort none >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-reasoning-effort none >/dev/null || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new no-morris-reasoning --agent codex >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-reasoning --agent codex >/dev/null || return 1
   assert_contains "$MOCK_LOG" "model_reasoning_effort=none" || return 1
   assert_not_contains "$MOCK_LOG" "model_reasoning_effort=high" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
@@ -1096,7 +1096,7 @@ test_unsafe_names_and_noninteractive_selector() {
   new_repo "selection"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  if HOME="$TEST_HOME" "$LEMURS" morris --new '../escape' >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" maurice --new '../escape' >/dev/null 2>&1; then
     fail "unsafe plan name was accepted"
     return 1
   fi
@@ -1104,8 +1104,8 @@ test_unsafe_names_and_noninteractive_selector() {
     fail "unsafe plan name was accepted for deletion"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" morris </dev/null >/dev/null 2>&1; then
-    fail "non-interactive Morris selector was accepted"
+  if HOME="$TEST_HOME" "$LEMURS" maurice </dev/null >/dev/null 2>&1; then
+    fail "non-interactive Maurice selector was accepted"
     return 1
   fi
   if HOME="$TEST_HOME" "$LEMURS" delete-plan </dev/null >/dev/null 2>&1; then
@@ -1148,8 +1148,8 @@ test_delete_plans() {
   fi
 }
 
-test_morris_activation_and_instruction_order() {
-  new_repo "morris-instructions"
+test_maurice_activation_and_instruction_order() {
+  new_repo "maurice-instructions"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   printf '%s\n' ROOT_AGENTS >AGENTS.md
@@ -1158,7 +1158,7 @@ test_morris_activation_and_instruction_order() {
   printf '%s\n' CHILD_AGENTS >src/AGENTS.md
   printf '%s\n' CHILD_CLAUDE >src/CLAUDE.md
   cd src || return 1
-  morris_output=$(env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new instructed) || return 1
+  maurice_output=$(env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new instructed) || return 1
   plan_file="$TEST_REPO/.lemurs/plans/instructed/plan.md"
   assert_contains "$plan_file" "status: active" || return 1
   assert_not_contains "$plan_file" "## Open Questions" || return 1
@@ -1166,28 +1166,28 @@ test_morris_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (repository-root)" || return 1
   assert_contains "$MOCK_LOG" "Supplemental CLAUDE.md (src)" || return 1
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (src)" || return 1
-  grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Morris received a synthetic visible prompt" || return 1
+  grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Maurice received a synthetic visible prompt" || return 1
   assert_contains "$MOCK_LOG" "developer_instructions=" || return 1
   assert_contains "$MOCK_LOG" "plan name is only an identifier" || return 1
-  assert_contains "$MOCK_LOG" "refer to yourself as Morris" || return 1
+  assert_contains "$MOCK_LOG" "refer to yourself as Maurice" || return 1
   assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
   assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
-  assert_output_not_contains "$morris_output" "Approve and activate this plan?" || return 1
-  assert_output_not_contains "$morris_output" "Approve and apply this revision?" || return 1
-  case "$morris_output" in *"Starting the meeting with Morris for instructed..."*) ;; *) fail "Morris start message was not reported naturally"; return 1 ;; esac
+  assert_output_not_contains "$maurice_output" "Approve and activate this plan?" || return 1
+  assert_output_not_contains "$maurice_output" "Approve and apply this revision?" || return 1
+  case "$maurice_output" in *"Starting the meeting with Maurice for instructed..."*) ;; *) fail "Maurice start message was not reported naturally"; return 1 ;; esac
   supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"
 }
 
-test_claude_starts_morris_without_synthetic_prompt() {
-  new_repo "claude-morris-opener"
+test_claude_starts_maurice_without_synthetic_prompt() {
+  new_repo "claude-maurice-opener"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new claude-plan --agent claude >/dev/null || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new claude-plan --agent claude >/dev/null || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   assert_contains "$MOCK_LOG" "--append-system-prompt" || return 1
-  grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Morris received a synthetic visible prompt"
+  grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Maurice received a synthetic visible prompt"
 }
 
 test_jsonl_decoder_provider_fixtures() {
@@ -1284,24 +1284,24 @@ test_codex_nested_autonomous_session_normalization() {
   assert_contains "$TEST_REPO/.lemurs/plans/codex-nested-retry/plan.md" "### T001 [pending]" || return 1
 }
 
-test_morris_plan_deletion_request() {
-  new_repo "morris-delete"
+test_maurice_plan_deletion_request() {
+  new_repo "maurice-delete"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  cancelled_output=$(printf 'n\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" morris --new keep-draft) || return 1
+  cancelled_output=$(printf 'n\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice --new keep-draft) || return 1
   assert_dir "$TEST_REPO/.lemurs/plans/keep-draft" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/keep-draft/plan.md" "status: draft" || return 1
   assert_not_contains "$TEST_REPO/.lemurs/plans/keep-draft/plan.md" "status: delete-requested" || return 1
-  case "$cancelled_output" in *"Plan kept: keep-draft"*) ;; *) fail "cancelled Morris deletion was not reported"; return 1 ;; esac
+  case "$cancelled_output" in *"Plan kept: keep-draft"*) ;; *) fail "cancelled Maurice deletion was not reported"; return 1 ;; esac
 
-  deleted_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" morris keep-draft) || return 1
-  [ ! -e "$TEST_REPO/.lemurs/plans/keep-draft" ] || fail "Morris deletion request retained the draft" || return 1
-  case "$deleted_output" in *"Plan deleted: keep-draft"*) ;; *) fail "confirmed Morris deletion was not reported"; return 1 ;; esac
+  deleted_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice keep-draft) || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/keep-draft" ] || fail "Maurice deletion request retained the draft" || return 1
+  case "$deleted_output" in *"Plan deleted: keep-draft"*) ;; *) fail "confirmed Maurice deletion was not reported"; return 1 ;; esac
 
   activate_plan remove-active || return 1
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" morris remove-active >/dev/null || return 1
-  [ ! -e "$TEST_REPO/.lemurs/plans/remove-active" ] || fail "Morris deletion request retained the active plan"
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice remove-active >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/remove-active" ] || fail "Maurice deletion request retained the active plan"
 }
 
 test_mort_order_reports_and_completion() {
@@ -1535,20 +1535,20 @@ test_created_metadata_is_immutable() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  if env HOME="$TEST_HOME" MOCK_EXIT=1 "$LEMURS" morris --new creation-time >/dev/null 2>&1; then
-    fail "failed Morris session unexpectedly succeeded"
+  if env HOME="$TEST_HOME" MOCK_EXIT=1 "$LEMURS" maurice --new creation-time >/dev/null 2>&1; then
+    fail "failed Maurice session unexpectedly succeeded"
     return 1
   fi
-  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/creation-time" ] || fail "failed Morris retained its plan lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/creation-time" ] || fail "failed Maurice retained its plan lock" || return 1
   plan_file="$TEST_REPO/.lemurs/plans/creation-time/plan.md"
   created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file")
   updated=$(sed -n 's/^updated:[[:space:]]*//p' "$plan_file")
   [ -n "$created" ] || fail "new plan is missing created timestamp" || return 1
   assert_equals "$created" "$updated" || return 1
 
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris creation-time >/dev/null || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice creation-time >/dev/null || return 1
   assert_contains "$plan_file" "created: $created" || return 1
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris creation-time >/dev/null || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice creation-time >/dev/null || return 1
   assert_contains "$plan_file" "created: $created" || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort creation-time >/dev/null || return 1
   assert_contains "$plan_file" "created: $created" || return 1
@@ -1560,8 +1560,8 @@ test_created_metadata_is_immutable() {
   activate_plan immutable-created || return 1
   immutable_file="$TEST_REPO/.lemurs/plans/immutable-created/plan.md"
   immutable_created=$(sed -n 's/^created:[[:space:]]*//p' "$immutable_file")
-  if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=mutate_created "$LEMURS" morris immutable-created >/dev/null 2>&1; then
-    fail "Morris revision changed the created timestamp"
+  if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=mutate_created "$LEMURS" maurice immutable-created >/dev/null 2>&1; then
+    fail "Maurice revision changed the created timestamp"
     return 1
   fi
   assert_contains "$immutable_file" "created: $immutable_created"
@@ -1572,82 +1572,82 @@ test_task_complexity_profiles_and_lifecycle() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  morris_help=$(HOME="$TEST_HOME" "$LEMURS" morris --help) || return 1
+  maurice_help=$(HOME="$TEST_HOME" "$LEMURS" maurice --help) || return 1
   init_help=$(HOME="$TEST_HOME" "$LEMURS" init --help) || return 1
   mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
   julien_help=$(HOME="$TEST_HOME" "$LEMURS" julien --help) || return 1
-  assert_output_contains "$morris_help" "--task-complexity COMPLEXITY" || return 1
-  assert_output_contains "$morris_help" "--retrospective" || return 1
-  assert_output_contains "$morris_help" "completed plans only" || return 1
-  assert_output_contains "$morris_help" "low, normal, high" || return 1
-  assert_output_contains "$morris_help" "independent of provider models and reasoning" || return 1
+  assert_output_contains "$maurice_help" "--task-complexity COMPLEXITY" || return 1
+  assert_output_contains "$maurice_help" "--retro" || return 1
+  assert_output_contains "$maurice_help" "completed plans only" || return 1
+  assert_output_contains "$maurice_help" "low, normal, high" || return 1
+  assert_output_contains "$maurice_help" "independent of provider models and reasoning" || return 1
   assert_output_not_contains "$init_help" "--task-complexity" || return 1
   assert_output_not_contains "$mort_help" "--task-complexity" || return 1
   assert_output_not_contains "$julien_help" "--task-complexity" || return 1
 
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --task-complexity low --new profile-low >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --task-complexity low --new profile-low >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/profile-low/plan.md" "task_complexity: low" || return 1
   assert_contains "$MOCK_LOG" "Effective task complexity profile: low" || return 1
   assert_contains "$MOCK_LOG" "Low upper bound: one targeted behavior or mechanism" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new profile-normal --task-complexity normal >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new profile-normal --task-complexity normal >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" "task_complexity: normal" || return 1
   assert_contains "$MOCK_LOG" "Normal upper bound: a cohesive implementation objective" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new profile-high --task-complexity high >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new profile-high --task-complexity high >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/profile-high/plan.md" "task_complexity: high" || return 1
   assert_contains "$MOCK_LOG" "High upper bound: broader, tightly coupled work is allowed" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new profile-default >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new profile-default >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/profile-default/plan.md" "task_complexity: normal" || return 1
 
   sed 's/^updated: .*/updated: 2099-01-01T00:00:00Z/' "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" >"$TEST_REPO/.lemurs/plans/profile-normal/plan.md.tmp" || return 1
   mv -f "$TEST_REPO/.lemurs/plans/profile-normal/plan.md.tmp" "$TEST_REPO/.lemurs/plans/profile-normal/plan.md"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --latest --task-complexity high >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --task-complexity high >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" "task_complexity: high" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris profile-low >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice profile-low >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/profile-low/plan.md" "task_complexity: low" || return 1
 
   : >"$MOCK_LOG"
-  if env HOME="$TEST_HOME" "$LEMURS" morris --new invalid-profile --task-complexity extreme >/dev/null 2>&1; then
+  if env HOME="$TEST_HOME" "$LEMURS" maurice --new invalid-profile --task-complexity extreme >/dev/null 2>&1; then
     fail "invalid task complexity created a plan"
     return 1
   fi
   [ ! -e "$TEST_REPO/.lemurs/plans/invalid-profile" ] || fail "invalid task complexity mutated plan storage" || return 1
   assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
   cp "$TEST_REPO/.lemurs/plans/profile-default/plan.md" "$TEST_HOME/profile-default.before"
-  if env HOME="$TEST_HOME" "$LEMURS" morris profile-default --task-complexity >/dev/null 2>&1; then
+  if env HOME="$TEST_HOME" "$LEMURS" maurice profile-default --task-complexity >/dev/null 2>&1; then
     fail "missing task complexity value was accepted"
     return 1
   fi
   cmp -s "$TEST_HOME/profile-default.before" "$TEST_REPO/.lemurs/plans/profile-default/plan.md" || fail "missing task complexity value changed an existing plan" || return 1
   assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris profile-low >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice profile-low >/dev/null || return 1
   profile_plan="$TEST_REPO/.lemurs/plans/profile-low/plan.md"
   profile_revision="$TEST_REPO/.lemurs/plans/profile-low/revision.md"
   assert_contains "$profile_plan" "status: active" || return 1
   assert_contains "$profile_plan" "task_complexity: low" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris profile-low --task-complexity normal >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice profile-low --task-complexity normal >/dev/null || return 1
   assert_contains "$profile_plan" "task_complexity: low" || return 1
   assert_contains "$profile_revision" "task_complexity: normal" || return 1
-  if env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_EXIT=17 "$LEMURS" morris --task-complexity high profile-low >/dev/null 2>&1; then
-    fail "failed Morris profile revision unexpectedly succeeded"
+  if env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_EXIT=17 "$LEMURS" maurice --task-complexity high profile-low >/dev/null 2>&1; then
+    fail "failed Maurice profile revision unexpectedly succeeded"
     return 1
   fi
   assert_contains "$profile_plan" "task_complexity: low" || return 1
   assert_contains "$profile_revision" "task_complexity: high" || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris profile-low >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice profile-low >/dev/null || return 1
   assert_contains "$profile_revision" "task_complexity: high" || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris profile-low >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice profile-low >/dev/null || return 1
   assert_contains "$profile_plan" "task_complexity: high" || return 1
   [ ! -e "$profile_revision" ] || fail "approved profile revision was retained" || return 1
 
-  if env HOME="$TEST_HOME" MOCK_ACTION=mutate_task_complexity "$LEMURS" morris profile-low --task-complexity low >/dev/null 2>&1; then
-    fail "Morris changed Lemurs-owned task complexity metadata"
+  if env HOME="$TEST_HOME" MOCK_ACTION=mutate_task_complexity "$LEMURS" maurice profile-low --task-complexity low >/dev/null 2>&1; then
+    fail "Maurice changed Lemurs-owned task complexity metadata"
     return 1
   fi
   assert_contains "$profile_plan" "task_complexity: high" || return 1
@@ -1714,7 +1714,7 @@ Finish work while preserving completed behavior.
 EOF
   awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$plan_dir/plan.md" >"$TEST_HOME/completed.before"
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=lower_profile "$LEMURS" morris lower-complexity --task-complexity low >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=lower_profile "$LEMURS" maurice lower-complexity --task-complexity low >/dev/null || return 1
   awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$plan_dir/plan.md" >"$TEST_HOME/completed.after"
   cmp -s "$TEST_HOME/completed.before" "$TEST_HOME/completed.after" || fail "lowering changed a completed task section" || return 1
   assert_contains "$plan_dir/plan.md" "task_complexity: low" || return 1
@@ -1724,7 +1724,7 @@ EOF
   assert_contains "$MOCK_LOG" "Completed task sections must remain byte-for-byte unchanged" || return 1
 
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris lower-complexity --task-complexity high >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice lower-complexity --task-complexity high >/dev/null || return 1
   assert_contains "$plan_dir/revision.md" "task_complexity: high" || return 1
   assert_contains "$MOCK_LOG" "do not merge existing tasks merely because the profile is higher" || return 1
 }
@@ -1734,7 +1734,7 @@ test_task_complexity_julien_recovery() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS=2 "$LEMURS" morris --new recovery-complexity --task-complexity low >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS=2 "$LEMURS" maurice --new recovery-complexity --task-complexity low >/dev/null || return 1
   : >"$MOCK_LOG"
   recovery_state="$TEST_HOME/recovery-complexity-state"
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
@@ -1746,7 +1746,7 @@ test_task_complexity_julien_recovery() {
   assert_contains "$MOCK_LOG" "Effective task complexity profile: low" || return 1
   assert_contains "$MOCK_LOG" "Reject any recovery that exceeds or silently raises" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris --new corrupted-recovery --task-complexity normal >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new corrupted-recovery --task-complexity normal >/dev/null || return 1
   : >"$MOCK_LOG"
   if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_RECOVERY_ACTION=mutate_task_complexity MOCK_REVIEW=approve \
     "$LEMURS" julien corrupted-recovery >/dev/null 2>&1; then
@@ -1823,7 +1823,7 @@ invalid-created [draft]' || return 1
   assert_output_contains "$help_output" "draft, active, completed"
 }
 
-test_blocker_and_morris_recovery() {
+test_blocker_and_maurice_recovery() {
   new_repo "blocker"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
@@ -1844,7 +1844,7 @@ test_blocker_and_morris_recovery() {
   assert_equals "$blocked_reports" 2 || return 1
   grep -Fq -- 'Started: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run telemetry" || return 1
   grep -Fq -- 'Input tokens: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run tokens" || return 1
-  revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris blocked-work) || return 1
+  revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice blocked-work) || return 1
   assert_output_not_contains "$revision_output" "Approve and apply this revision?" || return 1
   assert_output_not_contains "$revision_output" "Approve and activate this plan?" || return 1
   assert_contains "$plan_file" "### T001 [pending]" || return 1
@@ -2385,7 +2385,7 @@ Keep completed work immutable.
 - Done when: Remaining behavior works.
 - Verify: Run focused tests.
 EOF
-  if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=mutate_done "$LEMURS" morris safe-revision >/dev/null 2>&1; then
+  if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=mutate_done "$LEMURS" maurice safe-revision >/dev/null 2>&1; then
     fail "unsafe completed-task revision was approved"
     return 1
   fi
@@ -2399,7 +2399,7 @@ test_revision_candidates_and_single_approval() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  draft_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new retained-draft) || return 1
+  draft_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new retained-draft) || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/retained-draft/plan.md" "status: draft" || return 1
   assert_output_not_contains "$draft_output" "Approve" || return 1
 
@@ -2407,12 +2407,12 @@ test_revision_candidates_and_single_approval() {
   plan_dir="$TEST_REPO/.lemurs/plans/normalized-revision"
   cp "$plan_dir/plan.md" "$plan_dir/revision.md" || return 1
   assert_contains "$plan_dir/revision.md" "status: active" || return 1
-  revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris normalized-revision) || return 1
+  revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice normalized-revision) || return 1
   assert_contains "$plan_dir/plan.md" "status: active" || return 1
   assert_contains "$plan_dir/revision.md" "status: draft" || return 1
   assert_output_not_contains "$revision_output" "Approve" || return 1
 
-  approved_output=$(env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" morris retained-draft) || return 1
+  approved_output=$(env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice retained-draft) || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/retained-draft/plan.md" "status: active" || return 1
   assert_output_not_contains "$approved_output" "[y/N]"
 }
@@ -2663,18 +2663,18 @@ test_julien_blocker_recovery_and_review_round() {
   [ ! -e "$TEST_REPO/.lemurs/plans/recovered-plan/revision.md" ] || fail "approved Julien revision was retained" || return 1
   review_sessions=$(grep -c -- '--sandbox read-only' "$MOCK_LOG")
   assert_equals "$review_sessions" 2 || return 1
-  morris_sessions=$(grep -c -- 'sandbox_workspace_write.network_access=true' "$MOCK_LOG")
-  assert_equals "$morris_sessions" 5 || return 1
+  maurice_sessions=$(grep -c -- 'sandbox_workspace_write.network_access=true' "$MOCK_LOG")
+  assert_equals "$maurice_sessions" 5 || return 1
   assert_contains "$MOCK_LOG" "Prior Julien reviews" || return 1
   assert_contains "$MOCK_LOG" "Round 0: revise" || return 1
   assert_output_contains "$recovery_output" "Mort attempt 1/4 for task 1/2: T001" || return 1
   assert_output_contains "$recovery_output" "Blocker detected: T001" || return 1
   assert_output_contains "$recovery_output" "Blocker cycle 1/10: T001" || return 1
-  assert_output_contains "$recovery_output" "Morris proposal for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Maurice proposal for blocker cycle 1/10: T001" || return 1
   assert_output_contains "$recovery_output" "Julien review 1/2 for blocker cycle 1/10: T001" || return 1
   assert_output_contains "$recovery_output" "Julien review outcome: revise" || return 1
-  assert_output_contains "$recovery_output" "Next: request Morris response 1/1" || return 1
-  assert_output_contains "$recovery_output" "Morris response 1/1 for blocker cycle 1/10: T001" || return 1
+  assert_output_contains "$recovery_output" "Next: request Maurice response 1/1" || return 1
+  assert_output_contains "$recovery_output" "Maurice response 1/1 for blocker cycle 1/10: T001" || return 1
   assert_output_contains "$recovery_output" "Julien review 2/2 for blocker cycle 1/10: T001" || return 1
   assert_output_contains "$recovery_output" "Recovery revision approved: recovered-plan T001" || return 1
   assert_output_contains "$recovery_output" "Mort attempt 1/4 for task 2/2: T002" || return 1
@@ -2765,12 +2765,12 @@ test_julien_repeated_blocker_and_provider_failures() {
   malformed_state="$TEST_REPO/malformed-state"
   if env HOME="$TEST_HOME" MOCK_STATE_DIR="$malformed_state" MOCK_OUTCOME_SEQUENCE_T001=blocked \
     MOCK_RECOVERY_ACTION=malformed "$LEMURS" julien malformed-recovery >/dev/null 2>&1; then
-    fail "Julien accepted a malformed Morris revision"
+    fail "Julien accepted a malformed Maurice revision"
     return 1
   fi
   assert_file "$TEST_REPO/.lemurs/plans/malformed-recovery/revision.md" || return 1
   malformed_review=$(find "$TEST_REPO/.lemurs/plans/malformed-recovery/reviews" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$malformed_review" "Morris recovery failed" || return 1
+  assert_contains "$malformed_review" "Maurice recovery failed" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/malformed-recovery/plan.md" "### T001 [blocked]"
 
   activate_plan immutable-julien-created || return 1
@@ -2787,13 +2787,13 @@ test_julien_repeated_blocker_and_provider_failures() {
 test_julien_role_configuration_and_overrides() {
   new_repo "julien role config"
   cd "$TEST_REPO" || return 1
-  HOME="$TEST_HOME" "$LEMURS" config --global set morris-model global/morris >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set maurice-model global/maurice >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config --global set julien_reasoning_effort xhigh >/dev/null || return 1
-  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex --morris-model project/morris \
-    --morris-reasoning-effort medium --julien-model project/julien --julien-reasoning-effort high) || return 1
-  assert_output_contains "$init_output" "morris_model=project/morris" || return 1
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex --maurice-model project/maurice \
+    --maurice-reasoning-effort medium --julien-model project/julien --julien-reasoning-effort high) || return 1
+  assert_output_contains "$init_output" "maurice_model=project/maurice" || return 1
   assert_contains "$TEST_REPO/.lemurs/config" "julien_model=project/julien" || return 1
-  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get morris-model)" "project/morris" || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get maurice-model)" "project/maurice" || return 1
   config_output=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
   assert_output_contains "$config_output" "julien_reasoning_effort=high (project)" || return 1
 
@@ -2803,10 +2803,10 @@ test_julien_role_configuration_and_overrides() {
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$role_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
     MOCK_REVIEW=approve "$LEMURS" julien role-overrides \
     --mort-model invocation/mort --mort-reasoning-effort high \
-    --morris-model invocation/morris --morris-reasoning-effort medium \
+    --maurice-model invocation/maurice --maurice-reasoning-effort medium \
     --julien-model invocation/julien --julien-reasoning-effort low >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/mort -c model_reasoning_effort=high" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/morris -c model_reasoning_effort=medium" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/maurice -c model_reasoning_effort=medium" || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/julien -c model_reasoning_effort=low" || return 1
   assert_contains "$MOCK_LOG" "refer to yourself as Julien" || return 1
   assert_contains "$MOCK_LOG" "Do not modify any file" || return 1
@@ -2817,10 +2817,10 @@ test_julien_role_configuration_and_overrides() {
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$claude_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
     MOCK_REVIEW=approve "$LEMURS" julien claude-role-overrides --agent claude \
     --mort-model claude/mort --mort-reasoning-effort high \
-    --morris-model claude/morris --morris-reasoning-effort medium \
+    --maurice-model claude/maurice --maurice-reasoning-effort medium \
     --julien-model claude/julien --julien-reasoning-effort low >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/mort --effort high -p" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/morris --effort medium -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/maurice --effort medium -p" || return 1
   assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode plan --model claude/julien --effort low -p" || return 1
 
   activate_plan latest-julien || return 1
@@ -2828,7 +2828,7 @@ test_julien_role_configuration_and_overrides() {
   assert_contains "$TEST_REPO/.lemurs/plans/latest-julien/plan.md" "status: completed"
 }
 
-test_mort_allows_different_plan_morris() {
+test_mort_allows_different_plan_maurice() {
   new_repo "Mort plan concurrency"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
@@ -2859,10 +2859,10 @@ test_mort_allows_different_plan_morris() {
   assert_equals "$repository_owner" "$active_pid" || return 1
   assert_equals "$plan_owner" "$active_pid" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new parallel-planning >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new parallel-planning >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/parallel-planning/plan.md" "status: draft" || return 1
-  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" morris execution-plan 2>&1); then
-    fail "Morris opened the plan owned by Mort"
+  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" maurice execution-plan 2>&1); then
+    fail "Maurice opened the plan owned by Mort"
     return 1
   fi
   assert_output_contains "$same_plan_output" "plan 'execution-plan' is locked by another Lemurs process" || return 1
@@ -2882,8 +2882,8 @@ test_mort_allows_different_plan_morris() {
   assert_dir "$TEST_REPO/.lemurs/plans/deletion-active" || return 1
 
   if deletion_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete \
-    "$LEMURS" morris deletion-active 2>&1); then
-    fail "Morris deleted a plan without the repository lock"
+    "$LEMURS" maurice deletion-active 2>&1); then
+    fail "Maurice deleted a plan without the repository lock"
     return 1
   fi
   assert_output_contains "$deletion_output" "cannot delete plan 'deletion-active' while repository execution is locked" || return 1
@@ -2892,8 +2892,8 @@ test_mort_allows_different_plan_morris() {
   assert_not_contains "$TEST_REPO/.lemurs/plans/deletion-active/revision.md" "status: delete-requested" || return 1
 
   if draft_deletion_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete \
-    "$LEMURS" morris --new deletion-draft 2>&1); then
-    fail "Morris deleted a new draft without the repository lock"
+    "$LEMURS" maurice --new deletion-draft 2>&1); then
+    fail "Maurice deleted a new draft without the repository lock"
     return 1
   fi
   assert_output_contains "$draft_deletion_output" "Plan kept: deletion-draft" || return 1
@@ -2924,7 +2924,7 @@ test_mort_allows_different_plan_morris() {
   trap - EXIT
 }
 
-test_julien_allows_different_plan_morris_during_recovery() {
+test_julien_allows_different_plan_maurice_during_recovery() {
   new_repo "Julien plan concurrency"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
@@ -2944,7 +2944,7 @@ test_julien_allows_different_plan_morris_during_recovery() {
 
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$recovery_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
     MOCK_REVIEW=approve MOCK_READY_FILE="$recovery_ready" MOCK_RELEASE_FILE="$recovery_release" \
-    MOCK_WAIT_ROLE=morris-recovery "$LEMURS" julien recovery-plan >/dev/null 2>&1 &
+    MOCK_WAIT_ROLE=maurice-recovery "$LEMURS" julien recovery-plan >/dev/null 2>&1 &
   julien_pid=$!
   wait_for_file "$recovery_ready" || return 1
   assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
@@ -2954,9 +2954,9 @@ test_julien_allows_different_plan_morris_during_recovery() {
   assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$julien_pid" || return 1
   assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/recovery-plan/pid")" "$julien_pid" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new recovery-side-plan >/dev/null || return 1
-  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" morris recovery-plan 2>&1); then
-    fail "Morris opened the plan owned by Julien"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new recovery-side-plan >/dev/null || return 1
+  if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" maurice recovery-plan 2>&1); then
+    fail "Maurice opened the plan owned by Julien"
     return 1
   fi
   assert_output_contains "$same_plan_output" "plan 'recovery-plan' is locked by another Lemurs process" || return 1
@@ -2980,38 +2980,38 @@ test_julien_allows_different_plan_morris_during_recovery() {
   [ ! -e "$TEST_REPO/.lemurs/.locks/plans/recovery-plan" ] || fail "Julien retained its plan lock" || return 1
 }
 
-test_morris_meetings_lock_only_their_plan() {
-  new_repo "Morris plan concurrency"
+test_maurice_meetings_lock_only_their_plan() {
+  new_repo "Maurice plan concurrency"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   meeting_ready="$TEST_REPO/meeting-ready"
   meeting_release="$TEST_REPO/meeting-release"
-  morris_pid=""
-  morris_concurrency_cleanup() {
+  maurice_pid=""
+  maurice_concurrency_cleanup() {
     : >"$meeting_release"
-    if [ -n "$morris_pid" ]; then
-      wait "$morris_pid" 2>/dev/null || true
+    if [ -n "$maurice_pid" ]; then
+      wait "$maurice_pid" 2>/dev/null || true
     fi
   }
-  trap morris_concurrency_cleanup EXIT
+  trap maurice_concurrency_cleanup EXIT
 
   env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_READY_FILE="$meeting_ready" MOCK_RELEASE_FILE="$meeting_release" \
-    MOCK_WAIT_ROLE=morris "$LEMURS" morris --new meeting-one >/dev/null 2>&1 &
-  morris_pid=$!
+    MOCK_WAIT_ROLE=maurice "$LEMURS" maurice --new meeting-one >/dev/null 2>&1 &
+  maurice_pid=$!
   wait_for_file "$meeting_ready" || return 1
   assert_dir "$TEST_REPO/.lemurs/.locks/plans/meeting-one" || return 1
-  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/meeting-one/pid")" "$morris_pid" || return 1
-  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Morris claimed the repository execution lock" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/meeting-one/pid")" "$maurice_pid" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Maurice claimed the repository execution lock" || return 1
 
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new meeting-two >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new meeting-two >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/meeting-two/plan.md" "status: draft" || return 1
-  if same_meeting_output=$(HOME="$TEST_HOME" "$LEMURS" morris meeting-one 2>&1); then
-    fail "a second Morris meeting opened the locked plan"
+  if same_meeting_output=$(HOME="$TEST_HOME" "$LEMURS" maurice meeting-one 2>&1); then
+    fail "a second Maurice meeting opened the locked plan"
     return 1
   fi
   assert_output_contains "$same_meeting_output" "plan 'meeting-one' is locked by another Lemurs process" || return 1
   if deletion_output=$(HOME="$TEST_HOME" "$LEMURS" delete-plan meeting-one --yes 2>&1); then
-    fail "direct deletion ignored Morris's plan lock"
+    fail "direct deletion ignored Maurice's plan lock"
     return 1
   fi
   assert_output_contains "$deletion_output" "plan 'meeting-one' is locked by another Lemurs process" || return 1
@@ -3020,11 +3020,11 @@ test_morris_meetings_lock_only_their_plan() {
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "project configuration retained the repository lock" || return 1
 
   : >"$meeting_release"
-  wait "$morris_pid" || return 1
-  morris_pid=""
+  wait "$maurice_pid" || return 1
+  maurice_pid=""
   trap - EXIT
   assert_contains "$TEST_REPO/.lemurs/plans/meeting-one/plan.md" "status: draft" || return 1
-  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/meeting-one" ] || fail "Morris retained its plan lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/meeting-one" ] || fail "Maurice retained its plan lock" || return 1
 }
 
 test_lock_rejects_concurrent_change() {
@@ -3083,7 +3083,7 @@ test_retrospective_selection_options_and_prompt() {
   new_repo "retrospective-selection"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" morris --new draft-plan >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new draft-plan >/dev/null || return 1
   activate_plan active-plan || return 1
   complete_plan completed-old || return 1
   complete_plan completed-latest || return 1
@@ -3091,7 +3091,7 @@ test_retrospective_selection_options_and_prompt() {
   mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
 
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" morris --latest --retrospective \
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice --latest --retro \
     --agent claude --model retrospective/model --reasoning-effort high >/dev/null || return 1
   assert_file "$TEST_REPO/.lemurs/plans/completed-latest/retrospective.md" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" ] || fail "retrospective --latest selected the wrong completed plan" || return 1
@@ -3104,19 +3104,19 @@ test_retrospective_selection_options_and_prompt() {
   assert_contains "$MOCK_LOG" "Never create, activate, or edit a follow-up plan" || return 1
   assert_contains "$MOCK_LOG" "ask the user explicitly to approve" || return 1
 
-  if HOME="$TEST_HOME" "$LEMURS" morris active-plan --retrospective >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" maurice active-plan --retro >/dev/null 2>&1; then
     fail "retrospective accepted an active plan"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" morris draft-plan --retrospective >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" maurice draft-plan --retro >/dev/null 2>&1; then
     fail "retrospective accepted a draft plan"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" morris --new invalid-retro --retrospective >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" maurice --new invalid-retro --retro >/dev/null 2>&1; then
     fail "retrospective accepted --new"
     return 1
   fi
-  if HOME="$TEST_HOME" "$LEMURS" morris completed-old --retrospective --task-complexity low >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" maurice completed-old --retro --task-complexity low >/dev/null 2>&1; then
     fail "retrospective accepted --task-complexity"
     return 1
   fi
@@ -3125,10 +3125,10 @@ test_retrospective_selection_options_and_prompt() {
     rm -f "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md"
     case "$(uname -s)" in
       Darwin)
-        (sleep 0.2; printf 'completed-old\n'; sleep 0.2) | script -q /dev/null env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" morris --retrospective >/dev/null || return 1
+        (sleep 0.2; printf 'completed-old\n'; sleep 0.2) | script -q /dev/null env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice --retro >/dev/null || return 1
         ;;
       *)
-        (sleep 0.2; printf 'completed-old\n'; sleep 0.2) | script -q -c "env HOME=$TEST_HOME MOCK_RETROSPECTIVE_ACTION=save $LEMURS morris --retrospective" /dev/null >/dev/null || return 1
+        (sleep 0.2; printf 'completed-old\n'; sleep 0.2) | script -q -c "env HOME=$TEST_HOME MOCK_RETROSPECTIVE_ACTION=save $LEMURS maurice --retro" /dev/null >/dev/null || return 1
         ;;
     esac
     assert_file "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" || return 1
@@ -3144,7 +3144,7 @@ test_retrospective_drafts_verdicts_and_archives() {
   plan_before="$TEST_REPO/plan-before"
   cp "$plan_file" "$plan_before" || return 1
 
-  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" morris audited-plan --retrospective >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice audited-plan --retro >/dev/null || return 1
   draft="$TEST_REPO/.lemurs/plans/audited-plan/retrospective.md"
   assert_file "$draft" || return 1
   assert_contains "$draft" "status: draft" || return 1
@@ -3155,7 +3155,7 @@ test_retrospective_drafts_verdicts_and_archives() {
     MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_PARTIAL=1 MOCK_RETROSPECTIVE_MISSED=0 MOCK_RETROSPECTIVE_UNCLEAR=0 \
     MOCK_RETROSPECTIVE_EXCEPTIONS='One acceptance criterion remains partial; see [completion](../history/completion.md).' \
     MOCK_RETROSPECTIVE_NEXT_STEP='Create a separate plan to close the remaining verification gap.' \
-    "$LEMURS" morris audited-plan --retrospective >/dev/null || return 1
+    "$LEMURS" maurice audited-plan --retro >/dev/null || return 1
   [ ! -e "$draft" ] || fail "approved retrospective draft was not archived" || return 1
   first_archive=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -name '*.md' | sed -n '1p')
   assert_file "$first_archive" || return 1
@@ -3175,7 +3175,7 @@ test_retrospective_drafts_verdicts_and_archives() {
       MOCK_RETROSPECTIVE_VERDICT="$verdict_case" MOCK_RETROSPECTIVE_CONFIDENCE="$confidence_case" \
       MOCK_RETROSPECTIVE_ACHIEVED="$achieved_case" MOCK_RETROSPECTIVE_PARTIAL="$partial_case" \
       MOCK_RETROSPECTIVE_MISSED="$missed_case" MOCK_RETROSPECTIVE_UNCLEAR="$unclear_case" \
-      "$LEMURS" morris audited-plan --retrospective >/dev/null || return 1
+      "$LEMURS" maurice audited-plan --retro >/dev/null || return 1
   done
   archive_count=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$archive_count" 4 || return 1
@@ -3184,7 +3184,7 @@ test_retrospective_drafts_verdicts_and_archives() {
   writable_archive_count=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -perm -200 | wc -l | tr -d ' ')
   assert_equals "$writable_archive_count" 0 || return 1
 
-  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=malformed "$LEMURS" morris audited-plan --retrospective >/dev/null 2>&1 && {
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=malformed "$LEMURS" maurice audited-plan --retro >/dev/null 2>&1 && {
     fail "malformed retrospective was accepted"
     return 1
   }
@@ -3207,7 +3207,7 @@ test_retrospective_immutability_changes_and_locks() {
   cp "$plan_file" "$plan_before" || return 1
 
   if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_MUTATE_PLAN=1 \
-    "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1; then
+    "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1; then
     fail "retrospective plan mutation was accepted"
     return 1
   fi
@@ -3215,7 +3215,7 @@ test_retrospective_immutability_changes_and_locks() {
   assert_file "$TEST_REPO/.lemurs/plans/locked-retro/retrospective.md" || return 1
 
   if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_MUTATE_FILE="$TEST_REPO/tracked.txt" \
-    "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1; then
+    "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1; then
     fail "unexpected tracked-worktree mutation was accepted"
     return 1
   fi
@@ -3223,7 +3223,7 @@ test_retrospective_immutability_changes_and_locks() {
 
   followup_dir="$TEST_REPO/.lemurs/plans/unapproved-followup"
   if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_FOLLOWUP_DIR="$followup_dir" \
-    "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1; then
+    "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1; then
     fail "unexpected follow-up plan creation was accepted"
     return 1
   fi
@@ -3238,7 +3238,7 @@ test_retrospective_immutability_changes_and_locks() {
   }
   trap retrospective_lock_cleanup EXIT
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_READY_FILE="$ready" MOCK_RELEASE_FILE="$release" \
-    MOCK_WAIT_ROLE=retrospective "$LEMURS" morris locked-retro --retrospective >/dev/null 2>&1 &
+    MOCK_WAIT_ROLE=retrospective "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1 &
   retrospective_pid=$!
   wait_for_file "$ready" || return 1
   assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
@@ -3264,13 +3264,13 @@ test_connected_revision_and_completion_history() {
   assert_file "$activation" || return 1
   assert_contains "$activation" "### T001 [pending]" || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort interactive-history --one-task --autonomous >/dev/null || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" morris interactive-history >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice interactive-history >/dev/null || return 1
   interactive_revision=$(find "$TEST_REPO/.lemurs/plans/interactive-history/history/revisions" -mindepth 1 -maxdepth 1 -type d | sed -n '1p')
   assert_file "$interactive_revision/before.md" || return 1
   assert_file "$interactive_revision/proposal-1.md" || return 1
   assert_file "$interactive_revision/applied.md" || return 1
-  assert_contains "$interactive_revision/record.md" 'Source: `interactive-morris`' || return 1
-  assert_contains "$interactive_revision/record.md" "Morris narrowed the unfinished recovery task." || return 1
+  assert_contains "$interactive_revision/record.md" 'Source: `interactive-maurice`' || return 1
+  assert_contains "$interactive_revision/record.md" "Maurice narrowed the unfinished recovery task." || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_IMPLEMENT_FILE="$TEST_REPO/uncommitted-delivery.txt" \
     "$LEMURS" mort interactive-history --autonomous >/dev/null || return 1
   completion="$TEST_REPO/.lemurs/plans/interactive-history/history/completion.md"
@@ -3338,7 +3338,7 @@ test_completion_commits_drift_and_legacy_retrospective() {
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete MOCK_RETROSPECTIVE_VERDICT=inconclusive \
     MOCK_RETROSPECTIVE_CONFIDENCE=low MOCK_RETROSPECTIVE_ACHIEVED=0 MOCK_RETROSPECTIVE_UNCLEAR=1 \
-    MOCK_RETROSPECTIVE_EVIDENCE_GAP=1 "$LEMURS" morris legacy-completed --retrospective >/dev/null || return 1
+    MOCK_RETROSPECTIVE_EVIDENCE_GAP=1 "$LEMURS" maurice legacy-completed --retro >/dev/null || return 1
   legacy_archive=$(find "$TEST_REPO/.lemurs/plans/legacy-completed/retrospectives" -type f -name '*.md' | sed -n '1p')
   assert_contains "$legacy_archive" "legacy plan lacks an activation baseline" || return 1
   assert_contains "$MOCK_LOG" "No connected history or retained reports are available; this is a legacy best-effort review." || return 1
@@ -3365,29 +3365,29 @@ run_test "installation and upgrades in paths with spaces" test_install_and_upgra
 run_test "root and command-specific help is detailed, safe, and repository-independent" test_command_specific_help
 run_test "initialization and configuration precedence" test_init_and_config_precedence
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
-run_test "Mort models reach every launch path without affecting Morris" test_mort_model_launch_paths_and_morris_isolation
+run_test "Mort models reach every launch path without affecting Maurice" test_mort_model_launch_paths_and_maurice_isolation
 run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation
 run_test "Mort reasoning-effort configuration and precedence" test_mort_reasoning_effort_config_and_precedence
 run_test "Mort reasoning effort reaches every launch path and preserves defaults" test_mort_reasoning_effort_launch_paths_and_defaults
 run_test "Mort reasoning-effort validation and help" test_mort_reasoning_effort_validation_and_help
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
-run_test "Morris activation and repository instructions" test_morris_activation_and_instruction_order
-run_test "Claude Morris uses hidden guidance without a synthetic prompt" test_claude_starts_morris_without_synthetic_prompt
+run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
+run_test "Claude Maurice uses hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
-run_test "Morris hands explicit plan deletion requests back to Lemurs" test_morris_plan_deletion_request
+run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "--commit creates one task-titled commit per successful task" test_mort_commit_flag
 run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
-run_test "Morris task-complexity profiles validate and persist through the plan lifecycle" test_task_complexity_profiles_and_lifecycle
+run_test "Maurice task-complexity profiles validate and persist through the plan lifecycle" test_task_complexity_profiles_and_lifecycle
 run_test "lowering task complexity narrows unfinished work and preserves completed tasks" test_task_complexity_lowering_preserves_completed_tasks
 run_test "Julien recovery preserves and enforces approved task complexity" test_task_complexity_julien_recovery
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
-run_test "blockers stop execution and Morris recovers" test_blocker_and_morris_recovery
+run_test "blockers stop execution and Maurice recovers" test_blocker_and_maurice_recovery
 run_test "later blockers and retries stop whole-plan execution" test_mort_stops_on_later_blocker_and_retry
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation
@@ -3398,22 +3398,22 @@ run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_c
 run_test "Mort follow spans every Mort portion of a Julien recovery" test_mort_follow_spans_julien_recovery
 run_test "Julien-first followers replay and follow nested Mort output" test_julien_first_follow_replays_nested_mort
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
-run_test "Morris uses one in-session approval and normalizes retained revisions" test_revision_candidates_and_single_approval
+run_test "Maurice uses one in-session approval and normalizes retained revisions" test_revision_candidates_and_single_approval
 run_test "Julien completes directly, retries, and enforces retry limits" test_julien_direct_completion_retries_and_limits
 run_test "Julien commits only eventual successful Mort attempts" test_julien_commit_workflows
 run_test "Julien automatic commit failures stream identically to followers" test_julien_commit_failures_reach_followers
-run_test "Julien recovers blockers through one Morris review response" test_julien_blocker_recovery_and_review_round
+run_test "Julien recovers blockers through one Maurice review response" test_julien_blocker_recovery_and_review_round
 run_test "Julien escalates decisions and enforces recovery limits" test_julien_escalation_and_existing_blocker
 run_test "Julien rejects repeated blockers and retains provider failures" test_julien_repeated_blocker_and_provider_failures
 run_test "Julien role configuration, provider overrides, and latest selection" test_julien_role_configuration_and_overrides
-run_test "Mort permits different-plan Morris and cleans repository and plan locks" test_mort_allows_different_plan_morris
-run_test "Julien permits different-plan Morris throughout blocker recovery" test_julien_allows_different_plan_morris_during_recovery
-run_test "Morris meetings lock only their target plans" test_morris_meetings_lock_only_their_plan
+run_test "Mort permits different-plan Maurice and cleans repository and plan locks" test_mort_allows_different_plan_maurice
+run_test "Julien permits different-plan Maurice throughout blocker recovery" test_julien_allows_different_plan_maurice_during_recovery
+run_test "Maurice meetings lock only their target plans" test_maurice_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 run_test "retrospective selection, option conflicts, overrides, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
 run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
 run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
-run_test "activation, Morris, Julien, escalation, and completion history stays connected" test_connected_revision_and_completion_history
+run_test "activation, Maurice, Julien, escalation, and completion history stays connected" test_connected_revision_and_completion_history
 run_test "completion commits, later drift, and legacy retrospective evidence are explicit" test_completion_commits_drift_and_legacy_retrospective
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
