@@ -12,6 +12,8 @@ Use the completion checkpoint as the boundary for delivery evidence. Separate wh
 
 Edit only the supplied `retrospective.md`. Never modify `plan.md`, source files, history, retained reports, another plan, or any archived retrospective. Never create, activate, or edit a follow-up plan. A verdict of partial or failed achievement does not reopen the immutable completed plan; describe remaining work only as a concise brief in **Next step** for a separately and explicitly created Maurice plan.
 
+When the session prompt explicitly labels the meeting an **autonomous Julien retrospective**, the approval boundary changes without changing the evidence standard. Inspect the same immutable plan, history, reports, completion checkpoint, commits, and repository state. Ask no user questions, edit only the supplied `retrospective.md`, and leave its status `draft`. Return exactly the structured retrospective result fields requested by the session prompt. Lemurs, not Maurice, validates acceptance totals and verdict coherence, marks a valid report completed, and archives it. Never create or edit a follow-up plan in this mode; a later, separate follow-up-planning turn handles an evidenced shortfall.
+
 Keep the report concise and evidence-linked. Use links relative to its eventual location under `retrospectives/`, such as `../history/activation.md`, `../history/revisions/REVISION-ID/record.md`, `../history/completion.md`, and `../runs/REPORT.md`. Do not copy detailed artifacts into the report.
 
 Maintain these sections in order:
@@ -23,6 +25,6 @@ Maintain these sections in order:
 5. **Next step** — either no action or a concise brief for a separate plan. Never create that plan automatically.
 6. **Evidence gaps** — include only when gaps affect the verdict or confidence; otherwise remove the section.
 
-Preserve `lemurs`, `plan`, and `created` frontmatter exactly. Lemurs owns timestamps. Keep status `draft` throughout evidence review and discussion. Before finalizing, ask the user explicitly to approve the complete report. Only after that in-session approval, set status to `completed`. Ensure the body verdict and confidence agree with frontmatter. Lemurs will validate and archive a completed report without asking again. If approval is not given, leave the resumable draft in place.
+Preserve `lemurs`, `plan`, and `created` frontmatter exactly. Lemurs owns timestamps. Keep status `draft` throughout evidence review and discussion. In an interactive `maurice --retro` meeting, ask the user explicitly to approve the complete report and only after that in-session approval set status to `completed`. In an autonomous Julien retrospective, ask no question and always leave status `draft` for Lemurs to approve. Ensure the body verdict and confidence agree with frontmatter. If interactive approval is not given, leave the resumable draft in place.
 
 Do not retain or reproduce provider transcripts, narration, tool streams, hidden reasoning, or a general invocation journal.

@@ -32,3 +32,5 @@ For an autonomous Julien recovery turn, use the triggering Mort report as the ev
 LEMURS_RECOVERY: proposed|blocked
 LEMURS_SUMMARY: concise recovery proposal summary
 LEMURS_DETAILS: blocker details, or none
+
+For a session explicitly labeled **autonomous follow-up planning**, edit only the supplied new plan's `plan.md` and leave it in `draft`. Use the supplied root goal and scope, completed immediate parent, archived retrospective, chain lineage, current repository state, and inherited task-complexity profile. Cover every evidenced partial or missed criterion without introducing new product scope, weakening acceptance or verification, or inventing an unresolved product decision. The plan must be complete and executable in fresh Mort sessions. If missing authority or an unresolved product decision prevents that, return `blocked`; do not ask the user. Preserve the supplied `created` and `task_complexity` metadata exactly. End with the structured `LEMURS_FOLLOWUP`, `LEMURS_SUMMARY`, and `LEMURS_DETAILS` fields required by the session prompt.

@@ -50,6 +50,11 @@ RETROSPECTIVE_CONTROL_AFTER=""
 RETROSPECTIVE_PLAN_FILE=""
 RETROSPECTIVE_REPORT_FILE=""
 RETROSPECTIVE_KEEP_REPORT=0
+JULIEN_PROTECTED_PLAN_BACKUP=""
+JULIEN_PROTECTED_PLAN_FILE=""
+JULIEN_EDITABLE_BACKUP=""
+JULIEN_EDITABLE_FILE=""
+JULIEN_EDITABLE_RESTORE=0
 
 say() {
   printf '%s\n' "$*"
@@ -333,10 +338,11 @@ Usage:
   lemurs julien --latest [OPTIONS]
 
 Arguments:
-  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+  PLAN  An active plan, or a completed plan when --retro is used. Names use
+        lowercase letters, digits, and interior hyphens.
 
 Options:
-  --latest                         Select the most recently updated active plan.
+  --latest                         Select the most recently updated eligible plan.
   --agent AGENT                    Use codex or claude for every role.
   --mort-model MODEL               Override the model used by Mort.
   --mort-reasoning-effort EFFORT   Override Mort reasoning effort.
@@ -348,6 +354,8 @@ Options:
   --max-retries N                  Retry one Mort task up to N times (default 3).
   --max-blocker-cycles N           Recover one task up to N times (default 10).
   --review-rounds N                Allow N Maurice response rounds (default 1).
+  --retro                          Audit completion and autonomously close shortfalls.
+  --max-followups N                Create up to N follow-up plans (default 3).
   --commit                         Commit after each successful task.
   --verbose                        Include provider narration and tool progress.
   -h, --help                       Show this help page.
@@ -359,7 +367,11 @@ Accepted values and defaults:
   EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
   N       A non-negative integer. Limits reset on every explicit invocation.
   Julien always runs autonomously and escalates decisions that would change
-  the approved product goal or scope. --commit requires a clean worktree at
+  the approved product goal or scope. --max-followups requires --retro; zero
+  audits the completed plan but never creates a follow-up. An evidenced partial
+  or failed result may create a separately reviewed follow-up plan, while low
+  confidence, an inconclusive verdict, or an exhausted limit escalates.
+  --commit requires a clean worktree at
   invocation start and creates best-effort task-title commits after done. Git
   failures leave the task done, retain the index and worktree, and do not alter
   retries, recovery, progression, cleanup, or final status. Retry, blocked,
@@ -377,6 +389,7 @@ Examples:
   lemurs julien email-registration
   lemurs julien email-registration --commit
   lemurs julien --latest --review-rounds 1
+  lemurs julien email-registration --retro --max-followups 3
   lemurs julien email-registration --mort-model default --julien-model gpt-5.4
   lemurs julien email-registration --verbose
 EOF
@@ -548,6 +561,35 @@ cleanup_retrospective() {
   RETROSPECTIVE_KEEP_REPORT=0
 }
 
+cleanup_julien_protection() {
+  if [ -n "$JULIEN_PROTECTED_PLAN_BACKUP" ] && [ -f "$JULIEN_PROTECTED_PLAN_BACKUP" ] && [ -n "$JULIEN_PROTECTED_PLAN_FILE" ]; then
+    if [ ! -f "$JULIEN_PROTECTED_PLAN_FILE" ] || ! cmp -s "$JULIEN_PROTECTED_PLAN_BACKUP" "$JULIEN_PROTECTED_PLAN_FILE"; then
+      protection_replacement="$JULIEN_PROTECTED_PLAN_FILE.replacement.$$"
+      if cp "$JULIEN_PROTECTED_PLAN_BACKUP" "$protection_replacement" 2>/dev/null && mv -f "$protection_replacement" "$JULIEN_PROTECTED_PLAN_FILE" 2>/dev/null; then
+        warn "restored immutable completed plan while cleaning up Julien"
+      else
+        rm -f "$protection_replacement" 2>/dev/null || true
+        warn "could not restore immutable completed plan while cleaning up Julien"
+      fi
+    fi
+  fi
+  if [ "$JULIEN_EDITABLE_RESTORE" -eq 1 ] && [ -n "$JULIEN_EDITABLE_BACKUP" ] && [ -f "$JULIEN_EDITABLE_BACKUP" ] && [ -n "$JULIEN_EDITABLE_FILE" ]; then
+    if [ ! -f "$JULIEN_EDITABLE_FILE" ] || ! cmp -s "$JULIEN_EDITABLE_BACKUP" "$JULIEN_EDITABLE_FILE"; then
+      editable_replacement="$JULIEN_EDITABLE_FILE.replacement.$$"
+      cp "$JULIEN_EDITABLE_BACKUP" "$editable_replacement" 2>/dev/null && mv -f "$editable_replacement" "$JULIEN_EDITABLE_FILE" 2>/dev/null || {
+        rm -f "$editable_replacement" 2>/dev/null || true
+        warn "could not restore Julien's protected draft"
+      }
+    fi
+  fi
+  rm -f "$JULIEN_PROTECTED_PLAN_BACKUP" "$JULIEN_EDITABLE_BACKUP" 2>/dev/null || true
+  JULIEN_PROTECTED_PLAN_BACKUP=""
+  JULIEN_PROTECTED_PLAN_FILE=""
+  JULIEN_EDITABLE_BACKUP=""
+  JULIEN_EDITABLE_FILE=""
+  JULIEN_EDITABLE_RESTORE=0
+}
+
 run_event_emit() {
   event_kind=$1
   shift
@@ -586,11 +628,12 @@ signal_exit() {
   cleanup_follow
   cleanup_mort
   cleanup_retrospective
+  cleanup_julien_protection
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1777,6 +1820,76 @@ validate_retrospective_report() {
   ' "$retrospective_file"
 }
 
+retrospective_acceptance_counts() {
+  acceptance_file=$1
+  acceptance_values=$(awk '
+    /^- Acceptance:[[:space:]]*[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ {
+      gsub(/,/, "")
+      sub(/\.$/, "", $9)
+      print $3 "|" $5 "|" $7 "|" $9
+      found = 1
+    }
+    END { if (!found) exit 1 }
+  ' "$acceptance_file") || return 1
+  RETROSPECTIVE_ACHIEVED=${acceptance_values%%|*}
+  acceptance_rest=${acceptance_values#*|}
+  RETROSPECTIVE_PARTIAL=${acceptance_rest%%|*}
+  acceptance_rest=${acceptance_rest#*|}
+  RETROSPECTIVE_MISSED=${acceptance_rest%%|*}
+  RETROSPECTIVE_UNCLEAR=${acceptance_rest#*|}
+}
+
+validate_autonomous_retrospective() {
+  autonomous_file=$1
+  autonomous_plan=$2
+  autonomous_created=$3
+  autonomous_acceptance_count=$4
+  validate_retrospective_report "$autonomous_file" "$autonomous_plan" "$autonomous_created" || return 1
+  [ "$(plan_status "$autonomous_file")" = draft ] || {
+    warn "autonomous retrospective must remain draft for Lemurs approval"
+    return 1
+  }
+  retrospective_acceptance_counts "$autonomous_file" || {
+    warn "autonomous retrospective acceptance totals are malformed"
+    return 1
+  }
+  retrospective_total=$((RETROSPECTIVE_ACHIEVED + RETROSPECTIVE_PARTIAL + RETROSPECTIVE_MISSED + RETROSPECTIVE_UNCLEAR))
+  if [ "$retrospective_total" -ne "$autonomous_acceptance_count" ]; then
+    warn "retrospective acceptance totals must equal the plan's $autonomous_acceptance_count acceptance criteria"
+    return 1
+  fi
+  autonomous_verdict=$(frontmatter_value "$autonomous_file" verdict 2>/dev/null || true)
+  case "$autonomous_verdict" in
+    achieved)
+      [ "$RETROSPECTIVE_ACHIEVED" -eq "$autonomous_acceptance_count" ] &&
+        [ "$RETROSPECTIVE_PARTIAL" -eq 0 ] && [ "$RETROSPECTIVE_MISSED" -eq 0 ] && [ "$RETROSPECTIVE_UNCLEAR" -eq 0 ] || {
+          warn "achieved retrospective verdict contradicts its acceptance totals"
+          return 1
+        }
+      ;;
+    partially-achieved)
+      [ "$RETROSPECTIVE_UNCLEAR" -eq 0 ] &&
+        { [ "$RETROSPECTIVE_PARTIAL" -gt 0 ] ||
+          { [ "$RETROSPECTIVE_ACHIEVED" -gt 0 ] && [ "$RETROSPECTIVE_MISSED" -gt 0 ]; }; } || {
+          warn "partially-achieved retrospective verdict contradicts its acceptance totals"
+          return 1
+        }
+      ;;
+    not-achieved)
+      [ "$RETROSPECTIVE_MISSED" -gt 0 ] && [ "$RETROSPECTIVE_UNCLEAR" -eq 0 ] || {
+          warn "not-achieved retrospective verdict contradicts its acceptance totals"
+          return 1
+        }
+      ;;
+    inconclusive)
+      [ "$RETROSPECTIVE_UNCLEAR" -gt 0 ] || {
+        warn "inconclusive retrospective verdict requires at least one unclear acceptance criterion"
+        return 1
+      }
+      ;;
+  esac
+}
+
 capture_tracked_worktree_state() {
   tracked_output=$1
   {
@@ -2230,6 +2343,7 @@ latest_plan() {
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
       mort|julien) [ "$latest_status" = active ] || continue ;;
+      julien-retro) [ "$latest_status" = active ] || [ "$latest_status" = completed ] || continue ;;
       maurice) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
       maurice-retrospective) [ "$latest_status" = completed ] || continue ;;
       delete-plan) ;;
@@ -2246,6 +2360,7 @@ latest_plan() {
       maurice) die "no draft or active plans found" ;;
       maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
+      julien-retro) die "no active or completed plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
   fi
@@ -2260,6 +2375,7 @@ choose_plan_interactively() {
     maurice) say "Draft and active plans:" ;;
     maurice-retrospective) say "Completed plans:" ;;
     mort|julien) say "Active plans:" ;;
+    julien-retro) say "Active and completed plans:" ;;
     delete-plan) say "Plans:" ;;
   esac
   for choice_dir in "$ROOT/.lemurs/plans/"*; do
@@ -2269,6 +2385,7 @@ choose_plan_interactively() {
     choice_status=$(plan_status "$choice_file")
     case "$command_kind" in
       mort|julien) [ "$choice_status" = active ] || continue ;;
+      julien-retro) [ "$choice_status" = active ] || [ "$choice_status" = completed ] || continue ;;
       maurice) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
       maurice-retrospective) [ "$choice_status" = completed ] || continue ;;
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
@@ -2289,6 +2406,7 @@ choose_plan_interactively() {
       maurice) ;;
       maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
+      julien-retro) die "no active or completed plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
   fi
@@ -3918,6 +4036,659 @@ julien_apply_revision() {
   fi
 }
 
+plan_goal_acceptance_scope() {
+  awk '
+    $0 == "## Goal" { capture = 1 }
+    capture && $0 == "## Decisions" { exit }
+    capture { print }
+  ' "$1"
+}
+
+julien_run_autonomous_retrospective() {
+  retrospective_plan=$JULIEN_PLAN
+  retrospective_plan_dir=$JULIEN_PLAN_DIR
+  retrospective_plan_file=$JULIEN_PLAN_FILE
+  retrospective_file="$retrospective_plan_dir/retrospective.md"
+  JULIEN_RETRO_PATH=$retrospective_file
+  JULIEN_RETRO_ARCHIVE=""
+  JULIEN_RETRO_VERDICT=unknown
+  JULIEN_RETRO_CONFIDENCE=unknown
+  JULIEN_RETRO_FAILURE_REASON=""
+  JULIEN_RETRO_FAILURE_DECISION="Review the retained retrospective draft and decide whether the completion loop may continue."
+  if [ ! -f "$retrospective_file" ]; then
+    create_retrospective_draft "$retrospective_plan_dir" "$retrospective_plan" || {
+      JULIEN_RETRO_FAILURE_REASON="Lemurs could not create the autonomous retrospective draft."
+      return 1
+    }
+  fi
+  retrospective_created=$(frontmatter_value "$retrospective_file" created 2>/dev/null || true)
+  validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created" || {
+    JULIEN_RETRO_FAILURE_REASON="The retained retrospective draft failed validation before Maurice could audit it."
+    return 1
+  }
+  rewrite_metadata "$retrospective_file" draft "$(utc_iso)" || {
+    JULIEN_RETRO_FAILURE_REASON="Lemurs could not normalize the autonomous retrospective draft."
+    return 1
+  }
+  retrospective_counts "$retrospective_plan_dir"
+
+  RETROSPECTIVE_PLAN_FILE=$retrospective_plan_file
+  RETROSPECTIVE_REPORT_FILE=$retrospective_file
+  RETROSPECTIVE_KEEP_REPORT=1
+  RETROSPECTIVE_PLAN_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-plan.XXXXXX") || die "cannot protect completed plan"
+  RETROSPECTIVE_REPORT_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-report.XXXXXX") || die "cannot protect retrospective draft"
+  RETROSPECTIVE_TRACKED_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-tracked-before.XXXXXX") || die "cannot capture worktree state"
+  RETROSPECTIVE_TRACKED_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-tracked-after.XXXXXX") || die "cannot capture worktree state"
+  RETROSPECTIVE_CONTROL_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-control-before.XXXXXX") || die "cannot capture Lemurs state"
+  RETROSPECTIVE_CONTROL_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-control-after.XXXXXX") || die "cannot capture Lemurs state"
+  cp "$retrospective_plan_file" "$RETROSPECTIVE_PLAN_BACKUP" || die "cannot protect completed plan"
+  cp "$retrospective_file" "$RETROSPECTIVE_REPORT_BACKUP" || die "cannot protect retrospective draft"
+  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_BEFORE"
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_BEFORE" "$retrospective_file"
+
+  retrospective_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
+  [ -n "$retrospective_head" ] || retrospective_head=unavailable
+  retrospective_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
+  [ -n "$retrospective_worktree" ] || retrospective_worktree=clean
+  build_retrospective_prompt "$JULIEN_AGENT"
+  PROMPT="$PROMPT
+
+--- Autonomous Julien retrospective ---
+Plan name: $retrospective_plan
+Immutable plan file: $retrospective_plan_file
+
+$(sed -n '1,$p' "$retrospective_plan_file")
+
+--- Retrospective draft ---
+Edit this file directly: $retrospective_file
+
+$(sed -n '1,$p' "$retrospective_file")
+
+--- Evidence inventory ---
+$(retrospective_evidence_inventory "$retrospective_plan_dir")
+
+--- Current repository state ---
+Git HEAD: $retrospective_head
+Worktree state:
+$retrospective_worktree
+
+This is an autonomous Julien retrospective, not an interactive Maurice meeting. Audit the same immutable plan, connected history, reports, completion checkpoint, commits, and repository state. Ask no user questions. Edit only retrospective.md and leave its status draft; Lemurs alone approves and archives a valid report. Do not modify source, plan or control data, and never create a follow-up plan. Make every acceptance classification evidence-based and ensure the four acceptance totals equal the plan's $RETROSPECTIVE_ACCEPTANCE_COUNT acceptance criteria. Keep verdict, confidence, body fields, and acceptance totals coherent.
+
+End with exactly these three single-line fields:
+LEMURS_RETROSPECTIVE: complete|blocked
+LEMURS_SUMMARY: concise evidence-based audit summary
+LEMURS_DETAILS: blocking evidence gap or unresolved decision, or none"
+  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retrospective.XXXXXX") || die "cannot create retrospective output capture"
+  run_lifecycle "Retrospective audit started: $retrospective_plan"
+  run_lifecycle "Maurice session started: $JULIEN_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  retrospective_agent_status=$?
+  julien_session_finished Maurice
+  retrospective_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RETROSPECTIVE:' 2>/dev/null || true)
+  retrospective_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+  retrospective_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  rm -f "$ROLE_OUTPUT_FILE"
+  ROLE_OUTPUT_FILE=""
+
+  retrospective_plan_changed=0
+  if [ ! -f "$retrospective_plan_file" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_plan_file"; then
+    retrospective_plan_changed=1
+    retrospective_replacement="$retrospective_plan_file.replacement.$$"
+    cp "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_replacement" && mv -f "$retrospective_replacement" "$retrospective_plan_file" || die "cannot restore immutable completed plan"
+    warn "Maurice changed the immutable completed plan; plan.md was restored"
+  fi
+  retrospective_report_removed=0
+  if [ ! -f "$retrospective_file" ]; then
+    retrospective_report_removed=1
+    cp "$RETROSPECTIVE_REPORT_BACKUP" "$retrospective_file" || die "cannot restore retrospective draft"
+    warn "Maurice removed the retrospective draft; the prior draft was restored"
+  fi
+  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_AFTER"
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_AFTER" "$retrospective_file"
+  retrospective_unexpected=0
+  if ! cmp -s "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER"; then
+    retrospective_unexpected=1
+    warn "Maurice made unexpected tracked-worktree changes during the autonomous retrospective"
+  fi
+  if ! cmp -s "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER"; then
+    retrospective_unexpected=1
+    warn "Maurice changed Lemurs data outside retrospective.md during the autonomous retrospective"
+  fi
+  if [ "$retrospective_agent_status" -ne 0 ] || [ "$retrospective_plan_changed" -eq 1 ] ||
+     [ "$retrospective_report_removed" -eq 1 ] || [ "$retrospective_unexpected" -eq 1 ]; then
+    JULIEN_RETRO_FAILURE_REASON="The autonomous retrospective provider failed or made an unauthorized repository or control-state change."
+    rewrite_metadata "$retrospective_file" draft "$(utc_iso)" 2>/dev/null || true
+    cleanup_retrospective
+    return 1
+  fi
+  if [ -z "$retrospective_summary" ] || [ -z "$retrospective_details" ]; then
+    JULIEN_RETRO_FAILURE_REASON="Maurice returned malformed autonomous retrospective result fields."
+    rewrite_metadata "$retrospective_file" draft "$(utc_iso)" 2>/dev/null || true
+    cleanup_retrospective
+    return 1
+  fi
+  case "$retrospective_result" in
+    complete) ;;
+    blocked)
+      JULIEN_RETRO_FAILURE_REASON="Maurice could not complete the autonomous retrospective: $retrospective_details"
+      rewrite_metadata "$retrospective_file" draft "$(utc_iso)" 2>/dev/null || true
+      cleanup_retrospective
+      return 1
+      ;;
+    *)
+      JULIEN_RETRO_FAILURE_REASON="Maurice returned an invalid autonomous retrospective outcome."
+      rewrite_metadata "$retrospective_file" draft "$(utc_iso)" 2>/dev/null || true
+      cleanup_retrospective
+      return 1
+      ;;
+  esac
+  if ! validate_autonomous_retrospective "$retrospective_file" "$retrospective_plan" "$retrospective_created" "$RETROSPECTIVE_ACCEPTANCE_COUNT"; then
+    JULIEN_RETRO_FAILURE_REASON="Maurice produced a malformed or contradictory retrospective report."
+    rewrite_metadata "$retrospective_file" draft "$(utc_iso)" 2>/dev/null || true
+    cleanup_retrospective
+    return 1
+  fi
+  rewrite_metadata "$retrospective_file" completed "$(utc_iso)" || die "cannot approve autonomous retrospective"
+  validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created" || die "approved autonomous retrospective failed validation"
+  RETROSPECTIVE_ARCHIVE=""
+  archive_retrospective "$retrospective_plan_dir" "$retrospective_file" || die "cannot archive autonomous retrospective"
+  rm -f "$retrospective_file" || die "cannot remove archived retrospective draft"
+  RETROSPECTIVE_KEEP_REPORT=0
+  JULIEN_RETRO_ARCHIVE=$RETROSPECTIVE_ARCHIVE
+  JULIEN_RETRO_PATH=$RETROSPECTIVE_ARCHIVE
+  JULIEN_RETRO_VERDICT=$(frontmatter_value "$RETROSPECTIVE_ARCHIVE" verdict 2>/dev/null || true)
+  JULIEN_RETRO_CONFIDENCE=$(frontmatter_value "$RETROSPECTIVE_ARCHIVE" confidence 2>/dev/null || true)
+  cleanup_retrospective
+  run_lifecycle "Retrospective result: $JULIEN_RETRO_VERDICT ($JULIEN_RETRO_CONFIDENCE confidence)"
+  run_lifecycle "Retrospective: $JULIEN_RETRO_ARCHIVE"
+}
+
+write_completion_escalation_report() {
+  escalation_plan=$1
+  escalation_plan_dir=$2
+  escalation_reason=$3
+  escalation_decision=$4
+  escalation_retrospective=$5
+  escalation_draft=$6
+  mkdir -p "$escalation_plan_dir/reviews" || die "cannot create completion-loop review directory"
+  escalation_stamp=$(utc_stamp)
+  escalation_file="$escalation_plan_dir/reviews/$escalation_stamp-completion-loop.md"
+  escalation_number=1
+  while [ -e "$escalation_file" ]; do
+    escalation_file="$escalation_plan_dir/reviews/$escalation_stamp-completion-loop-$escalation_number.md"
+    escalation_number=$((escalation_number + 1))
+  done
+  {
+    printf '# Julien completion-loop escalation\n\n'
+    printf -- '- Plan: `%s`\n' "$escalation_plan"
+    printf -- '- Verdict: `%s`\n' "${JULIEN_RETRO_VERDICT:-unknown}"
+    printf -- '- Confidence: `%s`\n' "${JULIEN_RETRO_CONFIDENCE:-unknown}"
+    printf -- '- Retrospective: `%s`\n' "${escalation_retrospective:-none}"
+    printf -- '- Follow-up draft: `%s`\n' "${escalation_draft:-none}"
+    printf -- '- Recorded: `%s`\n\n' "$(utc_iso)"
+    printf '## Reason\n\n%s\n\n' "$escalation_reason"
+    printf '## User decision required\n\n%s\n' "$escalation_decision"
+  } >"$escalation_file" || die "cannot write completion-loop escalation report"
+  JULIEN_COMPLETION_ESCALATION_REPORT=$escalation_file
+}
+
+julien_completion_escalate() {
+  escalation_plan=$1
+  escalation_plan_dir=$2
+  escalation_reason=$3
+  escalation_decision=$4
+  escalation_retrospective=$5
+  escalation_draft=$6
+  write_completion_escalation_report "$escalation_plan" "$escalation_plan_dir" "$escalation_reason" "$escalation_decision" "$escalation_retrospective" "$escalation_draft"
+  if [ -n "${FOLLOWUP_HISTORY_DIR:-}" ] && [ "${FOLLOWUP_HISTORY_FINISHED:-1}" -eq 0 ]; then
+    finish_followup_creation_history escalated "${JULIEN_COMPLETION_ESCALATION_REPORT#"$ROOT"/}"
+  fi
+  warn "Julien completion loop escalated $escalation_plan: $escalation_reason"
+  run_lifecycle "Completion-loop escalation: $escalation_reason"
+  run_lifecycle "Next: $escalation_decision"
+  run_lifecycle "Review: $JULIEN_COMPLETION_ESCALATION_REPORT"
+  julien_run_summary escalated
+}
+
+write_followup_origin() {
+  origin_child_dir=$1
+  origin_child=$2
+  origin_parent=$3
+  origin_generation=$4
+  origin_retrospective=$5
+  mkdir -p "$origin_child_dir/history" || die "cannot create follow-up history"
+  origin_file="$origin_child_dir/history/origin.md"
+  {
+    printf '%s\n' '---' 'lemurs: 1'
+    printf 'root_plan: %s\n' "$JULIEN_ROOT_PLAN"
+    printf 'parent_plan: %s\n' "$origin_parent"
+    printf 'generation: %s\n' "$origin_generation"
+    printf 'source_retrospective: %s\n' "${origin_retrospective#"$ROOT"/}"
+    printf 'created: %s\n' "$(utc_iso)"
+    printf '%s\n\n' '---'
+    printf '# Follow-up origin\n\n'
+    printf -- '- Plan: `%s`\n' "$origin_child"
+    printf -- '- Root plan: `%s`\n' "$JULIEN_ROOT_PLAN"
+    printf -- '- Immediate parent: `%s`\n' "$origin_parent"
+    printf -- '- Generation: `%s`\n' "$origin_generation"
+    printf -- '- Source retrospective: `%s`\n' "${origin_retrospective#"$ROOT"/}"
+  } >"$origin_file" || die "cannot record follow-up origin"
+  chmod 444 "$origin_file" 2>/dev/null || true
+}
+
+begin_followup_creation_history() {
+  creation_child_dir=$1
+  FOLLOWUP_HISTORY_DIR="$creation_child_dir/history/creation"
+  mkdir -p "$FOLLOWUP_HISTORY_DIR" || die "cannot create follow-up creation history"
+  FOLLOWUP_HISTORY_PROPOSALS=0
+  FOLLOWUP_HISTORY_REVIEWS=0
+  FOLLOWUP_HISTORY_FINISHED=0
+  {
+    printf '# Autonomous follow-up creation\n\n'
+    printf -- '- Plan: `%s`\n' "$JULIEN_FOLLOWUP_PLAN"
+    printf -- '- Root plan: `%s`\n' "$JULIEN_ROOT_PLAN"
+    printf -- '- Immediate parent: `%s`\n' "$JULIEN_FOLLOWUP_PARENT"
+    printf -- '- Generation: `%s`\n' "$JULIEN_FOLLOWUP_GENERATION"
+    printf -- '- Source retrospective: `%s`\n' "${JULIEN_RETRO_ARCHIVE#"$ROOT"/}"
+    printf -- '- Started: `%s`\n' "$(utc_iso)"
+  } >"$FOLLOWUP_HISTORY_DIR/record.md" || die "cannot record follow-up creation"
+}
+
+record_followup_proposal() {
+  proposal_file=$1
+  proposal_outcome=$2
+  proposal_summary=$3
+  proposal_details=$4
+  FOLLOWUP_HISTORY_PROPOSALS=$((FOLLOWUP_HISTORY_PROPOSALS + 1))
+  proposal_name="proposal-$FOLLOWUP_HISTORY_PROPOSALS.md"
+  if [ -f "$proposal_file" ]; then
+    cp "$proposal_file" "$FOLLOWUP_HISTORY_DIR/$proposal_name" || die "cannot retain follow-up proposal"
+    chmod 444 "$FOLLOWUP_HISTORY_DIR/$proposal_name" 2>/dev/null || true
+  fi
+  {
+    [ "$FOLLOWUP_HISTORY_PROPOSALS" -ne 1 ] || printf '\n## Maurice proposals\n'
+    printf '\n### Proposal %s\n\n' "$FOLLOWUP_HISTORY_PROPOSALS"
+    [ ! -f "$FOLLOWUP_HISTORY_DIR/$proposal_name" ] || printf -- '- Snapshot: [%s](%s)\n' "$proposal_name" "$proposal_name"
+    printf -- '- Result: `%s`\n' "$proposal_outcome"
+    printf -- '- Summary: %s\n' "$proposal_summary"
+    printf -- '- Details: %s\n' "$proposal_details"
+  } >>"$FOLLOWUP_HISTORY_DIR/record.md" || die "cannot record follow-up proposal"
+}
+
+record_followup_review() {
+  review_verdict=$1
+  review_feedback=$2
+  review_decision=$3
+  FOLLOWUP_HISTORY_REVIEWS=$((FOLLOWUP_HISTORY_REVIEWS + 1))
+  review_name="review-$FOLLOWUP_HISTORY_REVIEWS.md"
+  {
+    printf '# Julien follow-up review %s\n\n' "$FOLLOWUP_HISTORY_REVIEWS"
+    printf -- '- Verdict: `%s`\n' "$review_verdict"
+    printf -- '- Feedback: %s\n' "$review_feedback"
+    printf -- '- User decision: %s\n' "$review_decision"
+  } >"$FOLLOWUP_HISTORY_DIR/$review_name" || die "cannot retain follow-up review"
+  chmod 444 "$FOLLOWUP_HISTORY_DIR/$review_name" 2>/dev/null || true
+  {
+    [ "$FOLLOWUP_HISTORY_REVIEWS" -ne 1 ] || printf '\n## Julien reviews\n'
+    printf '\n- [Review %s](%s): `%s` — %s\n' "$FOLLOWUP_HISTORY_REVIEWS" "$review_name" "$review_verdict" "$review_feedback"
+  } >>"$FOLLOWUP_HISTORY_DIR/record.md" || die "cannot link follow-up review"
+}
+
+finish_followup_creation_history() {
+  creation_outcome=$1
+  creation_reference=${2:-}
+  [ -n "${FOLLOWUP_HISTORY_DIR:-}" ] || return 0
+  [ "${FOLLOWUP_HISTORY_FINISHED:-0}" -eq 0 ] || return 0
+  {
+    printf '\n## Outcome\n\n'
+    printf -- '- Result: `%s`\n' "$creation_outcome"
+    printf -- '- Finished: `%s`\n' "$(utc_iso)"
+    [ -z "$creation_reference" ] || printf -- '- Reference: `%s`\n' "$creation_reference"
+  } >>"$FOLLOWUP_HISTORY_DIR/record.md" || die "cannot finish follow-up creation history"
+  chmod 444 "$FOLLOWUP_HISTORY_DIR"/*.md 2>/dev/null || true
+  FOLLOWUP_HISTORY_FINISHED=1
+}
+
+julien_select_followup_name() {
+  followup_sequence=1
+  while [ -e "$ROOT/.lemurs/plans/$JULIEN_ROOT_PLAN-followup-$followup_sequence" ]; do
+    followup_sequence=$((followup_sequence + 1))
+  done
+  JULIEN_FOLLOWUP_PLAN="$JULIEN_ROOT_PLAN-followup-$followup_sequence"
+}
+
+julien_run_followup_maurice() {
+  followup_file=$JULIEN_FOLLOWUP_FILE
+  followup_created=$JULIEN_FOLLOWUP_CREATED
+  validate_draft_identity "$followup_file" "$JULIEN_FOLLOWUP_PLAN" || return 1
+  validate_created_unchanged "$followup_file" 1 "$followup_created" || return 1
+  validate_task_complexity_unchanged "$followup_file" 1 "$JULIEN_TASK_COMPLEXITY" || return 1
+
+  JULIEN_PROTECTED_PLAN_FILE=$JULIEN_PLAN_FILE
+  JULIEN_PROTECTED_PLAN_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-parent.XXXXXX") || die "cannot protect completed parent plan"
+  JULIEN_EDITABLE_FILE=$followup_file
+  JULIEN_EDITABLE_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-draft.XXXXXX") || die "cannot protect follow-up draft"
+  JULIEN_EDITABLE_RESTORE=0
+  followup_tracked_before=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-tracked-before.XXXXXX") || die "cannot capture worktree state"
+  followup_tracked_after=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-tracked-after.XXXXXX") || die "cannot capture worktree state"
+  followup_control_before=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-control-before.XXXXXX") || die "cannot capture Lemurs state"
+  followup_control_after=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-control-after.XXXXXX") || die "cannot capture Lemurs state"
+  cp "$JULIEN_PLAN_FILE" "$JULIEN_PROTECTED_PLAN_BACKUP" || die "cannot protect completed parent plan"
+  cp "$followup_file" "$JULIEN_EDITABLE_BACKUP" || die "cannot protect follow-up draft"
+  capture_tracked_worktree_state "$followup_tracked_before"
+  capture_plan_control_state "$followup_control_before" "$followup_file"
+
+  build_base_prompt maurice "$JULIEN_AGENT"
+  followup_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
+  [ -n "$followup_head" ] || followup_head=unavailable
+  followup_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
+  [ -n "$followup_worktree" ] || followup_worktree=clean
+  PROMPT="$PROMPT
+
+--- Autonomous follow-up planning ---
+Follow-up plan name: $JULIEN_FOLLOWUP_PLAN
+Edit this file directly: $followup_file
+Root plan: $JULIEN_ROOT_PLAN
+Immediate parent: $JULIEN_FOLLOWUP_PARENT
+Generation: $JULIEN_FOLLOWUP_GENERATION
+Maurice response round: $JULIEN_FOLLOWUP_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
+
+--- Inherited task complexity ---
+$(task_complexity_rubric "$JULIEN_TASK_COMPLEXITY")
+The follow-up must preserve exactly task_complexity: $JULIEN_TASK_COMPLEXITY.
+
+--- Root goal, acceptance, and scope ---
+$(plan_goal_acceptance_scope "$JULIEN_ROOT_PLAN_FILE")
+
+--- Completed immediate parent ---
+$(sed -n '1,$p' "$JULIEN_PLAN_FILE")
+
+--- Archived retrospective ---
+$(sed -n '1,$p' "$JULIEN_RETRO_ARCHIVE")
+
+--- Chain lineage ---
+$(sed -n '1,$p' "$JULIEN_FOLLOWUP_DIR/history/origin.md")
+
+--- Current repository state ---
+Git HEAD: $followup_head
+Worktree state:
+$followup_worktree
+
+--- Living follow-up draft ---
+$(sed -n '1,$p' "$followup_file")
+
+--- Prior Julien reviews ---
+${JULIEN_FOLLOWUP_REVIEW_HISTORY:-None.}
+
+This is an autonomous Maurice follow-up-planning turn. Edit only the supplied plan.md. Produce a complete executable draft that covers every evidenced partial or missed acceptance criterion in the archived retrospective, preserves verification strength and the inherited task-complexity upper bound, and stays strictly within the root goal and scope. Do not implement code, edit any other file, ask the user questions, or make an unresolved product decision. Leave status draft. If an unresolved decision or missing authority prevents a complete in-scope plan, return blocked and explain it.
+
+End with exactly these three single-line fields:
+LEMURS_FOLLOWUP: proposed|blocked
+LEMURS_SUMMARY: concise follow-up proposal summary
+LEMURS_DETAILS: blocking decision or coverage details, or none"
+  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-maurice.XXXXXX") || die "cannot create follow-up output capture"
+  if [ "$JULIEN_FOLLOWUP_REVIEW_RESPONSES" -eq 0 ]; then
+    run_lifecycle "Follow-up proposal started: $JULIEN_FOLLOWUP_PLAN"
+  else
+    run_lifecycle "Follow-up proposal response $JULIEN_FOLLOWUP_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS: $JULIEN_FOLLOWUP_PLAN"
+  fi
+  run_lifecycle "Maurice session started: $JULIEN_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  followup_maurice_status=$?
+  julien_session_finished Maurice
+  followup_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FOLLOWUP:' 2>/dev/null || true)
+  followup_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+  followup_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  rm -f "$ROLE_OUTPUT_FILE"
+  ROLE_OUTPUT_FILE=""
+
+  followup_parent_changed=0
+  if [ ! -f "$JULIEN_PLAN_FILE" ] || ! cmp -s "$JULIEN_PROTECTED_PLAN_BACKUP" "$JULIEN_PLAN_FILE"; then
+    followup_parent_changed=1
+  fi
+  followup_removed=0
+  if [ ! -f "$followup_file" ]; then
+    followup_removed=1
+    cp "$JULIEN_EDITABLE_BACKUP" "$followup_file" || die "cannot restore removed follow-up draft"
+  fi
+  capture_tracked_worktree_state "$followup_tracked_after"
+  capture_plan_control_state "$followup_control_after" "$followup_file"
+  followup_unexpected=0
+  cmp -s "$followup_tracked_before" "$followup_tracked_after" || followup_unexpected=1
+  cmp -s "$followup_control_before" "$followup_control_after" || followup_unexpected=1
+  rm -f "$followup_tracked_before" "$followup_tracked_after" "$followup_control_before" "$followup_control_after"
+  cleanup_julien_protection
+  rewrite_metadata "$followup_file" draft "$(utc_iso)" 2>/dev/null || true
+
+  [ -n "$followup_summary" ] || followup_summary="No structured follow-up summary was returned."
+  [ -n "$followup_details" ] || followup_details="No structured follow-up details were returned."
+  case "$followup_result" in proposed|blocked) ;; *) followup_result=malformed ;; esac
+  record_followup_proposal "$followup_file" "$followup_result" "$followup_summary" "$followup_details"
+  if [ "$followup_maurice_status" -ne 0 ] || [ "$followup_parent_changed" -eq 1 ] ||
+     [ "$followup_removed" -eq 1 ] || [ "$followup_unexpected" -eq 1 ]; then
+    JULIEN_FOLLOWUP_FAILURE_REASON="Maurice failed or made an unauthorized repository or control-state change while planning the follow-up."
+    JULIEN_FOLLOWUP_FAILURE_DECISION="Review the retained follow-up draft and decide whether it may be revised or activated."
+    return 1
+  fi
+  if [ "$followup_result" = blocked ]; then
+    JULIEN_FOLLOWUP_FAILURE_REASON="Maurice reported that follow-up planning requires a user decision: $followup_details"
+    JULIEN_FOLLOWUP_FAILURE_DECISION="$followup_details"
+    return 1
+  fi
+  if [ "$followup_result" != proposed ]; then
+    JULIEN_FOLLOWUP_FAILURE_REASON="Maurice returned malformed follow-up planning output."
+    JULIEN_FOLLOWUP_FAILURE_DECISION="Review and correct the retained follow-up draft before continuing."
+    return 1
+  fi
+  rewrite_metadata "$followup_file" draft "$(utc_iso)" || return 1
+  if ! validate_created_unchanged "$followup_file" 1 "$followup_created" ||
+     ! validate_task_complexity_unchanged "$followup_file" 1 "$JULIEN_TASK_COMPLEXITY" ||
+     ! validate_draft_identity "$followup_file" "$JULIEN_FOLLOWUP_PLAN"; then
+    JULIEN_FOLLOWUP_FAILURE_REASON="Maurice produced an invalid follow-up plan draft."
+    JULIEN_FOLLOWUP_FAILURE_DECISION="Correct the retained draft's identity, metadata, or structure before continuing."
+    return 1
+  fi
+  run_lifecycle "Follow-up proposal ready: $followup_file"
+}
+
+julien_run_followup_review() {
+  build_base_prompt julien "$JULIEN_AGENT"
+  PROMPT="$PROMPT
+
+--- Julien follow-up creation review ---
+Follow-up plan: $JULIEN_FOLLOWUP_PLAN
+Root plan: $JULIEN_ROOT_PLAN
+Immediate parent: $JULIEN_FOLLOWUP_PARENT
+Generation: $JULIEN_FOLLOWUP_GENERATION
+
+--- Approved root goal, acceptance, and scope ---
+$(plan_goal_acceptance_scope "$JULIEN_ROOT_PLAN_FILE")
+
+--- Completed immediate parent ---
+$(sed -n '1,$p' "$JULIEN_PLAN_FILE")
+
+--- Archived retrospective ---
+$(sed -n '1,$p' "$JULIEN_RETRO_ARCHIVE")
+
+--- Inherited task complexity ---
+$(task_complexity_rubric "$JULIEN_TASK_COMPLEXITY")
+
+--- Maurice follow-up draft ---
+$(sed -n '1,$p' "$JULIEN_FOLLOWUP_FILE")
+
+--- Prior Julien reviews ---
+${JULIEN_FOLLOWUP_REVIEW_HISTORY:-None.}
+
+Review round: $JULIEN_FOLLOWUP_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
+
+Review read-only and independently. Approve only a complete executable plan that stays within the approved root goal and scope, preserves verification strength and exactly the inherited task_complexity, and covers every evidenced unresolved acceptance criterion from the retrospective. Request revision only for a concrete correctable defect within the remaining response-round budget. Escalate malformed plans, missing authority, unresolved product decisions, scope broadening, weakened verification, unsupported coverage, or an exhausted limit. Do not modify any file.
+
+End with exactly these three single-line fields:
+LEMURS_REVIEW: approve|revise|escalate
+LEMURS_FEEDBACK: concise evidence-based review
+LEMURS_USER_DECISION: exact decision required from the user, or none"
+  JULIEN_EDITABLE_FILE=$JULIEN_FOLLOWUP_FILE
+  JULIEN_EDITABLE_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-review.XXXXXX") || die "cannot protect follow-up draft"
+  JULIEN_EDITABLE_RESTORE=1
+  review_tracked_before=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-review-tracked-before.XXXXXX") || die "cannot capture worktree state"
+  review_tracked_after=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-review-tracked-after.XXXXXX") || die "cannot capture worktree state"
+  review_control_before=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-review-control-before.XXXXXX") || die "cannot capture Lemurs state"
+  review_control_after=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-review-control-after.XXXXXX") || die "cannot capture Lemurs state"
+  cp "$JULIEN_FOLLOWUP_FILE" "$JULIEN_EDITABLE_BACKUP" || die "cannot protect follow-up draft"
+  capture_tracked_worktree_state "$review_tracked_before"
+  capture_plan_control_state "$review_control_before" ""
+  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-review-output.XXXXXX") || die "cannot create follow-up review output capture"
+  run_lifecycle "Follow-up review $JULIEN_FOLLOWUP_REVIEW_ATTEMPT/$JULIEN_FOLLOWUP_REVIEW_ATTEMPT_TOTAL: $JULIEN_FOLLOWUP_PLAN"
+  run_lifecycle "Julien session started: $JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
+  followup_review_status=$?
+  julien_session_finished Julien
+  JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
+  JULIEN_REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
+  JULIEN_REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
+  rm -f "$ROLE_OUTPUT_FILE"
+  ROLE_OUTPUT_FILE=""
+  review_mutated=0
+  if [ ! -f "$JULIEN_FOLLOWUP_FILE" ] || ! cmp -s "$JULIEN_EDITABLE_BACKUP" "$JULIEN_FOLLOWUP_FILE"; then review_mutated=1; fi
+  capture_tracked_worktree_state "$review_tracked_after"
+  capture_plan_control_state "$review_control_after" ""
+  cmp -s "$review_tracked_before" "$review_tracked_after" || review_mutated=1
+  cmp -s "$review_control_before" "$review_control_after" || review_mutated=1
+  rm -f "$review_tracked_before" "$review_tracked_after" "$review_control_before" "$review_control_after"
+  cleanup_julien_protection
+  if [ "$followup_review_status" -ne 0 ] || [ "$review_mutated" -eq 1 ] ||
+     [ -z "$JULIEN_REVIEW_FEEDBACK" ] || [ -z "$JULIEN_REVIEW_USER_DECISION" ]; then
+    JULIEN_REVIEW_RESULT=escalate
+    JULIEN_REVIEW_FEEDBACK="Julien's follow-up review failed, returned malformed data, or made an unauthorized mutation."
+    JULIEN_REVIEW_USER_DECISION="Review the retained follow-up draft and decide whether it may be revised or activated."
+  fi
+  case "$JULIEN_REVIEW_RESULT" in approve|revise|escalate) ;;
+    *)
+      JULIEN_REVIEW_RESULT=escalate
+      JULIEN_REVIEW_FEEDBACK="Julien returned an invalid follow-up review outcome. $JULIEN_REVIEW_FEEDBACK"
+      JULIEN_REVIEW_USER_DECISION="Review the retained follow-up draft and decide how to proceed."
+      ;;
+  esac
+  record_followup_review "$JULIEN_REVIEW_RESULT" "$JULIEN_REVIEW_FEEDBACK" "$JULIEN_REVIEW_USER_DECISION"
+  JULIEN_FOLLOWUP_REVIEW_HISTORY="$JULIEN_FOLLOWUP_REVIEW_HISTORY
+
+- Round $JULIEN_FOLLOWUP_REVIEW_RESPONSES: $JULIEN_REVIEW_RESULT — $JULIEN_REVIEW_FEEDBACK"
+  run_lifecycle "Follow-up review outcome: $JULIEN_REVIEW_RESULT"
+  run_lifecycle "Julien feedback: $JULIEN_REVIEW_FEEDBACK"
+}
+
+julien_activate_followup() {
+  if ! validate_created_unchanged "$JULIEN_FOLLOWUP_FILE" 1 "$JULIEN_FOLLOWUP_CREATED" ||
+     ! validate_task_complexity_unchanged "$JULIEN_FOLLOWUP_FILE" 1 "$JULIEN_TASK_COMPLEXITY"; then
+    return 1
+  fi
+  rewrite_metadata "$JULIEN_FOLLOWUP_FILE" active "$(utc_iso)" || return 1
+  if ! validate_active_plan "$JULIEN_FOLLOWUP_FILE" "$JULIEN_FOLLOWUP_PLAN"; then
+    rewrite_metadata "$JULIEN_FOLLOWUP_FILE" draft "$(utc_iso)" 2>/dev/null || true
+    return 1
+  fi
+  save_activation_snapshot "$JULIEN_FOLLOWUP_DIR"
+  finish_followup_creation_history activated "history/activation.md"
+}
+
+julien_switch_to_followup() {
+  previous_plan=$JULIEN_PLAN
+  JULIEN_PLAN=$JULIEN_FOLLOWUP_PLAN
+  JULIEN_PLAN_DIR=$JULIEN_FOLLOWUP_DIR
+  JULIEN_PLAN_FILE=$JULIEN_FOLLOWUP_FILE
+  JULIEN_REVISION_FILE="$JULIEN_PLAN_DIR/revision.md"
+  JULIEN_CREATED_PRESENT=1
+  JULIEN_CREATED=$JULIEN_FOLLOWUP_CREATED
+  JULIEN_TASK_COMPLEXITY_PRESENT=1
+  JULIEN_TASK_COMPLEXITY=$(effective_task_complexity "$JULIEN_PLAN_FILE")
+  JULIEN_GENERATION=$JULIEN_FOLLOWUP_GENERATION
+  JULIEN_CURRENT_TASK=""
+  JULIEN_RETRY_COUNT=0
+  JULIEN_BLOCKER_CYCLES=0
+  JULIEN_PREVIOUS_BLOCKER_DETAILS=""
+  JULIEN_REVIEW_HISTORY=""
+  JULIEN_BLOCKER_REPORT=""
+  JULIEN_BLOCKER_DETAILS=""
+  JULIEN_HISTORY_DIR=""
+  JULIEN_HISTORY_ID=""
+  JULIEN_HISTORY_FINISHED=0
+  run_lifecycle "Follow-up activated: $JULIEN_PLAN"
+  run_lifecycle "Plan transition: $previous_plan -> $JULIEN_PLAN"
+}
+
+julien_create_and_review_followup() {
+  JULIEN_FOLLOWUP_PARENT=$JULIEN_PLAN
+  JULIEN_FOLLOWUP_GENERATION=$((JULIEN_GENERATION + 1))
+  julien_select_followup_name
+  acquire_plan_lock "$JULIEN_FOLLOWUP_PLAN"
+  JULIEN_FOLLOWUP_DIR="$ROOT/.lemurs/plans/$JULIEN_FOLLOWUP_PLAN"
+  [ ! -e "$JULIEN_FOLLOWUP_DIR" ] || die "follow-up plan name became unavailable: $JULIEN_FOLLOWUP_PLAN"
+  create_draft "$JULIEN_FOLLOWUP_PLAN" "$JULIEN_TASK_COMPLEXITY"
+  JULIEN_FOLLOWUPS_CREATED=$((JULIEN_FOLLOWUPS_CREATED + 1))
+  JULIEN_FOLLOWUP_FILE="$JULIEN_FOLLOWUP_DIR/plan.md"
+  JULIEN_FOLLOWUP_CREATED=$(frontmatter_value "$JULIEN_FOLLOWUP_FILE" created 2>/dev/null || true)
+  write_followup_origin "$JULIEN_FOLLOWUP_DIR" "$JULIEN_FOLLOWUP_PLAN" "$JULIEN_FOLLOWUP_PARENT" "$JULIEN_FOLLOWUP_GENERATION" "$JULIEN_RETRO_ARCHIVE"
+  begin_followup_creation_history "$JULIEN_FOLLOWUP_DIR"
+  JULIEN_FOLLOWUP_REVIEW_RESPONSES=0
+  JULIEN_FOLLOWUP_REVIEW_HISTORY=""
+  JULIEN_FOLLOWUP_FAILURE_REASON=""
+  JULIEN_FOLLOWUP_FAILURE_DECISION="Review the retained follow-up draft and decide how to proceed."
+  if ! julien_run_followup_maurice; then
+    [ -n "$JULIEN_FOLLOWUP_FAILURE_REASON" ] || JULIEN_FOLLOWUP_FAILURE_REASON="The follow-up draft failed validation before Maurice could revise it."
+    julien_completion_escalate "$JULIEN_FOLLOWUP_PLAN" "$JULIEN_FOLLOWUP_DIR" "$JULIEN_FOLLOWUP_FAILURE_REASON" "$JULIEN_FOLLOWUP_FAILURE_DECISION" "$JULIEN_RETRO_ARCHIVE" "$JULIEN_FOLLOWUP_FILE"
+    return 1
+  fi
+  while :; do
+    JULIEN_FOLLOWUP_REVIEW_ATTEMPT=$((JULIEN_FOLLOWUP_REVIEW_RESPONSES + 1))
+    JULIEN_FOLLOWUP_REVIEW_ATTEMPT_TOTAL=$((JULIEN_REVIEW_ROUNDS + 1))
+    julien_run_followup_review
+    case "$JULIEN_REVIEW_RESULT" in
+      approve)
+        if ! julien_activate_followup; then
+          julien_completion_escalate "$JULIEN_FOLLOWUP_PLAN" "$JULIEN_FOLLOWUP_DIR" "Julien approved a follow-up draft that failed Lemurs plan validation." "Correct the retained draft without weakening retrospective coverage or verification." "$JULIEN_RETRO_ARCHIVE" "$JULIEN_FOLLOWUP_FILE"
+          return 1
+        fi
+        julien_switch_to_followup
+        return 0
+        ;;
+      revise)
+        if [ "$JULIEN_FOLLOWUP_REVIEW_RESPONSES" -ge "$JULIEN_REVIEW_ROUNDS" ]; then
+          julien_completion_escalate "$JULIEN_FOLLOWUP_PLAN" "$JULIEN_FOLLOWUP_DIR" "Julien's follow-up review-round limit was exhausted: $JULIEN_REVIEW_FEEDBACK" "Decide how the retained follow-up draft should be revised." "$JULIEN_RETRO_ARCHIVE" "$JULIEN_FOLLOWUP_FILE"
+          return 1
+        fi
+        JULIEN_FOLLOWUP_REVIEW_RESPONSES=$((JULIEN_FOLLOWUP_REVIEW_RESPONSES + 1))
+        if ! julien_run_followup_maurice; then
+          [ -n "$JULIEN_FOLLOWUP_FAILURE_REASON" ] || JULIEN_FOLLOWUP_FAILURE_REASON="The follow-up draft failed validation before Maurice could answer Julien's review."
+          julien_completion_escalate "$JULIEN_FOLLOWUP_PLAN" "$JULIEN_FOLLOWUP_DIR" "$JULIEN_FOLLOWUP_FAILURE_REASON" "$JULIEN_FOLLOWUP_FAILURE_DECISION" "$JULIEN_RETRO_ARCHIVE" "$JULIEN_FOLLOWUP_FILE"
+          return 1
+        fi
+        ;;
+      escalate)
+        julien_completion_escalate "$JULIEN_FOLLOWUP_PLAN" "$JULIEN_FOLLOWUP_DIR" "Julien requires a user decision before follow-up activation: $JULIEN_REVIEW_FEEDBACK" "$JULIEN_REVIEW_USER_DECISION" "$JULIEN_RETRO_ARCHIVE" "$JULIEN_FOLLOWUP_FILE"
+        return 1
+        ;;
+    esac
+  done
+}
+
+julien_initialize_lineage() {
+  JULIEN_ROOT_PLAN=$JULIEN_PLAN
+  JULIEN_GENERATION=0
+  lineage_origin="$JULIEN_PLAN_DIR/history/origin.md"
+  if [ -f "$lineage_origin" ]; then
+    lineage_root=$(frontmatter_value "$lineage_origin" root_plan 2>/dev/null || true)
+    lineage_generation=$(frontmatter_value "$lineage_origin" generation 2>/dev/null || true)
+    case "$lineage_root" in ""|*[!a-z0-9-]*|-*|*-) lineage_root="" ;; esac
+    case "$lineage_generation" in ""|*[!0-9]*) lineage_generation="" ;; esac
+    if [ -n "$lineage_root" ] && [ -n "$lineage_generation" ]; then
+      JULIEN_ROOT_PLAN=$lineage_root
+      JULIEN_GENERATION=$lineage_generation
+    fi
+  fi
+  JULIEN_ROOT_PLAN_FILE="$ROOT/.lemurs/plans/$JULIEN_ROOT_PLAN/plan.md"
+  [ -f "$JULIEN_ROOT_PLAN_FILE" ] || JULIEN_ROOT_PLAN_FILE=$JULIEN_PLAN_FILE
+}
+
 cmd_julien() {
   require_initialized
   reset_automatic_commit_result 0
@@ -3933,6 +4704,9 @@ cmd_julien() {
   JULIEN_MAX_RETRIES=3
   JULIEN_MAX_BLOCKER_CYCLES=10
   JULIEN_REVIEW_ROUNDS=1
+  JULIEN_RETRO=0
+  JULIEN_MAX_FOLLOWUPS=3
+  julien_max_followups_set=0
   JULIEN_COMMIT=0
   julien_verbose=0
   while [ "$#" -gt 0 ]; do
@@ -3997,6 +4771,14 @@ cmd_julien() {
         JULIEN_REVIEW_ROUNDS=$2
         shift 2
         ;;
+      --retro) JULIEN_RETRO=1; shift ;;
+      --max-followups)
+        [ "$#" -ge 2 ] || die "--max-followups requires a value"
+        validate_nonnegative_integer --max-followups "$2"
+        JULIEN_MAX_FOLLOWUPS=$2
+        julien_max_followups_set=1
+        shift 2
+        ;;
       --verbose) julien_verbose=1; shift ;;
       --commit) JULIEN_COMMIT=1; shift ;;
       --*) die "unknown Julien option: $1" ;;
@@ -4007,11 +4789,20 @@ cmd_julien() {
         ;;
     esac
   done
+  [ "$julien_max_followups_set" -eq 0 ] || [ "$JULIEN_RETRO" -eq 1 ] || die "--max-followups requires --retro"
   [ -z "$JULIEN_PLAN" ] || [ "$julien_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
   if [ "$julien_latest" -eq 1 ]; then
-    JULIEN_PLAN=$(latest_plan julien) || return 1
+    if [ "$JULIEN_RETRO" -eq 1 ]; then
+      JULIEN_PLAN=$(latest_plan julien-retro) || return 1
+    else
+      JULIEN_PLAN=$(latest_plan julien) || return 1
+    fi
   elif [ -z "$JULIEN_PLAN" ]; then
-    choose_plan_interactively julien
+    if [ "$JULIEN_RETRO" -eq 1 ]; then
+      choose_plan_interactively julien-retro
+    else
+      choose_plan_interactively julien
+    fi
     JULIEN_PLAN=$CHOSEN_PLAN
   fi
   validate_plan_name "$JULIEN_PLAN"
@@ -4044,7 +4835,12 @@ cmd_julien() {
   [ -f "$JULIEN_PLAN_FILE" ] || die "plan not found: $JULIEN_PLAN"
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$JULIEN_PLAN"
-  [ "$(plan_status "$JULIEN_PLAN_FILE")" = active ] || die "Julien accepts active plans only"
+  julien_initial_status=$(plan_status "$JULIEN_PLAN_FILE")
+  if [ "$JULIEN_RETRO" -eq 1 ]; then
+    [ "$julien_initial_status" = active ] || [ "$julien_initial_status" = completed ] || die "Julien --retro accepts active or completed plans only"
+  else
+    [ "$julien_initial_status" = active ] || die "Julien accepts active plans only"
+  fi
   validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" || die "active plan failed validation"
   JULIEN_CREATED_PRESENT=0
   JULIEN_CREATED=""
@@ -4052,6 +4848,7 @@ cmd_julien() {
   JULIEN_TASK_COMPLEXITY_PRESENT=0
   JULIEN_TASK_COMPLEXITY=$(effective_task_complexity "$JULIEN_PLAN_FILE")
   if frontmatter_value "$JULIEN_PLAN_FILE" task_complexity >/dev/null 2>&1; then JULIEN_TASK_COMPLEXITY_PRESENT=1; fi
+  julien_initialize_lineage
   if [ "$JULIEN_COMMIT" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     die "--commit requires a clean Git worktree so unrelated changes are not included"
   fi
@@ -4115,15 +4912,67 @@ cmd_julien() {
   JULIEN_HISTORY_PROPOSALS=0
   JULIEN_HISTORY_REVIEWS=0
   JULIEN_HISTORY_FINISHED=0
+  JULIEN_FOLLOWUPS_CREATED=0
+  FOLLOWUP_HISTORY_DIR=""
+  FOLLOWUP_HISTORY_FINISHED=1
 
   while :; do
     if ! select_task "$JULIEN_PLAN_FILE"; then
       [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ] || die "active plan contains no unfinished task"
-      julien_run_summary completed
-      release_lock
-      cleanup_mort
-      say "Plan completed: $JULIEN_PLAN"
-      return 0
+      if [ "$JULIEN_RETRO" -eq 0 ]; then
+        julien_run_summary completed
+        release_lock
+        cleanup_mort
+        say "Plan completed: $JULIEN_PLAN"
+        return 0
+      fi
+      if ! julien_run_autonomous_retrospective; then
+        julien_completion_escalate "$JULIEN_PLAN" "$JULIEN_PLAN_DIR" "$JULIEN_RETRO_FAILURE_REASON" "$JULIEN_RETRO_FAILURE_DECISION" "$JULIEN_RETRO_PATH" ""
+        release_lock
+        cleanup_mort
+        return 1
+      fi
+      if [ "$JULIEN_RETRO_CONFIDENCE" = low ]; then
+        julien_completion_escalate "$JULIEN_PLAN" "$JULIEN_PLAN_DIR" "The retrospective has low confidence, so autonomous closure is unsafe." "Review the archived evidence and decide whether the goal is achieved or what bounded work remains." "$JULIEN_RETRO_ARCHIVE" ""
+        release_lock
+        cleanup_mort
+        return 1
+      fi
+      if [ "$JULIEN_RETRO_VERDICT" = inconclusive ]; then
+        julien_completion_escalate "$JULIEN_PLAN" "$JULIEN_PLAN_DIR" "The retrospective verdict is inconclusive, so autonomous closure is unsafe." "Resolve the evidence gap or decide the required next step." "$JULIEN_RETRO_ARCHIVE" ""
+        release_lock
+        cleanup_mort
+        return 1
+      fi
+      if [ "$JULIEN_RETRO_VERDICT" = achieved ]; then
+        run_lifecycle "Achieved closure: $JULIEN_ROOT_PLAN"
+        julien_run_summary achieved
+        release_lock
+        cleanup_mort
+        say "Goal achieved: $JULIEN_ROOT_PLAN"
+        return 0
+      fi
+      case "$JULIEN_RETRO_VERDICT:$JULIEN_RETRO_CONFIDENCE" in
+        partially-achieved:high|partially-achieved:medium|not-achieved:high|not-achieved:medium) ;;
+        *)
+          julien_completion_escalate "$JULIEN_PLAN" "$JULIEN_PLAN_DIR" "The retrospective result does not authorize an autonomous follow-up." "Review the archived retrospective and decide how to proceed." "$JULIEN_RETRO_ARCHIVE" ""
+          release_lock
+          cleanup_mort
+          return 1
+          ;;
+      esac
+      if [ "$JULIEN_FOLLOWUPS_CREATED" -ge "$JULIEN_MAX_FOLLOWUPS" ]; then
+        julien_completion_escalate "$JULIEN_PLAN" "$JULIEN_PLAN_DIR" "The per-invocation follow-up limit of $JULIEN_MAX_FOLLOWUPS was reached after a $JULIEN_RETRO_VERDICT retrospective." "Decide whether to start a fresh Julien invocation or revise the approved goal or scope." "$JULIEN_RETRO_ARCHIVE" ""
+        release_lock
+        cleanup_mort
+        return 1
+      fi
+      if ! julien_create_and_review_followup; then
+        release_lock
+        cleanup_mort
+        return 1
+      fi
+      continue
     fi
     JULIEN_TASK_ID=$TASK_ID
     JULIEN_TASK_TITLE=$TASK_TITLE
