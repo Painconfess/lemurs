@@ -6,6 +6,8 @@ Maurice runs structured planning meetings inside a Git repository. Every unfinis
 
 After a plan completes, `lemurs maurice PLAN --retro` runs an evidence-led review of whether the goal was actually achieved. The completed plan stays immutable regardless of the verdict.
 
+For an opt-in autonomous closure loop, `lemurs julien PLAN --retro` audits each completed plan and may create, independently review, activate, execute, and audit a bounded follow-up plan when the evidence shows an in-scope shortfall.
+
 ## Install
 
 Lemurs supports Bash 3.2 (including the Bash shipped with macOS) and is designed to remain portable to Windows Git Bash.
@@ -64,6 +66,8 @@ Retrospective selection is completed-only. This mode rejects `--new` and `--task
 Maurice inspects the plan history and implementation before opening with a provisional verdict. It focuses discussion on acceptance exceptions, consequential revisions, blockers, uncertain decisions, and evidence gaps; focused checks are run only when retained evidence is missing, stale, or contradictory. It distinguishes the completion checkpoint from later Git drift and asks for explicit approval before finalizing. A draft is resumable at `.lemurs/plans/PLAN/retrospective.md`. After approval, Lemurs validates it and archives a read-only, collision-safe timestamped report under `.lemurs/plans/PLAN/retrospectives/`. A later invocation starts an independent retrospective.
 
 Verdicts are `achieved`, `partially-achieved`, `not-achieved`, or `inconclusive`, with `high`, `medium`, or `low` confidence. A partial or failed verdict never reopens the completed plan and never creates a follow-up plan automatically; remaining work is only a brief for a separately requested plan.
+
+That last rule applies to interactive `maurice --retro`. With the explicit `julien --retro` option, Maurice instead leaves an autonomous audit in draft, Lemurs validates its structure, acceptance totals, and verdict coherence, and Lemurs archives it itself. High- or medium-confidence `achieved` closes successfully. High- or medium-confidence `partially-achieved` or `not-achieved` can enter the separately reviewed follow-up flow. Any low-confidence or `inconclusive` result escalates.
 
 Connected plan evidence begins at activation:
 
@@ -225,11 +229,16 @@ Run Julien on an active plan when implementation should continue through recover
 lemurs julien email-registration
 lemurs julien email-registration --commit
 lemurs julien --latest --max-retries 3 --max-blocker-cycles 10 --review-rounds 1
+lemurs julien email-registration --retro --max-followups 3
 ```
 
 Julien always runs autonomously. Each Mort task attempt, Maurice recovery proposal, and Julien review gets a fresh provider session. On `retry`, Mort is retried up to the configured per-invocation limit. On `blocked`, Maurice receives the approved plan, task, latest report, retained draft revision, and prior Julien reviews. Maurice leaves a draft recovery revision; Julien reviews it read-only and may approve, request a bounded response, or escalate.
 
 Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, writes an actionable report under `.lemurs/plans/PLAN/reviews/`, and directs the user to `lemurs maurice PLAN`. That Maurice meeting receives the retained Julien and triggering Mort evidence and asks for the consequential decision. Autonomous Maurice and Julien never choose a new user preference. Limits reset whenever Julien is explicitly invoked again. With `--commit`, Julien commits only a Mort attempt that eventually returns `done`; retry and blocked attempts, Maurice recovery sessions, and Julien reviews never trigger a commit. A Git failure does not change retry counters, recovery policy, task progression, final status, or cleanup. Without `--commit`, dirty worktrees retain the existing warn-and-preserve behavior and no automatic-commit report section is added.
+
+With `--retro`, Julien accepts an active plan or resumes the closure loop from a completed plan. The default follow-up limit is three per invocation; use `--max-followups N` to change it. `--max-followups` is rejected without `--retro`, and zero performs the audit but creates no plan. A later explicit invocation receives a fresh allowance. Generated names use the first unused `ROOT-followup-N` sequence and never overwrite an existing plan. Each child inherits the completed parent's effective task-complexity profile and records machine-readable root, parent, generation, and source-retrospective lineage in `history/origin.md`. Maurice proposals, Julien creation reviews, and the activation snapshot remain under the child plan's `history/`. Review or planning failures retain the draft and write a completion-loop escalation under the relevant plan's `reviews/`.
+
+The repository execution lock and every plan lock acquired along the chain remain held until the invocation ends. Lifecycle output and `lemurs follow` include audit, proposal, review, activation, transition, achieved-closure, and escalation events. Session and token totals cover Mort, Maurice, and Julien sessions across the entire chain. Retry, blocker, review, model, reasoning, commit, verbose, and follower settings carry across each transition.
 
 Without a plan argument, Maurice, Mort, Julien, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 

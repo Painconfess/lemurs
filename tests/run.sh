@@ -143,17 +143,19 @@ case "$prompt" in
     case "${MOCK_RETROSPECTIVE_ACTION:-save}" in
       complete)
         retrospective_created=$(sed -n 's/^created:[[:space:]]*//p' "$retrospective_file" | sed -n '1p')
-        retrospective_verdict=${MOCK_RETROSPECTIVE_VERDICT:-achieved}
-        retrospective_confidence=${MOCK_RETROSPECTIVE_CONFIDENCE:-high}
-        retrospective_achieved=${MOCK_RETROSPECTIVE_ACHIEVED:-2}
-        retrospective_partial=${MOCK_RETROSPECTIVE_PARTIAL:-0}
-        retrospective_missed=${MOCK_RETROSPECTIVE_MISSED:-0}
-        retrospective_unclear=${MOCK_RETROSPECTIVE_UNCLEAR:-0}
+        retrospective_verdict=$(sequence_value MOCK_RETROSPECTIVE_VERDICT_SEQUENCE "${MOCK_RETROSPECTIVE_VERDICT:-achieved}")
+        retrospective_confidence=$(sequence_value MOCK_RETROSPECTIVE_CONFIDENCE_SEQUENCE "${MOCK_RETROSPECTIVE_CONFIDENCE:-high}")
+        retrospective_achieved=$(sequence_value MOCK_RETROSPECTIVE_ACHIEVED_SEQUENCE "${MOCK_RETROSPECTIVE_ACHIEVED:-2}")
+        retrospective_partial=$(sequence_value MOCK_RETROSPECTIVE_PARTIAL_SEQUENCE "${MOCK_RETROSPECTIVE_PARTIAL:-0}")
+        retrospective_missed=$(sequence_value MOCK_RETROSPECTIVE_MISSED_SEQUENCE "${MOCK_RETROSPECTIVE_MISSED:-0}")
+        retrospective_unclear=$(sequence_value MOCK_RETROSPECTIVE_UNCLEAR_SEQUENCE "${MOCK_RETROSPECTIVE_UNCLEAR:-0}")
+        retrospective_status=completed
+        case "$prompt" in *"--- Autonomous Julien retrospective ---"*) retrospective_status=draft ;; esac
         cat >"$retrospective_file" <<EOF
 ---
 lemurs: 1
 plan: $retrospective_plan
-status: completed
+status: $retrospective_status
 created: $retrospective_created
 updated: 2026-07-22T10:00:00Z
 verdict: $retrospective_verdict
@@ -213,7 +215,26 @@ EOF
       mkdir -p "$MOCK_RETROSPECTIVE_FOLLOWUP_DIR"
       printf '%s\n' 'unexpected follow-up plan' >"$MOCK_RETROSPECTIVE_FOLLOWUP_DIR/plan.md"
     fi
+    case "$prompt" in
+      *"--- Autonomous Julien retrospective ---"*)
+        printf 'LEMURS_RETROSPECTIVE: %s\n' "${MOCK_RETROSPECTIVE_RESULT:-complete}"
+        printf 'LEMURS_SUMMARY: %s\n' "${MOCK_RETROSPECTIVE_SUMMARY:-evidence audit complete}"
+        printf 'LEMURS_DETAILS: %s\n' "${MOCK_RETROSPECTIVE_DETAILS:-none}"
+        ;;
+    esac
     exit "${MOCK_RETROSPECTIVE_EXIT:-0}"
+    ;;
+  *"--- Julien follow-up creation review ---"*)
+    mock_pause followup-review
+    mock_review=$(sequence_value MOCK_FOLLOWUP_REVIEW_SEQUENCE "${MOCK_FOLLOWUP_REVIEW:-approve}")
+    printf 'LEMURS_REVIEW: %s\n' "$mock_review"
+    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_FOLLOWUP_REVIEW_FEEDBACK:-follow-up completely covers the evidenced exceptions}"
+    if [ "$mock_review" = escalate ]; then
+      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_FOLLOWUP_USER_DECISION:-choose the unresolved product behavior}"
+    else
+      printf 'LEMURS_USER_DECISION: none\n'
+    fi
+    exit "${MOCK_FOLLOWUP_REVIEW_EXIT:-0}"
     ;;
   *"--- Julien independent review ---"*)
     mock_pause julien-review
@@ -226,6 +247,60 @@ EOF
       printf 'LEMURS_USER_DECISION: none\n'
     fi
     exit "${MOCK_REVIEW_EXIT:-0}"
+    ;;
+  *"--- Autonomous follow-up planning ---"*)
+    mock_pause followup-planning
+    plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
+    plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Follow-up plan name: //p' | sed -n '1p')
+    followup_result=$(sequence_value MOCK_FOLLOWUP_RESULT_SEQUENCE "${MOCK_FOLLOWUP_RESULT:-proposed}")
+    case "${MOCK_FOLLOWUP_ACTION:-propose}" in
+      propose)
+        plan_created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file" | sed -n '1p')
+        plan_task_complexity=$(sed -n 's/^task_complexity:[[:space:]]*//p' "$plan_file" | sed -n '1p')
+        cat >"$plan_file" <<EOF
+---
+lemurs: 1
+name: $plan_name
+status: draft
+task_complexity: $plan_task_complexity
+created: $plan_created
+updated: 2026-07-22T11:00:00Z
+---
+
+# Follow-up plan
+
+## Goal
+Close the evidenced acceptance shortfall within the approved root goal.
+
+## Acceptance Criteria
+- The previously partial behavior is achieved.
+- Existing behavior remains unchanged.
+
+## Scope
+- Includes: the evidenced remaining work only.
+- Excludes: new product behavior and unrelated changes.
+
+## Decisions
+- Preserve the root plan's approved behavior and verification strength.
+
+## Tasks
+
+### T001 [pending] Close the evidenced shortfall
+- Change: Implement the bounded behavior identified by the retrospective.
+- Done when: The unresolved acceptance criterion is fully achieved.
+- Verify: Run the focused and regression checks required by the root plan.
+EOF
+        ;;
+      invalid) ;;
+      mutate_complexity)
+        sed 's/^task_complexity: .*/task_complexity: high/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+    esac
+    printf 'LEMURS_FOLLOWUP: %s\n' "$followup_result"
+    printf 'LEMURS_SUMMARY: %s\n' "${MOCK_FOLLOWUP_SUMMARY:-bounded follow-up proposal}"
+    printf 'LEMURS_DETAILS: %s\n' "${MOCK_FOLLOWUP_DETAILS:-none}"
+    exit "${MOCK_FOLLOWUP_EXIT:-0}"
     ;;
   *"--- Julien recovery ---"*)
     mock_pause maurice-recovery
@@ -795,6 +870,8 @@ test_command_specific_help() {
   assert_output_contains "$julien_help" "$effort_values" || return 1
   assert_output_contains "$julien_help" "--review-rounds N" || return 1
   assert_output_contains "$julien_help" "--max-blocker-cycles N" || return 1
+  assert_output_contains "$julien_help" "--retro" || return 1
+  assert_output_contains "$julien_help" "--max-followups N" || return 1
   assert_output_contains "$julien_help" "--commit" || return 1
   assert_output_contains "$julien_help" "requires a clean worktree" || return 1
   assert_output_contains "$julien_help" "best-effort task-title commits" || return 1
@@ -3566,6 +3643,228 @@ test_completion_commits_drift_and_legacy_retrospective() {
   assert_contains "$MOCK_LOG" "Distinguish the recorded completion checkpoint from later repository drift" || return 1
 }
 
+test_julien_autonomous_retrospective_achieved_and_options() {
+  new_repo "julien-retro-achieved"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan achieved-root || return 1
+  : >"$MOCK_LOG"
+  achieved_output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=medium \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 "$LEMURS" julien achieved-root --retro) || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/achieved-root/plan.md" 'status: completed' || return 1
+  achieved_archive=$(find "$TEST_REPO/.lemurs/plans/achieved-root/retrospectives" -type f -name '*.md' | sed -n '1p')
+  assert_file "$achieved_archive" || return 1
+  assert_contains "$achieved_archive" 'status: completed' || return 1
+  assert_output_contains "$achieved_output" "Retrospective audit started: achieved-root" || return 1
+  assert_output_contains "$achieved_output" "Retrospective result: achieved (medium confidence)" || return 1
+  assert_output_contains "$achieved_output" "Achieved closure: achieved-root" || return 1
+  assert_output_contains "$achieved_output" "sessions: 2; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/achieved-root/retrospective.md" ] || fail "autonomous retrospective draft was not archived" || return 1
+
+  activate_plan option-root || return 1
+  if HOME="$TEST_HOME" "$LEMURS" julien option-root --max-followups 1 >/dev/null 2>&1; then
+    fail "--max-followups was accepted without --retro"
+    return 1
+  fi
+  assert_contains "$TEST_REPO/.lemurs/plans/option-root/plan.md" 'status: active' || return 1
+
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=partially-achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_PARTIAL=1 \
+    "$LEMURS" julien option-root --retro --max-followups 0 >/dev/null 2>&1; then
+    fail "zero follow-up limit did not escalate a partial audit"
+    return 1
+  fi
+  [ ! -e "$TEST_REPO/.lemurs/plans/option-root-followup-1" ] || fail "zero follow-up limit created a plan" || return 1
+  option_review=$(find "$TEST_REPO/.lemurs/plans/option-root/reviews" -type f -name '*completion-loop*.md' | sed -n '1p')
+  assert_contains "$option_review" 'follow-up limit of 0' || return 1
+
+  reset_state="$TEST_HOME/followup-reset-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$reset_state" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT_SEQUENCE=partially-achieved,achieved \
+    MOCK_RETROSPECTIVE_CONFIDENCE_SEQUENCE=high,high \
+    MOCK_RETROSPECTIVE_ACHIEVED_SEQUENCE=1,2 MOCK_RETROSPECTIVE_PARTIAL_SEQUENCE=1,0 \
+    MOCK_RETROSPECTIVE_MISSED_SEQUENCE=0,0 MOCK_RETROSPECTIVE_UNCLEAR_SEQUENCE=0,0 \
+    "$LEMURS" julien option-root --retro --max-followups 1 >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/option-root-followup-1/plan.md" 'status: completed' || return 1
+}
+
+test_julien_followup_creation_activation_and_lineage() {
+  new_repo "julien-followup"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan closure-root || return 1
+  activate_plan closure-root-followup-1 || return 1
+  state_dir="$TEST_HOME/followup-state"
+  : >"$MOCK_LOG"
+  followup_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" \
+    MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT_SEQUENCE=partially-achieved,achieved \
+    MOCK_RETROSPECTIVE_CONFIDENCE_SEQUENCE=high,high \
+    MOCK_RETROSPECTIVE_ACHIEVED_SEQUENCE=1,2 \
+    MOCK_RETROSPECTIVE_PARTIAL_SEQUENCE=1,0 \
+    MOCK_RETROSPECTIVE_MISSED_SEQUENCE=0,0 \
+    MOCK_RETROSPECTIVE_UNCLEAR_SEQUENCE=0,0 \
+    "$LEMURS" julien closure-root --retro) || return 1
+  child_dir="$TEST_REPO/.lemurs/plans/closure-root-followup-2"
+  assert_dir "$child_dir" || return 1
+  assert_contains "$child_dir/plan.md" 'status: completed' || return 1
+  assert_contains "$child_dir/plan.md" 'task_complexity: normal' || return 1
+  assert_contains "$child_dir/history/origin.md" 'root_plan: closure-root' || return 1
+  assert_contains "$child_dir/history/origin.md" 'parent_plan: closure-root' || return 1
+  assert_contains "$child_dir/history/origin.md" 'generation: 1' || return 1
+  assert_contains "$child_dir/history/origin.md" 'source_retrospective: .lemurs/plans/closure-root/retrospectives/' || return 1
+  assert_file "$child_dir/history/creation/proposal-1.md" || return 1
+  assert_file "$child_dir/history/creation/review-1.md" || return 1
+  assert_file "$child_dir/history/activation.md" || return 1
+  assert_contains "$child_dir/history/creation/record.md" 'Result: `activated`' || return 1
+  assert_output_contains "$followup_output" "Follow-up proposal started: closure-root-followup-2" || return 1
+  assert_output_contains "$followup_output" "Follow-up review 1/2: closure-root-followup-2" || return 1
+  assert_output_contains "$followup_output" "Plan transition: closure-root -> closure-root-followup-2" || return 1
+  assert_output_contains "$followup_output" "sessions: 6; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "follow-up chain retained repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/closure-root" ] || fail "follow-up chain retained root lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/closure-root-followup-2" ] || fail "follow-up chain retained child lock" || return 1
+}
+
+test_julien_recursive_followups_and_evidence_gate() {
+  new_repo "julien-recursive-followups"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan recursive-root || return 1
+  state_dir="$TEST_HOME/recursive-state"
+  recursive_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" \
+    MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT_SEQUENCE=partially-achieved,not-achieved,achieved \
+    MOCK_RETROSPECTIVE_CONFIDENCE_SEQUENCE=high,medium,high \
+    MOCK_RETROSPECTIVE_ACHIEVED_SEQUENCE=1,0,2 \
+    MOCK_RETROSPECTIVE_PARTIAL_SEQUENCE=1,0,0 \
+    MOCK_RETROSPECTIVE_MISSED_SEQUENCE=0,2,0 \
+    MOCK_RETROSPECTIVE_UNCLEAR_SEQUENCE=0,0,0 \
+    "$LEMURS" julien recursive-root --retro) || return 1
+  first_child="$TEST_REPO/.lemurs/plans/recursive-root-followup-1"
+  second_child="$TEST_REPO/.lemurs/plans/recursive-root-followup-2"
+  assert_contains "$first_child/history/origin.md" 'generation: 1' || return 1
+  assert_contains "$second_child/history/origin.md" 'parent_plan: recursive-root-followup-1' || return 1
+  assert_contains "$second_child/history/origin.md" 'generation: 2' || return 1
+  assert_contains "$second_child/plan.md" 'status: completed' || return 1
+  assert_output_contains "$recursive_output" "sessions: 10; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+
+  activate_plan confidence-root || return 1
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=low \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 "$LEMURS" julien confidence-root --retro >/dev/null 2>&1; then
+    fail "low-confidence achieved audit closed autonomously"
+    return 1
+  fi
+  confidence_review=$(find "$TEST_REPO/.lemurs/plans/confidence-root/reviews" -type f -name '*completion-loop*.md' | sed -n '1p')
+  assert_contains "$confidence_review" 'Confidence: `low`' || return 1
+
+  activate_plan inconclusive-root || return 1
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=inconclusive MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_UNCLEAR=1 \
+    "$LEMURS" julien inconclusive-root --retro >/dev/null 2>&1; then
+    fail "inconclusive audit closed autonomously"
+    return 1
+  fi
+  inconclusive_review=$(find "$TEST_REPO/.lemurs/plans/inconclusive-root/reviews" -type f -name '*completion-loop*.md' | sed -n '1p')
+  assert_contains "$inconclusive_review" 'verdict is inconclusive' || return 1
+
+  activate_plan default-limit-root || return 1
+  limit_state="$TEST_HOME/default-followup-limit-state"
+  if env HOME="$TEST_HOME" MOCK_STATE_DIR="$limit_state" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=partially-achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_PARTIAL=1 \
+    "$LEMURS" julien default-limit-root --retro >/dev/null 2>&1; then
+    fail "default follow-up limit did not escalate"
+    return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/plans/default-limit-root-followup-3" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/default-limit-root-followup-4" ] || fail "default follow-up limit created a fourth child" || return 1
+  limit_review=$(find "$TEST_REPO/.lemurs/plans/default-limit-root-followup-3/reviews" -type f -name '*completion-loop*.md' | sed -n '1p')
+  assert_contains "$limit_review" 'follow-up limit of 3' || return 1
+}
+
+test_julien_followup_review_revisions_and_invalid_drafts() {
+  new_repo "julien-followup-review"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan revised-root || return 1
+  state_dir="$TEST_HOME/revised-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT_SEQUENCE=partially-achieved,achieved \
+    MOCK_RETROSPECTIVE_CONFIDENCE_SEQUENCE=high,high \
+    MOCK_RETROSPECTIVE_ACHIEVED_SEQUENCE=1,2 MOCK_RETROSPECTIVE_PARTIAL_SEQUENCE=1,0 \
+    MOCK_RETROSPECTIVE_MISSED_SEQUENCE=0,0 MOCK_RETROSPECTIVE_UNCLEAR_SEQUENCE=0,0 \
+    MOCK_FOLLOWUP_REVIEW_SEQUENCE=revise,approve \
+    "$LEMURS" julien revised-root --retro --review-rounds 1 >/dev/null || return 1
+  creation_dir="$TEST_REPO/.lemurs/plans/revised-root-followup-1/history/creation"
+  assert_file "$creation_dir/proposal-1.md" || return 1
+  assert_file "$creation_dir/proposal-2.md" || return 1
+  assert_file "$creation_dir/review-1.md" || return 1
+  assert_file "$creation_dir/review-2.md" || return 1
+
+  activate_plan invalid-root || return 1
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=partially-achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_PARTIAL=1 \
+    MOCK_FOLLOWUP_ACTION=invalid MOCK_FOLLOWUP_REVIEW=approve \
+    "$LEMURS" julien invalid-root --retro >/dev/null 2>&1; then
+    fail "invalid follow-up draft was activated"
+    return 1
+  fi
+  invalid_child="$TEST_REPO/.lemurs/plans/invalid-root-followup-1"
+  assert_contains "$invalid_child/plan.md" 'status: draft' || return 1
+  invalid_review=$(find "$invalid_child/reviews" -type f -name '*completion-loop*.md' | sed -n '1p')
+  assert_contains "$invalid_review" 'failed Lemurs plan validation' || return 1
+  assert_contains "$invalid_review" 'Follow-up draft:' || return 1
+
+  activate_plan contradictory-root || return 1
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_PARTIAL=1 \
+    "$LEMURS" julien contradictory-root --retro >/dev/null 2>&1; then
+    fail "contradictory autonomous retrospective was accepted"
+    return 1
+  fi
+  assert_contains "$TEST_REPO/.lemurs/plans/contradictory-root/retrospective.md" 'status: draft' || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/contradictory-root-followup-1" ] || fail "contradictory retrospective created a follow-up" || return 1
+}
+
+test_julien_followup_carries_execution_options() {
+  new_repo "julien-followup-options"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan option-chain-root || return 1
+  state_dir="$TEST_HOME/option-chain-state"
+  : >"$MOCK_LOG"
+  option_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT_SEQUENCE=partially-achieved,achieved \
+    MOCK_RETROSPECTIVE_CONFIDENCE_SEQUENCE=high,high \
+    MOCK_RETROSPECTIVE_ACHIEVED_SEQUENCE=1,2 MOCK_RETROSPECTIVE_PARTIAL_SEQUENCE=1,0 \
+    MOCK_RETROSPECTIVE_MISSED_SEQUENCE=0,0 MOCK_RETROSPECTIVE_UNCLEAR_SEQUENCE=0,0 \
+    MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" MOCK_PROGRESS=option-chain-progress \
+    "$LEMURS" julien option-chain-root --retro --commit --verbose \
+    --mort-model mort/chain --mort-reasoning-effort high \
+    --maurice-model maurice/chain --maurice-reasoning-effort medium \
+    --julien-model julien/chain --julien-reasoning-effort low) || return 1
+  assert_output_contains "$option_output" 'option-chain-progress' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model mort/chain -c model_reasoning_effort=high' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model maurice/chain -c model_reasoning_effort=medium' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model julien/chain -c model_reasoning_effort=low --sandbox read-only' || return 1
+  commit_count=$(git rev-list --count HEAD) || return 1
+  assert_equals "$commit_count" 3 || return 1
+  for commit_plan in option-chain-root option-chain-root-followup-1; do
+    commit_report=$(find "$TEST_REPO/.lemurs/plans/$commit_plan/runs" -type f -name '*-T001*.md' | sed -n '1p')
+    assert_contains "$commit_report" 'Result: `created`' || return 1
+  done
+  assert_output_contains "$option_output" 'Automatic commit: created' || return 1
+  assert_output_contains "$option_output" 'Plan transition: option-chain-root -> option-chain-root-followup-1' || return 1
+}
+
 run_test() {
   test_name=$1
   shift
@@ -3639,6 +3938,11 @@ run_test "retrospective drafts, verdicts, validation, and immutable collision-sa
 run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
 run_test "activation, Maurice, Julien, escalation, and completion history stays connected" test_connected_revision_and_completion_history
 run_test "completion commits, later drift, and legacy retrospective evidence are explicit" test_completion_commits_drift_and_legacy_retrospective
+run_test "Julien autonomous retrospective closes achieved goals and validates follow-up options" test_julien_autonomous_retrospective_achieved_and_options
+run_test "Julien creates collision-safe reviewed follow-ups with lineage and activation history" test_julien_followup_creation_activation_and_lineage
+run_test "Julien recursively audits follow-ups and enforces confidence and verdict gates" test_julien_recursive_followups_and_evidence_gate
+run_test "Julien follow-up creation supports bounded revisions and retains invalid drafts" test_julien_followup_review_revisions_and_invalid_drafts
+run_test "Julien carries commit, model, reasoning, and verbose options across follow-ups" test_julien_followup_carries_execution_options
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
