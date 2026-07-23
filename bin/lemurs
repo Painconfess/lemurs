@@ -23,6 +23,7 @@ RUN_EVENT_FILE=""
 MORT_TASK_OUTPUT_FILE=""
 RUN_DIRECT_VERBOSE=0
 ROLE_OUTPUT_FILE=""
+JULIEN_RECOVERY_BACKUP=""
 SESSION_STDERR_FILE=""
 SESSION_FINAL_RESPONSE=""
 SESSION_STATUS="unavailable"
@@ -506,6 +507,14 @@ cleanup_mort() {
     rm -f "$ROLE_OUTPUT_FILE"
   fi
   ROLE_OUTPUT_FILE=""
+  if [ -n "$JULIEN_RECOVERY_BACKUP" ] && [ -f "$JULIEN_RECOVERY_BACKUP" ]; then
+    if [ -n "${JULIEN_REVISION_FILE:-}" ]; then
+      cp "$JULIEN_RECOVERY_BACKUP" "$JULIEN_REVISION_FILE" 2>/dev/null || true
+      rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" 2>/dev/null || true
+    fi
+    rm -f "$JULIEN_RECOVERY_BACKUP"
+  fi
+  JULIEN_RECOVERY_BACKUP=""
   if [ -n "$SESSION_STDERR_FILE" ]; then
     rm -f "$SESSION_STDERR_FILE"
   fi
@@ -948,7 +957,7 @@ create_draft() {
   plan_time=$(utc_iso)
   cat >"$plan_dir/plan.md" <<EOF
 ---
-lemurs: 1
+lemurs: 2
 name: $plan_name
 status: draft
 task_complexity: $plan_task_complexity
@@ -978,9 +987,48 @@ Describe the user-visible or engineering outcome.
 
 ### T001 [pending] Define the first cohesive implementation objective
 - Change: Describe the outcome, not merely a list of files.
+- Approach:
+  - Identify the relevant components or interfaces and the implementation sequence.
+  - State material data-flow, failure, compatibility, preservation, and testing details.
 - Done when: State the objective completion condition.
 - Verify: State the concrete verification method.
 EOF
+}
+
+plan_schema() {
+  frontmatter_value "$1" lemurs 2>/dev/null || true
+}
+
+set_plan_schema() {
+  schema_file=$1
+  schema_value=$2
+  schema_tmp="$schema_file.tmp.$$"
+  awk -v schema="$schema_value" '
+    NR == 1 { front = 1 }
+    front && /^lemurs:[[:space:]]*/ {
+      print "lemurs: " schema
+      found = 1
+      next
+    }
+    front && NR > 1 && $0 == "---" { front = 0 }
+    { print }
+    END { if (!found) exit 1 }
+  ' "$schema_file" >"$schema_tmp" || {
+    rm -f "$schema_tmp"
+    return 1
+  }
+  mv -f "$schema_tmp" "$schema_file"
+}
+
+validate_plan_schema() {
+  schema_file=$1
+  expected_schema=$2
+  schema_context=$3
+  actual_schema=$(plan_schema "$schema_file")
+  if [ "$actual_schema" != "$expected_schema" ]; then
+    printf '%s\n' "$schema_context: lemurs schema must be $expected_schema" >&2
+    return 1
+  fi
 }
 
 plan_status() {
@@ -1160,6 +1208,56 @@ task_section() {
   ' "$1"
 }
 
+validate_schema2_approaches() {
+  approach_file=$1
+  approach_context=$2
+  [ "$(plan_schema "$approach_file")" = 2 ] || return 0
+  awk -v context="$approach_context" '
+    function problem(message) {
+      print context ": " message > "/dev/stderr"
+      invalid = 1
+    }
+    function finish_task() {
+      if (!in_task || (task_state != "pending" && task_state != "blocked")) return
+      if (!task_approach) {
+        problem(task_id " is missing Approach")
+      } else if (!task_approach_item) {
+        problem(task_id " Approach needs at least one non-empty nested item")
+      }
+    }
+    /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      finish_task()
+      task_id = $2
+      task_state = $3
+      gsub(/^\[/, "", task_state)
+      gsub(/\]$/, "", task_state)
+      task_approach = task_approach_item = in_approach = 0
+      in_task = 1
+      next
+    }
+    in_task && /^-[[:space:]]*Approach:[[:space:]]*$/ {
+      task_approach = 1
+      in_approach = 1
+      next
+    }
+    in_task && /^-[[:space:]]+/ {
+      in_approach = 0
+      next
+    }
+    in_task && in_approach && /^[[:space:]]*$/ { next }
+    in_task && in_approach &&
+      $0 ~ /^[[:space:]][[:space:]][[:space:]]*-[[:space:]]+[^[:space:]]/ {
+      task_approach_item = 1
+      next
+    }
+    in_task && in_approach { in_approach = 0 }
+    END {
+      finish_task()
+      exit invalid ? 1 : 0
+    }
+  ' "$approach_file"
+}
+
 validate_active_plan() {
   candidate=$1
   expected_name=$2
@@ -1233,7 +1331,7 @@ validate_active_plan() {
     END {
       finish_task()
       if (!front_closed) problem("frontmatter is not closed")
-      if (schema != "1") problem("lemurs schema must be 1")
+      if (schema != "1" && schema != "2") problem("lemurs schema must be 1 or 2")
       if (plan_name != expected_name) problem("frontmatter name does not match directory")
       if (plan_status != "active" && plan_status != "completed") problem("candidate status must be active or completed")
       if (updated == "") problem("updated timestamp is required")
@@ -1245,12 +1343,14 @@ validate_active_plan() {
       if (plan_status == "active" && open_questions) problem("active plans may not contain Open Questions")
       exit invalid ? 1 : 0
     }
-  ' "$candidate"
+  ' "$candidate" || return 1
+  validate_schema2_approaches "$candidate" "plan validation"
 }
 
 validate_draft_identity() {
   draft_file=$1
   draft_name=$2
+  expected_schema=${3:-2}
   validate_task_complexity_metadata "$draft_file" "lemurs: warning" || return 1
   draft_schema=$(frontmatter_value "$draft_file" lemurs 2>/dev/null || true)
   draft_file_name=$(frontmatter_value "$draft_file" name 2>/dev/null || true)
@@ -1266,8 +1366,8 @@ validate_draft_identity() {
   if awk 'NR == 1 && $0 == "---" { opened=1; next } opened && $0 == "---" { found=1; exit } END { exit found ? 0 : 1 }' "$draft_file"; then
     draft_frontmatter=1
   fi
-  if [ "$draft_frontmatter" -ne 1 ] || [ "$draft_schema" != 1 ] || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ] || [ -z "$draft_updated" ]; then
-    warn "draft frontmatter must retain schema 1, its directory name, draft status, and an updated timestamp"
+  if [ "$draft_frontmatter" -ne 1 ] || [ "$draft_schema" != "$expected_schema" ] || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ] || [ -z "$draft_updated" ]; then
+    warn "draft frontmatter must retain schema $expected_schema, its directory name, draft status, and an updated timestamp"
     return 1
   fi
   return 0
@@ -2738,6 +2838,11 @@ cmd_maurice() {
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
   validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "plan has invalid task_complexity metadata"
+  maurice_source_schema=$(plan_schema "$plan_dir/plan.md")
+  case "$maurice_source_schema" in
+    1|2) ;;
+    *) die "plan has unsupported lemurs schema: ${maurice_source_schema:-missing}" ;;
+  esac
   maurice_approved_task_complexity=$(effective_task_complexity "$plan_dir/plan.md")
   maurice_created_present=0
   maurice_created=""
@@ -2749,6 +2854,7 @@ cmd_maurice() {
     draft)
       meeting_file="$plan_dir/plan.md"
       meeting_kind=draft
+      set_plan_schema "$meeting_file" 2 || die "cannot upgrade draft to lemurs schema 2"
       if [ -n "$maurice_task_complexity_option" ]; then
         set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update task complexity"
       fi
@@ -2761,6 +2867,7 @@ cmd_maurice() {
       else
         validate_task_complexity_metadata "$meeting_file" "lemurs" || die "revision has invalid task_complexity metadata"
       fi
+      set_plan_schema "$meeting_file" 2 || die "cannot upgrade revision candidate to lemurs schema 2"
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot normalize revision candidate"
       if [ -n "$maurice_task_complexity_option" ]; then
         set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update revision task complexity"
@@ -2770,6 +2877,10 @@ cmd_maurice() {
     completed) die "completed plans are immutable" ;;
     *) die "plan has invalid status: $current_status" ;;
   esac
+  maurice_escalation_evidence=""
+  if [ "$meeting_kind" = revision ] && latest_julien_escalation "$plan_dir"; then
+    maurice_escalation_evidence=$(maurice_escalation_evidence "$LATEST_JULIEN_ESCALATION")
+  fi
   validate_task_complexity_metadata "$meeting_file" "lemurs" || die "candidate has invalid task_complexity metadata"
   maurice_task_complexity_present=0
   maurice_task_complexity=$(effective_task_complexity "$meeting_file")
@@ -2801,7 +2912,9 @@ ${MAURICE_REVISION_SUMMARY:+Maintain a concise change summary and rationale in: 
 
 $(sed -n '1,$p' "$meeting_file")
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, inspect the repository before asking questions whose answers are discoverable there. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Do not edit completed task sections. When the plan is activation-ready, ask the user to approve it during this meeting. Set its status to active only after that explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+${maurice_escalation_evidence}
+
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Every unfinished task in this schema-2 candidate needs a concrete nested Approach. Do not edit completed task sections. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   say "Starting the meeting with Maurice for $maurice_plan..."
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
@@ -2810,6 +2923,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   fi
   if [ "$maurice_status" -ne 0 ]; then
     restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
+    set_plan_schema "$meeting_file" 2 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history provider-failed
     warn "Maurice exited with status $maurice_status; the living draft or revision was retained"
@@ -2820,6 +2934,14 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-task-complexity
+    warn "candidate was retained for the next Maurice session"
+    release_lock
+    return 1
+  fi
+  if ! validate_plan_schema "$meeting_file" 2 "lemurs: warning"; then
+    set_plan_schema "$meeting_file" 2 2>/dev/null || true
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-schema
     warn "candidate was retained for the next Maurice session"
     release_lock
     return 1
@@ -2858,7 +2980,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     return
   fi
   if [ "$candidate_status" = draft ]; then
-    if ! validate_draft_identity "$meeting_file" "$maurice_plan"; then
+    if ! validate_draft_identity "$meeting_file" "$maurice_plan" 2; then
       [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-draft
       warn "invalid draft was retained for recovery"
       release_lock
@@ -3412,7 +3534,7 @@ $(sed -n '1,$p' "$plan_file")
 --- Selected task ---
 $task_text
 
-Execute exactly this one task in a fresh session, then stop. File order is execution order. Do not work on later tasks. You may make routine implementation decisions, but missing product, architectural, or scope decisions must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+Execute exactly this one task in a fresh session, then stop. File order is execution order. Do not work on later tasks. Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints; a legacy schema-1 task may omit it. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
 
 End your final response with exactly these four single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
@@ -3594,6 +3716,32 @@ report_details() {
   ' "$details_report"
 }
 
+latest_julien_escalation() {
+  escalation_plan_dir=$1
+  LATEST_JULIEN_ESCALATION=""
+  for escalation_candidate in "$escalation_plan_dir/reviews/"*.md; do
+    [ -f "$escalation_candidate" ] || continue
+    LATEST_JULIEN_ESCALATION=$escalation_candidate
+  done
+  [ -n "$LATEST_JULIEN_ESCALATION" ]
+}
+
+maurice_escalation_evidence() {
+  escalation_report=$1
+  printf '\n--- Retained Julien escalation evidence ---\n'
+  sed -n '1,$p' "$escalation_report"
+  escalation_mort_report=$(sed -n 's/^Mort report: `\(.*\)`$/\1/p' "$escalation_report" | sed -n '1p')
+  case "$escalation_mort_report" in
+    "$ROOT"/.lemurs/plans/*/runs/*.md)
+      if [ -f "$escalation_mort_report" ]; then
+        printf '\n--- Triggering Mort evidence ---\n'
+        maurice_recovery_report "$escalation_mort_report"
+      fi
+      ;;
+  esac
+  printf '\nUse this retained evidence to present the consequential unresolved decision to the user. Reinspect the repository where needed, then ask rather than inventing the missing preference.\n'
+}
+
 reset_blocked_task() {
   reset_file=$1
   reset_id=$2
@@ -3651,6 +3799,7 @@ write_julien_escalation_report() {
       printf '\n### Prior reviews\n\n%s\n' "$JULIEN_REVIEW_HISTORY"
     fi
     printf '\n## User decision required\n\n%s\n' "$JULIEN_USER_DECISION"
+    printf '\n## Next step\n\nRun `lemurs maurice %s`; Maurice will use this report and the triggering Mort evidence to resolve the decision interactively.\n' "$JULIEN_PLAN"
   } >"$escalation_tmp" || {
     rm -f "$escalation_tmp"
     die "cannot write Julien escalation report"
@@ -3670,7 +3819,7 @@ julien_escalate() {
   finish_julien_revision_history escalated "${JULIEN_ESCALATION_REPORT#"$ROOT"/}"
   warn "Julien escalated $JULIEN_TASK_ID: $JULIEN_ESCALATION_REASON"
   run_lifecycle "Julien escalation: $JULIEN_ESCALATION_REASON"
-  run_lifecycle "Next: $JULIEN_USER_DECISION"
+  run_lifecycle "Next: run 'lemurs maurice $JULIEN_PLAN' to decide: $JULIEN_USER_DECISION"
   run_lifecycle "Review: $JULIEN_ESCALATION_REPORT"
   julien_run_summary escalated
   return 1
@@ -3688,7 +3837,7 @@ $(sed -n '1,$p' "$JULIEN_PLAN_FILE")
 --- Selected task ---
 $task_text
 
-Execute exactly this one task in a fresh autonomous session, then stop. File order is execution order. Do not work on later tasks. You may make routine implementation decisions, but missing product, architectural, or scope decisions must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+Execute exactly this one task in a fresh autonomous session, then stop. File order is execution order. Do not work on later tasks. Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints; a legacy schema-1 task may omit it. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
 
 End your final response with exactly these four single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
@@ -3750,8 +3899,16 @@ LEMURS_DETAILS: blocker or retry details, or none"
 }
 
 julien_run_maurice_recovery() {
+  validate_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" "lemurs: warning" || return 1
   validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" || return 1
+  validate_schema2_approaches "$JULIEN_REVISION_FILE" "lemurs: warning" || return 1
   rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
+  JULIEN_RECOVERY_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-recovery.XXXXXX") || return 1
+  cp "$JULIEN_REVISION_FILE" "$JULIEN_RECOVERY_BACKUP" || {
+    rm -f "$JULIEN_RECOVERY_BACKUP"
+    JULIEN_RECOVERY_BACKUP=""
+    return 1
+  }
   build_base_prompt maurice "$JULIEN_AGENT"
   PROMPT="$PROMPT
 
@@ -3785,7 +3942,7 @@ $(sed -n '1,$p' "$JULIEN_REVISION_FILE")
 --- Prior Julien reviews ---
 ${JULIEN_REVIEW_HISTORY:-None.}
 
-This is an autonomous recovery turn. Diagnose the evidenced blocker and edit only revision.md into the narrowest recovery proposal consistent with the already approved goal, acceptance criteria, scope, and task-complexity upper bound. Preserve completed work, stable task IDs, created metadata, task_complexity metadata, and verification strength. Do not make a new product or scope decision, implement code, or ask the user questions. Leave the candidate status as draft. Julien will review it independently."
+This is an autonomous recovery turn. Diagnose the evidenced blocker and edit only revision.md into the narrowest recovery proposal consistent with the already approved goal, acceptance criteria, scope, schema, task approaches, and task-complexity upper bound. Preserve completed work, stable task IDs, created metadata, task_complexity metadata, schema, and verification strength. Never solicit or resolve a new user preference. If recovery needs a consequential user decision, return blocked and identify it; do not invent it, implement code, or ask the user questions. Leave the candidate status as draft. Julien will review it independently."
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-maurice.XXXXXX") || die "cannot create Maurice output capture"
   if [ "$JULIEN_REVIEW_RESPONSES" -eq 0 ]; then
     run_lifecycle "Maurice proposal for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
@@ -3814,16 +3971,27 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   ROLE_OUTPUT_FILE=""
   if [ "$julien_maurice_status" -ne 0 ]; then
     restore_task_complexity "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" 2>/dev/null || true
+    set_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" 2>/dev/null || true
+    cp "$JULIEN_RECOVERY_BACKUP" "$JULIEN_REVISION_FILE" 2>/dev/null || true
+    rm -f "$JULIEN_RECOVERY_BACKUP"
+    JULIEN_RECOVERY_BACKUP=""
     return "$julien_maurice_status"
   fi
-  [ -f "$JULIEN_REVISION_FILE" ] || return 1
-  rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
-  if ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY"; then
-    restore_task_complexity "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" 2>/dev/null || true
+  if [ ! -f "$JULIEN_REVISION_FILE" ] ||
+    ! rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" ||
+    ! validate_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" "lemurs: warning" ||
+    ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" ||
+    ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED" ||
+    ! validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" "$JULIEN_PLAN_SCHEMA" ||
+    ! validate_schema2_approaches "$JULIEN_REVISION_FILE" "lemurs: warning"; then
+    cp "$JULIEN_RECOVERY_BACKUP" "$JULIEN_REVISION_FILE" 2>/dev/null || true
+    rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" 2>/dev/null || true
+    rm -f "$JULIEN_RECOVERY_BACKUP"
+    JULIEN_RECOVERY_BACKUP=""
     return 1
   fi
-  validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED" || return 1
-  validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" || return 1
+  rm -f "$JULIEN_RECOVERY_BACKUP"
+  JULIEN_RECOVERY_BACKUP=""
   run_lifecycle "Maurice proposal ready: $JULIEN_REVISION_FILE"
 }
 
@@ -3854,7 +4022,7 @@ ${JULIEN_REVIEW_HISTORY:-None.}
 Review round: $JULIEN_REVIEW_RESPONSES of $JULIEN_REVIEW_ROUNDS
 Repeated identical blocker evidence: $JULIEN_REPEATED_BLOCKER
 
-Review read-only and independently. Do not modify any file. Approve only when evidence shows the draft is the narrowest in-scope recovery, preserves the approved goal, completed work, acceptance strength, verification requirements, and exact task_complexity metadata, and resolves the blocker without inventing a preference. Reject any recovery that exceeds or silently raises the approved task-complexity upper bound. Request revision when Maurice can correct an evidenced defect within the remaining response-round budget. Escalate any new product preference, scope broadening, weakened acceptance or verification, unsupported proposal, repeated unresolved blocker, or exhausted limit.
+Review read-only and independently. Do not modify any file. Approve only when evidence shows the draft is the narrowest in-scope recovery, preserves the approved goal, completed work, schema, required schema-2 approaches, acceptance strength, verification requirements, and exact task_complexity metadata, and resolves the blocker without inventing a preference. Reject any recovery that exceeds or silently raises the approved task-complexity upper bound. Request revision when Maurice can correct an evidenced defect within the remaining response-round budget. Escalate any new product preference, scope broadening, weakened acceptance or verification, unsupported proposal, repeated unresolved blocker, or exhausted limit. Never solicit or decide a new user preference; direct escalation to an interactive 'lemurs maurice $JULIEN_PLAN' meeting.
 
 End with exactly these three single-line fields:
 LEMURS_REVIEW: approve|revise|escalate
@@ -3893,6 +4061,9 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
 }
 
 julien_apply_revision() {
+  if ! validate_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" "lemurs: warning"; then
+    return 1
+  fi
   if ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED"; then
     return 1
   fi
@@ -4046,6 +4217,7 @@ cmd_julien() {
   acquire_plan_lock "$JULIEN_PLAN"
   [ "$(plan_status "$JULIEN_PLAN_FILE")" = active ] || die "Julien accepts active plans only"
   validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" || die "active plan failed validation"
+  JULIEN_PLAN_SCHEMA=$(plan_schema "$JULIEN_PLAN_FILE")
   JULIEN_CREATED_PRESENT=0
   JULIEN_CREATED=""
   if JULIEN_CREATED=$(frontmatter_value "$JULIEN_PLAN_FILE" created 2>/dev/null); then JULIEN_CREATED_PRESENT=1; fi
@@ -4187,10 +4359,19 @@ cmd_julien() {
     if [ ! -f "$JULIEN_REVISION_FILE" ]; then
       cp "$JULIEN_PLAN_FILE" "$JULIEN_REVISION_FILE" || die "cannot create recovery revision"
     fi
+    set_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" || die "cannot preserve recovery revision schema"
     rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || die "cannot normalize recovery revision"
     JULIEN_REVIEW_RESPONSES=0
     if ! julien_run_maurice_recovery; then
       julien_escalate "Maurice recovery failed or produced an invalid draft." "The autonomous Maurice session did not produce a reviewable recovery revision." "Decide whether to edit or discard the retained revision before rerunning Julien."
+      release_lock
+      cleanup_mort
+      return 1
+    fi
+    if [ "$julien_recovery_result" = blocked ]; then
+      julien_recovery_user_decision=$julien_recovery_details
+      [ "$julien_recovery_user_decision" != none ] || julien_recovery_user_decision="Decide the consequential product, scope, architecture, interface, compatibility, security, acceptance, or verification question identified by Maurice."
+      julien_escalate "Maurice identified a consequential user decision." "$julien_recovery_summary" "$julien_recovery_user_decision"
       release_lock
       cleanup_mort
       return 1
@@ -4232,6 +4413,14 @@ cmd_julien() {
           run_lifecycle "Next: request Maurice response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS"
           if ! julien_run_maurice_recovery; then
             julien_escalate "Maurice failed to answer Julien's requested revision." "$JULIEN_REVIEW_FEEDBACK" "Decide how to revise the retained recovery proposal for $JULIEN_TASK_ID."
+            release_lock
+            cleanup_mort
+            return 1
+          fi
+          if [ "$julien_recovery_result" = blocked ]; then
+            julien_recovery_user_decision=$julien_recovery_details
+            [ "$julien_recovery_user_decision" != none ] || julien_recovery_user_decision="Decide the consequential product, scope, architecture, interface, compatibility, security, acceptance, or verification question identified by Maurice."
+            julien_escalate "Maurice identified a consequential user decision." "$julien_recovery_summary" "$julien_recovery_user_decision"
             release_lock
             cleanup_mort
             return 1

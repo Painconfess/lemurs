@@ -113,6 +113,27 @@ sequence_value() {
   }'
 }
 
+enrich_unfinished_approaches() {
+  approach_file=$1
+  awk '
+    /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      state = $3
+      gsub(/[\[\]]/, "", state)
+      unfinished = (state == "pending" || state == "blocked")
+      has_approach = 0
+    }
+    unfinished && /^-[[:space:]]*Approach:[[:space:]]*$/ { has_approach = 1 }
+    unfinished && !has_approach && /^-[[:space:]]*Done when:/ {
+      print "- Approach:"
+      print "  - Follow the existing component boundaries and implement the objective in dependency order."
+      print "  - Preserve current behavior and cover the changed success and failure paths with focused tests."
+      has_approach = 1
+    }
+    { print }
+  ' "$approach_file" >"$approach_file.tmp"
+  mv -f "$approach_file.tmp" "$approach_file"
+}
+
 case "$prompt" in
   *"--- Retrospective draft ---"*)
     mock_pause retrospective
@@ -230,6 +251,14 @@ EOF
         sed -e 's/^status: .*/status: draft/' -e 's/### T001 \[blocked\]/### T001 [pending]/' -e 's/### T002 \[blocked\]/### T002 [pending]/' -e 's/### T003 \[blocked\]/### T003 [pending]/' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
+      remove_approach)
+        awk '
+          /^-[[:space:]]*Approach:[[:space:]]*$/ { removing = 1; next }
+          removing && /^[[:space:]][[:space:]]+-[[:space:]]/ { next }
+          { removing = 0; print }
+        ' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
       broaden_scope)
         sed -e 's/^status: .*/status: draft/' -e 's/- Includes:/- Includes: unrelated product expansion and/' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
@@ -274,7 +303,7 @@ EOF
         plan_task_complexity_line=$(sed -n 's/^task_complexity:[[:space:]]*/task_complexity: /p' "$plan_file" | sed -n '1p')
         cat >"$plan_file" <<EOF
 ---
-lemurs: 1
+lemurs: 2
 name: $plan_name
 status: active
 $plan_task_complexity_line
@@ -302,6 +331,9 @@ Deliver the tested outcome.
 
 ### T001 [pending] Implement the first objective
 - Change: Add the first cohesive behavior.
+- Approach:
+  - Extend the existing component boundary, then connect the dependent behavior.
+  - Preserve compatibility and cover success and expected failure paths with focused tests.
 - Done when: The first behavior works.
 - Verify: Run its focused tests.
 EOF
@@ -310,6 +342,8 @@ EOF
 
 ### T002 [pending] Implement the second objective
 - Change: Add the dependent behavior.
+- Approach:
+  - Implement the dependent behavior through the established interface and test its integration.
 - Done when: The dependent behavior works.
 - Verify: Run its focused tests.
 EOF
@@ -319,14 +353,41 @@ EOF
 
 ### T003 [pending] Implement the third objective
 - Change: Add the final dependent behavior.
+- Approach:
+  - Complete the final dependency in sequence and verify its observable behavior.
 - Done when: The final behavior works.
 - Verify: Run its focused tests.
 EOF
         fi
         ;;
+      approve_existing)
+        awk -v defect="${MOCK_APPROACH_DEFECT:-none}" '
+          /^status:[[:space:]]*/ { print "status: active"; next }
+          $0 == "## Open Questions" { skip_questions = 1; next }
+          skip_questions && $0 == "## Tasks" {
+            skip_questions = 0
+            print
+            next
+          }
+          skip_questions { next }
+          skip_approach {
+            if ($0 ~ /^[[:space:]][[:space:]]+-[[:space:]]/) next
+            skip_approach = 0
+          }
+          /^-[[:space:]]*Approach:[[:space:]]*$/ && defect != "none" {
+            if (defect == "empty") print "- Approach:"
+            if (defect == "malformed") print "- Approach: inline text is not a nested approach"
+            skip_approach = 1
+            next
+          }
+          { print }
+        ' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
       unblock)
         sed -e 's/^status: .*/status: active/' -e 's/### T001 \[blocked\]/### T001 [pending]/' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
+        enrich_unfinished_approaches "$plan_file"
         ;;
       mutate_done)
         sed 's/immutable completed behavior/changed completed behavior/' "$plan_file" >"$plan_file.tmp"
@@ -351,10 +412,13 @@ EOF
 
 ### T003 [pending] Verify the independent integration seam
 - Change: Cover the separately testable integration behavior.
+- Approach:
+  - Exercise the integration boundary independently while preserving the narrowed mechanism.
 - Done when: The integration seam behaves as specified.
 - Verify: Run the focused integration tests.
 EOF
         mv -f "$plan_file.tmp" "$plan_file"
+        enrich_unfinished_approaches "$plan_file"
         ;;
       request_delete)
         sed 's/^status: .*/status: delete-requested/' "$plan_file" >"$plan_file.tmp"
@@ -1172,12 +1236,168 @@ test_maurice_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "refer to yourself as Maurice" || return 1
   assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
   assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
+  assert_contains "$MOCK_LOG" "exhaust relevant code, tests, configuration" || return 1
+  assert_contains "$MOCK_LOG" "remaining uncertainty could materially change behavior" || return 1
+  assert_contains "$MOCK_LOG" "viable choices and their consequences" || return 1
+  assert_contains "$MOCK_LOG" "single request for approval of the complete plan" || return 1
+  assert_contains "$MOCK_LOG" "walk through scope, shared decisions, task order, implementation approaches" || return 1
   assert_output_not_contains "$maurice_output" "Approve and activate this plan?" || return 1
   assert_output_not_contains "$maurice_output" "Approve and apply this revision?" || return 1
   case "$maurice_output" in *"Starting the meeting with Maurice for instructed..."*) ;; *) fail "Maurice start message was not reported naturally"; return 1 ;; esac
   supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"
+}
+
+test_schema2_approach_contract_and_execution_prompts() {
+  new_repo "schema 2 approach contract"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new structured-draft >/dev/null || return 1
+  structured_draft="$TEST_REPO/.lemurs/plans/structured-draft/plan.md"
+  assert_contains "$structured_draft" "lemurs: 2" || return 1
+  assert_contains "$structured_draft" "- Approach:" || return 1
+  assert_contains "$structured_draft" "  - Identify the relevant components or interfaces and the implementation sequence." || return 1
+
+  for approach_defect in missing empty malformed; do
+    defect_plan="approach-$approach_defect"
+    if env HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_APPROACH_DEFECT="$approach_defect" \
+      "$LEMURS" maurice --new "$defect_plan" >/dev/null 2>&1; then
+      fail "schema-2 activation accepted a $approach_defect approach"
+      return 1
+    fi
+    defect_file="$TEST_REPO/.lemurs/plans/$defect_plan/plan.md"
+    assert_contains "$defect_file" "lemurs: 2" || return 1
+    assert_contains "$defect_file" "status: draft" || return 1
+  done
+
+  activate_plan approach-prompts 2 || return 1
+  prompt_plan="$TEST_REPO/.lemurs/plans/approach-prompts/plan.md"
+  assert_contains "$prompt_plan" "lemurs: 2" || return 1
+  assert_contains "$prompt_plan" "  - Extend the existing component boundary, then connect the dependent behavior." || return 1
+  assert_contains "$prompt_plan" "  - Preserve compatibility and cover success and expected failure paths with focused tests." || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort approach-prompts --autonomous --one-task >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--- Selected task ---" || return 1
+  assert_contains "$MOCK_LOG" "  - Extend the existing component boundary, then connect the dependent behavior." || return 1
+  assert_contains "$MOCK_LOG" "  - Preserve compatibility and cover success and expected failure paths with focused tests." || return 1
+  assert_contains "$MOCK_LOG" "treat the selected task's Approach as binding for behavior, architecture, interfaces, and constraints." || return 1
+  assert_contains "$MOCK_LOG" "Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints" || return 1
+  assert_contains "$MOCK_LOG" "adapt stale names, paths, or local mechanics" || return 1
+  assert_contains "$MOCK_LOG" "report any such adaptation in the implementation summary" || return 1
+  assert_contains "$MOCK_LOG" 'report `blocked` rather than silently replanning' || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien approach-prompts >/dev/null || return 1
+  assert_contains "$prompt_plan" "status: completed" || return 1
+  assert_contains "$MOCK_LOG" "treat the selected task's Approach as binding for behavior, architecture, interfaces, and constraints." || return 1
+  assert_contains "$MOCK_LOG" "Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints" || return 1
+}
+
+test_schema1_interactive_upgrade_preserves_completed_tasks() {
+  new_repo "schema 1 interactive upgrade"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  for legacy_kind in draft active; do
+    legacy_name="legacy-$legacy_kind-upgrade"
+    legacy_dir="$TEST_REPO/.lemurs/plans/$legacy_name"
+    mkdir -p "$legacy_dir/runs"
+    cat >"$legacy_dir/plan.md" <<EOF
+---
+lemurs: 1
+name: $legacy_name
+status: $legacy_kind
+updated: 2026-07-17T10:00:00Z
+---
+
+# Legacy upgrade
+
+## Goal
+Upgrade interactive planning without rewriting completed work.
+
+## Acceptance Criteria
+- The unfinished task gains an implementation approach.
+
+## Scope
+- Includes: the interactive candidate.
+- Excludes: completed-task edits.
+
+## Decisions
+- Preserve completed task history.
+
+## Tasks
+
+### T001 [done] Preserve the completed task
+- Change: Keep this exact completed task body.
+- Done when: Its bytes remain identical.
+- Verify: Compare the task section before and after.
+
+### T002 [pending] Enrich the unfinished task
+- Change: Add a concrete implementation approach.
+- Done when: The schema-2 task is implementation-ready.
+- Verify: Validate and execute the upgraded plan.
+EOF
+    awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$legacy_dir/plan.md" >"$TEST_HOME/$legacy_name.before"
+    env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice "$legacy_name" >/dev/null || return 1
+    awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$legacy_dir/plan.md" >"$TEST_HOME/$legacy_name.after"
+    cmp -s "$TEST_HOME/$legacy_name.before" "$TEST_HOME/$legacy_name.after" || fail "$legacy_kind upgrade changed a completed task section" || return 1
+    assert_contains "$legacy_dir/plan.md" "lemurs: 2" || return 1
+    assert_contains "$legacy_dir/plan.md" "### T002 [pending]" || return 1
+    assert_contains "$legacy_dir/plan.md" "- Approach:" || return 1
+  done
+}
+
+test_recovery_schema_preservation_and_maurice_handoff() {
+  new_repo "recovery schema and Maurice handoff"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  write_active_plan legacy-schema-recovery 2026-07-17T10:00:00Z
+  legacy_state="$TEST_HOME/legacy-schema-recovery-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$legacy_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done MOCK_REVIEW=approve \
+    "$LEMURS" julien legacy-schema-recovery >/dev/null || return 1
+  legacy_plan="$TEST_REPO/.lemurs/plans/legacy-schema-recovery/plan.md"
+  assert_contains "$legacy_plan" "lemurs: 1" || return 1
+  assert_not_contains "$legacy_plan" "- Approach:" || return 1
+
+  activate_plan schema2-recovery-handoff || return 1
+  : >"$MOCK_LOG"
+  if recovery_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_RECOVERY_ACTION=remove_approach \
+    "$LEMURS" julien schema2-recovery-handoff 2>&1); then
+    fail "schema-2 recovery removed a required approach"
+    return 1
+  fi
+  recovery_dir="$TEST_REPO/.lemurs/plans/schema2-recovery-handoff"
+  assert_contains "$recovery_dir/plan.md" "lemurs: 2" || return 1
+  assert_contains "$recovery_dir/revision.md" "lemurs: 2" || return 1
+  assert_contains "$recovery_dir/revision.md" "- Approach:" || return 1
+  assert_not_contains "$MOCK_LOG" "--- Julien independent review ---" || return 1
+  assert_output_contains "$recovery_output" "lemurs maurice schema2-recovery-handoff" || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice schema2-recovery-handoff >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--- Retained Julien escalation evidence ---" || return 1
+  assert_contains "$MOCK_LOG" "--- Triggering Mort evidence ---" || return 1
+  assert_contains "$MOCK_LOG" "User decision required" || return 1
+  assert_contains "$MOCK_LOG" "ask rather than inventing the missing preference" || return 1
+
+  activate_plan autonomous-preference-handoff || return 1
+  : >"$MOCK_LOG"
+  if preference_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_RECOVERY_RESULT=blocked \
+    MOCK_RECOVERY_SUMMARY="a compatibility choice is not approved" \
+    MOCK_RECOVERY_DETAILS="choose whether the legacy interface remains supported" \
+    "$LEMURS" julien autonomous-preference-handoff 2>&1); then
+    fail "autonomous recovery resolved a new user preference"
+    return 1
+  fi
+  assert_not_contains "$MOCK_LOG" "--- Julien independent review ---" || return 1
+  assert_output_contains "$preference_output" "Maurice identified a consequential user decision." || return 1
+  assert_output_contains "$preference_output" "lemurs maurice autonomous-preference-handoff" || return 1
+  preference_review=$(find "$TEST_REPO/.lemurs/plans/autonomous-preference-handoff/reviews" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$preference_review" "choose whether the legacy interface remains supported" || return 1
 }
 
 test_claude_starts_maurice_without_synthetic_prompt() {
@@ -1544,7 +1764,8 @@ test_created_metadata_is_immutable() {
   created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file")
   updated=$(sed -n 's/^updated:[[:space:]]*//p' "$plan_file")
   [ -n "$created" ] || fail "new plan is missing created timestamp" || return 1
-  assert_equals "$created" "$updated" || return 1
+  [ -n "$updated" ] || fail "failed Maurice session removed the updated timestamp" || return 1
+  [[ "$updated" < "$created" ]] && fail "updated timestamp precedes plan creation" && return 1
 
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice creation-time >/dev/null || return 1
   assert_contains "$plan_file" "created: $created" || return 1
@@ -3087,7 +3308,7 @@ test_retrospective_selection_options_and_prompt() {
   activate_plan active-plan || return 1
   complete_plan completed-old || return 1
   complete_plan completed-latest || return 1
-  sed 's/^updated: .*/updated: 2026-07-22T23:59:59Z/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" || return 1
+  sed 's/^updated: .*/updated: 2099-12-31T23:59:59Z/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" || return 1
   mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
 
   : >"$MOCK_LOG"
@@ -3373,6 +3594,9 @@ run_test "Mort reasoning-effort validation and help" test_mort_reasoning_effort_
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
+run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
+run_test "interactive schema-1 candidates upgrade without changing completed tasks" test_schema1_interactive_upgrade_preserves_completed_tasks
+run_test "autonomous recovery preserves schema and hands decisions to Maurice" test_recovery_schema_preservation_and_maurice_handoff
 run_test "Claude Maurice uses hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
