@@ -255,11 +255,12 @@ EOF
     followup_result=$(sequence_value MOCK_FOLLOWUP_RESULT_SEQUENCE "${MOCK_FOLLOWUP_RESULT:-proposed}")
     case "${MOCK_FOLLOWUP_ACTION:-propose}" in
       propose)
+        plan_schema=$(sed -n 's/^lemurs:[[:space:]]*//p' "$plan_file" | sed -n '1p')
         plan_created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file" | sed -n '1p')
         plan_task_complexity=$(sed -n 's/^task_complexity:[[:space:]]*//p' "$plan_file" | sed -n '1p')
         cat >"$plan_file" <<EOF
 ---
-lemurs: 1
+lemurs: $plan_schema
 name: $plan_name
 status: draft
 task_complexity: $plan_task_complexity
@@ -287,6 +288,9 @@ Close the evidenced acceptance shortfall within the approved root goal.
 
 ### T001 [pending] Close the evidenced shortfall
 - Change: Implement the bounded behavior identified by the retrospective.
+- Approach:
+  - Follow the existing component boundaries and implement the evidenced shortfall in dependency order.
+  - Preserve current behavior and cover the changed success and failure paths with focused tests.
 - Done when: The unresolved acceptance criterion is fully achieved.
 - Verify: Run the focused and regression checks required by the root plan.
 EOF
