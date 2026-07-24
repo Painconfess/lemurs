@@ -966,7 +966,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.12.0" || return 1
+  assert_equals "$installed_version" "lemurs 1.13.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
