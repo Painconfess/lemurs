@@ -52,6 +52,22 @@ New Maurice drafts use plan schema 2. Maurice inspects relevant code, tests, con
 
 Schema-1 active and completed plans remain executable and retrospectable without migration. Opening a schema-1 draft or an interactive revision candidate with Maurice upgrades the candidate to schema 2; every unfinished task must gain a valid approach before activation, while completed task sections remain byte-for-byte unchanged. Autonomous Julien recovery instead preserves the active plan's schema.
 
+## Interactive follow-up plans
+
+Create a related plan from an explicit completed parent, the most recently updated completed plan, or the completed-plan chooser:
+
+```bash
+lemurs maurice email-registration --follow-up
+lemurs maurice --latest --follow-up
+lemurs maurice --follow-up
+```
+
+`--follow-up` cannot be combined with `--new` or `--retro`. It retains the normal Maurice provider options and inherits the parent's effective task-complexity profile unless `--task-complexity` overrides it. Generated names share Julien's first-unused `ROOT-followup-N` namespace. Selecting the root creates another first-generation sibling; selecting a completed follow-up creates a causal child whose name still uses the root.
+
+Follow-up ancestry is structural, not a failure verdict. Interactive Maurice receives the validated root, completed immediate parent, lineage, and selected source retrospective, but the human may approve related work beyond the parent's acceptance criteria or the root's original scope. Bug fixes, enhancements, acceptance shortfalls, and other related work therefore use the same `--follow-up` workflow rather than a separate bug-fix mode.
+
+New interactive drafts retain editable `history/origin-candidate.md` metadata. Maurice may change only `source_retrospective`, either leaving it `none` or choosing one archived, completed retrospective belonging to the immediate parent and materially supporting the work. No verdict gate applies. Activation validates and atomically promotes the candidate to read-only `history/origin.md`; invalid lineage or evidence restores the last valid candidate and leaves the plan in draft. Julien-created origins remain immutable and require their archived retrospective, while retained Julien follow-up drafts can be resumed with ordinary `lemurs maurice PLAN`.
+
 ## Completed-plan retrospectives
 
 Run Maurice in retrospective mode with an explicit completed plan or the most recently updated completed plan:
@@ -240,9 +256,9 @@ With `--retro`, Julien accepts an active plan or resumes the closure loop from a
 
 The repository execution lock and every plan lock acquired along the chain remain held until the invocation ends. Lifecycle output and `lemurs follow` include audit, proposal, review, activation, transition, achieved-closure, and escalation events. Session and token totals cover Mort, Maurice, and Julien sessions across the entire chain. Retry, blocker, review, model, reasoning, commit, verbose, and follower settings carry across each transition.
 
-Without a plan argument, Maurice, Mort, Julien, and `delete-plan` show an interactive plan chooser. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
+Without a plan argument, Maurice, Mort, Julien, and `delete-plan` show an interactive plan chooser. `maurice --follow-up` limits that chooser to completed parents. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
-Lock contention is fail-fast. Normal Maurice planning locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. A Maurice retrospective holds both the repository execution lock and its target plan lock so the audited repository state cannot change through Mort or Julien during the meeting. Mort and Julien also hold both locks for their complete run: they remain mutually exclusive across the repository, and Maurice cannot open the plan they are executing. Initialization, project configuration, and direct plan deletion require the repository lock; direct deletion additionally locks its target plan. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Maurice-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
+Lock contention is fail-fast. Normal Maurice planning locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. Interactive follow-up planning holds the validated root, immediate-parent, and generated-child plan locks in stable ancestry order without taking the repository execution lock, so unrelated plan families remain available. A Maurice retrospective holds both the repository execution lock and its target plan lock so the audited repository state cannot change through Mort or Julien during the meeting. Mort and Julien also hold both locks for their complete run: they remain mutually exclusive across the repository, and Maurice cannot open the plan they are executing. Initialization, project configuration, and direct plan deletion require the repository lock; direct deletion additionally locks its target plan. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Maurice-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
 
 `list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
 

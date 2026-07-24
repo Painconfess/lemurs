@@ -56,6 +56,11 @@ JULIEN_PROTECTED_PLAN_FILE=""
 JULIEN_EDITABLE_BACKUP=""
 JULIEN_EDITABLE_FILE=""
 JULIEN_EDITABLE_RESTORE=0
+MAURICE_ORIGIN_CANDIDATE_BACKUP=""
+MAURICE_ORIGIN_CANDIDATE_FILE=""
+MAURICE_ORIGIN_CANDIDATE_RESTORE=0
+MAURICE_PROTECTED_ORIGIN_FILES=()
+MAURICE_PROTECTED_ORIGIN_BACKUPS=()
 
 say() {
   printf '%s\n' "$*"
@@ -195,6 +200,7 @@ Usage:
   lemurs maurice [PLAN] [OPTIONS]
   lemurs maurice --new PLAN [OPTIONS]
   lemurs maurice --latest [OPTIONS]
+  lemurs maurice [PLAN|--latest] --follow-up [OPTIONS]
   lemurs maurice [PLAN|--latest] --retro [OPTIONS]
 
 Arguments:
@@ -203,6 +209,7 @@ Arguments:
 Options:
   --new PLAN                    Create a new draft plan.
   --latest                      Open the most recently updated eligible plan.
+  --follow-up                   Create a related plan from a completed parent.
   --retro                       Review a completed plan and save a retrospective.
   --task-complexity COMPLEXITY  Set the plan's task-splitting upper bound.
   --agent AGENT                 Use codex or claude for this meeting.
@@ -220,9 +227,10 @@ Accepted values and defaults:
              preserve their stored value when the option is omitted, and
              legacy plans without one behave as normal. This per-plan task
              upper bound is independent of provider models and reasoning.
-  PLAN   Maurice accepts draft and active plans normally. Retrospective mode
-         accepts completed plans only, and its chooser and --latest selection
-         are limited to completed plans.
+  PLAN   Maurice accepts draft and active plans normally. Follow-up and
+         retrospective modes accept completed plans only, and their chooser
+         and --latest selection are limited to completed plans. A follow-up
+         inherits the parent's task complexity unless explicitly overridden.
 
 Examples:
   lemurs maurice --new email-registration
@@ -231,6 +239,8 @@ Examples:
   lemurs maurice email-registration --agent claude
   lemurs maurice email-registration --model default
   lemurs maurice --latest
+  lemurs maurice email-registration --follow-up
+  lemurs maurice --latest --follow-up --task-complexity low
   lemurs maurice email-registration --retro
   lemurs maurice --latest --retro
 EOF
@@ -599,6 +609,47 @@ cleanup_julien_protection() {
   JULIEN_EDITABLE_RESTORE=0
 }
 
+cleanup_maurice_lineage_protection() {
+  if [ "$MAURICE_ORIGIN_CANDIDATE_RESTORE" -eq 1 ] &&
+     [ -n "$MAURICE_ORIGIN_CANDIDATE_BACKUP" ] &&
+     [ -f "$MAURICE_ORIGIN_CANDIDATE_BACKUP" ] &&
+     [ -n "$MAURICE_ORIGIN_CANDIDATE_FILE" ]; then
+    candidate_replacement="$MAURICE_ORIGIN_CANDIDATE_FILE.replacement.$$"
+    if cp "$MAURICE_ORIGIN_CANDIDATE_BACKUP" "$candidate_replacement" 2>/dev/null &&
+       mv -f "$candidate_replacement" "$MAURICE_ORIGIN_CANDIDATE_FILE" 2>/dev/null; then
+      warn "restored the last valid follow-up origin candidate"
+    else
+      rm -f "$candidate_replacement" 2>/dev/null || true
+      warn "could not restore the follow-up origin candidate"
+    fi
+  fi
+  protected_origin_index=0
+  while [ "$protected_origin_index" -lt "${#MAURICE_PROTECTED_ORIGIN_FILES[@]}" ]; do
+    protected_origin_file=${MAURICE_PROTECTED_ORIGIN_FILES[$protected_origin_index]}
+    protected_origin_backup=${MAURICE_PROTECTED_ORIGIN_BACKUPS[$protected_origin_index]}
+    if [ -f "$protected_origin_backup" ] &&
+       { [ ! -f "$protected_origin_file" ] || ! cmp -s "$protected_origin_backup" "$protected_origin_file"; }; then
+      protected_origin_replacement="$protected_origin_file.replacement.$$"
+      if cp "$protected_origin_backup" "$protected_origin_replacement" 2>/dev/null &&
+         mv -f "$protected_origin_replacement" "$protected_origin_file" 2>/dev/null; then
+        chmod 444 "$protected_origin_file" 2>/dev/null || true
+        warn "restored immutable follow-up origin metadata"
+      else
+        rm -f "$protected_origin_replacement" 2>/dev/null || true
+        warn "could not restore immutable follow-up origin metadata"
+      fi
+    fi
+    rm -f "$protected_origin_backup" 2>/dev/null || true
+    protected_origin_index=$((protected_origin_index + 1))
+  done
+  rm -f "$MAURICE_ORIGIN_CANDIDATE_BACKUP" 2>/dev/null || true
+  MAURICE_ORIGIN_CANDIDATE_BACKUP=""
+  MAURICE_ORIGIN_CANDIDATE_FILE=""
+  MAURICE_ORIGIN_CANDIDATE_RESTORE=0
+  MAURICE_PROTECTED_ORIGIN_FILES=()
+  MAURICE_PROTECTED_ORIGIN_BACKUPS=()
+}
+
 run_event_emit() {
   event_kind=$1
   shift
@@ -638,11 +689,12 @@ signal_exit() {
   cleanup_mort
   cleanup_retrospective
   cleanup_julien_protection
+  cleanup_maurice_lineage_protection
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -671,6 +723,20 @@ acquire_plan_lock() {
   plan_lock_dir="$plan_lock_parent/$requested_plan"
   if ! try_acquire_lock "$plan_lock_dir"; then
     die "plan '$requested_plan' is locked by another Lemurs process: $plan_lock_dir"
+  fi
+}
+
+acquire_followup_plan_locks() {
+  followup_lock_root=$1
+  followup_lock_parent=$2
+  followup_lock_child=$3
+  acquire_plan_lock "$followup_lock_root"
+  if [ "$followup_lock_parent" != "$followup_lock_root" ]; then
+    acquire_plan_lock "$followup_lock_parent"
+  fi
+  if [ "$followup_lock_child" != "$followup_lock_root" ] &&
+     [ "$followup_lock_child" != "$followup_lock_parent" ]; then
+    acquire_plan_lock "$followup_lock_child"
   fi
 }
 
@@ -816,6 +882,13 @@ resolve_setting() {
 validate_plan_name() {
   case "$1" in
     ""|*[!a-z0-9-]*|-*|*-) die "unsafe plan name '$1'; use lowercase letters, digits, and interior hyphens" ;;
+  esac
+}
+
+valid_plan_name() {
+  case "$1" in
+    ""|*[!a-z0-9-]*|-*|*-) return 1 ;;
+    *) return 0 ;;
   esac
 }
 
@@ -2043,6 +2116,307 @@ archive_retrospective() {
   RETROSPECTIVE_ARCHIVE=$retrospective_archive
 }
 
+validate_followup_source() {
+  source_parent=$1
+  source_value=$2
+  if [ "$source_value" = none ]; then
+    return 0
+  fi
+  source_prefix=".lemurs/plans/$source_parent/retrospectives/"
+  case "$source_value" in
+    "$source_prefix"*.md) ;;
+    *)
+      warn "follow-up source_retrospective must be none or an archived retrospective for its immediate parent"
+      return 1
+      ;;
+  esac
+  source_name=${source_value#"$source_prefix"}
+  case "$source_name" in
+    ""|*/*)
+      warn "follow-up source_retrospective must name one archived retrospective file"
+      return 1
+      ;;
+  esac
+  source_file="$ROOT/$source_value"
+  if [ ! -f "$source_file" ] || [ -L "$source_file" ]; then
+    warn "follow-up source_retrospective does not identify a retained archive: $source_value"
+    return 1
+  fi
+  source_plan=$(frontmatter_value "$source_file" plan 2>/dev/null || true)
+  source_status=$(frontmatter_value "$source_file" status 2>/dev/null || true)
+  source_created=$(frontmatter_value "$source_file" created 2>/dev/null || true)
+  if [ "$source_plan" != "$source_parent" ] || [ "$source_status" != completed ]; then
+    warn "follow-up source_retrospective must be a completed report for its immediate parent"
+    return 1
+  fi
+  validate_retrospective_report "$source_file" "$source_parent" "$source_created" || {
+    warn "follow-up source_retrospective failed report validation"
+    return 1
+  }
+}
+
+read_followup_origin_metadata() {
+  origin_metadata_file=$1
+  origin_child_plan=$2
+  [ -f "$origin_metadata_file" ] || {
+    warn "follow-up origin metadata is missing: $origin_metadata_file"
+    return 1
+  }
+  if ! awk '
+    NR == 1 {
+      if ($0 != "---") exit 1
+      front = 1
+      next
+    }
+    front && $0 == "---" {
+      closed = 1
+      front = 0
+      next
+    }
+    front {
+      if ($0 ~ /^lemurs:[[:space:]]*/) schema++
+      else if ($0 ~ /^root_plan:[[:space:]]*/) root++
+      else if ($0 ~ /^parent_plan:[[:space:]]*/) parent++
+      else if ($0 ~ /^generation:[[:space:]]*/) generation++
+      else if ($0 ~ /^source_retrospective:[[:space:]]*/) source++
+      else if ($0 ~ /^created:[[:space:]]*/) created++
+      else if ($0 !~ /^[[:space:]]*$/) unknown++
+    }
+    END {
+      exit closed && schema == 1 && root == 1 && parent == 1 &&
+        generation == 1 && source == 1 && created == 1 && unknown == 0 ? 0 : 1
+    }
+  ' "$origin_metadata_file"; then
+    warn "follow-up origin frontmatter is malformed"
+    return 1
+  fi
+  origin_schema=$(frontmatter_value "$origin_metadata_file" lemurs 2>/dev/null || true)
+  origin_root=$(frontmatter_value "$origin_metadata_file" root_plan 2>/dev/null || true)
+  origin_parent=$(frontmatter_value "$origin_metadata_file" parent_plan 2>/dev/null || true)
+  origin_generation=$(frontmatter_value "$origin_metadata_file" generation 2>/dev/null || true)
+  origin_source=$(frontmatter_value "$origin_metadata_file" source_retrospective 2>/dev/null || true)
+  origin_created=$(frontmatter_value "$origin_metadata_file" created 2>/dev/null || true)
+  [ "$origin_schema" = 1 ] || {
+    warn "follow-up origin lemurs schema must be 1"
+    return 1
+  }
+  valid_plan_name "$origin_root" && valid_plan_name "$origin_parent" || {
+    warn "follow-up origin contains an unsafe root or parent plan name"
+    return 1
+  }
+  if [ "$origin_root" = "$origin_child_plan" ] || [ "$origin_parent" = "$origin_child_plan" ]; then
+    warn "follow-up origin cannot make a plan its own root or parent"
+    return 1
+  fi
+  case "$origin_generation" in
+    ""|0|0*|*[!0-9]*)
+      warn "follow-up origin generation must be a positive integer"
+      return 1
+      ;;
+  esac
+  valid_utc_timestamp "$origin_created" || {
+    warn "follow-up origin created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
+    return 1
+  }
+  validate_followup_source "$origin_parent" "$origin_source" || return 1
+  ORIGIN_ROOT_PLAN=$origin_root
+  ORIGIN_PARENT_PLAN=$origin_parent
+  ORIGIN_GENERATION=$origin_generation
+  ORIGIN_SOURCE_RETROSPECTIVE=$origin_source
+  ORIGIN_CREATED=$origin_created
+}
+
+validate_completed_lineage_plan() {
+  lineage_plan=$1
+  lineage_plan_file="$ROOT/.lemurs/plans/$lineage_plan/plan.md"
+  [ -f "$lineage_plan_file" ] || {
+    warn "follow-up lineage references a missing plan: $lineage_plan"
+    return 1
+  }
+  [ "$(plan_status "$lineage_plan_file")" = completed ] || {
+    warn "follow-up lineage parent must be completed: $lineage_plan"
+    return 1
+  }
+  validate_active_plan "$lineage_plan_file" "$lineage_plan" || {
+    warn "follow-up lineage references an invalid completed plan: $lineage_plan"
+    return 1
+  }
+}
+
+resolve_plan_lineage() {
+  lineage_selected_plan=$1
+  lineage_selected_origin="$ROOT/.lemurs/plans/$lineage_selected_plan/history/origin.md"
+  lineage_selected_candidate="$ROOT/.lemurs/plans/$lineage_selected_plan/history/origin-candidate.md"
+  LINEAGE_ROOT_PLAN=$lineage_selected_plan
+  LINEAGE_PARENT_PLAN=none
+  LINEAGE_GENERATION=0
+  LINEAGE_SOURCE_RETROSPECTIVE=none
+  if [ -f "$lineage_selected_candidate" ]; then
+    if [ -f "$lineage_selected_origin" ]; then
+      warn "follow-up plan has both authoritative and candidate origins"
+    else
+      warn "active or completed follow-up plan has an unpromoted origin candidate"
+    fi
+    return 1
+  fi
+  [ -f "$lineage_selected_origin" ] || return 0
+
+  read_followup_origin_metadata "$lineage_selected_origin" "$lineage_selected_plan" || return 1
+  lineage_root=$ORIGIN_ROOT_PLAN
+  lineage_immediate_parent=$ORIGIN_PARENT_PLAN
+  lineage_generation=$ORIGIN_GENERATION
+  lineage_source=$ORIGIN_SOURCE_RETROSPECTIVE
+  lineage_current_plan=$lineage_selected_plan
+  lineage_expected_generation=$lineage_generation
+  while [ "$lineage_expected_generation" -gt 0 ]; do
+    lineage_current_origin="$ROOT/.lemurs/plans/$lineage_current_plan/history/origin.md"
+    if [ -f "$ROOT/.lemurs/plans/$lineage_current_plan/history/origin-candidate.md" ]; then
+      warn "follow-up lineage contains an unpromoted origin candidate"
+      return 1
+    fi
+    read_followup_origin_metadata "$lineage_current_origin" "$lineage_current_plan" || return 1
+    if [ "$ORIGIN_ROOT_PLAN" != "$lineage_root" ] ||
+       [ "$ORIGIN_GENERATION" -ne "$lineage_expected_generation" ]; then
+      warn "follow-up lineage root or generation is inconsistent"
+      return 1
+    fi
+    validate_completed_lineage_plan "$ORIGIN_PARENT_PLAN" || return 1
+    if [ "$lineage_expected_generation" -eq 1 ]; then
+      if [ "$ORIGIN_PARENT_PLAN" != "$lineage_root" ]; then
+        warn "first-generation follow-up lineage must point directly to its root"
+        return 1
+      fi
+      if [ -f "$ROOT/.lemurs/plans/$lineage_root/history/origin.md" ]; then
+        warn "follow-up lineage root must not have its own origin metadata"
+        return 1
+      fi
+      if [ -f "$ROOT/.lemurs/plans/$lineage_root/history/origin-candidate.md" ]; then
+        warn "follow-up lineage root must not have origin candidate metadata"
+        return 1
+      fi
+    else
+      if [ "$ORIGIN_PARENT_PLAN" = "$lineage_root" ]; then
+        warn "recursive follow-up lineage skipped a generation"
+        return 1
+      fi
+      if [ ! -f "$ROOT/.lemurs/plans/$ORIGIN_PARENT_PLAN/history/origin.md" ]; then
+        warn "recursive follow-up lineage is missing its parent origin"
+        return 1
+      fi
+    fi
+    lineage_current_plan=$ORIGIN_PARENT_PLAN
+    lineage_expected_generation=$((lineage_expected_generation - 1))
+  done
+  LINEAGE_ROOT_PLAN=$lineage_root
+  LINEAGE_PARENT_PLAN=$lineage_immediate_parent
+  LINEAGE_GENERATION=$lineage_generation
+  LINEAGE_SOURCE_RETROSPECTIVE=$lineage_source
+}
+
+resolve_followup_candidate_lineage() {
+  candidate_child_plan=$1
+  candidate_origin_file=$2
+  read_followup_origin_metadata "$candidate_origin_file" "$candidate_child_plan" || return 1
+  candidate_root=$ORIGIN_ROOT_PLAN
+  candidate_parent=$ORIGIN_PARENT_PLAN
+  candidate_generation=$ORIGIN_GENERATION
+  candidate_source=$ORIGIN_SOURCE_RETROSPECTIVE
+  candidate_created=$ORIGIN_CREATED
+  validate_completed_lineage_plan "$candidate_parent" || return 1
+  resolve_plan_lineage "$candidate_parent" || return 1
+  if [ "$candidate_root" != "$LINEAGE_ROOT_PLAN" ] ||
+     [ "$candidate_generation" -ne "$((LINEAGE_GENERATION + 1))" ]; then
+    warn "follow-up origin candidate does not extend its immediate parent's validated lineage"
+    return 1
+  fi
+  LINEAGE_ROOT_PLAN=$candidate_root
+  LINEAGE_PARENT_PLAN=$candidate_parent
+  LINEAGE_GENERATION=$candidate_generation
+  LINEAGE_SOURCE_RETROSPECTIVE=$candidate_source
+  LINEAGE_CREATED=$candidate_created
+}
+
+select_followup_name() {
+  followup_name_root=$1
+  followup_name_sequence=1
+  while [ -e "$ROOT/.lemurs/plans/$followup_name_root-followup-$followup_name_sequence" ]; do
+    followup_name_sequence=$((followup_name_sequence + 1))
+  done
+  FOLLOWUP_PLAN_NAME="$followup_name_root-followup-$followup_name_sequence"
+}
+
+protect_followup_origin_file() {
+  protected_origin_file=$1
+  [ -f "$protected_origin_file" ] || return 0
+  protected_origin_backup=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-origin.XXXXXX") || die "cannot protect follow-up origin"
+  cp "$protected_origin_file" "$protected_origin_backup" || die "cannot protect follow-up origin"
+  MAURICE_PROTECTED_ORIGIN_FILES[${#MAURICE_PROTECTED_ORIGIN_FILES[@]}]=$protected_origin_file
+  MAURICE_PROTECTED_ORIGIN_BACKUPS[${#MAURICE_PROTECTED_ORIGIN_BACKUPS[@]}]=$protected_origin_backup
+}
+
+protect_followup_origin_chain() {
+  protected_lineage_plan=$1
+  while [ -f "$ROOT/.lemurs/plans/$protected_lineage_plan/history/origin.md" ]; do
+    protected_lineage_origin="$ROOT/.lemurs/plans/$protected_lineage_plan/history/origin.md"
+    protect_followup_origin_file "$protected_lineage_origin"
+    read_followup_origin_metadata "$protected_lineage_origin" "$protected_lineage_plan" || die "cannot protect malformed follow-up lineage"
+    protected_lineage_plan=$ORIGIN_PARENT_PLAN
+  done
+}
+
+validate_protected_origins_unchanged() {
+  protected_validation_index=0
+  protected_validation_ok=1
+  while [ "$protected_validation_index" -lt "${#MAURICE_PROTECTED_ORIGIN_FILES[@]}" ]; do
+    protected_validation_file=${MAURICE_PROTECTED_ORIGIN_FILES[$protected_validation_index]}
+    protected_validation_backup=${MAURICE_PROTECTED_ORIGIN_BACKUPS[$protected_validation_index]}
+    if [ ! -f "$protected_validation_file" ] ||
+       ! cmp -s "$protected_validation_backup" "$protected_validation_file"; then
+      warn "follow-up origin metadata is immutable"
+      protected_validation_ok=0
+    fi
+    protected_validation_index=$((protected_validation_index + 1))
+  done
+  [ "$protected_validation_ok" -eq 1 ]
+}
+
+protect_origin_candidate() {
+  MAURICE_ORIGIN_CANDIDATE_FILE=$1
+  MAURICE_ORIGIN_CANDIDATE_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-origin-candidate.XXXXXX") || die "cannot protect follow-up origin candidate"
+  cp "$MAURICE_ORIGIN_CANDIDATE_FILE" "$MAURICE_ORIGIN_CANDIDATE_BACKUP" || die "cannot protect follow-up origin candidate"
+  MAURICE_ORIGIN_CANDIDATE_RESTORE=1
+}
+
+origin_candidate_changed_source_only() {
+  candidate_before=$1
+  candidate_after=$2
+  candidate_before_normalized=$(mktemp "${TMPDIR:-/tmp}/lemurs-origin-before.XXXXXX") || return 1
+  candidate_after_normalized=$(mktemp "${TMPDIR:-/tmp}/lemurs-origin-after.XXXXXX") || {
+    rm -f "$candidate_before_normalized"
+    return 1
+  }
+  awk '/^source_retrospective:[[:space:]]*/ { print "source_retrospective: __SOURCE__"; next } { print }' \
+    "$candidate_before" >"$candidate_before_normalized"
+  awk '/^source_retrospective:[[:space:]]*/ { print "source_retrospective: __SOURCE__"; next } { print }' \
+    "$candidate_after" >"$candidate_after_normalized"
+  candidate_source_only=0
+  cmp -s "$candidate_before_normalized" "$candidate_after_normalized" && candidate_source_only=1
+  rm -f "$candidate_before_normalized" "$candidate_after_normalized"
+  [ "$candidate_source_only" -eq 1 ]
+}
+
+promote_origin_candidate() {
+  promotion_plan_dir=$1
+  promotion_candidate="$promotion_plan_dir/history/origin-candidate.md"
+  promotion_origin="$promotion_plan_dir/history/origin.md"
+  [ -f "$promotion_candidate" ] && [ ! -e "$promotion_origin" ] || return 1
+  chmod 444 "$promotion_candidate" 2>/dev/null || true
+  if ! mv "$promotion_candidate" "$promotion_origin"; then
+    chmod 644 "$promotion_candidate" 2>/dev/null || true
+    return 1
+  fi
+}
+
 cmd_maurice_retrospective() {
   retrospective_plan=$1
   retrospective_agent=$2
@@ -2445,6 +2819,7 @@ latest_plan() {
       mort|julien) [ "$latest_status" = active ] || continue ;;
       julien-retro) [ "$latest_status" = active ] || [ "$latest_status" = completed ] || continue ;;
       maurice) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
+      maurice-followup) [ "$latest_status" = completed ] || continue ;;
       maurice-retrospective) [ "$latest_status" = completed ] || continue ;;
       delete-plan) ;;
     esac
@@ -2458,6 +2833,7 @@ latest_plan() {
   if [ -z "$latest_name" ]; then
     case "$command_kind" in
       maurice) die "no draft or active plans found" ;;
+      maurice-followup) die "no completed plans found" ;;
       maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       julien-retro) die "no active or completed plans found" ;;
@@ -2473,6 +2849,7 @@ choose_plan_interactively() {
   found=0
   case "$command_kind" in
     maurice) say "Draft and active plans:" ;;
+    maurice-followup) say "Completed plans:" ;;
     maurice-retrospective) say "Completed plans:" ;;
     mort|julien) say "Active plans:" ;;
     julien-retro) say "Active and completed plans:" ;;
@@ -2487,6 +2864,7 @@ choose_plan_interactively() {
       mort|julien) [ "$choice_status" = active ] || continue ;;
       julien-retro) [ "$choice_status" = active ] || [ "$choice_status" = completed ] || continue ;;
       maurice) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
+      maurice-followup) [ "$choice_status" = completed ] || continue ;;
       maurice-retrospective) [ "$choice_status" = completed ] || continue ;;
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
     esac
@@ -2504,6 +2882,7 @@ choose_plan_interactively() {
   if [ "$found" -ne 1 ]; then
     case "$command_kind" in
       maurice) ;;
+      maurice-followup) die "no completed plans found" ;;
       maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       julien-retro) die "no active or completed plans found" ;;
@@ -2861,10 +3240,18 @@ cmd_maurice() {
   maurice_task_complexity_option=""
   maurice_new=0
   maurice_latest=0
+  maurice_followup=0
   maurice_retrospective=0
+  maurice_lineage_kind=none
+  maurice_root_plan=""
+  maurice_parent_plan=""
+  maurice_generation=0
+  maurice_source_retrospective=none
+  maurice_origin_file=""
   MAURICE_HISTORY_DIR=""
   MAURICE_HISTORY_ID=""
   MAURICE_REVISION_SUMMARY=""
+  cleanup_maurice_lineage_protection
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --new)
@@ -2874,6 +3261,7 @@ cmd_maurice() {
         shift 2
         ;;
       --latest) maurice_latest=1; shift ;;
+      --follow-up) maurice_followup=1; shift ;;
       --retro) maurice_retrospective=1; shift ;;
       --task-complexity)
         [ "$#" -ge 2 ] || die "--task-complexity requires a value"
@@ -2907,18 +3295,24 @@ cmd_maurice() {
     esac
   done
   [ "$maurice_new" -eq 0 ] || [ "$maurice_latest" -eq 0 ] || die "--new and --latest cannot be combined"
+  [ "$maurice_followup" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--follow-up cannot be combined with --new"
+  [ "$maurice_followup" -eq 0 ] || [ "$maurice_retrospective" -eq 0 ] || die "--follow-up cannot be combined with --retro"
   [ "$maurice_retrospective" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--retro cannot be combined with --new"
   [ "$maurice_retrospective" -eq 0 ] || [ -z "$maurice_task_complexity_option" ] || die "--retro cannot be combined with --task-complexity"
   [ -z "$maurice_plan" ] || [ "$maurice_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
   if [ "$maurice_latest" -eq 1 ]; then
     if [ "$maurice_retrospective" -eq 1 ]; then
       maurice_plan=$(latest_plan maurice-retrospective) || return 1
+    elif [ "$maurice_followup" -eq 1 ]; then
+      maurice_plan=$(latest_plan maurice-followup) || return 1
     else
       maurice_plan=$(latest_plan maurice) || return 1
     fi
   elif [ -z "$maurice_plan" ]; then
     if [ "$maurice_retrospective" -eq 1 ]; then
       choose_plan_interactively maurice-retrospective
+    elif [ "$maurice_followup" -eq 1 ]; then
+      choose_plan_interactively maurice-followup
     else
       choose_plan_interactively maurice
     fi
@@ -2948,11 +3342,91 @@ cmd_maurice() {
     cmd_maurice_retrospective "$maurice_plan" "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
     return "$?"
   fi
-  plan_dir="$ROOT/.lemurs/plans/$maurice_plan"
-  acquire_plan_lock "$maurice_plan"
-  if [ "$maurice_new" -eq 1 ]; then
-    maurice_new_task_complexity=${maurice_task_complexity_option:-normal}
+  if [ "$maurice_followup" -eq 1 ]; then
+    maurice_selected_parent=$maurice_plan
+    maurice_selected_parent_file="$ROOT/.lemurs/plans/$maurice_selected_parent/plan.md"
+    [ -f "$maurice_selected_parent_file" ] || die "plan not found: $maurice_selected_parent"
+    validate_completed_lineage_plan "$maurice_selected_parent" ||
+      die "Maurice --follow-up accepts completed parent plans only"
+    resolve_plan_lineage "$maurice_selected_parent" ||
+      die "parent plan has malformed or broken follow-up lineage"
+    maurice_selected_root=$LINEAGE_ROOT_PLAN
+    maurice_selected_generation=$LINEAGE_GENERATION
+    acquire_followup_plan_locks "$maurice_selected_root" "$maurice_selected_parent" "$maurice_selected_parent"
+    validate_completed_lineage_plan "$maurice_selected_parent" ||
+      die "Maurice --follow-up accepts completed parent plans only"
+    resolve_plan_lineage "$maurice_selected_parent" ||
+      die "parent plan has malformed or broken follow-up lineage"
+    if [ "$LINEAGE_ROOT_PLAN" != "$maurice_selected_root" ] ||
+       [ "$LINEAGE_GENERATION" -ne "$maurice_selected_generation" ]; then
+      die "parent plan lineage changed while starting the follow-up meeting"
+    fi
+    select_followup_name "$maurice_selected_root"
+    maurice_plan=$FOLLOWUP_PLAN_NAME
+    acquire_plan_lock "$maurice_plan"
+    plan_dir="$ROOT/.lemurs/plans/$maurice_plan"
+    [ ! -e "$plan_dir" ] || die "follow-up plan name became unavailable: $maurice_plan"
+    validate_task_complexity_metadata "$maurice_selected_parent_file" "lemurs" ||
+      die "parent plan has invalid task_complexity metadata"
+    maurice_new_task_complexity=${maurice_task_complexity_option:-$(effective_task_complexity "$maurice_selected_parent_file")}
     create_draft "$maurice_plan" "$maurice_new_task_complexity"
+    maurice_followup_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null || true)
+    write_followup_origin_candidate "$plan_dir" "$maurice_plan" "$maurice_selected_root" \
+      "$maurice_selected_parent" "$((maurice_selected_generation + 1))" "$maurice_followup_created"
+    maurice_lineage_kind=candidate
+    maurice_root_plan=$maurice_selected_root
+    maurice_parent_plan=$maurice_selected_parent
+    maurice_generation=$((maurice_selected_generation + 1))
+    maurice_source_retrospective=none
+    maurice_origin_file="$plan_dir/history/origin-candidate.md"
+  else
+    plan_dir="$ROOT/.lemurs/plans/$maurice_plan"
+    if [ "$maurice_new" -eq 1 ]; then
+      acquire_plan_lock "$maurice_plan"
+      maurice_new_task_complexity=${maurice_task_complexity_option:-normal}
+      create_draft "$maurice_plan" "$maurice_new_task_complexity"
+    else
+      [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
+      maurice_existing_origin="$plan_dir/history/origin.md"
+      maurice_existing_candidate="$plan_dir/history/origin-candidate.md"
+      if [ -f "$maurice_existing_origin" ] && [ -f "$maurice_existing_candidate" ]; then
+        die "plan has both authoritative and candidate follow-up origins"
+      elif [ -f "$maurice_existing_candidate" ]; then
+        resolve_followup_candidate_lineage "$maurice_plan" "$maurice_existing_candidate" ||
+          die "plan has malformed or broken follow-up origin candidate"
+        maurice_root_plan=$LINEAGE_ROOT_PLAN
+        maurice_parent_plan=$LINEAGE_PARENT_PLAN
+        maurice_generation=$LINEAGE_GENERATION
+        maurice_source_retrospective=$LINEAGE_SOURCE_RETROSPECTIVE
+        maurice_origin_file=$maurice_existing_candidate
+        acquire_followup_plan_locks "$maurice_root_plan" "$maurice_parent_plan" "$maurice_plan"
+        resolve_followup_candidate_lineage "$maurice_plan" "$maurice_existing_candidate" ||
+          die "plan has malformed or broken follow-up origin candidate"
+        [ "$LINEAGE_ROOT_PLAN" = "$maurice_root_plan" ] &&
+          [ "$LINEAGE_PARENT_PLAN" = "$maurice_parent_plan" ] &&
+          [ "$LINEAGE_GENERATION" -eq "$maurice_generation" ] ||
+          die "follow-up origin candidate changed while starting the meeting"
+        maurice_source_retrospective=$LINEAGE_SOURCE_RETROSPECTIVE
+        maurice_lineage_kind=candidate
+      elif [ -f "$maurice_existing_origin" ]; then
+        resolve_plan_lineage "$maurice_plan" || die "plan has malformed or broken follow-up lineage"
+        maurice_root_plan=$LINEAGE_ROOT_PLAN
+        maurice_parent_plan=$LINEAGE_PARENT_PLAN
+        maurice_generation=$LINEAGE_GENERATION
+        maurice_source_retrospective=$LINEAGE_SOURCE_RETROSPECTIVE
+        maurice_origin_file=$maurice_existing_origin
+        acquire_followup_plan_locks "$maurice_root_plan" "$maurice_parent_plan" "$maurice_plan"
+        resolve_plan_lineage "$maurice_plan" || die "plan has malformed or broken follow-up lineage"
+        [ "$LINEAGE_ROOT_PLAN" = "$maurice_root_plan" ] &&
+          [ "$LINEAGE_PARENT_PLAN" = "$maurice_parent_plan" ] &&
+          [ "$LINEAGE_GENERATION" -eq "$maurice_generation" ] ||
+          die "follow-up lineage changed while starting the meeting"
+        maurice_source_retrospective=$LINEAGE_SOURCE_RETROSPECTIVE
+        maurice_lineage_kind=origin
+      else
+        acquire_plan_lock "$maurice_plan"
+      fi
+    fi
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
   validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "plan has invalid task_complexity metadata"
@@ -2995,6 +3469,60 @@ cmd_maurice() {
     completed) die "completed plans are immutable" ;;
     *) die "plan has invalid status: $current_status" ;;
   esac
+  maurice_lineage_context=""
+  if [ "$maurice_lineage_kind" = candidate ]; then
+    resolve_followup_candidate_lineage "$maurice_plan" "$maurice_origin_file" ||
+      die "plan has malformed or broken follow-up origin candidate"
+    maurice_root_plan=$LINEAGE_ROOT_PLAN
+    maurice_parent_plan=$LINEAGE_PARENT_PLAN
+    maurice_generation=$LINEAGE_GENERATION
+    maurice_source_retrospective=$LINEAGE_SOURCE_RETROSPECTIVE
+    maurice_origin_expected_root=$LINEAGE_ROOT_PLAN
+    maurice_origin_expected_parent=$LINEAGE_PARENT_PLAN
+    maurice_origin_expected_generation=$LINEAGE_GENERATION
+    maurice_origin_expected_created=$LINEAGE_CREATED
+    protect_followup_origin_chain "$maurice_parent_plan"
+    protect_origin_candidate "$maurice_origin_file"
+  elif [ "$maurice_lineage_kind" = origin ]; then
+    protect_followup_origin_chain "$maurice_plan"
+  fi
+  if [ "$maurice_lineage_kind" != none ]; then
+    maurice_root_plan_file="$ROOT/.lemurs/plans/$maurice_root_plan/plan.md"
+    maurice_parent_plan_file="$ROOT/.lemurs/plans/$maurice_parent_plan/plan.md"
+    if [ "$maurice_source_retrospective" = none ]; then
+      maurice_retrospective_context="No source retrospective is selected. Human findings and the approved conversation may support this follow-up."
+    else
+      maurice_source_file="$ROOT/$maurice_source_retrospective"
+      maurice_retrospective_context="$(sed -n '1,$p' "$maurice_source_file")"
+    fi
+    if [ "$maurice_lineage_kind" = candidate ]; then
+      maurice_origin_guidance="Editable origin candidate: $maurice_origin_file
+Maurice may change only its source_retrospective field. Use none unless one archived, completed retrospective for the immediate parent materially supports this work. Lemurs owns and validates every other byte."
+    else
+      maurice_origin_guidance="Immutable origin: $maurice_origin_file
+Do not edit this authoritative lineage or its source evidence."
+    fi
+    maurice_lineage_context="
+--- Interactive follow-up ancestry ---
+Root plan: $maurice_root_plan
+Immediate parent: $maurice_parent_plan
+Generation: $maurice_generation
+$maurice_origin_guidance
+
+--- Root plan ---
+$(sed -n '1,$p' "$maurice_root_plan_file")
+
+--- Completed immediate parent ---
+$(sed -n '1,$p' "$maurice_parent_plan_file")
+
+--- Follow-up lineage ---
+$(sed -n '1,$p' "$maurice_origin_file")
+
+--- Selected source retrospective ---
+$maurice_retrospective_context
+
+This is an interactive, manually approved follow-up. The lineage records structural ancestry only; it does not assert an acceptance failure. The user may approve related work outside the immediate parent's criteria or the root's original scope. Ground the new goal and scope in the conversation and repository evidence. Do not impose Julien's autonomous shortfall or root-scope restrictions, and do not require a retrospective verdict."
+  fi
   maurice_escalation_evidence=""
   if [ "$meeting_kind" = revision ] && latest_julien_escalation "$plan_dir"; then
     maurice_escalation_evidence=$(maurice_escalation_evidence "$LATEST_JULIEN_ESCALATION")
@@ -3022,6 +3550,8 @@ cmd_maurice() {
 $(task_complexity_rubric "$maurice_task_complexity")
 ${maurice_complexity_transition:-Preserve this profile while slicing and reviewing the plan.}
 
+${maurice_lineage_context}
+
 --- Living plan ---
 Plan name: $maurice_plan
 Meeting kind: $meeting_kind
@@ -3039,6 +3569,43 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   if [ "$meeting_kind" = revision ]; then
     save_interactive_revision_proposal "$meeting_file"
   fi
+  maurice_lineage_invalid=0
+  if ! validate_protected_origins_unchanged; then
+    maurice_lineage_invalid=1
+  fi
+  if [ "$maurice_lineage_kind" = candidate ]; then
+    if [ ! -f "$maurice_origin_file" ] ||
+       ! origin_candidate_changed_source_only "$MAURICE_ORIGIN_CANDIDATE_BACKUP" "$maurice_origin_file" ||
+       ! resolve_followup_candidate_lineage "$maurice_plan" "$maurice_origin_file" ||
+       [ "$LINEAGE_ROOT_PLAN" != "$maurice_origin_expected_root" ] ||
+       [ "$LINEAGE_PARENT_PLAN" != "$maurice_origin_expected_parent" ] ||
+       [ "$LINEAGE_GENERATION" -ne "$maurice_origin_expected_generation" ] ||
+       [ "$LINEAGE_CREATED" != "$maurice_origin_expected_created" ]; then
+      maurice_lineage_invalid=1
+    else
+      maurice_source_retrospective=$LINEAGE_SOURCE_RETROSPECTIVE
+    fi
+  elif [ "$maurice_lineage_kind" = origin ]; then
+    if ! resolve_plan_lineage "$maurice_plan" ||
+       [ "$LINEAGE_ROOT_PLAN" != "$maurice_root_plan" ] ||
+       [ "$LINEAGE_PARENT_PLAN" != "$maurice_parent_plan" ] ||
+       [ "$LINEAGE_GENERATION" -ne "$maurice_generation" ] ||
+       [ "$LINEAGE_SOURCE_RETROSPECTIVE" != "$maurice_source_retrospective" ]; then
+      maurice_lineage_invalid=1
+    fi
+  fi
+  if [ "$maurice_lineage_invalid" -eq 1 ]; then
+    restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
+    set_plan_schema "$meeting_file" 2 2>/dev/null || true
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-followup-lineage
+    cleanup_maurice_lineage_protection
+    warn "invalid follow-up lineage or source evidence was restored; the candidate remains a draft"
+    release_lock
+    return 1
+  fi
+  MAURICE_ORIGIN_CANDIDATE_RESTORE=0
+  cleanup_maurice_lineage_protection
   if [ "$maurice_status" -ne 0 ]; then
     restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
     set_plan_schema "$meeting_file" 2 2>/dev/null || true
@@ -3142,6 +3709,17 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     return 1
   fi
   rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot update plan metadata"
+  if [ "$maurice_lineage_kind" = candidate ]; then
+    if ! promote_origin_candidate "$plan_dir"; then
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+      [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-followup-promotion
+      warn "follow-up origin promotion failed; the plan remains a draft"
+      release_lock
+      return 1
+    fi
+    maurice_origin_file="$plan_dir/history/origin.md"
+    maurice_lineage_kind=origin
+  fi
   if [ "$meeting_kind" = revision ]; then
     replacement="$plan_dir/plan.md.replacement.$$"
     cp "$meeting_file" "$replacement" || die "cannot stage approved revision"
@@ -4421,30 +4999,72 @@ julien_completion_escalate() {
   julien_run_summary escalated
 }
 
+write_followup_origin_file() {
+  origin_child_dir=$1
+  origin_filename=$2
+  origin_child=$3
+  origin_root=$4
+  origin_parent=$5
+  origin_generation=$6
+  origin_retrospective=$7
+  origin_created=$8
+  origin_kind=$9
+  mkdir -p "$origin_child_dir/history" || die "cannot create follow-up history"
+  origin_file="$origin_child_dir/history/$origin_filename"
+  origin_tmp="$origin_file.tmp.$$"
+  {
+    printf '%s\n' '---' 'lemurs: 1'
+    printf 'root_plan: %s\n' "$origin_root"
+    printf 'parent_plan: %s\n' "$origin_parent"
+    printf 'generation: %s\n' "$origin_generation"
+    printf 'source_retrospective: %s\n' "$origin_retrospective"
+    printf 'created: %s\n' "$origin_created"
+    printf '%s\n\n' '---'
+    if [ "$origin_kind" = candidate ]; then
+      printf '# Follow-up origin candidate\n\n'
+    else
+      printf '# Follow-up origin\n\n'
+    fi
+    printf -- '- Plan: `%s`\n' "$origin_child"
+    printf -- '- Root plan: `%s`\n' "$origin_root"
+    printf -- '- Immediate parent: `%s`\n' "$origin_parent"
+    printf -- '- Generation: `%s`\n' "$origin_generation"
+    if [ "$origin_kind" = candidate ]; then
+      printf -- '- Source retrospective: recorded in frontmatter; Maurice may change only that field.\n'
+    else
+      printf -- '- Source retrospective: `%s`\n' "$origin_retrospective"
+    fi
+  } >"$origin_tmp" || {
+    rm -f "$origin_tmp"
+    die "cannot record follow-up origin"
+  }
+  if [ "$origin_kind" = candidate ]; then
+    chmod 644 "$origin_tmp" 2>/dev/null || true
+  else
+    chmod 444 "$origin_tmp" 2>/dev/null || true
+  fi
+  mv -f "$origin_tmp" "$origin_file" || die "cannot install follow-up origin"
+}
+
 write_followup_origin() {
   origin_child_dir=$1
   origin_child=$2
   origin_parent=$3
   origin_generation=$4
   origin_retrospective=$5
-  mkdir -p "$origin_child_dir/history" || die "cannot create follow-up history"
-  origin_file="$origin_child_dir/history/origin.md"
-  {
-    printf '%s\n' '---' 'lemurs: 1'
-    printf 'root_plan: %s\n' "$JULIEN_ROOT_PLAN"
-    printf 'parent_plan: %s\n' "$origin_parent"
-    printf 'generation: %s\n' "$origin_generation"
-    printf 'source_retrospective: %s\n' "${origin_retrospective#"$ROOT"/}"
-    printf 'created: %s\n' "$(utc_iso)"
-    printf '%s\n\n' '---'
-    printf '# Follow-up origin\n\n'
-    printf -- '- Plan: `%s`\n' "$origin_child"
-    printf -- '- Root plan: `%s`\n' "$JULIEN_ROOT_PLAN"
-    printf -- '- Immediate parent: `%s`\n' "$origin_parent"
-    printf -- '- Generation: `%s`\n' "$origin_generation"
-    printf -- '- Source retrospective: `%s`\n' "${origin_retrospective#"$ROOT"/}"
-  } >"$origin_file" || die "cannot record follow-up origin"
-  chmod 444 "$origin_file" 2>/dev/null || true
+  write_followup_origin_file "$origin_child_dir" origin.md "$origin_child" "$JULIEN_ROOT_PLAN" \
+    "$origin_parent" "$origin_generation" "${origin_retrospective#"$ROOT"/}" "$(utc_iso)" origin
+}
+
+write_followup_origin_candidate() {
+  origin_child_dir=$1
+  origin_child=$2
+  origin_root=$3
+  origin_parent=$4
+  origin_generation=$5
+  origin_created=$6
+  write_followup_origin_file "$origin_child_dir" origin-candidate.md "$origin_child" "$origin_root" \
+    "$origin_parent" "$origin_generation" none "$origin_created" candidate
 }
 
 begin_followup_creation_history() {
@@ -4521,11 +5141,8 @@ finish_followup_creation_history() {
 }
 
 julien_select_followup_name() {
-  followup_sequence=1
-  while [ -e "$ROOT/.lemurs/plans/$JULIEN_ROOT_PLAN-followup-$followup_sequence" ]; do
-    followup_sequence=$((followup_sequence + 1))
-  done
-  JULIEN_FOLLOWUP_PLAN="$JULIEN_ROOT_PLAN-followup-$followup_sequence"
+  select_followup_name "$JULIEN_ROOT_PLAN"
+  JULIEN_FOLLOWUP_PLAN=$FOLLOWUP_PLAN_NAME
 }
 
 julien_run_followup_maurice() {
@@ -4843,21 +5460,11 @@ julien_create_and_review_followup() {
 }
 
 julien_initialize_lineage() {
-  JULIEN_ROOT_PLAN=$JULIEN_PLAN
-  JULIEN_GENERATION=0
-  lineage_origin="$JULIEN_PLAN_DIR/history/origin.md"
-  if [ -f "$lineage_origin" ]; then
-    lineage_root=$(frontmatter_value "$lineage_origin" root_plan 2>/dev/null || true)
-    lineage_generation=$(frontmatter_value "$lineage_origin" generation 2>/dev/null || true)
-    case "$lineage_root" in ""|*[!a-z0-9-]*|-*|*-) lineage_root="" ;; esac
-    case "$lineage_generation" in ""|*[!0-9]*) lineage_generation="" ;; esac
-    if [ -n "$lineage_root" ] && [ -n "$lineage_generation" ]; then
-      JULIEN_ROOT_PLAN=$lineage_root
-      JULIEN_GENERATION=$lineage_generation
-    fi
-  fi
+  resolve_plan_lineage "$JULIEN_PLAN" || die "plan has malformed or broken follow-up lineage"
+  JULIEN_ROOT_PLAN=$LINEAGE_ROOT_PLAN
+  JULIEN_GENERATION=$LINEAGE_GENERATION
   JULIEN_ROOT_PLAN_FILE="$ROOT/.lemurs/plans/$JULIEN_ROOT_PLAN/plan.md"
-  [ -f "$JULIEN_ROOT_PLAN_FILE" ] || JULIEN_ROOT_PLAN_FILE=$JULIEN_PLAN_FILE
+  [ -f "$JULIEN_ROOT_PLAN_FILE" ] || die "follow-up root plan is missing: $JULIEN_ROOT_PLAN"
 }
 
 cmd_julien() {
