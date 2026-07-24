@@ -364,6 +364,8 @@ EOF
     plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
     revision_summary=$(printf '%s\n' "$prompt" | sed -n 's/^Maintain a concise change summary and rationale in: //p' | sed -n '1p')
+    origin_candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Editable origin candidate: //p' | sed -n '1p')
+    immutable_origin=$(printf '%s\n' "$prompt" | sed -n 's/^Immutable origin: //p' | sed -n '1p')
     if [ -n "$revision_summary" ]; then
       cat >"$revision_summary" <<'EOF'
 ## Change summary
@@ -505,6 +507,29 @@ EOF
         ;;
       save) ;;
     esac
+    if [ -n "$origin_candidate" ]; then
+      case "${MOCK_ORIGIN_CANDIDATE_ACTION:-preserve}" in
+        preserve) ;;
+        source)
+          sed "s|^source_retrospective: .*|source_retrospective: ${MOCK_FOLLOWUP_SOURCE:-none}|" "$origin_candidate" >"$origin_candidate.tmp"
+          mv -f "$origin_candidate.tmp" "$origin_candidate"
+          ;;
+        mutate-root)
+          sed 's/^root_plan: .*/root_plan: wrong-root/' "$origin_candidate" >"$origin_candidate.tmp"
+          mv -f "$origin_candidate.tmp" "$origin_candidate"
+          ;;
+        mutate-body)
+          printf '%s\n' 'unauthorized candidate body change' >>"$origin_candidate"
+          ;;
+        remove)
+          rm -f "$origin_candidate"
+          ;;
+      esac
+    fi
+    if [ -n "$immutable_origin" ] && [ "${MOCK_MUTATE_IMMUTABLE_ORIGIN:-0}" = 1 ]; then
+      chmod 644 "$immutable_origin" 2>/dev/null || true
+      printf '%s\n' 'unauthorized immutable origin change' >>"$immutable_origin"
+    fi
     exit "${MOCK_EXIT:-0}"
     ;;
 esac
@@ -735,6 +760,18 @@ complete_plan() {
   complete_tasks=${2:-1}
   activate_plan "$complete_name" "$complete_tasks" || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort "$complete_name" --autonomous >/dev/null
+}
+
+archive_plan_retrospective() {
+  archive_plan_name=$1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 MOCK_RETROSPECTIVE_PARTIAL=0 \
+    MOCK_RETROSPECTIVE_MISSED=0 MOCK_RETROSPECTIVE_UNCLEAR=0 \
+    "$LEMURS" maurice "$archive_plan_name" --retro >/dev/null || return 1
+  ARCHIVED_RETROSPECTIVE=$(find "$TEST_REPO/.lemurs/plans/$archive_plan_name/retrospectives" \
+    -type f -name '*.md' | LC_ALL=C sort | tail -n 1)
+  [ -n "$ARCHIVED_RETROSPECTIVE" ]
 }
 
 write_active_plan() {
@@ -1879,6 +1916,7 @@ test_task_complexity_profiles_and_lifecycle() {
   mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
   julien_help=$(HOME="$TEST_HOME" "$LEMURS" julien --help) || return 1
   assert_output_contains "$maurice_help" "--task-complexity COMPLEXITY" || return 1
+  assert_output_contains "$maurice_help" "--follow-up" || return 1
   assert_output_contains "$maurice_help" "--retro" || return 1
   assert_output_contains "$maurice_help" "completed plans only" || return 1
   assert_output_contains "$maurice_help" "low, normal, high" || return 1
@@ -3557,6 +3595,287 @@ test_retrospective_immutability_changes_and_locks() {
   [ ! -e "$TEST_REPO/.lemurs/.locks/plans/locked-retro" ] || fail "retrospective retained plan lock" || return 1
 }
 
+test_maurice_followup_selection_complexity_and_prompt() {
+  new_repo "maurice-followup-selection"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new follow-root \
+    --task-complexity high >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort follow-root --autonomous >/dev/null || return 1
+  activate_plan active-parent || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new follow-root-followup-1 >/dev/null || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice follow-root --follow-up \
+    --agent claude --model follow/model --reasoning-effort high >/dev/null || return 1
+  child_dir="$TEST_REPO/.lemurs/plans/follow-root-followup-2"
+  assert_contains "$child_dir/plan.md" 'status: draft' || return 1
+  assert_contains "$child_dir/plan.md" 'task_complexity: high' || return 1
+  assert_contains "$child_dir/history/origin-candidate.md" 'root_plan: follow-root' || return 1
+  assert_contains "$child_dir/history/origin-candidate.md" 'parent_plan: follow-root' || return 1
+  assert_contains "$child_dir/history/origin-candidate.md" 'generation: 1' || return 1
+  assert_contains "$child_dir/history/origin-candidate.md" 'source_retrospective: none' || return 1
+  [ ! -e "$child_dir/history/origin.md" ] || fail "draft follow-up gained an authoritative origin" || return 1
+  assert_contains "$MOCK_LOG" 'PROVIDER=claude' || return 1
+  assert_contains "$MOCK_LOG" '--model follow/model' || return 1
+  assert_contains "$MOCK_LOG" '--effort high' || return 1
+  assert_contains "$MOCK_LOG" 'The lineage records structural ancestry only' || return 1
+  assert_contains "$MOCK_LOG" "outside the immediate parent's criteria or the root's original scope" || return 1
+  assert_contains "$MOCK_LOG" 'do not require a retrospective verdict' || return 1
+
+  if HOME="$TEST_HOME" "$LEMURS" maurice active-parent --follow-up >/dev/null 2>&1; then
+    fail "Maurice follow-up accepted an active parent"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" maurice --new invalid-child --follow-up >/dev/null 2>&1; then
+    fail "Maurice follow-up accepted --new"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" maurice follow-root --follow-up --retro >/dev/null 2>&1; then
+    fail "Maurice follow-up accepted --retro"
+    return 1
+  fi
+
+  complete_plan latest-parent || return 1
+  sed 's/^updated: .*/updated: 2099-12-31T23:59:59Z/' "$TEST_REPO/.lemurs/plans/latest-parent/plan.md" \
+    >"$TEST_REPO/.lemurs/plans/latest-parent/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/latest-parent/plan.md.tmp" "$TEST_REPO/.lemurs/plans/latest-parent/plan.md"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --follow-up \
+    --task-complexity low >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/latest-parent-followup-1/plan.md" 'task_complexity: low' || return 1
+
+  if command -v script >/dev/null 2>&1; then
+    case "$(uname -s)" in
+      Darwin)
+        (sleep 0.2; printf 'follow-root\n'; sleep 0.2) |
+          script -q /dev/null env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --follow-up >/dev/null || return 1
+        ;;
+      *)
+        (sleep 0.2; printf 'follow-root\n'; sleep 0.2) |
+          script -q -c "env HOME=$TEST_HOME MOCK_ACTION=save $LEMURS maurice --follow-up" /dev/null >/dev/null || return 1
+        ;;
+    esac
+    assert_dir "$TEST_REPO/.lemurs/plans/follow-root-followup-3" || return 1
+  fi
+}
+
+test_maurice_followup_lineage_activation_and_resumption() {
+  new_repo "maurice-followup-lineage"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan lineage-root || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice lineage-root --follow-up >/dev/null || return 1
+  first_child="$TEST_REPO/.lemurs/plans/lineage-root-followup-1"
+  assert_contains "$first_child/plan.md" 'status: active' || return 1
+  assert_file "$first_child/history/origin.md" || return 1
+  [ ! -e "$first_child/history/origin-candidate.md" ] || fail "activated follow-up retained its origin candidate" || return 1
+  assert_contains "$first_child/history/origin.md" 'source_retrospective: none' || return 1
+  first_origin_mode=$(find "$first_child/history/origin.md" -type f -perm -200 | wc -l | tr -d ' ')
+  assert_equals "$first_origin_mode" 0 || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort lineage-root-followup-1 --autonomous >/dev/null || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice lineage-root-followup-1 --follow-up >/dev/null || return 1
+  causal_child="$TEST_REPO/.lemurs/plans/lineage-root-followup-2"
+  assert_contains "$causal_child/history/origin-candidate.md" 'root_plan: lineage-root' || return 1
+  assert_contains "$causal_child/history/origin-candidate.md" 'parent_plan: lineage-root-followup-1' || return 1
+  assert_contains "$causal_child/history/origin-candidate.md" 'generation: 2' || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice lineage-root --follow-up >/dev/null || return 1
+  sibling_child="$TEST_REPO/.lemurs/plans/lineage-root-followup-3"
+  assert_contains "$sibling_child/history/origin-candidate.md" 'parent_plan: lineage-root' || return 1
+  assert_contains "$sibling_child/history/origin-candidate.md" 'generation: 1' || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice lineage-root-followup-2 >/dev/null || return 1
+  assert_file "$causal_child/history/origin.md" || return 1
+  [ ! -e "$causal_child/history/origin-candidate.md" ] || fail "resumed draft retained its promoted candidate" || return 1
+  assert_contains "$MOCK_LOG" 'Immediate parent: lineage-root-followup-1' || return 1
+  assert_contains "$MOCK_LOG" 'Generation: 2' || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new ordinary-plan >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/ordinary-plan/history/origin.md" ] || fail "ordinary plan gained an origin" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/ordinary-plan/history/origin-candidate.md" ] || fail "ordinary plan gained an origin candidate" || return 1
+
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien lineage-root-followup-2 >/dev/null || return 1
+  assert_contains "$causal_child/plan.md" 'status: completed' || return 1
+
+  complete_plan julien-draft-root || return 1
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=partially-achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=1 MOCK_RETROSPECTIVE_PARTIAL=1 \
+    MOCK_FOLLOWUP_ACTION=invalid MOCK_FOLLOWUP_REVIEW=approve \
+    "$LEMURS" julien julien-draft-root --retro >/dev/null 2>&1; then
+    fail "invalid autonomous follow-up unexpectedly activated"
+    return 1
+  fi
+  julien_draft="$TEST_REPO/.lemurs/plans/julien-draft-root-followup-1"
+  assert_contains "$julien_draft/plan.md" 'status: draft' || return 1
+  assert_file "$julien_draft/history/origin.md" || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice julien-draft-root-followup-1 >/dev/null || return 1
+  assert_contains "$julien_draft/plan.md" 'status: active' || return 1
+  assert_contains "$MOCK_LOG" 'Immutable origin:' || return 1
+  assert_contains "$MOCK_LOG" '--- Selected source retrospective ---' || return 1
+}
+
+test_maurice_followup_source_and_origin_protection() {
+  new_repo "maurice-followup-evidence"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan evidence-root || return 1
+  archive_plan_retrospective evidence-root || return 1
+  evidence_archive=${ARCHIVED_RETROSPECTIVE#"$TEST_REPO"/}
+  complete_plan other-root || return 1
+  archive_plan_retrospective other-root || return 1
+  other_archive=${ARCHIVED_RETROSPECTIVE#"$TEST_REPO"/}
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE="$evidence_archive" "$LEMURS" maurice evidence-root --follow-up >/dev/null || return 1
+  valid_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-1"
+  assert_contains "$valid_child/history/origin.md" "source_retrospective: $evidence_archive" || return 1
+
+  if env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE="$other_archive" "$LEMURS" maurice evidence-root --follow-up >/dev/null 2>&1; then
+    fail "cross-plan retrospective source was accepted"
+    return 1
+  fi
+  cross_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-2"
+  assert_contains "$cross_child/plan.md" 'status: draft' || return 1
+  assert_contains "$cross_child/history/origin-candidate.md" 'source_retrospective: none' || return 1
+
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice evidence-root --retro >/dev/null || return 1
+  if env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE='.lemurs/plans/evidence-root/retrospective.md' \
+    "$LEMURS" maurice evidence-root --follow-up >/dev/null 2>&1; then
+    fail "draft retrospective source was accepted"
+    return 1
+  fi
+  draft_source_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-3"
+  assert_contains "$draft_source_child/history/origin-candidate.md" 'source_retrospective: none' || return 1
+
+  if env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=mutate-root \
+    "$LEMURS" maurice evidence-root --follow-up >/dev/null 2>&1; then
+    fail "protected origin-candidate root was accepted"
+    return 1
+  fi
+  protected_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-4"
+  assert_contains "$protected_child/history/origin-candidate.md" 'root_plan: evidence-root' || return 1
+  assert_not_contains "$protected_child/history/origin-candidate.md" 'wrong-root' || return 1
+  assert_contains "$protected_child/plan.md" 'status: draft' || return 1
+
+  if env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=mutate-body \
+    "$LEMURS" maurice evidence-root --follow-up >/dev/null 2>&1; then
+    fail "origin-candidate body mutation was accepted"
+    return 1
+  fi
+  body_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-5"
+  assert_not_contains "$body_child/history/origin-candidate.md" 'unauthorized candidate body change' || return 1
+  assert_contains "$body_child/plan.md" 'status: draft' || return 1
+
+  origin_before="$TEST_REPO/origin-before"
+  cp "$valid_child/history/origin.md" "$origin_before" || return 1
+  if env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_MUTATE_IMMUTABLE_ORIGIN=1 \
+    "$LEMURS" maurice evidence-root-followup-1 >/dev/null 2>&1; then
+    fail "immutable origin mutation was accepted"
+    return 1
+  fi
+  cmp -s "$origin_before" "$valid_child/history/origin.md" || fail "immutable origin was not restored" || return 1
+  assert_contains "$valid_child/revision.md" 'status: draft' || return 1
+}
+
+test_followup_lineage_rejects_malformed_and_missing_ancestors() {
+  new_repo "followup-lineage-validation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan validation-root || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice validation-root --follow-up >/dev/null || return 1
+  child_dir="$TEST_REPO/.lemurs/plans/validation-root-followup-1"
+  origin_file="$child_dir/history/origin.md"
+  origin_backup="$TEST_REPO/valid-origin"
+  cp "$origin_file" "$origin_backup" || return 1
+
+  sed 's/^generation: .*/generation: 2/' "$origin_backup" >"$origin_file.tmp" || return 1
+  mv -f "$origin_file.tmp" "$origin_file" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice validation-root-followup-1 >/dev/null 2>&1; then
+    fail "Maurice accepted inconsistent follow-up generation"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien validation-root-followup-1 >/dev/null 2>&1; then
+    fail "Julien accepted inconsistent follow-up generation"
+    return 1
+  fi
+
+  sed -e 's/^root_plan: .*/root_plan: missing-root/' \
+    -e 's/^parent_plan: .*/parent_plan: missing-root/' "$origin_backup" >"$origin_file.tmp" || return 1
+  mv -f "$origin_file.tmp" "$origin_file" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice validation-root-followup-1 >/dev/null 2>&1; then
+    fail "Maurice accepted a missing follow-up root"
+    return 1
+  fi
+
+  cp "$origin_backup" "$origin_file" || return 1
+  chmod 444 "$origin_file" 2>/dev/null || true
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien validation-root-followup-1 >/dev/null || return 1
+  assert_contains "$child_dir/plan.md" 'status: completed' || return 1
+}
+
+test_maurice_followup_family_locks_and_cleanup() {
+  new_repo "maurice-followup-locks"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan lock-root || return 1
+  complete_plan other-family || return 1
+  ready="$TEST_REPO/followup-ready"
+  release="$TEST_REPO/followup-release"
+  followup_pid=""
+  followup_lock_cleanup() {
+    : >"$release"
+    [ -z "$followup_pid" ] || wait "$followup_pid" 2>/dev/null || true
+  }
+  trap followup_lock_cleanup EXIT
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_READY_FILE="$ready" MOCK_RELEASE_FILE="$release" \
+    MOCK_WAIT_ROLE=maurice "$LEMURS" maurice lock-root --follow-up >/dev/null 2>&1 &
+  followup_pid=$!
+  wait_for_file "$ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/lock-root" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/lock-root-followup-1" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "interactive follow-up claimed the repository execution lock" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice lock-root --follow-up >/dev/null 2>&1; then
+    fail "same-family follow-up ignored the root plan lock"
+    return 1
+  fi
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice other-family --follow-up >/dev/null || return 1
+
+  : >"$release"
+  wait "$followup_pid" || return 1
+  followup_pid=""
+  trap - EXIT
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/lock-root" ] || fail "follow-up retained the root lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/lock-root-followup-1" ] || fail "follow-up retained the child lock" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice lock-root-followup-1 >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort lock-root-followup-1 --autonomous >/dev/null || return 1
+  ready="$TEST_REPO/descendant-ready"
+  release="$TEST_REPO/descendant-release"
+  trap followup_lock_cleanup EXIT
+  env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_READY_FILE="$ready" MOCK_RELEASE_FILE="$release" \
+    MOCK_WAIT_ROLE=maurice "$LEMURS" maurice lock-root-followup-1 --follow-up >/dev/null 2>&1 &
+  followup_pid=$!
+  wait_for_file "$ready" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/lock-root" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/lock-root-followup-1" || return 1
+  assert_dir "$TEST_REPO/.lemurs/.locks/plans/lock-root-followup-2" || return 1
+  : >"$release"
+  wait "$followup_pid" || return 1
+  followup_pid=""
+  trap - EXIT
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/lock-root" ] || fail "descendant meeting retained the root lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/lock-root-followup-1" ] || fail "descendant meeting retained the parent lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/lock-root-followup-2" ] || fail "descendant meeting retained the child lock" || return 1
+}
+
 test_connected_revision_and_completion_history() {
   new_repo "connected-history"
   cd "$TEST_REPO" || return 1
@@ -3940,6 +4259,11 @@ run_test "directory lock rejects concurrent changes" test_lock_rejects_concurren
 run_test "retrospective selection, option conflicts, overrides, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
 run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
 run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
+run_test "Maurice follow-up selects completed parents and inherits or overrides task complexity" test_maurice_followup_selection_complexity_and_prompt
+run_test "Maurice follow-up records siblings and causal children and resumes drafts" test_maurice_followup_lineage_activation_and_resumption
+run_test "Maurice follow-up validates retrospective evidence and protects origin metadata" test_maurice_followup_source_and_origin_protection
+run_test "Maurice and Julien reject malformed or broken follow-up lineage" test_followup_lineage_rejects_malformed_and_missing_ancestors
+run_test "Maurice follow-up holds family locks without taking the repository lock" test_maurice_followup_family_locks_and_cleanup
 run_test "activation, Maurice, Julien, escalation, and completion history stays connected" test_connected_revision_and_completion_history
 run_test "completion commits, later drift, and legacy retrospective evidence are explicit" test_completion_commits_drift_and_legacy_retrospective
 run_test "Julien autonomous retrospective closes achieved goals and validates follow-up options" test_julien_autonomous_retrospective_achieved_and_options
