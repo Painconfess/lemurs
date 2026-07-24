@@ -100,6 +100,24 @@ history/completion.md
 
 Interactive Maurice revisions retain a material change summary and rationale. Julien recovery records link the triggering Mort report and retain each Maurice proposal, Julien verdict and feedback item, and the applied snapshot or escalation outcome. Completion checkpoints record time, Git HEAD, worktree state, and relevant report and commit references. A dirty completion checkpoint explicitly notes that Git alone cannot reconstruct the exact uncommitted delivery. Legacy completed plans remain reviewable on a best-effort basis with their missing history called out.
 
+## Restarting a plan
+
+After restoring the repository and any external effects yourself, restart an active or completed plan from its latest approved `plan.md`:
+
+```bash
+lemurs restart-plan email-registration
+lemurs restart-plan --latest
+lemurs restart-plan email-registration --yes
+```
+
+Restarting always resets every task to `pending`, changes the live plan to `active`, updates its `updated` timestamp, and creates a fresh activation snapshot. It preserves the plan schema, name, `created` timestamp, task-complexity profile, approved content, and stable task IDs. An outstanding `revision.md`, retrospective draft, or other unapplied candidate is archived and is never applied by restart.
+
+The replaced live execution is retained read-only under `.lemurs/plans/PLAN/executions/N/`. The first restart treats a legacy live plan as execution 1; subsequent restarts archive executions 2, 3, and so on without nesting or overwriting earlier archives. Each archive keeps the prior plan, activation and revision history, Mort reports, Julien reviews, completion evidence, retrospectives, drafts, and their relative evidence links together. The new live execution contains only the reset plan, an empty run area, its fresh activation, immutable follow-up origin when applicable, and collision-safe restart records under `history/restarts/`.
+
+Normal Maurice, Mort, and Julien work uses only the live execution. Prior reports, reviews, completion checkpoints, retrospectives, and drafts under `executions/N/` do not affect task selection, recovery, completion, or a new retrospective. Follow-up origin is plan identity rather than execution evidence, so it remains live across restarts. Existing descendants can still resolve a source retrospective after the parent execution containing it is archived.
+
+Restart holds both the repository execution lock and target plan lock. It allows a dirty worktree, warns without changing it, and records the exact Git HEAD and worktree status in the restart record. Lemurs does not restore, verify, or roll back Git, databases, deployments, services, or other external state. Without `--yes`, the command confirms these consequences before changing plan data.
+
 Pass `--commit` to Mort or Julien to request a commit after every successfully completed task, using the task title as the commit message. A commit-enabled invocation requires a clean worktree before any provider session starts. Lemurs stages with `git add -A`, uses `git commit --allow-empty`, and records the full commit hash, so tasks without file changes still get a commit.
 
 Automatic commits are best effort. A staging or commit failure warns but leaves the task `done`, preserves the index and worktree, and does not stop later tasks or turn an otherwise successful command into a failure. A later successful automatic commit may therefore combine its task with retained edits from an earlier retry, blocker, or Git failure. Commit-enabled Mort reports include an `Automatic Commit` section recording `created`, `failed`, or `not attempted`; reports from runs without `--commit` remain unchanged. Detailed Git diagnostics go to stderr and the report, while lifecycle output and followers receive only the concise created/failed result.
@@ -123,6 +141,7 @@ lemurs mort --help
 lemurs julien --help
 lemurs follow --help
 lemurs list-plans --help
+lemurs restart-plan --help
 lemurs delete-plan --help
 ```
 
@@ -256,15 +275,15 @@ With `--retro`, Julien accepts an active plan or resumes the closure loop from a
 
 The repository execution lock and every plan lock acquired along the chain remain held until the invocation ends. Lifecycle output and `lemurs follow` include audit, proposal, review, activation, transition, achieved-closure, and escalation events. Session and token totals cover Mort, Maurice, and Julien sessions across the entire chain. Retry, blocker, review, model, reasoning, commit, verbose, and follower settings carry across each transition.
 
-Without a plan argument, Maurice, Mort, Julien, and `delete-plan` show an interactive plan chooser. `maurice --follow-up` limits that chooser to completed parents. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
+Without a plan argument, Maurice, Mort, Julien, `restart-plan`, and `delete-plan` show an interactive plan chooser. `maurice --follow-up` limits that chooser to completed parents, while `restart-plan` includes active and completed plans. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
-Lock contention is fail-fast. Normal Maurice planning locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. Interactive follow-up planning holds the validated root, immediate-parent, and generated-child plan locks in stable ancestry order without taking the repository execution lock, so unrelated plan families remain available. A Maurice retrospective holds both the repository execution lock and its target plan lock so the audited repository state cannot change through Mort or Julien during the meeting. Mort and Julien also hold both locks for their complete run: they remain mutually exclusive across the repository, and Maurice cannot open the plan they are executing. Initialization, project configuration, and direct plan deletion require the repository lock; direct deletion additionally locks its target plan. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Maurice-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
+Lock contention is fail-fast. Normal Maurice planning locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. Interactive follow-up planning holds the validated root, immediate-parent, and generated-child plan locks in stable ancestry order without taking the repository execution lock, so unrelated plan families remain available. A Maurice retrospective holds both the repository execution lock and its target plan lock so the audited repository state cannot change through Mort or Julien during the meeting. Mort and Julien also hold both locks for their complete run: they remain mutually exclusive across the repository, and Maurice cannot open the plan they are executing. Initialization and project configuration require the repository lock. Direct restart and deletion require both the repository lock and their target plan lock. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Maurice-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
 
 `list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
 
 The underlying coding agent identifies itself as Maurice during planning, Mort during implementation, and Julien during recovery review; Lemurs does not assign a role name or persona to the user. Maurice opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Maurice saves unfinished meetings as drafts and asks for approval inside the meeting. Once Maurice marks a plan or interactive revision active, Lemurs validates and applies it without a duplicate CLI approval prompt. Active-plan candidates use `revision.md`, retained candidates are normalized to draft, and completed task sections remain immutable. Mort treats each approved approach as binding for behavior, architecture, interfaces, and constraints, while adapting harmless repository drift in names, paths, or local mechanics and reporting that adaptation. Material divergence requiring a consequential decision is a blocker. Autonomous Maurice recovery proposals remain drafts until Julien approves them. If you explicitly ask Maurice to delete the current plan, Lemurs retains the separate destructive confirmation. Mort and Julien accept active plans only and never skip a blocked task.
 
-`delete-plan` removes a plan created in collaboration with Maurice. It accepts draft, active, and completed plans and asks for confirmation before permanently removing the plan and all retained revisions and run reports; pass `--yes` (or `-y`) to skip confirmation in scripts.
+`delete-plan` removes a plan created in collaboration with Maurice. It accepts draft, active, and completed plans and asks for confirmation before permanently removing the plan, its live data, and every archived execution; pass `--yes` (or `-y`) to skip confirmation in scripts. Follow-up plans remain independently named plans, so delete a lineage in the order you intend.
 
 ## Test
 

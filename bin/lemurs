@@ -61,6 +61,9 @@ MAURICE_ORIGIN_CANDIDATE_FILE=""
 MAURICE_ORIGIN_CANDIDATE_RESTORE=0
 MAURICE_PROTECTED_ORIGIN_FILES=()
 MAURICE_PROTECTED_ORIGIN_BACKUPS=()
+RESTART_STAGE_DIR=""
+RESTART_BACKUP_DIR=""
+RESTART_PLAN_DIR=""
 
 say() {
   printf '%s\n' "$*"
@@ -88,6 +91,7 @@ Commands:
   julien       Execute a plan with autonomous blocker recovery.
   follow       Follow autonomous Mort and Julien runs.
   list-plans   List plans and optionally filter them by status.
+  restart-plan Restart an active or completed plan with fresh task state.
   delete-plan  Permanently delete a plan and its retained data.
 
 Global options:
@@ -431,6 +435,35 @@ Examples:
 EOF
 }
 
+help_restart_plan() {
+  cat <<'EOF'
+Restart an active or completed plan with fresh task state.
+
+Usage:
+  lemurs restart-plan [PLAN] [--yes]
+  lemurs restart-plan --latest [--yes]
+
+Arguments:
+  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+
+Options:
+  --latest   Select the most recently updated active or completed plan.
+  --yes, -y  Skip the restart confirmation.
+  -h, --help Show this help page.
+
+Accepted values and defaults:
+  PLAN must be active or completed and pass normal plan validation. Restarting
+  archives the current execution, reuses its latest approved plan, resets every
+  task to pending, and creates a fresh activation snapshot. Git and all other
+  external state remain unchanged. Dirty worktrees are allowed and recorded.
+
+Examples:
+  lemurs restart-plan email-registration
+  lemurs restart-plan --latest
+  lemurs restart-plan email-registration --yes
+EOF
+}
+
 help_delete_plan() {
   cat <<'EOF'
 Permanently delete a plan and its retained data.
@@ -467,6 +500,7 @@ command_help() {
     julien) help_julien ;;
     follow) help_follow ;;
     list-plans) help_list_plans ;;
+    restart-plan) help_restart_plan ;;
     delete-plan) help_delete_plan ;;
   esac
 }
@@ -650,6 +684,22 @@ cleanup_maurice_lineage_protection() {
   MAURICE_PROTECTED_ORIGIN_BACKUPS=()
 }
 
+cleanup_restart() {
+  if [ -n "$RESTART_BACKUP_DIR" ] && [ -d "$RESTART_BACKUP_DIR" ]; then
+    if [ -n "$RESTART_PLAN_DIR" ] && [ ! -e "$RESTART_PLAN_DIR" ] && [ ! -L "$RESTART_PLAN_DIR" ]; then
+      mv "$RESTART_BACKUP_DIR" "$RESTART_PLAN_DIR" 2>/dev/null || true
+    elif [ -n "$RESTART_PLAN_DIR" ] && [ -d "$RESTART_PLAN_DIR" ]; then
+      rm -rf "$RESTART_BACKUP_DIR" 2>/dev/null || true
+    fi
+  fi
+  if [ -n "$RESTART_STAGE_DIR" ] && [ -d "$RESTART_STAGE_DIR" ]; then
+    rm -rf "$RESTART_STAGE_DIR" 2>/dev/null || true
+  fi
+  RESTART_STAGE_DIR=""
+  RESTART_BACKUP_DIR=""
+  RESTART_PLAN_DIR=""
+}
+
 run_event_emit() {
   event_kind=$1
   shift
@@ -690,11 +740,12 @@ signal_exit() {
   cleanup_retrospective
   cleanup_julien_protection
   cleanup_maurice_lineage_protection
+  cleanup_restart
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -2116,10 +2167,11 @@ archive_retrospective() {
   RETROSPECTIVE_ARCHIVE=$retrospective_archive
 }
 
-validate_followup_source() {
+resolve_followup_source_file() {
   source_parent=$1
   source_value=$2
   if [ "$source_value" = none ]; then
+    FOLLOWUP_SOURCE_FILE=""
     return 0
   fi
   source_prefix=".lemurs/plans/$source_parent/retrospectives/"
@@ -2138,10 +2190,40 @@ validate_followup_source() {
       ;;
   esac
   source_file="$ROOT/$source_value"
-  if [ ! -f "$source_file" ] || [ -L "$source_file" ]; then
+  source_matches=0
+  source_match=""
+  if [ -f "$source_file" ] && [ ! -L "$source_file" ]; then
+    source_matches=1
+    source_match=$source_file
+  fi
+  for source_execution_dir in "$ROOT/.lemurs/plans/$source_parent/executions/"*; do
+    [ -d "$source_execution_dir" ] && [ ! -L "$source_execution_dir" ] || continue
+    source_execution_name=$(basename -- "$source_execution_dir")
+    case "$source_execution_name" in
+      ""|0|0*|*[!0-9]*) continue ;;
+    esac
+    source_archived_file="$source_execution_dir/retrospectives/$source_name"
+    [ -f "$source_archived_file" ] && [ ! -L "$source_archived_file" ] || continue
+    source_matches=$((source_matches + 1))
+    source_match=$source_archived_file
+  done
+  if [ "$source_matches" -eq 0 ]; then
     warn "follow-up source_retrospective does not identify a retained archive: $source_value"
     return 1
   fi
+  if [ "$source_matches" -gt 1 ]; then
+    warn "follow-up source_retrospective is ambiguous across execution history: $source_value"
+    return 1
+  fi
+  FOLLOWUP_SOURCE_FILE=$source_match
+}
+
+validate_followup_source() {
+  source_parent=$1
+  source_value=$2
+  resolve_followup_source_file "$source_parent" "$source_value" || return 1
+  [ "$source_value" != none ] || return 0
+  source_file=$FOLLOWUP_SOURCE_FILE
   source_plan=$(frontmatter_value "$source_file" plan 2>/dev/null || true)
   source_status=$(frontmatter_value "$source_file" status 2>/dev/null || true)
   source_created=$(frontmatter_value "$source_file" created 2>/dev/null || true)
@@ -2821,6 +2903,7 @@ latest_plan() {
       maurice) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
       maurice-followup) [ "$latest_status" = completed ] || continue ;;
       maurice-retrospective) [ "$latest_status" = completed ] || continue ;;
+      restart-plan) [ "$latest_status" = active ] || [ "$latest_status" = completed ] || continue ;;
       delete-plan) ;;
     esac
     latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
@@ -2837,6 +2920,7 @@ latest_plan() {
       maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       julien-retro) die "no active or completed plans found" ;;
+      restart-plan) die "no active or completed plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
   fi
@@ -2853,6 +2937,7 @@ choose_plan_interactively() {
     maurice-retrospective) say "Completed plans:" ;;
     mort|julien) say "Active plans:" ;;
     julien-retro) say "Active and completed plans:" ;;
+    restart-plan) say "Active and completed plans:" ;;
     delete-plan) say "Plans:" ;;
   esac
   for choice_dir in "$ROOT/.lemurs/plans/"*; do
@@ -2866,6 +2951,7 @@ choose_plan_interactively() {
       maurice) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
       maurice-followup) [ "$choice_status" = completed ] || continue ;;
       maurice-retrospective) [ "$choice_status" = completed ] || continue ;;
+      restart-plan) [ "$choice_status" = active ] || [ "$choice_status" = completed ] || continue ;;
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
     esac
     found=1
@@ -2886,6 +2972,7 @@ choose_plan_interactively() {
       maurice-retrospective) die "no completed plans found" ;;
       mort|julien) die "no active plans found" ;;
       julien-retro) die "no active or completed plans found" ;;
+      restart-plan) die "no active or completed plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
   fi
@@ -2903,6 +2990,317 @@ choose_plan_interactively() {
       ;;
   esac
   validate_plan_name "$CHOSEN_PLAN"
+}
+
+next_plan_execution_number() {
+  execution_plan_dir=$1
+  {
+    for execution_candidate in "$execution_plan_dir/executions/"*; do
+      [ -d "$execution_candidate" ] && [ ! -L "$execution_candidate" ] || continue
+      basename -- "$execution_candidate"
+    done
+  } | awk '
+    /^[1-9][0-9]*$/ {
+      value = $0 + 0
+      if (value > maximum) maximum = value
+    }
+    END { print maximum + 1 }
+  '
+}
+
+normalize_restart_plan() {
+  awk '
+    NR == 1 { front = 1 }
+    front && /^status:[[:space:]]*/ { print "status: __STATUS__"; next }
+    front && /^updated:[[:space:]]*/ { print "updated: __UPDATED__"; next }
+    front && NR > 1 && $0 == "---" { front = 0 }
+    /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      sub(/\[(pending|done|blocked)\]/, "[pending]")
+    }
+    { print }
+  ' "$1"
+}
+
+reset_plan_execution_state() {
+  reset_source=$1
+  reset_target=$2
+  reset_time=$3
+  awk -v updated="$reset_time" '
+    NR == 1 { front = 1 }
+    front && /^status:[[:space:]]*/ { print "status: active"; next }
+    front && /^updated:[[:space:]]*/ { print "updated: " updated; next }
+    front && NR > 1 && $0 == "---" { front = 0 }
+    /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      sub(/\[(pending|done|blocked)\]/, "[pending]")
+    }
+    { print }
+  ' "$reset_source" >"$reset_target"
+}
+
+validate_restart_archive_copy() {
+  archive_source=$1
+  archive_copy=$2
+  for archive_source_entry in "$archive_source/"* "$archive_source/".[!.]* "$archive_source/"..?*; do
+    [ -e "$archive_source_entry" ] || [ -L "$archive_source_entry" ] || continue
+    archive_entry_name=$(basename -- "$archive_source_entry")
+    [ "$archive_entry_name" != executions ] || continue
+    archive_copy_entry="$archive_copy/$archive_entry_name"
+    [ -e "$archive_copy_entry" ] || [ -L "$archive_copy_entry" ] || return 1
+    diff -r "$archive_source_entry" "$archive_copy_entry" >/dev/null 2>&1 || return 1
+  done
+  for archive_copy_entry in "$archive_copy/"* "$archive_copy/".[!.]* "$archive_copy/"..?*; do
+    [ -e "$archive_copy_entry" ] || [ -L "$archive_copy_entry" ] || continue
+    archive_entry_name=$(basename -- "$archive_copy_entry")
+    archive_source_entry="$archive_source/$archive_entry_name"
+    [ -e "$archive_source_entry" ] || [ -L "$archive_source_entry" ] || return 1
+  done
+}
+
+validate_restarted_plan() {
+  restarted_source=$1
+  restarted_plan=$2
+  restarted_name=$3
+  restarted_check_dir=$4
+  validate_active_plan "$restarted_plan" "$restarted_name" || return 1
+  restarted_task_counts=$(awk '
+    /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
+      total++
+      if ($3 == "[pending]") pending++
+    }
+    END { print total + 0 "|" pending + 0 }
+  ' "$restarted_plan")
+  restarted_total=${restarted_task_counts%%|*}
+  restarted_pending=${restarted_task_counts#*|}
+  [ "$restarted_total" -gt 0 ] && [ "$restarted_total" -eq "$restarted_pending" ] || return 1
+  normalize_restart_plan "$restarted_source" >"$restarted_check_dir/source-plan"
+  normalize_restart_plan "$restarted_plan" >"$restarted_check_dir/restarted-plan"
+  restarted_matches=0
+  cmp -s "$restarted_check_dir/source-plan" "$restarted_check_dir/restarted-plan" &&
+    restarted_matches=1
+  rm -f "$restarted_check_dir/source-plan" "$restarted_check_dir/restarted-plan"
+  [ "$restarted_matches" -eq 1 ]
+}
+
+write_restart_record() {
+  restart_record_plan_dir=$1
+  restart_record_plan=$2
+  restart_record_source_execution=$3
+  restart_record_new_execution=$4
+  restart_record_source_status=$5
+  restart_record_archive=$6
+  restart_record_head=$7
+  restart_record_worktree=$8
+  restart_record_dir="$restart_record_plan_dir/history/restarts"
+  mkdir -p "$restart_record_dir" || return 1
+  restart_record_stamp=$(utc_stamp)
+  restart_record="$restart_record_dir/$restart_record_stamp.md"
+  restart_record_number=1
+  while [ -e "$restart_record" ]; do
+    restart_record="$restart_record_dir/$restart_record_stamp-$restart_record_number.md"
+    restart_record_number=$((restart_record_number + 1))
+  done
+  if [ -n "$restart_record_worktree" ]; then
+    restart_record_worktree_state=dirty
+  else
+    restart_record_worktree_state=clean
+  fi
+  restart_record_tmp="$restart_record.tmp.$$"
+  {
+    printf '# Plan restart\n\n'
+    printf -- '- Plan: `%s`\n' "$restart_record_plan"
+    printf -- '- Restarted: `%s`\n' "$(utc_iso)"
+    printf -- '- Source execution: `%s`\n' "$restart_record_source_execution"
+    printf -- '- New execution: `%s`\n' "$restart_record_new_execution"
+    printf -- '- Source status: `%s`\n' "$restart_record_source_status"
+    printf -- '- Archive: `%s`\n' "$restart_record_archive"
+    printf -- '- Git HEAD: `%s`\n' "$restart_record_head"
+    printf -- '- Worktree: `%s`\n' "$restart_record_worktree_state"
+    if [ -n "$restart_record_worktree" ]; then
+      printf '\n## Worktree state\n\n~~~text\n%s\n~~~\n' "$restart_record_worktree"
+    fi
+    printf '\n## External state\n\n'
+    printf '%s\n' 'Lemurs did not restore, roll back, or verify Git, databases, deployments, services, or any other external state. The user is responsible for restoring external effects before executing the restarted plan.'
+  } >"$restart_record_tmp" || {
+    rm -f "$restart_record_tmp"
+    return 1
+  }
+  chmod 444 "$restart_record_tmp" 2>/dev/null || true
+  mv -f "$restart_record_tmp" "$restart_record"
+}
+
+stage_restarted_plan() {
+  restart_stage_source=$1
+  restart_stage_name=$2
+  restart_stage_source_execution=$3
+  restart_stage_new_execution=$4
+  restart_stage_source_status=$5
+  restart_stage_head=$6
+  restart_stage_worktree=$7
+  RESTART_STAGE_DIR="$ROOT/.lemurs/.restart-$restart_stage_name.$$"
+  RESTART_PLAN_DIR=$restart_stage_source
+  [ ! -e "$RESTART_STAGE_DIR" ] && [ ! -L "$RESTART_STAGE_DIR" ] || die "cannot create restart staging directory"
+  mkdir -p "$RESTART_STAGE_DIR/plan" || die "cannot create restart staging directory"
+  restart_staged_plan="$RESTART_STAGE_DIR/plan"
+  cp -pR "$restart_stage_source/." "$restart_staged_plan/" || die "cannot stage current plan execution"
+  if [ -L "$restart_staged_plan/executions" ]; then
+    die "plan execution archive path must not be a symbolic link"
+  fi
+  mkdir -p "$restart_staged_plan/executions" || die "cannot create plan execution archive"
+  restart_archive_dir="$restart_staged_plan/executions/$restart_stage_source_execution"
+  [ ! -e "$restart_archive_dir" ] && [ ! -L "$restart_archive_dir" ] ||
+    die "plan execution archive already exists: $restart_stage_source_execution"
+  mkdir "$restart_archive_dir" || die "cannot create plan execution archive"
+  for restart_live_entry in "$restart_staged_plan/"* "$restart_staged_plan/".[!.]* "$restart_staged_plan/"..?*; do
+    [ -e "$restart_live_entry" ] || [ -L "$restart_live_entry" ] || continue
+    restart_live_name=$(basename -- "$restart_live_entry")
+    [ "$restart_live_name" != executions ] || continue
+    mv "$restart_live_entry" "$restart_archive_dir/" || die "cannot stage plan execution archive"
+  done
+  validate_restart_archive_copy "$restart_stage_source" "$restart_archive_dir" ||
+    die "staged plan execution archive failed validation"
+
+  restart_archive_relative=".lemurs/plans/$restart_stage_name/executions/$restart_stage_source_execution"
+  cp -p "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md" ||
+    die "cannot stage restarted plan"
+  mkdir -p "$restart_staged_plan/history" "$restart_staged_plan/runs" ||
+    die "cannot create fresh plan execution"
+  if [ -f "$restart_archive_dir/history/origin.md" ]; then
+    [ ! -L "$restart_archive_dir/history/origin.md" ] ||
+      die "follow-up origin must not be a symbolic link"
+    cp -p "$restart_archive_dir/history/origin.md" "$restart_staged_plan/history/origin.md" ||
+      die "cannot preserve follow-up lineage"
+  fi
+  if [ -d "$restart_archive_dir/history/restarts" ]; then
+    [ ! -L "$restart_archive_dir/history/restarts" ] ||
+      die "restart history must not be a symbolic link"
+    cp -pR "$restart_archive_dir/history/restarts" "$restart_staged_plan/history/" ||
+      die "cannot preserve restart history"
+  fi
+  restart_transition_time=$(utc_iso)
+  reset_plan_execution_state "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md.reset" "$restart_transition_time" ||
+    die "cannot reset plan task state"
+  mv -f "$restart_staged_plan/plan.md.reset" "$restart_staged_plan/plan.md" ||
+    die "cannot install reset plan state"
+  validate_restarted_plan "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md" \
+    "$restart_stage_name" "$RESTART_STAGE_DIR" || die "restarted plan failed validation"
+  if [ -f "$restart_staged_plan/history/origin.md" ]; then
+    cmp -s "$restart_archive_dir/history/origin.md" "$restart_staged_plan/history/origin.md" ||
+      die "restarted plan did not preserve follow-up lineage"
+  fi
+  save_activation_snapshot "$restart_staged_plan"
+  write_restart_record "$restart_staged_plan" "$restart_stage_name" \
+    "$restart_stage_source_execution" "$restart_stage_new_execution" \
+    "$restart_stage_source_status" "$restart_archive_relative" \
+    "$restart_stage_head" "$restart_stage_worktree" || die "cannot record plan restart"
+  find "$restart_archive_dir" -type f -exec chmod a-w {} \; 2>/dev/null ||
+    die "cannot make archived execution immutable"
+  RESTART_ARCHIVE_RELATIVE=$restart_archive_relative
+}
+
+install_restarted_plan() {
+  restart_install_name=$1
+  restart_install_plan="$ROOT/.lemurs/plans/$restart_install_name"
+  restart_install_staged="$RESTART_STAGE_DIR/plan"
+  RESTART_BACKUP_DIR="$ROOT/.lemurs/plans/.restart-backup-$restart_install_name.$$"
+  [ ! -e "$RESTART_BACKUP_DIR" ] && [ ! -L "$RESTART_BACKUP_DIR" ] ||
+    die "cannot create restart recovery backup"
+  mv "$restart_install_plan" "$RESTART_BACKUP_DIR" ||
+    die "cannot create restart recovery backup"
+  if ! mv "$restart_install_staged" "$restart_install_plan"; then
+    if mv "$RESTART_BACKUP_DIR" "$restart_install_plan" 2>/dev/null; then
+      RESTART_BACKUP_DIR=""
+      die "cannot install restarted plan; original plan was restored"
+    fi
+    die "cannot install restarted plan; original plan remains recoverable at $RESTART_BACKUP_DIR"
+  fi
+  if ! rm -rf "$RESTART_BACKUP_DIR"; then
+    warn "restarted plan is installed, but its temporary recovery backup could not be removed: $RESTART_BACKUP_DIR"
+  fi
+  RESTART_BACKUP_DIR=""
+  rmdir "$RESTART_STAGE_DIR" 2>/dev/null || true
+  RESTART_STAGE_DIR=""
+  RESTART_PLAN_DIR=""
+}
+
+cmd_restart_plan() {
+  require_initialized
+  restart_plan=""
+  restart_latest=0
+  restart_yes=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --latest) restart_latest=1; shift ;;
+      --yes|-y) restart_yes=1; shift ;;
+      --*) die "unknown restart-plan option: $1" ;;
+      *)
+        [ -z "$restart_plan" ] || die "only one plan may be selected"
+        restart_plan=$1
+        shift
+        ;;
+    esac
+  done
+  [ -z "$restart_plan" ] || [ "$restart_latest" -eq 0 ] ||
+    die "a plan and --latest cannot be combined"
+  if [ "$restart_latest" -eq 1 ]; then
+    restart_plan=$(latest_plan restart-plan) || return 1
+  elif [ -z "$restart_plan" ]; then
+    choose_plan_interactively restart-plan
+    restart_plan=$CHOSEN_PLAN
+  fi
+  validate_plan_name "$restart_plan"
+  restart_plan_dir="$ROOT/.lemurs/plans/$restart_plan"
+  restart_plan_file="$restart_plan_dir/plan.md"
+  [ -d "$restart_plan_dir" ] && [ ! -L "$restart_plan_dir" ] ||
+    die "plan not found or unsafe: $restart_plan"
+  [ -f "$restart_plan_file" ] && [ ! -L "$restart_plan_file" ] ||
+    die "plan not found or unsafe: $restart_plan"
+
+  acquire_lock "$ROOT/.lemurs/.lock"
+  acquire_plan_lock "$restart_plan"
+  [ -d "$restart_plan_dir" ] && [ ! -L "$restart_plan_dir" ] ||
+    die "plan not found or unsafe: $restart_plan"
+  [ -f "$restart_plan_file" ] && [ ! -L "$restart_plan_file" ] ||
+    die "plan not found or unsafe: $restart_plan"
+  restart_source_status=$(plan_status "$restart_plan_file")
+  case "$restart_source_status" in
+    active|completed) ;;
+    *) die "restart-plan accepts active or completed plans only (found '${restart_source_status:-missing}')" ;;
+  esac
+  validate_active_plan "$restart_plan_file" "$restart_plan" ||
+    die "plan failed validation and cannot be restarted"
+  [ ! -e "$restart_plan_dir/history/origin-candidate.md" ] ||
+    die "active or completed plan contains an unpromoted follow-up origin candidate"
+  resolve_plan_lineage "$restart_plan" ||
+    die "plan has malformed or broken follow-up lineage"
+  if [ -L "$restart_plan_dir/executions" ]; then
+    die "plan execution archive path must not be a symbolic link"
+  fi
+
+  restart_source_execution=$(next_plan_execution_number "$restart_plan_dir")
+  restart_new_execution=$((restart_source_execution + 1))
+  restart_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
+  [ -n "$restart_head" ] || restart_head=unavailable
+  restart_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
+  warn "restarting sets every task to pending and archives the current execution; Git and all other external state remain unchanged"
+  if [ -n "$restart_worktree" ]; then
+    warn "the Git worktree is dirty; restart will preserve and record its current state"
+  fi
+  if [ "$restart_yes" -ne 1 ] &&
+     ! confirm "Restart plan '$restart_plan'? Execution $restart_source_execution will be archived and every task will become pending."; then
+    release_lock
+    say "Plan kept: $restart_plan"
+    return
+  fi
+
+  stage_restarted_plan "$restart_plan_dir" "$restart_plan" \
+    "$restart_source_execution" "$restart_new_execution" "$restart_source_status" \
+    "$restart_head" "$restart_worktree"
+  install_restarted_plan "$restart_plan"
+  release_lock
+  say "Plan restarted: $restart_plan"
+  say "Archived execution: $restart_source_execution"
+  say "New execution: $restart_new_execution"
+  say "Archive: $RESTART_ARCHIVE_RELATIVE"
 }
 
 remove_plan_directory() {
@@ -3492,7 +3890,9 @@ cmd_maurice() {
     if [ "$maurice_source_retrospective" = none ]; then
       maurice_retrospective_context="No source retrospective is selected. Human findings and the approved conversation may support this follow-up."
     else
-      maurice_source_file="$ROOT/$maurice_source_retrospective"
+      resolve_followup_source_file "$maurice_parent_plan" "$maurice_source_retrospective" ||
+        die "follow-up source retrospective is no longer available"
+      maurice_source_file=$FOLLOWUP_SOURCE_FILE
       maurice_retrospective_context="$(sed -n '1,$p' "$maurice_source_file")"
     fi
     if [ "$maurice_lineage_kind" = candidate ]; then
@@ -5896,7 +6296,7 @@ cmd_julien() {
 main() {
   command_name=${1:-}
   case "$command_name" in
-    init|config|maurice|mort|julien|follow|list-plans|delete-plan)
+    init|config|maurice|mort|julien|follow|list-plans|restart-plan|delete-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -5915,6 +6315,7 @@ main() {
     julien) shift; cmd_julien "$@" ;;
     follow) shift; require_initialized; cmd_follow "$@" ;;
     list-plans) shift; cmd_list_plans "$@" ;;
+    restart-plan) shift; cmd_restart_plan "$@" ;;
     delete-plan) shift; cmd_delete_plan "$@" ;;
     *) die "unknown command: $command_name" ;;
   esac
