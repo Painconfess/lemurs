@@ -11,6 +11,10 @@ MOCK_LOG="$TEST_TMP/provider.log"
 PASS_COUNT=0
 FAIL_COUNT=0
 
+# Keep per-test HOME directories authoritative even when the caller exports an
+# XDG configuration root. Tests that exercise XDG_CONFIG_HOME set it explicitly.
+unset XDG_CONFIG_HOME
+
 cleanup() {
   rm -rf "$TEST_TMP"
 }
