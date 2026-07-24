@@ -844,6 +844,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "julien       Execute a plan with autonomous blocker recovery." || return 1
   assert_output_contains "$root_help" "follow       Follow autonomous Mort and Julien runs." || return 1
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
+  assert_output_contains "$root_help" "restart-plan Restart an active or completed plan with fresh task state." || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan and its retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
   assert_output_contains "$root_help" "-V, --version" || return 1
@@ -851,7 +852,7 @@ test_command_specific_help() {
   assert_output_not_contains "$root_help" "--mort-model" || return 1
   assert_output_not_contains "$root_help" "Configuration keys" || return 1
 
-  for help_command in init config maurice mort julien follow list-plans delete-plan; do
+  for help_command in init config maurice mort julien follow list-plans restart-plan delete-plan; do
     case "$help_command" in
       init)
         help_purpose="Initialize Lemurs in a Git repository."
@@ -880,6 +881,10 @@ test_command_specific_help() {
       list-plans)
         help_purpose="List plans and optionally filter them by status."
         help_usage="lemurs list-plans [--status STATUS]..."
+        ;;
+      restart-plan)
+        help_purpose="Restart an active or completed plan with fresh task state."
+        help_usage="lemurs restart-plan [PLAN] [--yes]"
         ;;
       delete-plan)
         help_purpose="Permanently delete a plan and its retained data."
@@ -1286,6 +1291,10 @@ test_unsafe_names_and_noninteractive_selector() {
     fail "unsafe plan name was accepted for deletion"
     return 1
   fi
+  if HOME="$TEST_HOME" "$LEMURS" restart-plan '../escape' --yes >/dev/null 2>&1; then
+    fail "unsafe plan name was accepted for restart"
+    return 1
+  fi
   if HOME="$TEST_HOME" "$LEMURS" maurice </dev/null >/dev/null 2>&1; then
     fail "non-interactive Maurice selector was accepted"
     return 1
@@ -1294,7 +1303,218 @@ test_unsafe_names_and_noninteractive_selector() {
     fail "non-interactive delete selector was accepted"
     return 1
   fi
+  if HOME="$TEST_HOME" "$LEMURS" restart-plan </dev/null >/dev/null 2>&1; then
+    fail "non-interactive restart selector was accepted"
+    return 1
+  fi
   [ ! -e "$TEST_REPO/escape" ] || fail "unsafe plan escaped state directory"
+}
+
+test_restart_plan_archives_and_resets_executions() {
+  new_repo "restart-plan"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  complete_plan completed-restart 2 || return 1
+  archive_plan_retrospective completed-restart || return 1
+  completed_dir="$TEST_REPO/.lemurs/plans/completed-restart"
+  completed_created=$(sed -n 's/^created:[[:space:]]*//p' "$completed_dir/plan.md")
+  printf '%s\n' 'retained unapplied revision' >"$completed_dir/revision.md"
+  printf '%s\n' 'retained retrospective draft' >"$completed_dir/retrospective.md"
+  printf '%s\n' 'dirty before restart' >"$TEST_REPO/dirty-restart.txt"
+  cp "$completed_dir/plan.md" "$TEST_TMP/completed-before-cancel.md" || return 1
+
+  cancel_output=$(printf 'n\n' | HOME="$TEST_HOME" "$LEMURS" restart-plan completed-restart 2>&1) || return 1
+  assert_output_contains "$cancel_output" "every task to pending" || return 1
+  assert_output_contains "$cancel_output" "Plan kept: completed-restart" || return 1
+  cmp -s "$TEST_TMP/completed-before-cancel.md" "$completed_dir/plan.md" ||
+    fail "cancelled restart changed the live plan" || return 1
+  [ ! -e "$completed_dir/executions" ] || fail "cancelled restart created an archive" || return 1
+
+  restart_output=$(HOME="$TEST_HOME" "$LEMURS" restart-plan completed-restart --yes 2>&1) || return 1
+  assert_output_contains "$restart_output" "the Git worktree is dirty" || return 1
+  assert_output_contains "$restart_output" "Plan restarted: completed-restart" || return 1
+  assert_output_contains "$restart_output" "Archived execution: 1" || return 1
+  assert_output_contains "$restart_output" "New execution: 2" || return 1
+  assert_output_contains "$restart_output" "Archive: .lemurs/plans/completed-restart/executions/1" || return 1
+
+  execution_one="$completed_dir/executions/1"
+  assert_contains "$execution_one/plan.md" 'status: completed' || return 1
+  assert_contains "$execution_one/plan.md" '### T001 [done]' || return 1
+  assert_contains "$execution_one/plan.md" '### T002 [done]' || return 1
+  assert_file "$execution_one/history/activation.md" || return 1
+  assert_file "$execution_one/history/completion.md" || return 1
+  assert_file "$execution_one/revision.md" || return 1
+  assert_file "$execution_one/retrospective.md" || return 1
+  assert_contains "$execution_one/revision.md" 'retained unapplied revision' || return 1
+  assert_contains "$execution_one/retrospective.md" 'retained retrospective draft' || return 1
+  execution_one_run_count=$(find "$execution_one/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$execution_one_run_count" 2 || return 1
+  execution_one_retro_count=$(find "$execution_one/retrospectives" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$execution_one_retro_count" 1 || return 1
+  assert_contains "$execution_one/history/completion.md" '../runs/' || return 1
+  [ ! -e "$execution_one/executions" ] || fail "execution archive recursively nested prior archives" || return 1
+  archived_writable=$(find "$execution_one" -type f -perm -200 | wc -l | tr -d ' ')
+  assert_equals "$archived_writable" 0 || return 1
+
+  assert_contains "$completed_dir/plan.md" 'status: active' || return 1
+  live_created=$(sed -n 's/^created:[[:space:]]*//p' "$completed_dir/plan.md")
+  assert_equals "$live_created" "$completed_created" || return 1
+  live_pending=$(awk '/^### T[0-9][0-9][0-9] \[pending\] / { count++ } END { print count + 0 }' "$completed_dir/plan.md")
+  assert_equals "$live_pending" 2 || return 1
+  assert_contains "$completed_dir/history/activation.md" '### T001 [pending]' || return 1
+  assert_contains "$completed_dir/history/activation.md" '### T002 [pending]' || return 1
+  [ ! -e "$completed_dir/revision.md" ] || fail "unapplied revision leaked into new execution" || return 1
+  [ ! -e "$completed_dir/retrospective.md" ] || fail "retrospective draft leaked into new execution" || return 1
+  [ ! -e "$completed_dir/retrospectives" ] || fail "old retrospectives leaked into new execution" || return 1
+  live_run_count=$(find "$completed_dir/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$live_run_count" 0 || return 1
+  restart_record=$(find "$completed_dir/history/restarts" -type f -name '*.md' | sed -n '1p')
+  assert_file "$restart_record" || return 1
+  assert_contains "$restart_record" 'Source execution: `1`' || return 1
+  assert_contains "$restart_record" 'New execution: `2`' || return 1
+  assert_contains "$restart_record" 'Source status: `completed`' || return 1
+  assert_contains "$restart_record" 'Worktree: `dirty`' || return 1
+  assert_contains "$restart_record" '?? dirty-restart.txt' || return 1
+  assert_contains "$restart_record" 'did not restore, roll back, or verify Git' || return 1
+
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort completed-restart --one-task --autonomous >/dev/null || return 1
+  second_output=$(HOME="$TEST_HOME" "$LEMURS" restart-plan completed-restart --yes 2>&1) || return 1
+  assert_output_contains "$second_output" "Archived execution: 2" || return 1
+  assert_output_contains "$second_output" "New execution: 3" || return 1
+  assert_contains "$completed_dir/executions/2/plan.md" '### T001 [done]' || return 1
+  assert_contains "$completed_dir/executions/2/plan.md" '### T002 [pending]' || return 1
+  assert_dir "$completed_dir/executions/1" || return 1
+  restart_record_count=$(find "$completed_dir/history/restarts" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$restart_record_count" 2 || return 1
+  archived_restart_count=$(find "$completed_dir/executions/2/history/restarts" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$archived_restart_count" 1 || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort completed-restart --autonomous >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice completed-restart --retro >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" 'executions/1' || return 1
+  assert_not_contains "$MOCK_LOG" 'retained unapplied revision' || return 1
+  assert_file "$completed_dir/history/completion.md" || return 1
+  current_run_count=$(find "$completed_dir/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  assert_equals "$current_run_count" 2 || return 1
+
+  activate_plan partial-restart 3 || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort partial-restart --one-task --autonomous >/dev/null || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort partial-restart --one-task --autonomous >/dev/null 2>&1; then
+    fail "blocked partial restart fixture unexpectedly succeeded"
+    return 1
+  fi
+  HOME="$TEST_HOME" "$LEMURS" restart-plan partial-restart --yes >/dev/null 2>&1 || return 1
+  partial_dir="$TEST_REPO/.lemurs/plans/partial-restart"
+  assert_contains "$partial_dir/executions/1/plan.md" '### T001 [done]' || return 1
+  assert_contains "$partial_dir/executions/1/plan.md" '### T002 [blocked]' || return 1
+  assert_contains "$partial_dir/executions/1/plan.md" '### T003 [pending]' || return 1
+  partial_pending=$(awk '/^### T[0-9][0-9][0-9] \[pending\] / { count++ } END { print count + 0 }' "$partial_dir/plan.md")
+  assert_equals "$partial_pending" 3 || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new restart-draft >/dev/null || return 1
+  if HOME="$TEST_HOME" "$LEMURS" restart-plan restart-draft --yes >/dev/null 2>&1; then
+    fail "restart-plan accepted a draft"
+    return 1
+  fi
+  write_active_plan malformed-restart 2098-01-01T00:00:00Z
+  sed '/^## Decisions$/d' "$TEST_REPO/.lemurs/plans/malformed-restart/plan.md" \
+    >"$TEST_REPO/.lemurs/plans/malformed-restart/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/malformed-restart/plan.md.tmp" \
+    "$TEST_REPO/.lemurs/plans/malformed-restart/plan.md"
+  if HOME="$TEST_HOME" "$LEMURS" restart-plan malformed-restart --yes >/dev/null 2>&1; then
+    fail "restart-plan accepted an invalid active plan"
+    return 1
+  fi
+
+  write_active_plan staged-restart-failure 2098-02-01T00:00:00Z
+  staged_dir="$TEST_REPO/.lemurs/plans/staged-restart-failure"
+  cp "$staged_dir/plan.md" "$TEST_TMP/staged-restart-before.md" || return 1
+  printf '%s\n' 'reserved archive collision' >"$staged_dir/executions"
+  if HOME="$TEST_HOME" "$LEMURS" restart-plan staged-restart-failure --yes >/dev/null 2>&1; then
+    fail "restart-plan unexpectedly survived an invalid archive path"
+    return 1
+  fi
+  cmp -s "$TEST_TMP/staged-restart-before.md" "$staged_dir/plan.md" ||
+    fail "failed staged restart changed the original plan" || return 1
+  assert_contains "$staged_dir/executions" 'reserved archive collision' || return 1
+  restart_stage_count=$(find "$TEST_REPO/.lemurs" -maxdepth 1 -type d -name '.restart-*' | wc -l | tr -d ' ')
+  assert_equals "$restart_stage_count" 0 || return 1
+
+  write_active_plan latest-restart 2099-12-31T23:59:59Z
+  latest_output=$(HOME="$TEST_HOME" "$LEMURS" restart-plan --latest --yes 2>&1) || return 1
+  assert_output_contains "$latest_output" "Plan restarted: latest-restart" || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" delete-plan completed-restart --yes >/dev/null || return 1
+  [ ! -e "$completed_dir" ] || fail "delete-plan retained archived executions" || return 1
+}
+
+test_restart_plan_preserves_followup_lineage() {
+  new_repo "restart-lineage"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan restart-root || return 1
+  archive_plan_retrospective restart-root || return 1
+  root_retrospective=${ARCHIVED_RETROSPECTIVE#"$TEST_REPO"/}
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE="$root_retrospective" "$LEMURS" maurice restart-root --follow-up >/dev/null || return 1
+  child_dir="$TEST_REPO/.lemurs/plans/restart-root-followup-1"
+  child_origin="$child_dir/history/origin.md"
+  cp "$child_origin" "$TEST_TMP/restart-child-origin.md" || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort restart-root-followup-1 --autonomous >/dev/null || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" restart-plan restart-root --yes >/dev/null 2>&1 || return 1
+  root_dir="$TEST_REPO/.lemurs/plans/restart-root"
+  [ ! -e "$root_dir/retrospectives" ] || fail "root retrospective remained live after restart" || return 1
+  archived_source="$root_dir/executions/1/retrospectives/$(basename -- "$root_retrospective")"
+  assert_file "$archived_source" || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort restart-root --autonomous >/dev/null || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" restart-plan restart-root-followup-1 --yes >/dev/null 2>&1 || return 1
+  cmp -s "$TEST_TMP/restart-child-origin.md" "$child_origin" ||
+    fail "restart changed authoritative follow-up origin" || return 1
+  assert_file "$child_dir/executions/1/history/origin.md" || return 1
+  assert_contains "$child_origin" "source_retrospective: $root_retrospective" || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice restart-root-followup-1 >/dev/null || return 1
+  assert_contains "$MOCK_LOG" '# Retrospective: restart-root' || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort restart-root-followup-1 --autonomous >/dev/null || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice restart-root-followup-1 --follow-up >/dev/null || return 1
+  grandchild="$TEST_REPO/.lemurs/plans/restart-root-followup-2"
+  assert_contains "$grandchild/history/origin-candidate.md" 'root_plan: restart-root' || return 1
+  assert_contains "$grandchild/history/origin-candidate.md" 'parent_plan: restart-root-followup-1' || return 1
+  assert_contains "$grandchild/history/origin-candidate.md" 'generation: 2' || return 1
+}
+
+test_restart_plan_respects_execution_lock() {
+  new_repo "restart-lock"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan locked-restart || return 1
+  restart_ready="$TEST_REPO/restart-ready"
+  restart_release="$TEST_REPO/restart-release"
+  restart_mort_pid=""
+  restart_lock_cleanup() {
+    [ -z "$restart_mort_pid" ] || kill "$restart_mort_pid" 2>/dev/null || true
+    : >"$restart_release"
+    [ -z "$restart_mort_pid" ] || wait "$restart_mort_pid" 2>/dev/null || true
+  }
+  trap restart_lock_cleanup EXIT
+  env HOME="$TEST_HOME" MOCK_READY_FILE="$restart_ready" MOCK_RELEASE_FILE="$restart_release" \
+    MOCK_WAIT_ROLE=mort "$LEMURS" mort locked-restart --autonomous >/dev/null 2>&1 &
+  restart_mort_pid=$!
+  wait_for_file "$restart_ready" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" restart-plan locked-restart --yes >/dev/null 2>&1; then
+    fail "restart-plan ignored the repository execution lock"
+    return 1
+  fi
+  [ ! -e "$TEST_REPO/.lemurs/plans/locked-restart/executions" ] ||
+    fail "locked restart created an execution archive" || return 1
+  : >"$restart_release"
+  wait "$restart_mort_pid" || return 1
+  restart_mort_pid=""
+  trap - EXIT
 }
 
 test_delete_plans() {
@@ -4214,6 +4434,9 @@ run_test "Mort reasoning-effort configuration and precedence" test_mort_reasonin
 run_test "Mort reasoning effort reaches every launch path and preserves defaults" test_mort_reasoning_effort_launch_paths_and_defaults
 run_test "Mort reasoning-effort validation and help" test_mort_reasoning_effort_validation_and_help
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
+run_test "restart-plan archives immutable executions and resets current task state" test_restart_plan_archives_and_resets_executions
+run_test "restart-plan preserves follow-up lineage and archived retrospective sources" test_restart_plan_preserves_followup_lineage
+run_test "restart-plan respects repository execution locks" test_restart_plan_respects_execution_lock
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts

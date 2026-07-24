@@ -47,6 +47,8 @@ For an active plan, `revision.md` is a candidate and normally remains in `draft`
 
 New plans have a `created` UTC timestamp that is immutable and an `updated` UTC timestamp that changes with accepted plan-state updates. Preserve `created` exactly during Maurice revisions and Mort execution. Legacy plans without `created` remain valid and must not gain one during an update.
 
+Lemurs may restart an approved active or completed plan outside a Maurice meeting. A restart archives the replaced live execution under `executions/N/`, resets every task in the new live `plan.md` to pending, and creates a fresh activation snapshot. Archived executions are read-only evidence, never living plan candidates. Do not edit them or use their task states, reports, reviews, revisions, or retrospectives as current execution state. Immutable `history/origin.md` may remain live because follow-up lineage is plan identity across executions.
+
 Acceptance criteria describe observable behavior or preserved engineering outcomes. Scope is brief and always includes both an `Includes` and an `Excludes` item. Decisions include rationale or a “do not” constraint only when it prevents likely drift.
 
 Tasks are cohesive objectives, not file inventories or arbitrary layer splits. Each task has non-empty `Change`, `Done when`, and `Verify` items. In schema 2, every pending or blocked task also has an `Approach` field with at least one non-empty nested list item. The approach identifies relevant components or interfaces and the implementation sequence, and records material data-flow, failure, compatibility, preservation, and testing details. Keep it concise and concrete rather than producing an exhaustive file inventory or line-level edit script.
