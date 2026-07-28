@@ -1978,7 +1978,7 @@ confidence: low
 
 ## Outcome
 
-- Acceptance: 0 achieved, 0 partial, 0 missed, $RETROSPECTIVE_ACCEPTANCE_COUNT unclear.
+0 achieved, 0 partial, 0 missed, $RETROSPECTIVE_ACCEPTANCE_COUNT unclear.
 - Exceptions: Assessment in progress.
 
 ## How execution changed
@@ -2034,12 +2034,20 @@ validate_retrospective_report() {
     /^- Goal result:[[:space:]]/ { goal_result++ }
     /^- Execution:[[:space:]]/ { execution++ }
     /^- Next step:[[:space:]]/ { glance_next++ }
+    /^[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ { acceptance++ }
     /^- Acceptance:[[:space:]]*[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ { acceptance++ }
     END {
-      if (glance == 1 && outcome == 1 && changed == 1 && lessons == 1 && next_step == 1 &&
-          body_verdict == 1 && body_confidence == 1 && goal_result == 1 && execution == 1 && glance_next == 1 && acceptance == 1) exit 0
-      print "lemurs: warning: retrospective must retain the required progressive-disclosure sections and summary fields" > "/dev/stderr"
-      exit 1
+      valid = 1
+      if (!(glance == 1 && outcome == 1 && changed == 1 && lessons == 1 && next_step == 1 &&
+            body_verdict == 1 && body_confidence == 1 && goal_result == 1 && execution == 1 && glance_next == 1)) {
+        print "lemurs: warning: retrospective must retain the required progressive-disclosure sections and summary fields" > "/dev/stderr"
+        valid = 0
+      }
+      if (acceptance != 1) {
+        print "lemurs: warning: retrospective Outcome must contain exactly one acceptance totals line in the form: N achieved, N partial, N missed, N unclear." > "/dev/stderr"
+        valid = 0
+      }
+      exit valid ? 0 : 1
     }
   ' "$retrospective_file"
 }
@@ -2047,10 +2055,14 @@ validate_retrospective_report() {
 retrospective_acceptance_counts() {
   acceptance_file=$1
   acceptance_values=$(awk '
+    /^[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ ||
     /^- Acceptance:[[:space:]]*[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ {
-      gsub(/,/, "")
-      sub(/\.$/, "", $9)
-      print $3 "|" $5 "|" $7 "|" $9
+      value = $0
+      sub(/^- Acceptance:[[:space:]]*/, "", value)
+      gsub(/,/, "", value)
+      sub(/\.$/, "", value)
+      split(value, fields, /[[:space:]]+/)
+      print fields[1] "|" fields[3] "|" fields[5] "|" fields[7]
       found = 1
     }
     END { if (!found) exit 1 }
@@ -2235,6 +2247,40 @@ validate_followup_source() {
     warn "follow-up source_retrospective failed report validation"
     return 1
   }
+}
+
+followup_source_inventory() {
+  inventory_parent=$1
+  inventory_values=$(
+    {
+      for inventory_file in "$ROOT/.lemurs/plans/$inventory_parent/retrospectives/"*.md; do
+        [ -f "$inventory_file" ] && [ ! -L "$inventory_file" ] || continue
+        basename -- "$inventory_file"
+      done
+      for inventory_execution in "$ROOT/.lemurs/plans/$inventory_parent/executions/"*; do
+        [ -d "$inventory_execution" ] && [ ! -L "$inventory_execution" ] || continue
+        for inventory_file in "$inventory_execution/retrospectives/"*.md; do
+          [ -f "$inventory_file" ] && [ ! -L "$inventory_file" ] || continue
+          basename -- "$inventory_file"
+        done
+      done
+    } | LC_ALL=C sort -u | while IFS= read -r inventory_name; do
+      [ -n "$inventory_name" ] || continue
+      inventory_value=".lemurs/plans/$inventory_parent/retrospectives/$inventory_name"
+      if validate_followup_source "$inventory_parent" "$inventory_value" >/dev/null 2>&1; then
+        printf -- '- `%s`\n' "$inventory_value"
+      fi
+    done
+  )
+  printf '%s\n' '- `none`'
+  if [ -n "$inventory_values" ]; then
+    printf '%s\n' "$inventory_values"
+  else
+    printf '%s\n' 'No archived retrospective is eligible for this parent.'
+  fi
+  if [ -f "$ROOT/.lemurs/plans/$inventory_parent/retrospective.md" ]; then
+    printf '%s\n' "The live \`.lemurs/plans/$inventory_parent/retrospective.md\` report is not an archived source and must not be selected."
+  fi
 }
 
 read_followup_origin_metadata() {
@@ -3887,6 +3933,7 @@ cmd_maurice() {
   if [ "$maurice_lineage_kind" != none ]; then
     maurice_root_plan_file="$ROOT/.lemurs/plans/$maurice_root_plan/plan.md"
     maurice_parent_plan_file="$ROOT/.lemurs/plans/$maurice_parent_plan/plan.md"
+    maurice_source_inventory=$(followup_source_inventory "$maurice_parent_plan")
     if [ "$maurice_source_retrospective" = none ]; then
       maurice_retrospective_context="No source retrospective is selected. Human findings and the approved conversation may support this follow-up."
     else
@@ -3917,6 +3964,10 @@ $(sed -n '1,$p' "$maurice_parent_plan_file")
 
 --- Follow-up lineage ---
 $(sed -n '1,$p' "$maurice_origin_file")
+
+--- Eligible source_retrospective values ---
+$maurice_source_inventory
+Use exactly one listed value. Do not shorten a path, invent a path, or select a live retrospective.md report.
 
 --- Selected source retrospective ---
 $maurice_retrospective_context
@@ -3974,13 +4025,35 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     maurice_lineage_invalid=1
   fi
   if [ "$maurice_lineage_kind" = candidate ]; then
-    if [ ! -f "$maurice_origin_file" ] ||
-       ! origin_candidate_changed_source_only "$MAURICE_ORIGIN_CANDIDATE_BACKUP" "$maurice_origin_file" ||
-       ! resolve_followup_candidate_lineage "$maurice_plan" "$maurice_origin_file" ||
-       [ "$LINEAGE_ROOT_PLAN" != "$maurice_origin_expected_root" ] ||
-       [ "$LINEAGE_PARENT_PLAN" != "$maurice_origin_expected_parent" ] ||
-       [ "$LINEAGE_GENERATION" -ne "$maurice_origin_expected_generation" ] ||
-       [ "$LINEAGE_CREATED" != "$maurice_origin_expected_created" ]; then
+    maurice_candidate_source_only=0
+    if [ -f "$maurice_origin_file" ] &&
+       origin_candidate_changed_source_only "$MAURICE_ORIGIN_CANDIDATE_BACKUP" "$maurice_origin_file"; then
+      maurice_candidate_source_only=1
+    fi
+    maurice_candidate_resolved=0
+    if [ "$maurice_candidate_source_only" -eq 1 ] &&
+       resolve_followup_candidate_lineage "$maurice_plan" "$maurice_origin_file" 2>/dev/null &&
+       [ "$LINEAGE_ROOT_PLAN" = "$maurice_origin_expected_root" ] &&
+       [ "$LINEAGE_PARENT_PLAN" = "$maurice_origin_expected_parent" ] &&
+       [ "$LINEAGE_GENERATION" -eq "$maurice_origin_expected_generation" ] &&
+       [ "$LINEAGE_CREATED" = "$maurice_origin_expected_created" ]; then
+      maurice_candidate_resolved=1
+    elif [ "$maurice_candidate_source_only" -eq 1 ]; then
+      maurice_candidate_replacement="$maurice_origin_file.replacement.$$"
+      if cp "$MAURICE_ORIGIN_CANDIDATE_BACKUP" "$maurice_candidate_replacement" 2>/dev/null &&
+         mv -f "$maurice_candidate_replacement" "$maurice_origin_file" 2>/dev/null &&
+         resolve_followup_candidate_lineage "$maurice_plan" "$maurice_origin_file" &&
+         [ "$LINEAGE_ROOT_PLAN" = "$maurice_origin_expected_root" ] &&
+         [ "$LINEAGE_PARENT_PLAN" = "$maurice_origin_expected_parent" ] &&
+         [ "$LINEAGE_GENERATION" -eq "$maurice_origin_expected_generation" ] &&
+         [ "$LINEAGE_CREATED" = "$maurice_origin_expected_created" ]; then
+        maurice_candidate_resolved=1
+        warn "ignored an invalid follow-up source_retrospective edit; continuing with the last valid origin candidate"
+      else
+        rm -f "$maurice_candidate_replacement" 2>/dev/null || true
+      fi
+    fi
+    if [ "$maurice_candidate_resolved" -ne 1 ]; then
       maurice_lineage_invalid=1
     else
       maurice_source_retrospective=$LINEAGE_SOURCE_RETROSPECTIVE
