@@ -178,7 +178,7 @@ confidence: $retrospective_confidence
 
 ## Outcome
 
-- Acceptance: $retrospective_achieved achieved, $retrospective_partial partial, $retrospective_missed missed, $retrospective_unclear unclear.
+${MOCK_RETROSPECTIVE_ACCEPTANCE_PREFIX:-}$retrospective_achieved achieved, $retrospective_partial partial, $retrospective_missed missed, $retrospective_unclear unclear.
 - Exceptions: ${MOCK_RETROSPECTIVE_EXCEPTIONS:-None.}
 
 ## How execution changed
@@ -3731,14 +3731,15 @@ test_retrospective_drafts_verdicts_and_archives() {
 
   for verdict_case in achieved not-achieved inconclusive; do
     case "$verdict_case" in
-      achieved) confidence_case=high; achieved_case=2; partial_case=0; missed_case=0; unclear_case=0 ;;
-      not-achieved) confidence_case=high; achieved_case=0; partial_case=0; missed_case=2; unclear_case=0 ;;
-      inconclusive) confidence_case=low; achieved_case=0; partial_case=0; missed_case=0; unclear_case=2 ;;
+      achieved) confidence_case=high; achieved_case=2; partial_case=0; missed_case=0; unclear_case=0; acceptance_prefix_case='- Acceptance: ' ;;
+      not-achieved) confidence_case=high; achieved_case=0; partial_case=0; missed_case=2; unclear_case=0; acceptance_prefix_case= ;;
+      inconclusive) confidence_case=low; achieved_case=0; partial_case=0; missed_case=0; unclear_case=2; acceptance_prefix_case= ;;
     esac
     env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
       MOCK_RETROSPECTIVE_VERDICT="$verdict_case" MOCK_RETROSPECTIVE_CONFIDENCE="$confidence_case" \
       MOCK_RETROSPECTIVE_ACHIEVED="$achieved_case" MOCK_RETROSPECTIVE_PARTIAL="$partial_case" \
       MOCK_RETROSPECTIVE_MISSED="$missed_case" MOCK_RETROSPECTIVE_UNCLEAR="$unclear_case" \
+      MOCK_RETROSPECTIVE_ACCEPTANCE_PREFIX="$acceptance_prefix_case" \
       "$LEMURS" maurice audited-plan --retro >/dev/null || return 1
   done
   archive_count=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -name '*.md' | wc -l | tr -d ' ')
@@ -3954,29 +3955,41 @@ test_maurice_followup_source_and_origin_protection() {
   archive_plan_retrospective other-root || return 1
   other_archive=${ARCHIVED_RETROSPECTIVE#"$TEST_REPO"/}
 
+  : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
     MOCK_FOLLOWUP_SOURCE="$evidence_archive" "$LEMURS" maurice evidence-root --follow-up >/dev/null || return 1
   valid_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-1"
   assert_contains "$valid_child/history/origin.md" "source_retrospective: $evidence_archive" || return 1
+  assert_contains "$MOCK_LOG" "--- Eligible source_retrospective values ---" || return 1
+  assert_contains "$MOCK_LOG" "- \`$evidence_archive\`" || return 1
 
-  if env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
-    MOCK_FOLLOWUP_SOURCE="$other_archive" "$LEMURS" maurice evidence-root --follow-up >/dev/null 2>&1; then
-    fail "cross-plan retrospective source was accepted"
-    return 1
-  fi
+  cross_warning="$TEST_REPO/cross-source-warning"
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE="$other_archive" "$LEMURS" maurice evidence-root --follow-up \
+    > /dev/null 2>"$cross_warning" || return 1
   cross_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-2"
-  assert_contains "$cross_child/plan.md" 'status: draft' || return 1
-  assert_contains "$cross_child/history/origin-candidate.md" 'source_retrospective: none' || return 1
+  assert_contains "$cross_child/plan.md" 'status: active' || return 1
+  assert_contains "$cross_child/history/origin.md" 'source_retrospective: none' || return 1
+  [ ! -e "$cross_child/history/origin-candidate.md" ] || fail "restored cross-plan source was not promoted" || return 1
+  assert_contains "$cross_warning" 'ignored an invalid follow-up source_retrospective edit' || return 1
 
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice evidence-root --retro >/dev/null || return 1
-  if env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
-    MOCK_FOLLOWUP_SOURCE='.lemurs/plans/evidence-root/retrospective.md' \
-    "$LEMURS" maurice evidence-root --follow-up >/dev/null 2>&1; then
-    fail "draft retrospective source was accepted"
-    return 1
-  fi
+  live_warning="$TEST_REPO/live-source-warning"
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE='evidence-root/retrospective.md' \
+    "$LEMURS" maurice evidence-root --follow-up > /dev/null 2>"$live_warning" || return 1
   draft_source_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-3"
-  assert_contains "$draft_source_child/history/origin-candidate.md" 'source_retrospective: none' || return 1
+  assert_contains "$draft_source_child/plan.md" 'status: active' || return 1
+  assert_contains "$draft_source_child/history/origin.md" 'source_retrospective: none' || return 1
+  [ ! -e "$draft_source_child/history/origin-candidate.md" ] || fail "restored live retrospective source was not promoted" || return 1
+  assert_contains "$live_warning" 'ignored an invalid follow-up source_retrospective edit' || return 1
+
+  complete_plan no-archive-root || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice no-archive-root --retro >/dev/null || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice no-archive-root --follow-up >/dev/null || return 1
+  assert_contains "$MOCK_LOG" 'No archived retrospective is eligible for this parent.' || return 1
+  assert_contains "$MOCK_LOG" 'The live `.lemurs/plans/no-archive-root/retrospective.md` report is not an archived source and must not be selected.' || return 1
 
   if env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=mutate-root \
     "$LEMURS" maurice evidence-root --follow-up >/dev/null 2>&1; then
