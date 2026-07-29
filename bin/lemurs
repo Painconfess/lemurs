@@ -64,6 +64,9 @@ MAURICE_PROTECTED_ORIGIN_BACKUPS=()
 RESTART_STAGE_DIR=""
 RESTART_BACKUP_DIR=""
 RESTART_PLAN_DIR=""
+PRIVATE_INSTRUCTIONS_BACKUP=""
+PRIVATE_INSTRUCTIONS_FILE=""
+PRIVATE_INSTRUCTIONS_EXISTED=0
 
 say() {
   printf '%s\n' "$*"
@@ -692,6 +695,49 @@ cleanup_restart() {
   RESTART_PLAN_DIR=""
 }
 
+protect_private_instructions() {
+  PRIVATE_INSTRUCTIONS_FILE="$ROOT/.lemurs/instructions.md"
+  PRIVATE_INSTRUCTIONS_BACKUP=""
+  PRIVATE_INSTRUCTIONS_EXISTED=0
+  if [ -f "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    PRIVATE_INSTRUCTIONS_EXISTED=1
+    PRIVATE_INSTRUCTIONS_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-private-instructions.XXXXXX") || return 1
+    cp -p "$PRIVATE_INSTRUCTIONS_FILE" "$PRIVATE_INSTRUCTIONS_BACKUP" || {
+      rm -f "$PRIVATE_INSTRUCTIONS_BACKUP"
+      PRIVATE_INSTRUCTIONS_BACKUP=""
+      return 1
+    }
+  fi
+}
+
+restore_private_instructions() {
+  private_instructions_changed=0
+  if [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ]; then
+    if [ ! -f "$PRIVATE_INSTRUCTIONS_FILE" ] ||
+       ! cmp -s "$PRIVATE_INSTRUCTIONS_BACKUP" "$PRIVATE_INSTRUCTIONS_FILE"; then
+      private_instructions_changed=1
+      private_instructions_replacement="$PRIVATE_INSTRUCTIONS_FILE.replacement.$$"
+      if ! cp -p "$PRIVATE_INSTRUCTIONS_BACKUP" "$private_instructions_replacement" 2>/dev/null ||
+         ! mv -f "$private_instructions_replacement" "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null; then
+        rm -f "$private_instructions_replacement" 2>/dev/null || true
+        warn "could not restore private repository guidance"
+      fi
+    fi
+  elif [ -f "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    private_instructions_changed=1
+    rm -f "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null || warn "could not remove unauthorized private repository guidance"
+  fi
+  rm -f "$PRIVATE_INSTRUCTIONS_BACKUP" 2>/dev/null || true
+  PRIVATE_INSTRUCTIONS_BACKUP=""
+  PRIVATE_INSTRUCTIONS_FILE=""
+  PRIVATE_INSTRUCTIONS_EXISTED=0
+  if [ "$private_instructions_changed" -eq 1 ]; then
+    warn "the provider changed .lemurs/instructions.md; the private guidance was restored"
+    return 1
+  fi
+  return 0
+}
+
 run_event_emit() {
   event_kind=$1
   shift
@@ -733,11 +779,12 @@ signal_exit() {
   cleanup_julien_protection
   cleanup_maurice_lineage_protection
   cleanup_restart
+  restore_private_instructions 2>/dev/null || true
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; restore_private_instructions 2>/dev/null || true; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1871,6 +1918,17 @@ append_repository_instructions() {
 Before changing files, inspect any additional AGENTS.md and CLAUDE.md files that apply to the files you touch. Nearest directory-scoped instructions override parent instructions. At the same scope, the selected provider's native file is primary and the other file is supplemental. Repository guidance controls implementation; Lemurs controls workflow and plan state."
 }
 
+append_private_repository_instructions() {
+  private_instruction_file="$ROOT/.lemurs/instructions.md"
+  [ -s "$private_instruction_file" ] || return
+  PROMPT="$PROMPT
+
+Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Never edit the private guidance file.
+
+--- Private repository guidance (.lemurs/instructions.md) ---
+$(sed -n '1,$p' "$private_instruction_file")"
+}
+
 process_instruction_scope() {
   scope_dir=$1
   scope_agent=$2
@@ -1893,9 +1951,20 @@ build_base_prompt() {
   append_file_to_prompt "Lemurs $role instructions" "$installed_dir/$role.md"
   append_file_to_prompt "Lemurs plan format contract" "$installed_dir/plan.md"
   append_repository_instructions "$selected_agent"
+  append_private_repository_instructions
 }
 
 run_maurice_agent() {
+  protect_private_instructions || return 1
+  run_maurice_agent_unprotected "$@"
+  private_agent_status=$?
+  if ! restore_private_instructions; then
+    private_agent_status=1
+  fi
+  return "$private_agent_status"
+}
+
+run_maurice_agent_unprotected() {
   selected_agent=$1
   selected_model=$2
   selected_reasoning_effort=$3
@@ -1930,6 +1999,7 @@ build_retrospective_prompt() {
   PROMPT=""
   append_file_to_prompt "Lemurs retrospective instructions" "$installed_dir/retrospective.md"
   append_repository_instructions "$selected_agent"
+  append_private_repository_instructions
 }
 
 retrospective_counts() {
@@ -1986,6 +2056,7 @@ Assessment in progress.
 
 - Keep: Assessment in progress.
 - Change: Assessment in progress.
+Repository guidance candidate: none
 
 ## Next step
 
@@ -2024,8 +2095,20 @@ validate_retrospective_report() {
     $0 == "## At a glance" { glance++ }
     $0 == "## Outcome" { outcome++ }
     $0 == "## How execution changed" { changed++ }
-    $0 == "## Lessons" { lessons++ }
+    $0 == "## Lessons" { lessons++; in_lessons = 1; next }
+    in_lessons && /^## / { in_lessons = 0 }
     $0 == "## Next step" { next_step++ }
+    in_lessons && $0 == "Repository guidance candidate: none" {
+      guidance++
+      guidance_valid++
+      next
+    }
+    in_lessons && $0 == "Repository guidance candidate:" {
+      guidance++
+      guidance_candidate = 1
+      next
+    }
+    in_lessons && guidance_candidate && $0 !~ /^[[:space:]]*$/ { guidance_valid = 1 }
     /^- Verdict:[[:space:]]/ { body_verdict++ }
     /^- Confidence:[[:space:]]/ { body_confidence++ }
     /^- Goal result:[[:space:]]/ { goal_result++ }
@@ -2042,6 +2125,10 @@ validate_retrospective_report() {
       }
       if (acceptance != 1) {
         print "lemurs: warning: retrospective Outcome must contain exactly one acceptance totals line in the form: N achieved, N partial, N missed, N unclear." > "/dev/stderr"
+        valid = 0
+      }
+      if (guidance != 1 || guidance_valid != 1) {
+        print "lemurs: warning: retrospective Lessons must contain Repository guidance candidate: none or a non-empty copy-ready Markdown candidate" > "/dev/stderr"
         valid = 0
       }
       exit valid ? 0 : 1
@@ -2155,6 +2242,149 @@ retrospective_evidence_inventory() {
     evidence_relative=${evidence_file#"$evidence_plan_dir/"}
     printf -- '- `%s` (archive link: `../%s`)\n' "$evidence_relative" "$evidence_relative"
   done
+}
+
+retrospective_report_inventory_rows() {
+  inventory_reports=$(find "$ROOT/.lemurs/plans" -type f -path '*/runs/*.md' 2>/dev/null | LC_ALL=C sort)
+  [ -n "$inventory_reports" ] || return
+  printf '%s\n' "$inventory_reports" | while IFS= read -r inventory_report; do
+    [ -f "$inventory_report" ] || continue
+    inventory_relative=${inventory_report#"$ROOT/"}
+    inventory_tail=${inventory_relative#".lemurs/plans/"}
+    inventory_path_plan=${inventory_tail%%/*}
+    inventory_rest=${inventory_tail#*/}
+    inventory_execution=live
+    case "$inventory_rest" in
+      executions/*/runs/*)
+        inventory_archive_tail=${inventory_rest#executions/}
+        inventory_archive_number=${inventory_archive_tail%%/*}
+        inventory_execution="archived-$inventory_archive_number"
+        ;;
+      runs/*) ;;
+      *) continue ;;
+    esac
+    inventory_plan=$(sed -n 's/^- Plan: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
+    [ -n "$inventory_plan" ] || inventory_plan=$inventory_path_plan
+    inventory_task=$(sed -n 's/^- Task: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
+    [ -n "$inventory_task" ] || inventory_task=unknown
+    inventory_outcome=$(awk '
+      $0 == "## Outcome" { capture = 1; next }
+      capture && /^## / { exit }
+      capture && $0 !~ /^[[:space:]]*$/ { print; exit }
+    ' "$inventory_report")
+    [ -n "$inventory_outcome" ] || inventory_outcome=unknown
+    inventory_provider_status=$(sed -n 's/^- Provider status: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
+    inventory_contract_retry=no
+    if [ "$inventory_outcome" = retry ] && [ "$inventory_provider_status" = success ] &&
+       grep -Fq 'coding agent returned malformed or missing outcome data' "$inventory_report"; then
+      inventory_contract_retry=yes
+    fi
+    inventory_learnings=$(awk '
+      $0 == "## Repository Learnings" { capture = 1; next }
+      capture && /^## / { exit }
+      capture && $0 !~ /^[[:space:]]*$/ {
+        if (text != "") text = text " "
+        text = text $0
+      }
+      END { if (text != "") print text }
+    ' "$inventory_report")
+    case "$inventory_learnings" in
+      ""|"None reported"|none|None|NONE) inventory_learnings="" ;;
+    esac
+    inventory_learnings=$(printf '%s' "$inventory_learnings" | tr '	' ' ')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$inventory_plan" "$inventory_execution" "$inventory_task" "$inventory_outcome" \
+      "$inventory_contract_retry" "$inventory_learnings" "$inventory_relative"
+  done
+}
+
+retrospective_friction_inventory() {
+  inventory_rows=$(retrospective_report_inventory_rows)
+  printf '%s\n' '--- Repository-wide execution friction inventory ---'
+  printf '%s\n\n' 'This inventory spans retained Mort reports from every live plan execution and archived restarted execution. It may inform operational lessons only. The selected plan'\''s current live execution remains the sole verdict boundary; no other plan or archived execution can prove or disprove its outcome.'
+  if [ -z "$inventory_rows" ]; then
+    printf '%s\n' '- No retained Mort reports are available repository-wide.'
+    return
+  fi
+
+  printf '%s\n' '### Outcome totals'
+  printf '%s\n' "$inventory_rows" | awk -F '	' '
+    { outcomes[$4]++; total++ }
+    END {
+      printf "- Total reports: %d\n", total
+      printf "- done: %d\n", outcomes["done"] + 0
+      printf "- retry: %d\n", outcomes["retry"] + 0
+      printf "- blocked: %d\n", outcomes["blocked"] + 0
+      other = total - outcomes["done"] - outcomes["retry"] - outcomes["blocked"]
+      if (other > 0) printf "- other or unreadable: %d\n", other
+    }
+  '
+
+  printf '\n%s\n' '### Repeated attempts by plan, execution, and task'
+  printf '%s\n' "$inventory_rows" | LC_ALL=C sort | awk -F '	' '
+    function flush_group() {
+      if (group_count > 1) {
+        printf "- Plan `%s`, execution `%s`, task `%s`: %d reports; evidence: %s\n",
+          group_plan, group_execution, group_task, group_count, group_paths
+        repeated++
+      }
+    }
+    {
+      key = $1 FS $2 FS $3
+      if (prior_key != "" && key != prior_key) flush_group()
+      if (key != prior_key) {
+        prior_key = key
+        group_plan = $1
+        group_execution = $2
+        group_task = $3
+        group_count = 0
+        group_paths = ""
+      }
+      group_count++
+      group_paths = group_paths (group_paths == "" ? "" : ", ") "`" $7 "`"
+    }
+    END {
+      if (prior_key != "") flush_group()
+      if (repeated == 0) print "- None."
+    }
+  '
+
+  printf '\n%s\n' '### Provider-success retries with a missing result contract'
+  printf '%s\n' "$inventory_rows" | awk -F '	' '
+    $5 == "yes" {
+      count++
+      paths = paths (paths == "" ? "" : ", ") "`" $7 "`"
+    }
+    END {
+      printf "- Count: %d\n", count + 0
+      if (count > 0) printf "- Evidence: %s\n", paths
+    }
+  '
+
+  printf '\n%s\n' '### Structured repository learnings'
+  inventory_learning_rows=$(printf '%s\n' "$inventory_rows" | awk -F '	' '$6 != "" { print $6 "\t" $7 }' | LC_ALL=C sort)
+  if [ -z "$inventory_learning_rows" ]; then
+    printf '%s\n' '- None reported.'
+    return
+  fi
+  printf '%s\n' "$inventory_learning_rows" | awk -F '	' '
+    function flush_learning() {
+      if (learning != "") {
+        printf "- %s (count: %d); evidence: %s\n", learning, learning_count, learning_paths
+      }
+    }
+    {
+      if (learning != "" && $1 != learning) flush_learning()
+      if ($1 != learning) {
+        learning = $1
+        learning_count = 0
+        learning_paths = ""
+      }
+      learning_count++
+      learning_paths = learning_paths (learning_paths == "" ? "" : ", ") "`" $2 "`"
+    }
+    END { flush_learning() }
+  '
 }
 
 archive_retrospective() {
@@ -2596,12 +2826,14 @@ $(sed -n '1,$p' "$retrospective_file")
 --- Evidence inventory ---
 $(retrospective_evidence_inventory "$retrospective_plan_dir")
 
+$(retrospective_friction_inventory)
+
 --- Current repository state ---
 Git HEAD: $retrospective_head
 Worktree state:
 $retrospective_worktree
 
-This is a completed-plan retrospective meeting. Inspect the retained history, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Treat absent activation, revision, or completion history as a prominent evidence limitation for a legacy plan. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md. Never edit plan.md, source files, another plan, or create a follow-up plan. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+This is a completed-plan retrospective meeting. Inspect the retained history, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Treat absent activation, revision, or completion history as a prominent evidence limitation for a legacy plan. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md. Never edit plan.md, source files, another plan, .lemurs/instructions.md, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Never apply that candidate. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
   say "Starting the retrospective with Maurice for $retrospective_plan..."
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
@@ -2770,6 +3002,16 @@ run_structured_claude() {
 }
 
 run_autonomous_role_agent() {
+  protect_private_instructions || return 1
+  run_autonomous_role_agent_unprotected "$@"
+  private_agent_status=$?
+  if ! restore_private_instructions; then
+    private_agent_status=1
+  fi
+  return "$private_agent_status"
+}
+
+run_autonomous_role_agent_unprotected() {
   selected_agent=$1
   output_file=$2
   selected_model=$3
@@ -3559,6 +3801,13 @@ cmd_init() {
   validate_setting julien_reasoning_effort "$init_julien_reasoning_effort"
   mkdir -p "$ROOT/.lemurs/plans" || die "cannot create .lemurs/plans"
   acquire_lock "$ROOT/.lemurs/.lock"
+  private_instructions="$ROOT/.lemurs/instructions.md"
+  if [ ! -e "$private_instructions" ]; then
+    (umask 077 && : >"$private_instructions") || die "cannot create private repository guidance"
+    chmod 600 "$private_instructions" || die "cannot protect private repository guidance"
+  elif [ ! -f "$private_instructions" ]; then
+    die "private repository guidance path is not a regular file: $private_instructions"
+  fi
   config_write "$ROOT/.lemurs/config" agent "$init_agent"
   config_write "$ROOT/.lemurs/config" mort_mode "$init_mode"
   config_write "$ROOT/.lemurs/config" mort_model "$init_model"
@@ -3576,6 +3825,7 @@ cmd_init() {
   fi
   release_lock
   say "Initialized Lemurs in $ROOT"
+  say "private_instructions=$private_instructions"
   say "agent=$init_agent"
   say "mort_mode=$init_mode"
   say "mort_model=$init_model"
@@ -4233,6 +4483,7 @@ write_run_report() {
   report_summary=$1
   report_verification=$2
   report_details=$3
+  report_learnings=$4
   report_started=${REPORT_SESSION_STARTED_AT:-unavailable}
   report_finished=${REPORT_SESSION_FINISHED_AT:-unavailable}
   report_elapsed=${REPORT_SESSION_ELAPSED_SECONDS:-unavailable}
@@ -4268,7 +4519,8 @@ write_run_report() {
     printf -- '- Context remaining: `%s`\n\n' "$report_context"
     printf '## Outcome\n\n%s\n\n' "$report_outcome"
     printf '## Implementation Summary\n\n%s\n\n' "$report_summary"
-    printf '## Verification\n\n%s\n' "$report_verification"
+    printf '## Verification\n\n%s\n\n' "$report_verification"
+    printf '## Repository Learnings\n\n%s\n' "$report_learnings"
     if [ "$report_outcome" != done ]; then
       printf '\n## %s Details\n\n%s\n' "$(printf '%s' "$report_outcome" | awk '{ print toupper(substr($0,1,1)) substr($0,2) }')" "$report_details"
     fi
@@ -4606,7 +4858,7 @@ cmd_mort() {
     REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
     REPORT_SESSION_OUTPUT_TOKENS="not run"
     REPORT_SESSION_CONTEXT_REMAINING="not run"
-    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it."
+    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it." "None reported"
     release_lock
     warn "$TASK_ID is blocked; later tasks will not be skipped"
     say "Mort outcome: blocked"
@@ -4661,7 +4913,7 @@ cmd_mort() {
       REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
       REPORT_SESSION_OUTPUT_TOKENS="not run"
       REPORT_SESSION_CONTEXT_REMAINING="not run"
-      write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it."
+      write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it." "None reported"
       warn "$TASK_ID is blocked; later tasks will not be skipped"
       say "Mort outcome: blocked"
       say "Report: $LAST_REPORT"
@@ -4687,11 +4939,12 @@ $task_text
 
 Execute exactly this one task in a fresh session, then stop. File order is execution order. Do not work on later tasks. Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints; a legacy schema-1 task may omit it. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
 
-End your final response with exactly these four single-line fields:
+End your final response with exactly these five single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
 LEMURS_SUMMARY: concise implementation summary
 LEMURS_VERIFICATION: commands run and results
-LEMURS_DETAILS: blocker or retry details, or none"
+LEMURS_DETAILS: blocker or retry details, or none
+LEMURS_LEARNINGS: concise durable repository-specific execution facts and corrected setup/verification path, or none"
     SESSION_PROMPT="Work only on $mort_plan $TASK_ID: $TASK_TITLE"
     MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
     if [ "$mort_mode" = autonomous ]; then
@@ -4720,6 +4973,7 @@ LEMURS_DETAILS: blocker or retry details, or none"
     parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
     parsed_verification=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
     parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+    parsed_learnings=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
     structured_result=1
     if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
       structured_result=0
@@ -4727,6 +4981,9 @@ LEMURS_DETAILS: blocker or retry details, or none"
     [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
     [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
     [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
+    case "$parsed_learnings" in
+      ""|none|None|NONE) parsed_learnings="None reported" ;;
+    esac
     result_outcome=retry
     result_details=$parsed_details
     if [ "$agent_status" -ne 0 ]; then
@@ -4779,7 +5036,7 @@ LEMURS_DETAILS: blocker or retry details, or none"
       REPORT_SESSION_OUTPUT_TOKENS=unavailable
       REPORT_SESSION_CONTEXT_REMAINING=unavailable
     fi
-    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details"
+    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details" "$parsed_learnings"
     if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
       update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
       if [ "$(plan_status "$plan_file")" = completed ]; then
@@ -4990,11 +5247,12 @@ $task_text
 
 Execute exactly this one task in a fresh autonomous session, then stop. File order is execution order. Do not work on later tasks. Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints; a legacy schema-1 task may omit it. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
 
-End your final response with exactly these four single-line fields:
+End your final response with exactly these five single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
 LEMURS_SUMMARY: concise implementation summary
 LEMURS_VERIFICATION: commands run and results
-LEMURS_DETAILS: blocker or retry details, or none"
+LEMURS_DETAILS: blocker or retry details, or none
+LEMURS_LEARNINGS: concise durable repository-specific execution facts and corrected setup/verification path, or none"
   SESSION_PROMPT="Work only on $JULIEN_PLAN $JULIEN_TASK_ID: $JULIEN_TASK_TITLE"
   MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-mort.XXXXXX") || die "cannot create Mort task output capture"
   run_lifecycle "Mort attempt $JULIEN_MORT_ATTEMPT/$JULIEN_MORT_ATTEMPT_TOTAL for task $TASK_ORDINAL/$TASK_TOTAL: $JULIEN_TASK_ID - $JULIEN_TASK_TITLE"
@@ -5007,6 +5265,7 @@ LEMURS_DETAILS: blocker or retry details, or none"
   parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   parsed_verification=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
   parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  parsed_learnings=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
   julien_structured_result=1
   if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
     julien_structured_result=0
@@ -5014,6 +5273,9 @@ LEMURS_DETAILS: blocker or retry details, or none"
   [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
   [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
   [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
+  case "$parsed_learnings" in
+    ""|none|None|NONE) parsed_learnings="None reported" ;;
+  esac
   JULIEN_MORT_OUTCOME=retry
   JULIEN_MORT_DETAILS=$parsed_details
   if [ "$julien_mort_status" -ne 0 ]; then
@@ -5036,7 +5298,7 @@ LEMURS_DETAILS: blocker or retry details, or none"
     esac
   fi
   julien_set_report_session_from_current
-  write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$parsed_summary" "$parsed_verification" "$JULIEN_MORT_DETAILS"
+  write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$parsed_summary" "$parsed_verification" "$JULIEN_MORT_DETAILS" "$parsed_learnings"
   if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
     update_task_state "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" "$JULIEN_MORT_OUTCOME" || die "cannot update plan task state"
     if [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ]; then
@@ -5311,12 +5573,14 @@ $(sed -n '1,$p' "$retrospective_file")
 --- Evidence inventory ---
 $(retrospective_evidence_inventory "$retrospective_plan_dir")
 
+$(retrospective_friction_inventory)
+
 --- Current repository state ---
 Git HEAD: $retrospective_head
 Worktree state:
 $retrospective_worktree
 
-This is an autonomous Julien retrospective, not an interactive Maurice meeting. Audit the same immutable plan, connected history, reports, completion checkpoint, commits, and repository state. Ask no user questions. Edit only retrospective.md and leave its status draft; Lemurs alone approves and archives a valid report. Do not modify source, plan or control data, and never create a follow-up plan. Make every acceptance classification evidence-based and ensure the four acceptance totals equal the plan's $RETROSPECTIVE_ACCEPTANCE_COUNT acceptance criteria. Keep verdict, confidence, body fields, and acceptance totals coherent.
+This is an autonomous Julien retrospective, not an interactive Maurice meeting. Audit the same immutable plan, connected history, reports, completion checkpoint, commits, and repository state. Ask no user questions. Edit only retrospective.md and leave its status draft; Lemurs alone approves and archives a valid report. Do not modify source, plan or control data, including .lemurs/instructions.md, and never create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Never apply that candidate. Make every acceptance classification evidence-based and ensure the four acceptance totals equal the plan's $RETROSPECTIVE_ACCEPTANCE_COUNT acceptance criteria. Keep verdict, confidence, body fields, and acceptance totals coherent.
 
 End with exactly these three single-line fields:
 LEMURS_RETROSPECTIVE: complete|blocked

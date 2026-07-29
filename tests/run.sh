@@ -189,6 +189,11 @@ ${MOCK_RETROSPECTIVE_CHANGES:-No material deviation affected the outcome.}
 
 - Keep: Evidence-linked verification.
 - Change: Preserve completion evidence consistently.
+$(if [ "${MOCK_RETROSPECTIVE_GUIDANCE:-none}" = none ]; then
+    printf '%s\n' 'Repository guidance candidate: none'
+  else
+    printf '%s\n\n```markdown\n%s\n```\n' 'Repository guidance candidate:' "$MOCK_RETROSPECTIVE_GUIDANCE"
+  fi)
 
 ## Next step
 
@@ -617,6 +622,10 @@ if [ "$codex_nested" -eq 1 ]; then
   printf '%s\n' '{"type":"item.started","item":{"type":"file_change","status":"in_progress","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}'
   printf '%s\n' '{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"lib/jsonl-decode.awk","kind":"update"}]}}'
   nested_response=$(printf 'Mort completed the task.\nLEMURS_OUTCOME: %s\nLEMURS_SUMMARY: %s\nLEMURS_VERIFICATION: %s\nLEMURS_DETAILS: %s\n' "$mock_outcome" "${MOCK_SUMMARY:-nested codex contract}" "${MOCK_VERIFICATION:-nested fixture passed}" "${MOCK_DETAILS:-none}")
+  if [ "${MOCK_OMIT_LEARNINGS:-0}" != 1 ]; then
+    nested_response="$nested_response
+LEMURS_LEARNINGS: ${MOCK_LEARNINGS:-none}"
+  fi
   escaped_nested_response=$(printf '%s' "$nested_response" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s%s", (NR == 1 ? "" : "\\n"), $0 }')
   printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$escaped_nested_response"
   printf '%s\n' '{"type":"turn.completed","status":"success","usage":{"input_tokens":42,"cached_input_tokens":7,"output_tokens":9},"item":{"status":"completed"}}'
@@ -639,6 +648,10 @@ if [ "$mock_malformed" = 1 ]; then
   fi
 else
   contract=$(printf 'LEMURS_OUTCOME: %s\nLEMURS_SUMMARY: %s\nLEMURS_VERIFICATION: %s\nLEMURS_DETAILS: %s\n' "$mock_outcome" "${MOCK_SUMMARY:-implemented selected task}" "${MOCK_VERIFICATION:-focused tests passed}" "${MOCK_DETAILS:-none}")
+  if [ "${MOCK_OMIT_LEARNINGS:-0}" != 1 ]; then
+    contract="$contract
+LEMURS_LEARNINGS: ${MOCK_LEARNINGS:-none}"
+  fi
   if [ "$structured_output" = 1 ]; then
     escaped_contract=$(printf '%s' "$contract" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s%s", (NR == 1 ? "" : "\\n"), $0 }')
     printf '{"type":"turn.completed","status":"success","result":"%s","input_tokens":1234,"cached_input_tokens":200,"output_tokens":56}\n' "$escaped_contract"
@@ -715,6 +728,15 @@ assert_not_contains() {
 
 assert_equals() {
   [ "$1" = "$2" ] || fail "expected '$2', got '$1'"
+}
+
+file_mode() {
+  mode_file=$1
+  if mode_value=$(stat -f '%Lp' "$mode_file" 2>/dev/null); then
+    printf '%s\n' "$mode_value"
+  else
+    stat -c '%a' "$mode_file"
+  fi
 }
 
 assert_output_contains() {
@@ -1001,9 +1023,18 @@ test_init_and_config_precedence() {
   cd "$TEST_REPO" || return 1
   HOME="$TEST_HOME" "$LEMURS" config --global set agent claude >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  private_instructions="$TEST_REPO/.lemurs/instructions.md"
+  assert_file "$private_instructions" || return 1
+  [ ! -s "$private_instructions" ] || fail "init created non-empty private guidance" || return 1
+  assert_equals "$(file_mode "$private_instructions")" 600 || return 1
+  printf 'private setup fact\nsecond line without replacement' >"$private_instructions" || return 1
+  private_checksum_before=$(cksum "$private_instructions")
   initial_agent=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
   assert_equals "$initial_agent" claude || return 1
-  HOME="$TEST_HOME" "$LEMURS" init --agent codex >/dev/null || return 1
+  reinit_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex) || return 1
+  private_announced="$(CDPATH= cd -- "$TEST_REPO/.lemurs" && pwd -P)/instructions.md"
+  assert_output_contains "$reinit_output" "private_instructions=$private_announced" || return 1
+  assert_equals "$(cksum "$private_instructions")" "$private_checksum_before" || return 1
   assert_dir "$TEST_REPO/.lemurs/plans" || return 1
   ignore_count=$(grep -Fxc '/.lemurs/' "$TEST_REPO/.gitignore")
   assert_equals "$ignore_count" 1 || return 1
@@ -1610,6 +1641,72 @@ test_maurice_activation_and_instruction_order() {
   [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"
 }
 
+test_private_instructions_prompts_and_protection() {
+  new_repo "private-instructions-prompts"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  private_file="$TEST_REPO/.lemurs/instructions.md"
+
+  : >"$MOCK_LOG"
+  activate_plan private-empty 2 || return 1
+  assert_not_contains "$MOCK_LOG" "Private repository guidance (.lemurs/instructions.md)" || return 1
+
+  rm -f "$private_file" || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new private-absent >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" "Private repository guidance (.lemurs/instructions.md)" || return 1
+
+  printf '%s\n' 'CHECKED_REPOSITORY_GUIDANCE' >AGENTS.md
+  printf '%s\n' 'PRIVATE_REPOSITORY_GUIDANCE_MARKER' >"$private_file"
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new private-maurice >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+  assert_contains "$MOCK_LOG" "Lemurs workflow and format contracts are authoritative" || return 1
+  assert_contains "$MOCK_LOG" "checked-in AGENTS.md and CLAUDE.md repository instructions come next" || return 1
+  built_in_line=$(grep -n -- '--- Lemurs maurice instructions ---' "$MOCK_LOG" | sed -n '1s/:.*//p')
+  checked_line=$(grep -n -- '--- Primary AGENTS.md (repository-root) ---' "$MOCK_LOG" | sed -n '1s/:.*//p')
+  private_line=$(grep -n -- '--- Private repository guidance (.lemurs/instructions.md) ---' "$MOCK_LOG" | sed -n '1s/:.*//p')
+  [ "$built_in_line" -lt "$checked_line" ] || fail "checked-in guidance preceded Lemurs workflow rules" || return 1
+  [ "$checked_line" -lt "$private_line" ] || fail "private guidance preceded checked-in repository instructions" || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort private-empty --one-task --autonomous --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--- Lemurs mort instructions ---" || return 1
+  assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien private-empty --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--- Lemurs mort instructions ---" || return 1
+  assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+
+  activate_plan private-julien-review || return 1
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_REVIEW=escalate \
+    "$LEMURS" julien private-julien-review --no-commit >/dev/null 2>&1; then
+    fail "private-guidance Julien review fixture unexpectedly completed"
+    return 1
+  fi
+  assert_contains "$MOCK_LOG" "--- Lemurs maurice instructions ---" || return 1
+  assert_contains "$MOCK_LOG" "--- Lemurs julien instructions ---" || return 1
+  private_prompt_count=$(grep -Fc -- '--- Private repository guidance (.lemurs/instructions.md) ---' "$MOCK_LOG")
+  [ "$private_prompt_count" -ge 3 ] || fail "private guidance did not reach Mort, Maurice, and Julien" || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice private-empty --retro >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--- Lemurs retrospective instructions ---" || return 1
+  assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+
+  cp "$private_file" "$TEST_HOME/private-before" || return 1
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save \
+    MOCK_RETROSPECTIVE_MUTATE_FILE="$private_file" \
+    "$LEMURS" maurice private-empty --retro >/dev/null 2>&1; then
+    fail "Maurice private-guidance mutation was accepted"
+    return 1
+  fi
+  cmp -s "$TEST_HOME/private-before" "$private_file" ||
+    fail "Maurice private-guidance mutation was not restored" || return 1
+}
+
 test_task_header_contract_and_activation_validation() {
   new_repo "task header contract"
   cd "$TEST_REPO" || return 1
@@ -1974,6 +2071,79 @@ test_mort_order_reports_and_completion() {
     fail "Mort task output capture was not cleaned up"
     return 1
   fi
+}
+
+test_mort_repository_learnings_contract_and_reports() {
+  new_repo "mort-repository-learnings"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  activate_plan learning-done || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done \
+    MOCK_LEARNINGS='Run focused checks from the repository root with bash tests/run.sh.' \
+    "$LEMURS" mort learning-done --autonomous --no-commit >/dev/null || return 1
+  done_report=$(find "$TEST_REPO/.lemurs/plans/learning-done/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$done_report" "## Repository Learnings" || return 1
+  assert_contains "$done_report" "Run focused checks from the repository root with bash tests/run.sh." || return 1
+  assert_contains "$MOCK_LOG" "End your final response with exactly these five single-line fields:" || return 1
+  assert_contains "$MOCK_LOG" "LEMURS_LEARNINGS: concise durable repository-specific execution facts" || return 1
+
+  activate_plan learning-retry || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
+    MOCK_LEARNINGS='The source executable is bin/lemurs; do not exercise an installed control-plane build.' \
+    "$LEMURS" mort learning-retry --autonomous --no-commit >/dev/null 2>&1; then
+    fail "repository-learning retry fixture unexpectedly completed"
+    return 1
+  fi
+  retry_report=$(find "$TEST_REPO/.lemurs/plans/learning-retry/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$retry_report" "## Repository Learnings" || return 1
+  assert_contains "$retry_report" "The source executable is bin/lemurs" || return 1
+
+  activate_plan learning-blocked || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked \
+    MOCK_LEARNINGS='Provider fixtures are controlled by environment variables in tests/run.sh.' \
+    "$LEMURS" mort learning-blocked --autonomous --no-commit >/dev/null 2>&1; then
+    fail "repository-learning blocked fixture unexpectedly completed"
+    return 1
+  fi
+  blocked_report=$(find "$TEST_REPO/.lemurs/plans/learning-blocked/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$blocked_report" "## Repository Learnings" || return 1
+  assert_contains "$blocked_report" "Provider fixtures are controlled by environment variables" || return 1
+
+  activate_plan learning-omitted || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_OMIT_LEARNINGS=1 \
+    "$LEMURS" mort learning-omitted --autonomous --no-commit >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/learning-omitted/plan.md" "status: completed" || return 1
+  omitted_report=$(find "$TEST_REPO/.lemurs/plans/learning-omitted/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$omitted_report" "## Repository Learnings" || return 1
+  assert_contains "$omitted_report" "None reported" || return 1
+  assert_not_contains "$omitted_report" "malformed or missing outcome data" || return 1
+
+  activate_plan julien-learning-retry || return 1
+  retry_state="$TEST_HOME/julien-learning-retry-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    MOCK_LEARNINGS='Use the repository-owned mock provider for autonomous role-path verification.' \
+    "$LEMURS" julien julien-learning-retry --no-commit >/dev/null || return 1
+  julien_retry_reports="$TEST_REPO/.lemurs/plans/julien-learning-retry/runs"
+  assert_equals "$(find "$julien_retry_reports" -type f -name '*.md' | wc -l | tr -d ' ')" 2 || return 1
+  learning_count=$(grep -Fl -- 'Use the repository-owned mock provider' "$julien_retry_reports"/*.md | wc -l | tr -d ' ')
+  assert_equals "$learning_count" 2 || return 1
+  grep -Flx -- 'retry' "$julien_retry_reports"/*.md >/dev/null ||
+    fail "Julien retry report did not retain its outcome" || return 1
+
+  activate_plan julien-learning-blocked || return 1
+  blocked_state="$TEST_HOME/julien-learning-blocked-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$blocked_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_REVIEW=approve \
+    MOCK_LEARNINGS='Recovery fixtures retain each Mort attempt under the plan runs directory.' \
+    "$LEMURS" julien julien-learning-blocked --no-commit >/dev/null || return 1
+  julien_blocked_reports="$TEST_REPO/.lemurs/plans/julien-learning-blocked/runs"
+  assert_equals "$(find "$julien_blocked_reports" -type f -name '*.md' | wc -l | tr -d ' ')" 2 || return 1
+  learning_count=$(grep -Fl -- 'Recovery fixtures retain each Mort attempt' "$julien_blocked_reports"/*.md | wc -l | tr -d ' ')
+  assert_equals "$learning_count" 2 || return 1
+  grep -Flx -- 'blocked' "$julien_blocked_reports"/*.md >/dev/null ||
+    fail "Julien blocked report did not retain its outcome" || return 1
 }
 
 test_mort_one_task_composes_with_execution_options() {
@@ -3778,6 +3948,67 @@ test_retrospective_selection_options_and_prompt() {
   fi
 }
 
+test_retrospective_repository_friction_inventory_and_guidance() {
+  new_repo "retrospective-friction-inventory"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  activate_plan friction-selected || return 1
+  if env HOME="$TEST_HOME" MOCK_MALFORMED=1 \
+    "$LEMURS" mort friction-selected --autonomous --no-commit >/dev/null 2>&1; then
+    fail "malformed provider result unexpectedly completed the friction fixture"
+    return 1
+  fi
+  legacy_report=$(find "$TEST_REPO/.lemurs/plans/friction-selected/runs" -type f -name '*.md' | sed -n '1p')
+  awk '
+    $0 == "## Repository Learnings" { skip = 1; next }
+    skip && /^## / { skip = 0 }
+    !skip { print }
+  ' "$legacy_report" >"$legacy_report.tmp" || return 1
+  mv -f "$legacy_report.tmp" "$legacy_report" || return 1
+
+  reusable_learning='Run the control-plane suite from the repository root with bash tests/run.sh.'
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_LEARNINGS="$reusable_learning" \
+    "$LEMURS" mort friction-selected --autonomous --no-commit >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" restart-plan friction-selected --yes >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done \
+    "$LEMURS" mort friction-selected --autonomous --no-commit >/dev/null || return 1
+
+  activate_plan friction-other || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_LEARNINGS="$reusable_learning" \
+    "$LEMURS" mort friction-other --autonomous --no-commit >/dev/null || return 1
+
+  cp "$TEST_REPO/.lemurs/instructions.md" "$TEST_HOME/friction-private-before" || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 \
+    MOCK_RETROSPECTIVE_GUIDANCE='- Run `bash tests/run.sh` from the repository root after control-plane changes.' \
+    "$LEMURS" maurice friction-selected --retro >/dev/null || return 1
+
+  assert_contains "$MOCK_LOG" "--- Repository-wide execution friction inventory ---" || return 1
+  assert_contains "$MOCK_LOG" "This inventory spans retained Mort reports from every live plan execution and archived restarted execution." || return 1
+  assert_contains "$MOCK_LOG" "- Total reports: 4" || return 1
+  assert_contains "$MOCK_LOG" "- done: 3" || return 1
+  assert_contains "$MOCK_LOG" "- retry: 1" || return 1
+  assert_contains "$MOCK_LOG" 'Plan `friction-selected`, execution `archived-1`, task `T001`: 2 reports' || return 1
+  assert_contains "$MOCK_LOG" "### Provider-success retries with a missing result contract" || return 1
+  assert_contains "$MOCK_LOG" "- Count: 1" || return 1
+  assert_contains "$MOCK_LOG" ".lemurs/plans/friction-selected/executions/1/runs/" || return 1
+  assert_contains "$MOCK_LOG" "$reusable_learning (count: 2)" || return 1
+  assert_contains "$MOCK_LOG" ".lemurs/plans/friction-other/runs/" || return 1
+  assert_contains "$MOCK_LOG" "selected plan's current live execution is the sole verdict boundary" || return 1
+  assert_contains "$MOCK_LOG" "repeated evidence or one materially costly incident" || return 1
+
+  friction_archive=$(find "$TEST_REPO/.lemurs/plans/friction-selected/retrospectives" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$friction_archive" "verdict: achieved" || return 1
+  assert_contains "$friction_archive" "Repository guidance candidate:" || return 1
+  assert_contains "$friction_archive" '```markdown' || return 1
+  assert_contains "$friction_archive" 'Run `bash tests/run.sh` from the repository root' || return 1
+  cmp -s "$TEST_HOME/friction-private-before" "$TEST_REPO/.lemurs/instructions.md" ||
+    fail "retrospective guidance candidate modified the private instructions file" || return 1
+}
+
 test_retrospective_drafts_verdicts_and_archives() {
   new_repo "retrospective-lifecycle"
   cd "$TEST_REPO" || return 1
@@ -4535,6 +4766,7 @@ run_test "restart-plan preserves follow-up lineage and archived retrospective so
 run_test "restart-plan respects repository execution locks" test_restart_plan_respects_execution_lock
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
+run_test "private repository guidance is idempotent, ordered, shared by every role, and protected" test_private_instructions_prompts_and_protection
 run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
 run_test "interactive schema-1 candidates upgrade without changing completed tasks" test_schema1_interactive_upgrade_preserves_completed_tasks
@@ -4544,6 +4776,7 @@ run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_dec
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
+run_test "Mort repository learnings remain optional and persist across direct and Julien outcomes" test_mort_repository_learnings_contract_and_reports
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "Mort commits successful tasks by default and --no-commit opts out" test_mort_default_commits_and_opt_out
 run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
@@ -4577,6 +4810,7 @@ run_test "Julien permits different-plan Maurice throughout blocker recovery" tes
 run_test "Maurice meetings lock only their target plans" test_maurice_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 run_test "retrospective selection, option conflicts, overrides, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
+run_test "retrospectives inventory repository friction without crossing the selected execution verdict boundary" test_retrospective_repository_friction_inventory_and_guidance
 run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
 run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
 run_test "Maurice follow-up selects completed parents and inherits or overrides task complexity" test_maurice_followup_selection_complexity_and_prompt
