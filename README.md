@@ -50,6 +50,8 @@ lemurs maurice --latest --task-complexity high
 
 New Maurice drafts use plan schema 2. Maurice inspects relevant code, tests, configuration, instructions, documentation, and focused non-mutating checks before interrupting the user only for consequential uncertainty. Each task approach captures stable implementation intent, meaningful component or interface anchors, sequencing, compatibility and failure constraints, and testing—not line numbers or an exhaustive file list. Shared architecture belongs under `Decisions`; task-specific implementation belongs under `Approach`. Before one final approval request, Maurice walks through scope, decisions, task order, approaches, risks, and verification.
 
+Under `## Tasks`, every task header uses exactly `### TNNN [pending|done|blocked] Title`, with three digits, a non-empty title, and file order matching execution order. Level-three headings are reserved for tasks and are invalid everywhere else; use task fields, nested bullets, or lower-level headings for task details.
+
 Schema-1 active and completed plans remain executable and retrospectable without migration. Opening a schema-1 draft or an interactive revision candidate with Maurice upgrades the candidate to schema 2; every unfinished task must gain a valid approach before activation, while completed task sections remain byte-for-byte unchanged. Autonomous Julien recovery instead preserves the active plan's schema.
 
 ## Interactive follow-up plans
