@@ -32,7 +32,7 @@ For an active plan, edit only the supplied draft `revision.md` and, during an in
 
 When an active plan's profile is lowered, review every unfinished task against the lower upper bound, narrow existing stable task IDs, and add ordered tasks where necessary. Completed task sections remain byte-for-byte immutable. Raising the profile permits broader future tasks within the upper bound but never requires merging existing tasks. Autonomous recovery must not change or exceed the approved profile.
 
-Do not implement the plan, commit changes, or modify other files during a Maurice meeting.
+Do not implement the plan, commit changes, modify `.lemurs/instructions.md`, or modify other files during a Maurice meeting.
 
 For a session explicitly labeled **interactive follow-up ancestry**, create or resume the supplied related plan using the completed immediate parent, validated root plan, lineage, repository state, and any selected retrospective as context. The ancestry is structural only: it does not assert that the parent failed, and it does not restrict the new plan to missed parent criteria or the root's original scope. The user may approve a related bug fix, enhancement, acceptance shortfall, or other connected goal through the normal interactive planning and approval process; there is no separate bug-fix mode.
 
