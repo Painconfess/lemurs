@@ -120,13 +120,14 @@ Normal Maurice, Mort, and Julien work uses only the live execution. Prior report
 
 Restart holds both the repository execution lock and target plan lock. It allows a dirty worktree, warns without changing it, and records the exact Git HEAD and worktree status in the restart record. Lemurs does not restore, verify, or roll back Git, databases, deployments, services, or other external state. Without `--yes`, the command confirms these consequences before changing plan data.
 
-Pass `--commit` to Mort or Julien to request a commit after every successfully completed task, using the task title as the commit message. A commit-enabled invocation requires a clean worktree before any provider session starts. Lemurs stages with `git add -A`, uses `git commit --allow-empty`, and records the full commit hash, so tasks without file changes still get a commit.
+Mort and Julien commit every successfully completed task by default, using the task title as the commit message. A default invocation requires a clean worktree before any provider session starts. Lemurs stages with `git add -A`, uses `git commit --allow-empty`, and records the full commit hash, so tasks without file changes still get a commit.
 
-Automatic commits are best effort. A staging or commit failure warns but leaves the task `done`, preserves the index and worktree, and does not stop later tasks or turn an otherwise successful command into a failure. A later successful automatic commit may therefore combine its task with retained edits from an earlier retry, blocker, or Git failure. Commit-enabled Mort reports include an `Automatic Commit` section recording `created`, `failed`, or `not attempted`; reports from runs without `--commit` remain unchanged. Detailed Git diagnostics go to stderr and the report, while lifecycle output and followers receive only the concise created/failed result.
+Automatic commits are best effort. A staging or commit failure warns but leaves the task `done`, preserves the index and worktree, and does not stop later tasks or turn an otherwise successful command into a failure. A later successful automatic commit may therefore combine its task with retained edits from an earlier retry, blocker, or Git failure. Commit-enabled Mort reports include an `Automatic Commit` section recording `created`, `failed`, or `not attempted`. Pass `--no-commit` to either command to preserve the existing warn-and-preserve dirty-tree behavior for the whole invocation; it creates no automatic commits and adds no automatic-commit report metadata. Detailed Git diagnostics go to stderr and the report, while lifecycle output and followers receive only the concise created/failed result.
 
 ```bash
-lemurs mort email-registration --commit
-lemurs julien email-registration --commit
+lemurs mort email-registration
+lemurs julien email-registration
+lemurs mort email-registration --no-commit
 ```
 
 ## Commands
@@ -253,25 +254,20 @@ lemurs follow --verbose
 lemurs julien email-registration
 ```
 
-`lemurs mort --follow [--verbose]` remains as a compatibility alias for
-`lemurs follow [--verbose]`. It prints a deprecation warning to stderr and
-rejects Mort execution arguments such as `--one-task`, `--commit`, model
-overrides, or a plan name.
-
 ## Autonomous recovery with Julien
 
 Run Julien on an active plan when implementation should continue through recoverable blockers without another interactive planning meeting:
 
 ```bash
 lemurs julien email-registration
-lemurs julien email-registration --commit
+lemurs julien email-registration --no-commit
 lemurs julien --latest --max-retries 3 --max-blocker-cycles 10 --review-rounds 1
 lemurs julien email-registration --retro --max-followups 3
 ```
 
 Julien always runs autonomously. Each Mort task attempt, Maurice recovery proposal, and Julien review gets a fresh provider session. On `retry`, Mort is retried up to the configured per-invocation limit. On `blocked`, Maurice receives the approved plan, task, latest report, retained draft revision, and prior Julien reviews. Maurice leaves a draft recovery revision; Julien reviews it read-only and may approve, request a bounded response, or escalate.
 
-Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, writes an actionable report under `.lemurs/plans/PLAN/reviews/`, and directs the user to `lemurs maurice PLAN`. That Maurice meeting receives the retained Julien and triggering Mort evidence and asks for the consequential decision. Autonomous Maurice and Julien never choose a new user preference. Limits reset whenever Julien is explicitly invoked again. With `--commit`, Julien commits only a Mort attempt that eventually returns `done`; retry and blocked attempts, Maurice recovery sessions, and Julien reviews never trigger a commit. A Git failure does not change retry counters, recovery policy, task progression, final status, or cleanup. Without `--commit`, dirty worktrees retain the existing warn-and-preserve behavior and no automatic-commit report section is added.
+Approval is limited to evidenced changes within the approved goal and scope. New product preferences, broader scope, weakened acceptance or verification, unsupported proposals, repeated unresolved blockers, and exhausted limits are escalated to the user. Escalation exits nonzero, preserves `revision.md` as a draft, writes an actionable report under `.lemurs/plans/PLAN/reviews/`, and directs the user to `lemurs maurice PLAN`. That Maurice meeting receives the retained Julien and triggering Mort evidence and asks for the consequential decision. Autonomous Maurice and Julien never choose a new user preference. Limits reset whenever Julien is explicitly invoked again. By default, Julien commits only a Mort attempt that eventually returns `done`; retry and blocked attempts, Maurice recovery sessions, and Julien reviews never trigger a commit. A Git failure does not change retry counters, recovery policy, task progression, final status, or cleanup. With `--no-commit`, dirty worktrees retain the existing warn-and-preserve behavior and no automatic-commit report section is added.
 
 With `--retro`, Julien accepts an active plan or resumes the closure loop from a completed plan. The default follow-up limit is three per invocation; use `--max-followups N` to change it. `--max-followups` is rejected without `--retro`, and zero performs the audit but creates no plan. A later explicit invocation receives a fresh allowance. Generated names use the first unused `ROOT-followup-N` sequence and never overwrite an existing plan. Each child inherits the completed parent's effective task-complexity profile and records machine-readable root, parent, generation, and source-retrospective lineage in `history/origin.md`. Maurice proposals, Julien creation reviews, and the activation snapshot remain under the child plan's `history/`. Review or planning failures retain the draft and write a completion-loop escalation under the relevant plan's `reviews/`.
 
