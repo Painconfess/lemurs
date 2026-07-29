@@ -444,6 +444,24 @@ EOF
 - Verify: Run its focused tests.
 EOF
         fi
+        case "${MOCK_TASK_HEADER_DEFECT:-none}" in
+          none) ;;
+          stray)
+            printf '\n## Notes\n\n### Implementation Notes\nDocument implementation details here.\n' >>"$plan_file"
+            ;;
+          id)
+            sed 's/^### T001 \[pending\] Implement the first objective$/### T01 [pending] Implement the first objective/' "$plan_file" >"$plan_file.tmp"
+            mv -f "$plan_file.tmp" "$plan_file"
+            ;;
+          status)
+            sed 's/^### T001 \[pending\] Implement the first objective$/### T001 [ready] Implement the first objective/' "$plan_file" >"$plan_file.tmp"
+            mv -f "$plan_file.tmp" "$plan_file"
+            ;;
+          empty)
+            sed 's/^### T001 \[pending\] Implement the first objective$/### T001 [pending]/' "$plan_file" >"$plan_file.tmp"
+            mv -f "$plan_file.tmp" "$plan_file"
+            ;;
+        esac
         ;;
       approve_existing)
         awk -v defect="${MOCK_APPROACH_DEFECT:-none}" '
@@ -1583,12 +1601,41 @@ test_maurice_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "viable choices and their consequences" || return 1
   assert_contains "$MOCK_LOG" "single request for approval of the complete plan" || return 1
   assert_contains "$MOCK_LOG" "walk through scope, shared decisions, task order, implementation approaches" || return 1
+  assert_contains "$MOCK_LOG" 'At Slice, write every task header in the exact form `### TNNN [pending|done|blocked] Title`' || return 1
+  assert_contains "$MOCK_LOG" "At Review, check every level-three heading against this contract before requesting activation." || return 1
   assert_output_not_contains "$maurice_output" "Approve and activate this plan?" || return 1
   assert_output_not_contains "$maurice_output" "Approve and apply this revision?" || return 1
   case "$maurice_output" in *"Starting the meeting with Maurice for instructed..."*) ;; *) fail "Maurice start message was not reported naturally"; return 1 ;; esac
   supplemental_line=$(grep -n 'Supplemental CLAUDE.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   primary_line=$(grep -n 'Primary AGENTS.md (src)' "$MOCK_LOG" | sed -n '1s/:.*//p')
   [ "$supplemental_line" -lt "$primary_line" ] || fail "native instructions were not primary at the same scope"
+}
+
+test_task_header_contract_and_activation_validation() {
+  new_repo "task header contract"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  for header_defect in stray id status empty; do
+    defect_plan="header-$header_defect"
+    if header_output=$(env HOME="$TEST_HOME" MOCK_ACTION=activate \
+      MOCK_TASK_HEADER_DEFECT="$header_defect" "$LEMURS" maurice --new "$defect_plan" 2>&1); then
+      fail "activation accepted the $header_defect task-header defect"
+      return 1
+    fi
+    defect_file="$TEST_REPO/.lemurs/plans/$defect_plan/plan.md"
+    assert_contains "$defect_file" "status: draft" || return 1
+    [ ! -e "$TEST_REPO/.lemurs/plans/$defect_plan/history/activation.md" ] ||
+      fail "invalid $header_defect candidate received an activation snapshot" || return 1
+    assert_output_contains "$header_output" "expected: ### TNNN [pending|done|blocked] Title" || return 1
+    assert_output_contains "$header_output" "level-three headings are reserved for task" || return 1
+    assert_output_contains "$header_output" "candidate was retained for the next Maurice session" || return 1
+  done
+
+  assert_contains "$TEST_REPO/.lemurs/plans/header-stray/plan.md" "### Implementation Notes" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/header-id/plan.md" "### T01 [pending]" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/header-status/plan.md" "### T001 [ready]" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/header-empty/plan.md" "### T001 [pending]" || return 1
 }
 
 test_schema2_approach_contract_and_execution_prompts() {
@@ -1871,10 +1918,13 @@ test_mort_order_reports_and_completion() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   activate_plan ordered 2 || return 1
+  plan_file="$TEST_REPO/.lemurs/plans/ordered/plan.md"
+  assert_contains "$plan_file" "status: active" || return 1
+  ordered_task_ids=$(awk '/^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / { print $2 }' "$plan_file")
+  assert_equals "$ordered_task_ids" "$(printf 'T001\nT002')" || return 1
   : >"$MOCK_LOG"
   mkdir -p "$TEST_REPO/mort-tmp"
   mort_output=$(env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/mort-tmp" MOCK_OUTCOME=done MOCK_ECHO_CONTRACT=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/implementation.txt" "$LEMURS" mort ordered) || return 1
-  plan_file="$TEST_REPO/.lemurs/plans/ordered/plan.md"
   assert_contains "$plan_file" "status: completed" || return 1
   assert_contains "$plan_file" "### T001 [done]" || return 1
   assert_contains "$plan_file" "### T002 [done]" || return 1
@@ -1885,6 +1935,7 @@ test_mort_order_reports_and_completion() {
   assert_contains "$MOCK_LOG" "refer to yourself as Mort" || return 1
   assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
   assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
+  assert_contains "$MOCK_LOG" 'Lemurs recognizes tasks only from headers in the exact form `### TNNN [pending|done|blocked] Title`' || return 1
   assert_file "$TEST_REPO/implementation.txt" || return 1
   task_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
   assert_equals "$task_sessions" 2 || return 1
@@ -4456,6 +4507,7 @@ run_test "restart-plan preserves follow-up lineage and archived retrospective so
 run_test "restart-plan respects repository execution locks" test_restart_plan_respects_execution_lock
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
+run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
 run_test "interactive schema-1 candidates upgrade without changing completed tasks" test_schema1_interactive_upgrade_preserves_completed_tasks
 run_test "autonomous recovery preserves schema and hands decisions to Maurice" test_recovery_schema_preservation_and_maurice_handoff
