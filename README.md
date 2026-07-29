@@ -300,10 +300,31 @@ The underlying coding agent identifies itself as Maurice during planning, Mort d
 
 ## Test
 
-The suite uses mocked Codex and Claude executables and does not require either provider:
+Use the mocked local suite for focused checks; it does not require either
+provider. `TEST_FILTER` matches the displayed test name:
 
 ```bash
-bash tests/run.sh
+TEST_FILTER="Mort model" bash tests/run.sh
 ```
 
-Run the same command manually in Windows Git Bash after installation changes or Windows-specific work. Linux compatibility is best-effort in v1; no multi-platform CI matrix is maintained.
+Run the full suite for the current committed branch in GitHub Actions:
+
+```bash
+bash tests/remote.sh
+```
+
+The command requires a clean working tree and a same-named branch on `origin`
+that already points to the current `HEAD`. To explicitly publish the branch
+with a normal, non-force push before testing, use:
+
+```bash
+bash tests/remote.sh --push
+```
+
+Remote tests cover only that clean committed snapshot. Wait for the helper to
+finish and return success before claiming full-suite verification; it prints
+and watches the exact dispatched run and shows failed-step logs on failure.
+
+Run relevant focused checks manually in Windows Git Bash after installation
+changes or Windows-specific work. Linux compatibility is best-effort in v1; no
+multi-platform CI matrix is maintained.
