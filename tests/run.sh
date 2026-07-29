@@ -4,10 +4,14 @@ set -u
 
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
 LEMURS="$PROJECT_DIR/bin/lemurs"
+REMOTE_RUNNER="$PROJECT_DIR/tests/remote.sh"
 REAL_GIT=$(command -v git)
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-tests.XXXXXX") || exit 1
 MOCK_BIN="$TEST_TMP/mock bin"
 MOCK_LOG="$TEST_TMP/provider.log"
+REMOTE_MOCK_BIN="$TEST_TMP/remote mock bin"
+REMOTE_MOCK_LOG="$TEST_TMP/remote-runner.log"
+REMOTE_MOCK_STATE="$TEST_TMP/remote-runner-state"
 PASS_COUNT=0
 FAIL_COUNT=0
 
@@ -20,7 +24,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-mkdir -p "$MOCK_BIN"
+mkdir -p "$MOCK_BIN" "$REMOTE_MOCK_BIN"
 
 cat >"$MOCK_BIN/provider-mock" <<'MOCK'
 #!/usr/bin/env bash
@@ -671,6 +675,56 @@ cat >"$MOCK_BIN/git" <<'MOCK_GIT'
 #!/usr/bin/env bash
 set -u
 
+if [ "${MOCK_REMOTE_RUNNER:-0}" = 1 ]; then
+  printf 'GIT=%s\n' "$*" >>"${REMOTE_MOCK_LOG:?}"
+  remote_branch=${MOCK_REMOTE_BRANCH:-feature/remote}
+  remote_head=${MOCK_REMOTE_HEAD:-0123456789abcdef0123456789abcdef01234567}
+  case "$*" in
+    "rev-parse --show-toplevel")
+      printf '%s\n' "${MOCK_REMOTE_ROOT:?}"
+      exit 0
+      ;;
+    "symbolic-ref --quiet --short HEAD")
+      if [ "${MOCK_REMOTE_DETACHED:-0}" = 1 ]; then
+        exit 1
+      fi
+      printf '%s\n' "$remote_branch"
+      exit 0
+      ;;
+    "status --porcelain --untracked-files=all")
+      if [ "${MOCK_REMOTE_DIRTY:-0}" = 1 ]; then
+        printf '%s\n' ' M README.md'
+      fi
+      exit 0
+      ;;
+    "remote get-url origin")
+      if [ "${MOCK_REMOTE_NO_ORIGIN:-0}" = 1 ]; then
+        exit 2
+      fi
+      printf '%s\n' "${MOCK_REMOTE_ORIGIN:-git@github.com:painconfess/lemurs.git}"
+      exit 0
+      ;;
+    "rev-parse HEAD")
+      printf '%s\n' "$remote_head"
+      exit 0
+      ;;
+    "ls-remote --exit-code --heads origin refs/heads/$remote_branch")
+      remote_sha=${MOCK_REMOTE_SHA:-$remote_head}
+      if [ -f "${REMOTE_MOCK_STATE:?}" ]; then
+        IFS= read -r remote_sha <"$REMOTE_MOCK_STATE" || remote_sha=missing
+      fi
+      [ "$remote_sha" != missing ] || exit 2
+      printf '%s\t%s\n' "$remote_sha" "refs/heads/$remote_branch"
+      exit 0
+      ;;
+    "push origin HEAD:refs/heads/$remote_branch")
+      [ "${MOCK_REMOTE_PUSH_FAIL:-0}" != 1 ] || exit 1
+      printf '%s\n' "$remote_head" >"${REMOTE_MOCK_STATE:?}"
+      exit 0
+      ;;
+  esac
+fi
+
 git_operation=""
 for git_argument in "$@"; do
   case "$git_argument" in
@@ -700,8 +754,82 @@ MOCK_GIT
 
 chmod +x "$MOCK_BIN/git"
 
+cat >"$REMOTE_MOCK_BIN/gh" <<'MOCK_GH'
+#!/usr/bin/env bash
+set -u
+
+printf 'GH=%s\n' "$*" >>"${REMOTE_MOCK_LOG:?}"
+
+if [ "${1:-}" = auth ] && [ "${2:-}" = status ]; then
+  [ "${MOCK_REMOTE_AUTH_FAIL:-0}" != 1 ]
+  exit
+fi
+
+if [ "${1:-}" = workflow ] && [ "${2:-}" = run ]; then
+  for remote_argument in "$@"; do
+    case "$remote_argument" in
+      request_id=*)
+        printf '%s\n' "${remote_argument#request_id=}" >"${REMOTE_MOCK_STATE:?}.request"
+        ;;
+    esac
+  done
+  [ "${MOCK_REMOTE_DISPATCH_FAIL:-0}" != 1 ]
+  exit
+fi
+
+if [ "${1:-}" = run ] && [ "${2:-}" = list ]; then
+  request_id=""
+  if [ -f "${REMOTE_MOCK_STATE:?}.request" ]; then
+    IFS= read -r request_id <"${REMOTE_MOCK_STATE}.request" || request_id=""
+  fi
+  remote_branch=${MOCK_REMOTE_BRANCH:-feature/remote}
+  remote_head=${MOCK_REMOTE_HEAD:-0123456789abcdef0123456789abcdef01234567}
+  case "${MOCK_REMOTE_RUN_LIST:-exact}" in
+    timeout)
+      printf '101\tTests [wrong-request]\tworkflow_dispatch\t%s\t%s\thttps://github.com/painconfess/lemurs/actions/runs/101\tTests\n' \
+        "$remote_branch" "$remote_head"
+      ;;
+    exact)
+      printf '201\tTests [%s]\tworkflow_dispatch\t%s\t%s\thttps://github.com/painconfess/lemurs/actions/runs/201\tOther workflow\n' \
+        "$request_id" "$remote_branch" "$remote_head"
+      printf '202\tTests [%s]\tworkflow_dispatch\tother-branch\t%s\thttps://github.com/painconfess/lemurs/actions/runs/202\tTests\n' \
+        "$request_id" "$remote_head"
+      printf '203\tTests [%s]\tworkflow_dispatch\t%s\tffffffffffffffffffffffffffffffffffffffff\thttps://github.com/painconfess/lemurs/actions/runs/203\tTests\n' \
+        "$request_id" "$remote_branch"
+      printf '204\tTests [%s]\tpush\t%s\t%s\thttps://github.com/painconfess/lemurs/actions/runs/204\tTests\n' \
+        "$request_id" "$remote_branch" "$remote_head"
+      printf '205\tTests [wrong-request]\tworkflow_dispatch\t%s\t%s\thttps://github.com/painconfess/lemurs/actions/runs/205\tTests\n' \
+        "$remote_branch" "$remote_head"
+      printf '777\tTests [%s]\tworkflow_dispatch\t%s\t%s\thttps://github.com/painconfess/lemurs/actions/runs/777\tTests\n' \
+        "$request_id" "$remote_branch" "$remote_head"
+      ;;
+  esac
+  exit 0
+fi
+
+if [ "${1:-}" = run ] && [ "${2:-}" = watch ]; then
+  exit "${MOCK_REMOTE_WATCH_STATUS:-0}"
+fi
+
+if [ "${1:-}" = run ] && [ "${2:-}" = view ]; then
+  printf '%s\n' 'mock failed-step log'
+  exit "${MOCK_REMOTE_LOG_STATUS:-0}"
+fi
+
+printf 'unexpected gh invocation: %s\n' "$*" >&2
+exit 91
+MOCK_GH
+
+cat >"$REMOTE_MOCK_BIN/sleep" <<'MOCK_SLEEP'
+#!/usr/bin/env bash
+exit 0
+MOCK_SLEEP
+
+ln -s "$MOCK_BIN/git" "$REMOTE_MOCK_BIN/git"
+chmod +x "$REMOTE_MOCK_BIN/gh" "$REMOTE_MOCK_BIN/sleep"
+
 export PATH="$MOCK_BIN:$PATH"
-export MOCK_LOG REAL_GIT
+export MOCK_LOG REAL_GIT REMOTE_MOCK_LOG REMOTE_MOCK_STATE
 
 fail() {
   printf '    %s\n' "$*" >&2
@@ -867,6 +995,111 @@ write_list_plan() {
     [ "$list_updated" = missing ] || printf 'updated: %s\n' "$list_updated"
     printf '%s\n' '---' '' "# $list_name"
   } >"$TEST_REPO/.lemurs/plans/$list_name/plan.md"
+}
+
+prepare_remote_runner_test() {
+  remote_test_name=$1
+  TEST_REPO="$TEST_TMP/$remote_test_name"
+  mkdir -p "$TEST_REPO"
+  : >"$REMOTE_MOCK_LOG"
+  rm -f "$REMOTE_MOCK_STATE" "$REMOTE_MOCK_STATE.request"
+}
+
+run_remote_runner() {
+  env PATH="$REMOTE_MOCK_BIN:$PATH" \
+    MOCK_REMOTE_RUNNER=1 \
+    MOCK_REMOTE_ROOT="$TEST_REPO" \
+    "$@"
+}
+
+test_remote_runner_preflight_and_publication() {
+  help_output=$(bash "$REMOTE_RUNNER" --help) || return 1
+  assert_output_contains "$help_output" "Usage: bash tests/remote.sh [--push]" || return 1
+  if bash "$REMOTE_RUNNER" --unknown >/dev/null 2>&1; then
+    fail "remote runner accepted an unsupported argument"
+    return 1
+  fi
+
+  prepare_remote_runner_test "remote dirty"
+  dirty_output=$(run_remote_runner MOCK_REMOTE_DIRTY=1 bash "$REMOTE_RUNNER" 2>&1)
+  dirty_status=$?
+  assert_equals "$dirty_status" 1 || return 1
+  assert_output_contains "$dirty_output" "working tree is dirty" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=auth status" || return 1
+
+  prepare_remote_runner_test "remote detached"
+  detached_output=$(run_remote_runner MOCK_REMOTE_DETACHED=1 bash "$REMOTE_RUNNER" 2>&1)
+  detached_status=$?
+  assert_equals "$detached_status" 1 || return 1
+  assert_output_contains "$detached_output" "HEAD is detached" || return 1
+
+  prepare_remote_runner_test "remote invalid auth"
+  auth_output=$(run_remote_runner MOCK_REMOTE_AUTH_FAIL=1 bash "$REMOTE_RUNNER" 2>&1)
+  auth_status=$?
+  assert_equals "$auth_status" 1 || return 1
+  assert_output_contains "$auth_output" "gh auth login -h github.com" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=workflow run" || return 1
+
+  prepare_remote_runner_test "remote unpublished"
+  unpublished_output=$(run_remote_runner \
+    MOCK_REMOTE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    bash "$REMOTE_RUNNER" 2>&1)
+  unpublished_status=$?
+  assert_equals "$unpublished_status" 1 || return 1
+  assert_output_contains "$unpublished_output" \
+    "git push origin HEAD:refs/heads/feature/remote" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GIT=push" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=workflow run" || return 1
+
+  prepare_remote_runner_test "remote explicit push"
+  push_output=$(run_remote_runner \
+    MOCK_REMOTE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    MOCK_REMOTE_RUN_LIST=exact \
+    bash "$REMOTE_RUNNER" --push 2>&1) || return 1
+  assert_output_contains "$push_output" "Publishing 0123456789abcdef0123456789abcdef01234567" || return 1
+  assert_output_contains "$push_output" \
+    "Run: https://github.com/painconfess/lemurs/actions/runs/777" || return 1
+  assert_contains "$REMOTE_MOCK_LOG" "GIT=push origin HEAD:refs/heads/feature/remote" || return 1
+  assert_contains "$REMOTE_MOCK_LOG" "GH=workflow run tests.yml --repo painconfess/lemurs --ref feature/remote --raw-field request_id=lemurs-" || return 1
+  assert_contains "$REMOTE_MOCK_LOG" "GH=run watch 777 --repo painconfess/lemurs --compact --exit-status" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=run watch 201" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=run watch 202" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=run watch 203" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=run watch 204" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=run watch 205" || return 1
+}
+
+test_remote_runner_discovery_and_results() {
+  prepare_remote_runner_test "remote discovery timeout"
+  timeout_output=$(run_remote_runner \
+    MOCK_REMOTE_RUN_LIST=timeout \
+    bash "$REMOTE_RUNNER" 2>&1)
+  timeout_status=$?
+  assert_equals "$timeout_status" 1 || return 1
+  assert_output_contains "$timeout_output" "timed out after 60 seconds" || return 1
+  list_count=$(grep -Fc "GH=run list" "$REMOTE_MOCK_LOG")
+  assert_equals "$list_count" 60 || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=run watch" || return 1
+
+  prepare_remote_runner_test "remote successful result"
+  success_output=$(run_remote_runner \
+    MOCK_REMOTE_RUN_LIST=exact \
+    MOCK_REMOTE_WATCH_STATUS=0 \
+    bash "$REMOTE_RUNNER" 2>&1) || return 1
+  assert_output_contains "$success_output" \
+    "Run: https://github.com/painconfess/lemurs/actions/runs/777" || return 1
+  assert_not_contains "$REMOTE_MOCK_LOG" "GH=run view" || return 1
+
+  prepare_remote_runner_test "remote failed result"
+  failed_output=$(run_remote_runner \
+    MOCK_REMOTE_RUN_LIST=exact \
+    MOCK_REMOTE_WATCH_STATUS=7 \
+    bash "$REMOTE_RUNNER" 2>&1)
+  failed_status=$?
+  assert_equals "$failed_status" 7 || return 1
+  assert_output_contains "$failed_output" "Failed-step logs for https://github.com/painconfess/lemurs/actions/runs/777" || return 1
+  assert_output_contains "$failed_output" "mock failed-step log" || return 1
+  assert_contains "$REMOTE_MOCK_LOG" "GH=run view 777 --repo painconfess/lemurs --log-failed" || return 1
 }
 
 test_command_specific_help() {
@@ -4752,6 +4985,8 @@ run_test() {
 }
 
 run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
+run_test "remote test runner rejects unsafe snapshots and publishes only with explicit consent" test_remote_runner_preflight_and_publication
+run_test "remote test runner selects the exact dispatch and propagates its result" test_remote_runner_discovery_and_results
 run_test "root and command-specific help is detailed, safe, and repository-independent" test_command_specific_help
 run_test "initialization and configuration precedence" test_init_and_config_precedence
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
