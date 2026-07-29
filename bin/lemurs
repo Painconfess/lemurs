@@ -257,18 +257,15 @@ Execute remaining tasks in an active plan.
 Usage:
   lemurs mort [PLAN] [OPTIONS]
   lemurs mort --latest [OPTIONS]
-  lemurs mort --follow [--verbose]
 
 Arguments:
   PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
 
 Options:
-  --follow                  Continuously stream autonomous Mort output.
   --verbose                 In autonomous mode, include provider narration and tools.
-                            With --follow, include provider narration and tools.
   --latest                  Select the most recently updated active plan.
   --one-task                Execute only the first unfinished task.
-  --commit                  Commit after each successful task.
+  --no-commit               Do not commit successful tasks.
   --agent AGENT             Use codex or claude for this run.
   --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
@@ -289,26 +286,20 @@ Accepted values and defaults:
   Settings use invocation, project, global, then agent detection or the
   applicable built-in default precedence.
   By default, Mort executes every remaining task in order, opening a fresh
-  provider session and retaining a separate report for each task.
-  --commit uses the task title as the commit message and requires a clean
-  worktree at invocation start. Automatic commits are best effort: Git failures
-  leave the task done and retain changes for a possible later combined commit.
-  Commit-enabled reports record every result. Without --commit, Mort does not
-  create commits or add automatic-commit report metadata.
+  provider session, retaining a separate report, and creating a task-title
+  commit for each successful task. The default requires a clean worktree at
+  invocation start. Automatic commits are best effort: Git failures leave the
+  task done and retain changes for a possible later combined commit.
+  Commit-enabled reports record every result. With --no-commit, Mort preserves
+  a dirty worktree and does not create commits or add automatic-commit report
+  metadata.
 
 Examples:
   lemurs mort email-registration
   lemurs mort email-registration --one-task
-  lemurs mort email-registration --commit
+  lemurs mort email-registration --no-commit
   lemurs mort --latest --autonomous --model default
   lemurs mort email-registration --reasoning-effort high
-  lemurs mort --follow --verbose
-
-Run --follow by itself in a second terminal before or during autonomous Mort
-or Julien runs. It stays active across plans and fresh sessions until Ctrl-C.
-Watcher status is written to stderr and lifecycle output is written to stdout.
-Use --verbose to include provider narration and readable tool progress.
-Interactive Mort runs are excluded because they already display progress directly.
 EOF
 }
 
@@ -371,7 +362,7 @@ Options:
   --review-rounds N                Allow N Maurice response rounds (default 1).
   --retro                          Audit completion and autonomously close shortfalls.
   --max-followups N                Create up to N follow-up plans (default 3).
-  --commit                         Commit after each successful task.
+  --no-commit                      Do not commit successful tasks.
   --verbose                        Include provider narration and tool progress.
   -h, --help                       Show this help page.
 
@@ -386,13 +377,14 @@ Accepted values and defaults:
   audits the completed plan but never creates a follow-up. An evidenced partial
   or failed result may create a separately reviewed follow-up plan, while low
   confidence, an inconclusive verdict, or an exhausted limit escalates.
-  --commit requires a clean worktree at
-  invocation start and creates best-effort task-title commits after done. Git
-  failures leave the task done, retain the index and worktree, and do not alter
-  retries, recovery, progression, cleanup, or final status. Retry, blocked,
-  Maurice, and review turns are not committed; a later successful task commit
-  may include their retained edits. Commit-enabled Mort reports record every
-  result, while lifecycle output and followers show attempted commit results.
+  By default, Julien requires a clean worktree at invocation start and creates
+  best-effort task-title commits after done. Git failures leave the task done,
+  retain the index and worktree, and do not alter retries, recovery, progression,
+  cleanup, or final status. Retry, blocked, Maurice, and review turns are not
+  committed; a later successful task commit may include their retained edits.
+  Commit-enabled Mort reports record every result, while lifecycle output and
+  followers show attempted commit results. With --no-commit, Julien preserves a
+  dirty worktree and omits automatic-commit report metadata.
   Mort attempts are shown as current/(max-retries + 1), Maurice recovery starts
   with proposal and then response current/review-rounds, and Julien reviews are
   shown as current/(review-rounds + 1).
@@ -402,7 +394,7 @@ Accepted values and defaults:
 
 Examples:
   lemurs julien email-registration
-  lemurs julien email-registration --commit
+  lemurs julien email-registration --no-commit
   lemurs julien --latest --review-rounds 1
   lemurs julien email-registration --retro --max-followups 3
   lemurs julien email-registration --mort-model default --julien-model gpt-5.4
@@ -4504,18 +4496,15 @@ cmd_mort() {
   mort_model=""
   mort_reasoning_effort=""
   mort_latest=0
-  mort_follow=0
-  mort_follow_verbose=0
   mort_verbose=0
   mort_one_task=0
-  mort_commit=0
+  mort_commit=1
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --follow) mort_follow=1; shift ;;
-      --verbose) mort_follow_verbose=1; mort_verbose=1; shift ;;
+      --verbose) mort_verbose=1; shift ;;
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
-      --commit) mort_commit=1; shift ;;
+      --no-commit) mort_commit=0; shift ;;
       --agent)
         [ "$#" -ge 2 ] || die "--agent requires a value"
         mort_agent=$2
@@ -4543,18 +4532,6 @@ cmd_mort() {
         ;;
     esac
   done
-  if [ "$mort_follow" -eq 1 ]; then
-    if [ -n "$mort_plan" ] || [ "$mort_latest" -eq 1 ] || [ "$mort_one_task" -eq 1 ] || [ "$mort_commit" -eq 1 ] || [ -n "$mort_agent" ] || [ -n "$mort_mode" ] || [ -n "$mort_model" ] || [ -n "$mort_reasoning_effort" ]; then
-      die "--follow cannot be combined with a plan, --latest, or Mort execution options"
-    fi
-    warn "lemurs mort --follow is deprecated; use 'lemurs follow' instead"
-    if [ "$mort_follow_verbose" -eq 1 ]; then
-      cmd_follow --verbose
-    else
-      cmd_follow
-    fi
-    return
-  fi
   [ -z "$mort_plan" ] || [ "$mort_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
   if [ "$mort_latest" -eq 1 ]; then
     mort_plan=$(latest_plan mort) || return 1
@@ -4610,7 +4587,7 @@ cmd_mort() {
   [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
   validate_active_plan "$plan_file" "$mort_plan" || die "active plan failed validation"
   if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-    die "--commit requires a clean Git worktree so unrelated changes are not included"
+    die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
   fi
   select_task "$plan_file" || die "active plan contains no unfinished task"
   if [ "$TASK_STATUS" = blocked ]; then
@@ -5958,7 +5935,7 @@ cmd_julien() {
   JULIEN_RETRO=0
   JULIEN_MAX_FOLLOWUPS=3
   julien_max_followups_set=0
-  JULIEN_COMMIT=0
+  JULIEN_COMMIT=1
   julien_verbose=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -6031,7 +6008,7 @@ cmd_julien() {
         shift 2
         ;;
       --verbose) julien_verbose=1; shift ;;
-      --commit) JULIEN_COMMIT=1; shift ;;
+      --no-commit) JULIEN_COMMIT=0; shift ;;
       --*) die "unknown Julien option: $1" ;;
       *)
         [ -z "$JULIEN_PLAN" ] || die "only one plan may be selected"
@@ -6102,7 +6079,7 @@ cmd_julien() {
   if frontmatter_value "$JULIEN_PLAN_FILE" task_complexity >/dev/null 2>&1; then JULIEN_TASK_COMPLEXITY_PRESENT=1; fi
   julien_initialize_lineage
   if [ "$JULIEN_COMMIT" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-    die "--commit requires a clean Git worktree so unrelated changes are not included"
+    die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
   fi
   if [ "$JULIEN_COMMIT" -eq 0 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     warn "the Git worktree is dirty; Mort will preserve existing changes"
