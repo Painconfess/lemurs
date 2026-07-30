@@ -160,13 +160,11 @@ enrich_unfinished_approaches() {
   approach_file=$1
   awk '
     /^### T[0-9][0-9][0-9] \[(pending|done|blocked)\] / {
-      state = $3
-      gsub(/[\[\]]/, "", state)
-      unfinished = (state == "pending" || state == "blocked")
+      in_task = 1
       has_approach = 0
     }
-    unfinished && /^-[[:space:]]*Approach:[[:space:]]*$/ { has_approach = 1 }
-    unfinished && !has_approach && /^-[[:space:]]*Done when:/ {
+    in_task && /^-[[:space:]]*Approach:[[:space:]]*$/ { has_approach = 1 }
+    in_task && !has_approach && /^-[[:space:]]*Done when:/ {
       print "- Approach:"
       print "  - Follow the existing component boundaries and implement the objective in dependency order."
       print "  - Preserve current behavior and cover the changed success and failure paths with focused tests."
@@ -238,14 +236,6 @@ $(if [ "${MOCK_RETROSPECTIVE_GUIDANCE:-none}" = none ]; then
 
 ${MOCK_RETROSPECTIVE_NEXT_STEP:-No action.}
 EOF
-        if [ "${MOCK_RETROSPECTIVE_EVIDENCE_GAP:-0}" = 1 ]; then
-          cat >>"$retrospective_file" <<'EOF'
-
-## Evidence gaps
-
-- The legacy plan lacks an activation baseline and completion checkpoint.
-EOF
-        fi
         ;;
       malformed)
         sed 's/^verdict: .*/verdict: maybe/' "$retrospective_file" >"$retrospective_file.tmp"
@@ -698,6 +688,7 @@ LEMURS_LEARNINGS: ${MOCK_LEARNINGS:-none}"
     printf '%s' "$contract"
   fi
 fi
+printf 'DONE=%s\n' "$provider" >>"$MOCK_LOG"
 exit "$mock_exit"
 MOCK
 
@@ -915,6 +906,31 @@ assert_output_not_contains() {
   esac
 }
 
+lemurs_state_snapshot() {
+  find "$TEST_REPO/.lemurs" -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r snapshot_path; do
+    if [ -f "$snapshot_path" ] && [ ! -L "$snapshot_path" ]; then
+      cksum "$snapshot_path"
+    else
+      printf '%s\n' "$snapshot_path"
+    fi
+  done
+}
+
+assert_unsupported_without_mutation_or_provider() {
+  unsupported_plan=$1
+  shift
+  unsupported_before=$(lemurs_state_snapshot)
+  : >"$MOCK_LOG"
+  if unsupported_output=$(env HOME="$TEST_HOME" "$LEMURS" "$@" 2>&1); then
+    fail "unsupported plan '$unsupported_plan' was accepted by: $*"
+    return 1
+  fi
+  assert_output_contains "$unsupported_output" "unsupported Lemurs contract" || return 1
+  unsupported_after=$(lemurs_state_snapshot)
+  assert_equals "$unsupported_after" "$unsupported_before" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "unsupported plan '$unsupported_plan' launched a provider" || return 1
+}
+
 wait_for_file() {
   waited_file=$1
   waited_count=0
@@ -933,6 +949,29 @@ wait_for_contains() {
     [ "$waited_count" -lt 200 ] || fail "timed out waiting for '$waited_text' in $waited_output" || return 1
     sleep 0.05
     waited_count=$((waited_count + 1))
+  done
+}
+
+mock_provider_done_count() {
+  grep -c '^DONE=' "$MOCK_LOG" 2>/dev/null || true
+}
+
+send_interactive_confirmations() {
+  confirmation_count=$1
+  confirmation_baseline=$2
+  confirmation_number=1
+  while [ "$confirmation_number" -le "$confirmation_count" ]; do
+    confirmation_target=$((confirmation_baseline + confirmation_number))
+    confirmation_waited=0
+    while [ "$(mock_provider_done_count)" -lt "$confirmation_target" ]; do
+      [ "$confirmation_waited" -lt 200 ] ||
+        fail "timed out waiting for interactive provider completion" || return 1
+      sleep 0.05
+      confirmation_waited=$((confirmation_waited + 1))
+    done
+    sleep 0.1
+    printf 'done\n'
+    confirmation_number=$((confirmation_number + 1))
   done
 }
 
@@ -984,12 +1023,14 @@ archive_plan_retrospective() {
 write_active_plan() {
   manual_name=$1
   manual_time=$2
-  mkdir -p "$TEST_REPO/.lemurs/plans/$manual_name/runs"
+  mkdir -p "$TEST_REPO/.lemurs/plans/$manual_name/runs" "$TEST_REPO/.lemurs/plans/$manual_name/history"
   cat >"$TEST_REPO/.lemurs/plans/$manual_name/plan.md" <<EOF
 ---
-lemurs: 1
+lemurs: 2
 name: $manual_name
 status: active
+task_complexity: normal
+created: $manual_time
 updated: $manual_time
 ---
 
@@ -1012,9 +1053,14 @@ Exercise Mort.
 
 ### T001 [pending] Run the manual task
 - Change: Implement the selected behavior.
+- Approach:
+  - Use the existing fixture boundary and verify the selected success and failure behavior.
 - Done when: The behavior is present.
 - Verify: Run the focused check.
 EOF
+  cp "$TEST_REPO/.lemurs/plans/$manual_name/plan.md" \
+    "$TEST_REPO/.lemurs/plans/$manual_name/history/activation.md"
+  chmod 444 "$TEST_REPO/.lemurs/plans/$manual_name/history/activation.md" 2>/dev/null || true
 }
 
 write_list_plan() {
@@ -1023,6 +1069,67 @@ write_list_plan() {
   list_created=$3
   list_updated=$4
   mkdir -p "$TEST_REPO/.lemurs/plans/$list_name"
+  if [ "$list_status" != missing ] && [ "$list_status" != paused ] &&
+     [ "$list_created" != missing ] && [ "$list_created" != not-a-timestamp ] &&
+     [ "$list_updated" != missing ]; then
+    list_task_status=pending
+    [ "$list_status" != completed ] || list_task_status=done
+    mkdir -p "$TEST_REPO/.lemurs/plans/$list_name/history"
+    cat >"$TEST_REPO/.lemurs/plans/$list_name/plan.md" <<EOF
+---
+lemurs: 2
+name: $list_name
+status: $list_status
+task_complexity: normal
+created: $list_created
+updated: $list_updated
+---
+
+# $list_name
+
+## Goal
+List a current plan.
+
+## Acceptance Criteria
+- The plan appears with its current status.
+
+## Scope
+- Includes: plan listing.
+- Excludes: unrelated execution.
+
+## Decisions
+- Keep the fixture current.
+
+## Tasks
+
+### T001 [$list_task_status] List the plan
+- Change: Exercise current-contract listing.
+- Approach:
+  - Use current metadata and connected history where the status requires it.
+- Done when: The plan is listed.
+- Verify: Inspect list-plans output.
+EOF
+    if [ "$list_status" = active ] || [ "$list_status" = completed ]; then
+      sed 's/^status: completed$/status: active/; s/### T001 \[done\]/### T001 [pending]/' \
+        "$TEST_REPO/.lemurs/plans/$list_name/plan.md" \
+        >"$TEST_REPO/.lemurs/plans/$list_name/history/activation.md"
+    fi
+    if [ "$list_status" = completed ]; then
+      cat >"$TEST_REPO/.lemurs/plans/$list_name/history/completion.md" <<EOF
+# Completion checkpoint
+
+- Plan: \`$list_name\`
+- Completed: \`$list_updated\`
+- Git HEAD: \`unavailable\`
+- Worktree: \`clean\`
+
+## Relevant evidence
+
+- No retained execution reports were available.
+EOF
+    fi
+    return
+  fi
   {
     printf '%s\n' '---' 'lemurs: 1' "name: $list_name"
     [ "$list_status" = missing ] || printf 'status: %s\n' "$list_status"
@@ -1277,7 +1384,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 1.14.0" || return 1
+  assert_equals "$installed_version" "lemurs 2.0.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
@@ -1376,8 +1483,10 @@ test_mort_model_launch_paths_and_maurice_isolation() {
 
   write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --agent codex --interactive --model openai/gpt-5.4 --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model openai/gpt-5.4 -c" || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --agent codex --interactive --model openai/gpt-5.4 --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model openai/gpt-5.4 -c" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/codex-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `openai/gpt-5.4`' || return 1
@@ -1389,7 +1498,9 @@ test_mort_model_launch_paths_and_maurice_isolation() {
 
   write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --agent claude --interactive --model anthropic/claude-sonnet-4-5 --no-commit >/dev/null || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --agent claude --interactive --model anthropic/claude-sonnet-4-5 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `anthropic/claude-sonnet-4-5`' || return 1
@@ -1423,7 +1534,9 @@ test_mort_model_default_and_validation() {
   HOME="$TEST_HOME" "$LEMURS" config set mort_model configured/model >/dev/null || return 1
   write_active_plan invocation-default 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort invocation-default --agent claude --interactive --model default --no-commit >/dev/null || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default --agent claude --interactive --model default --no-commit >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `provider default`' || return 1
@@ -1507,8 +1620,10 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
 
   write_active_plan codex-interactive-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-reasoning --agent codex --interactive --reasoning-effort max --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=-c model_reasoning_effort=max -c developer_instructions=" || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-reasoning --agent codex --interactive --reasoning-effort max --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=max -c developer_instructions=" || return 1
 
   write_active_plan claude-autonomous-reasoning 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
@@ -1517,7 +1632,9 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
 
   write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-reasoning --agent claude --interactive --reasoning-effort xhigh --no-commit >/dev/null || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-reasoning --agent claude --interactive --reasoning-effort xhigh --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--effort xhigh --append-system-prompt" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `xhigh`' || return 1
@@ -1542,20 +1659,26 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
 
   write_active_plan interactive-model-default-reasoning 2026-07-17T14:15:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort interactive-model-default-reasoning --agent codex --interactive --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=-c model_reasoning_effort=low -c developer_instructions=" || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort interactive-model-default-reasoning --agent codex --interactive --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=low -c developer_instructions=" || return 1
 
   write_active_plan selected-model-default-reasoning 2026-07-17T14:30:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort selected-model-default-reasoning --agent codex --interactive --model mock-high-model --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model mock-high-model -c model_reasoning_effort=high -c developer_instructions=" || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort selected-model-default-reasoning --agent codex --interactive --model mock-high-model --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model mock-high-model -c model_reasoning_effort=high -c developer_instructions=" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/selected-model-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `model default (high)`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
   write_active_plan invocation-default-reasoning 2026-07-17T15:00:00Z
   : >"$MOCK_LOG"
-  printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort invocation-default-reasoning --agent claude --interactive --reasoning-effort default --no-commit >/dev/null || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default-reasoning --agent claude --interactive --reasoning-effort default --no-commit >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `provider default`'
@@ -1856,14 +1979,34 @@ test_delete_plans() {
   case "$delete_output" in *"Plan deleted: delete-me"*) ;; *) fail "confirmed deletion was not reported"; return 1 ;; esac
 
   write_active_plan keep-me 2026-07-17T12:00:00Z
-  write_active_plan completed-latest 2026-07-17T13:00:00Z
-  sed -e 's/status: active/status: completed/' -e 's/### T001 \[pending\]/### T001 [done]/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp"
-  mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
+  write_list_plan completed-latest completed 2026-07-17T13:00:00Z 2026-07-17T13:00:00Z
+  write_list_plan unsupported-newer active missing 2099-01-01T00:00:00Z
   HOME="$TEST_HOME" "$LEMURS" delete-plan --latest --yes >/dev/null || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-latest" ] || fail "--latest did not include completed plans" || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans/unsupported-newer" || fail "--latest selected an unsupported plan" || return 1
+  HOME="$TEST_HOME" "$LEMURS" delete-plan unsupported-newer --yes >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/unsupported-newer" ] || fail "explicit deletion retained an unsupported plan" || return 1
   assert_dir "$TEST_REPO/.lemurs/plans/keep-me" || return 1
   HOME="$TEST_HOME" "$LEMURS" delete-plan keep-me -y >/dev/null || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/keep-me" ] || fail "-y did not delete the selected plan" || return 1
+
+  write_list_plan chooser-supported draft 2026-07-17T14:00:00Z 2026-07-17T14:00:00Z
+  write_list_plan chooser-unsupported active missing 2026-07-17T15:00:00Z
+  if command -v script >/dev/null 2>&1; then
+    if script --help >/dev/null 2>&1; then
+      (sleep 0.2; printf 'chooser-unsupported\ny\n'; sleep 0.2) |
+        script -q -c "env HOME=$TEST_HOME $LEMURS delete-plan" /dev/null >/dev/null || return 1
+    else
+      (sleep 0.2; printf 'chooser-unsupported\ny\n'; sleep 0.2) |
+        script -q /dev/null env HOME="$TEST_HOME" "$LEMURS" delete-plan >/dev/null || return 1
+    fi
+    [ ! -e "$TEST_REPO/.lemurs/plans/chooser-unsupported" ] ||
+      fail "delete chooser did not expose the unsupported plan" || return 1
+    assert_dir "$TEST_REPO/.lemurs/plans/chooser-supported" || return 1
+  else
+    HOME="$TEST_HOME" "$LEMURS" delete-plan chooser-unsupported --yes >/dev/null || return 1
+  fi
+  HOME="$TEST_HOME" "$LEMURS" delete-plan chooser-supported --yes >/dev/null || return 1
   if HOME="$TEST_HOME" "$LEMURS" delete-plan --latest --yes >/dev/null 2>&1; then
     fail "--latest succeeded without any plans"
     return 1
@@ -2196,8 +2339,8 @@ test_schema2_approach_contract_and_execution_prompts() {
   assert_contains "$MOCK_LOG" "--- Selected task ---" || return 1
   assert_contains "$MOCK_LOG" "  - Extend the existing component boundary, then connect the dependent behavior." || return 1
   assert_contains "$MOCK_LOG" "  - Preserve compatibility and cover success and expected failure paths with focused tests." || return 1
-  assert_contains "$MOCK_LOG" "treat the selected task's Approach as binding for behavior, architecture, interfaces, and constraints." || return 1
-  assert_contains "$MOCK_LOG" "Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints" || return 1
+  assert_contains "$MOCK_LOG" "Treat the selected task's required Approach as binding for behavior, architecture, interfaces, and constraints." || return 1
+  assert_contains "$MOCK_LOG" "Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints" || return 1
   assert_contains "$MOCK_LOG" "adapt stale names, paths, or local mechanics" || return 1
   assert_contains "$MOCK_LOG" "report any such adaptation in the implementation summary" || return 1
   assert_contains "$MOCK_LOG" 'report `blocked` rather than silently replanning' || return 1
@@ -2205,76 +2348,85 @@ test_schema2_approach_contract_and_execution_prompts() {
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien approach-prompts --no-commit >/dev/null || return 1
   assert_contains "$prompt_plan" "status: completed" || return 1
-  assert_contains "$MOCK_LOG" "treat the selected task's Approach as binding for behavior, architecture, interfaces, and constraints." || return 1
-  assert_contains "$MOCK_LOG" "Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints" || return 1
+  assert_contains "$MOCK_LOG" "Treat the selected task's required Approach as binding for behavior, architecture, interfaces, and constraints." || return 1
+  assert_contains "$MOCK_LOG" "Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints" || return 1
 }
 
-test_schema1_interactive_upgrade_preserves_completed_tasks() {
-  new_repo "schema 1 interactive upgrade"
+test_current_contract_rejections_before_execution() {
+  new_repo "current contract rejections"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  for legacy_kind in draft active; do
-    legacy_name="legacy-$legacy_kind-upgrade"
-    legacy_dir="$TEST_REPO/.lemurs/plans/$legacy_name"
-    mkdir -p "$legacy_dir/runs"
-    cat >"$legacy_dir/plan.md" <<EOF
----
-lemurs: 1
-name: $legacy_name
-status: $legacy_kind
-updated: 2026-07-17T10:00:00Z
----
+  write_active_plan schema-one-cutoff 2026-07-17T10:00:00Z
+  sed 's/^lemurs: 2$/lemurs: 1/' "$TEST_REPO/.lemurs/plans/schema-one-cutoff/plan.md" \
+    >"$TEST_REPO/.lemurs/plans/schema-one-cutoff/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/schema-one-cutoff/plan.md.tmp" \
+    "$TEST_REPO/.lemurs/plans/schema-one-cutoff/plan.md"
+  assert_unsupported_without_mutation_or_provider schema-one-cutoff maurice schema-one-cutoff || return 1
 
-# Legacy upgrade
-
-## Goal
-Upgrade interactive planning without rewriting completed work.
-
-## Acceptance Criteria
-- The unfinished task gains an implementation approach.
-
-## Scope
-- Includes: the interactive candidate.
-- Excludes: completed-task edits.
-
-## Decisions
-- Preserve completed task history.
-
-## Tasks
-
-### T001 [done] Preserve the completed task
-- Change: Keep this exact completed task body.
-- Done when: Its bytes remain identical.
-- Verify: Compare the task section before and after.
-
-### T002 [pending] Enrich the unfinished task
-- Change: Add a concrete implementation approach.
-- Done when: The schema-2 task is implementation-ready.
-- Verify: Validate and execute the upgraded plan.
-EOF
-    awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$legacy_dir/plan.md" >"$TEST_HOME/$legacy_name.before"
-    env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice "$legacy_name" >/dev/null || return 1
-    awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$legacy_dir/plan.md" >"$TEST_HOME/$legacy_name.after"
-    cmp -s "$TEST_HOME/$legacy_name.before" "$TEST_HOME/$legacy_name.after" || fail "$legacy_kind upgrade changed a completed task section" || return 1
-    assert_contains "$legacy_dir/plan.md" "lemurs: 2" || return 1
-    assert_contains "$legacy_dir/plan.md" "### T002 [pending]" || return 1
-    assert_contains "$legacy_dir/plan.md" "- Approach:" || return 1
+  for metadata_field in created updated task_complexity; do
+    metadata_plan="missing-${metadata_field//_/-}"
+    write_active_plan "$metadata_plan" 2026-07-17T11:00:00Z
+    sed "/^$metadata_field:/d" "$TEST_REPO/.lemurs/plans/$metadata_plan/plan.md" \
+      >"$TEST_REPO/.lemurs/plans/$metadata_plan/plan.md.tmp" || return 1
+    mv -f "$TEST_REPO/.lemurs/plans/$metadata_plan/plan.md.tmp" \
+      "$TEST_REPO/.lemurs/plans/$metadata_plan/plan.md"
+    assert_unsupported_without_mutation_or_provider "$metadata_plan" mort "$metadata_plan" --no-commit || return 1
   done
+
+  write_active_plan missing-approach 2026-07-17T12:00:00Z
+  awk '
+    /^-[[:space:]]*Approach:/ { skip = 1; next }
+    skip && /^[[:space:]][[:space:]]+-/ { next }
+    { skip = 0; print }
+  ' "$TEST_REPO/.lemurs/plans/missing-approach/plan.md" \
+    >"$TEST_REPO/.lemurs/plans/missing-approach/plan.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/missing-approach/plan.md.tmp" \
+    "$TEST_REPO/.lemurs/plans/missing-approach/plan.md"
+  assert_unsupported_without_mutation_or_provider missing-approach julien missing-approach --no-commit || return 1
+
+  write_active_plan missing-activation 2026-07-17T13:00:00Z
+  rm -f "$TEST_REPO/.lemurs/plans/missing-activation/history/activation.md"
+  assert_unsupported_without_mutation_or_provider missing-activation restart-plan missing-activation --yes || return 1
+
+  write_active_plan old-revision 2026-07-17T13:30:00Z
+  cp "$TEST_REPO/.lemurs/plans/old-revision/plan.md" \
+    "$TEST_REPO/.lemurs/plans/old-revision/revision.md" || return 1
+  sed 's/^lemurs: 2$/lemurs: 1/' "$TEST_REPO/.lemurs/plans/old-revision/revision.md" \
+    >"$TEST_REPO/.lemurs/plans/old-revision/revision.md.tmp" || return 1
+  mv -f "$TEST_REPO/.lemurs/plans/old-revision/revision.md.tmp" \
+    "$TEST_REPO/.lemurs/plans/old-revision/revision.md"
+  assert_unsupported_without_mutation_or_provider old-revision maurice old-revision || return 1
+
+  complete_plan completed-missing-approach || return 1
+  completed_file="$TEST_REPO/.lemurs/plans/completed-missing-approach/plan.md"
+  awk '
+    /^-[[:space:]]*Approach:/ { skip = 1; next }
+    skip && /^[[:space:]][[:space:]]+-/ { next }
+    { skip = 0; print }
+  ' "$completed_file" >"$completed_file.tmp" || return 1
+  mv -f "$completed_file.tmp" "$completed_file"
+  assert_unsupported_without_mutation_or_provider completed-missing-approach \
+    maurice completed-missing-approach --retro || return 1
+
+  complete_plan missing-completion || return 1
+  rm -f "$TEST_REPO/.lemurs/plans/missing-completion/history/completion.md"
+  assert_unsupported_without_mutation_or_provider missing-completion \
+    maurice missing-completion --follow-up || return 1
 }
 
-test_recovery_schema_preservation_and_maurice_handoff() {
-  new_repo "recovery schema and Maurice handoff"
+test_recovery_current_contract_and_maurice_handoff() {
+  new_repo "recovery current contract and Maurice handoff"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  write_active_plan legacy-schema-recovery 2026-07-17T10:00:00Z
-  legacy_state="$TEST_HOME/legacy-schema-recovery-state"
-  env HOME="$TEST_HOME" MOCK_STATE_DIR="$legacy_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done MOCK_REVIEW=approve \
-    "$LEMURS" julien legacy-schema-recovery --no-commit >/dev/null || return 1
-  legacy_plan="$TEST_REPO/.lemurs/plans/legacy-schema-recovery/plan.md"
-  assert_contains "$legacy_plan" "lemurs: 1" || return 1
-  assert_not_contains "$legacy_plan" "- Approach:" || return 1
+  write_active_plan current-schema-recovery 2026-07-17T10:00:00Z
+  current_state="$TEST_HOME/current-schema-recovery-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$current_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done MOCK_REVIEW=approve \
+    "$LEMURS" julien current-schema-recovery --no-commit >/dev/null || return 1
+  current_plan="$TEST_REPO/.lemurs/plans/current-schema-recovery/plan.md"
+  assert_contains "$current_plan" "lemurs: 2" || return 1
+  assert_contains "$current_plan" "- Approach:" || return 1
 
   activate_plan schema2-recovery-handoff || return 1
   : >"$MOCK_LOG"
@@ -2540,13 +2692,16 @@ test_mort_repository_learnings_contract_and_reports() {
   assert_contains "$blocked_report" "Provider fixtures are controlled by environment variables" || return 1
 
   activate_plan learning-omitted || return 1
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_OMIT_LEARNINGS=1 \
-    "$LEMURS" mort learning-omitted --autonomous --no-commit >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/learning-omitted/plan.md" "status: completed" || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_OMIT_LEARNINGS=1 \
+    "$LEMURS" mort learning-omitted --autonomous --no-commit >/dev/null 2>&1; then
+    fail "four-field Mort result was accepted"
+    return 1
+  fi
+  assert_contains "$TEST_REPO/.lemurs/plans/learning-omitted/plan.md" "status: active" || return 1
   omitted_report=$(find "$TEST_REPO/.lemurs/plans/learning-omitted/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$omitted_report" "## Repository Learnings" || return 1
   assert_contains "$omitted_report" "None reported" || return 1
-  assert_not_contains "$omitted_report" "malformed or missing outcome data" || return 1
+  assert_contains "$omitted_report" "malformed or missing outcome data" || return 1
 
   activate_plan julien-learning-retry || return 1
   retry_state="$TEST_HOME/julien-learning-retry-state"
@@ -2580,7 +2735,9 @@ test_mort_one_task_composes_with_execution_options() {
   init_repo || return 1
   activate_plan single-step 2 || return 1
   : >"$MOCK_LOG"
-  one_task_output=$(printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort --latest --one-task --agent claude --interactive --model sonnet --reasoning-effort high --no-commit) || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  one_task_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort --latest --one-task --agent claude --interactive --model sonnet --reasoning-effort high --no-commit) || return 1
   plan_file="$TEST_REPO/.lemurs/plans/single-step/plan.md"
   assert_contains "$plan_file" "status: active" || return 1
   assert_contains "$plan_file" "### T001 [done]" || return 1
@@ -2679,7 +2836,9 @@ test_mort_commit_nonattempts_and_failures() {
   assert_equals "$(git rev-list --count HEAD)" 1 || return 1
 
   activate_plan commit-interactive || return 1
-  interactive_output=$(printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort commit-interactive --interactive) || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  interactive_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort commit-interactive --interactive) || return 1
   assert_output_contains "$interactive_output" "Automatic commit: created" || return 1
   interactive_report=$(find "$TEST_REPO/.lemurs/plans/commit-interactive/runs" -type f -name '*-T001*.md' | sed -n '1p')
   assert_contains "$interactive_report" 'Result: `created`' || return 1
@@ -2781,10 +2940,6 @@ test_created_metadata_is_immutable() {
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort creation-time --no-commit >/dev/null || return 1
   assert_contains "$plan_file" "created: $created" || return 1
 
-  write_active_plan legacy-metadata 2026-07-17T09:00:00Z
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort legacy-metadata --no-commit >/dev/null || return 1
-  assert_not_contains "$TEST_REPO/.lemurs/plans/legacy-metadata/plan.md" "created:" || return 1
-
   activate_plan immutable-created || return 1
   immutable_file="$TEST_REPO/.lemurs/plans/immutable-created/plan.md"
   immutable_created=$(sed -n 's/^created:[[:space:]]*//p' "$immutable_file")
@@ -2883,10 +3038,6 @@ test_task_complexity_profiles_and_lifecycle() {
   assert_contains "$profile_revision" "task_complexity: low" || return 1
   assert_not_contains "$profile_revision" "task_complexity: extreme" || return 1
 
-  write_active_plan legacy-complexity 2026-07-17T09:00:00Z
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort legacy-complexity --no-commit >/dev/null || return 1
-  assert_not_contains "$TEST_REPO/.lemurs/plans/legacy-complexity/plan.md" "task_complexity:" || return 1
-
   write_active_plan invalid-active-complexity 2026-07-17T09:30:00Z
   invalid_active="$TEST_REPO/.lemurs/plans/invalid-active-complexity/plan.md"
   sed '/^status: active$/a\
@@ -2904,13 +3055,14 @@ test_task_complexity_lowering_preserves_completed_tasks() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   plan_dir="$TEST_REPO/.lemurs/plans/lower-complexity"
-  mkdir -p "$plan_dir/runs"
+  mkdir -p "$plan_dir/runs" "$plan_dir/history"
   cat >"$plan_dir/plan.md" <<'EOF'
 ---
-lemurs: 1
+lemurs: 2
 name: lower-complexity
 status: active
 task_complexity: normal
+created: 2026-07-17T10:00:00Z
 updated: 2026-07-17T10:00:00Z
 ---
 
@@ -2933,14 +3085,19 @@ Finish work while preserving completed behavior.
 
 ### T001 [done] Preserve immutable completed behavior
 - Change: Keep immutable completed behavior.
+- Approach:
+  - Preserve the completed behavior through the existing boundary and its focused tests.
 - Done when: Completed behavior remains.
 - Verify: Compare the completed task section.
 
 ### T002 [pending] Finish remaining work
 - Change: Implement remaining behavior.
+- Approach:
+  - Narrow the remaining behavior at its independently testable mechanism.
 - Done when: Remaining behavior works.
 - Verify: Run focused tests.
 EOF
+  cp "$plan_dir/plan.md" "$plan_dir/history/activation.md" || return 1
   awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$plan_dir/plan.md" >"$TEST_HOME/completed.before"
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=lower_profile "$LEMURS" maurice lower-complexity --task-complexity low >/dev/null || return 1
@@ -2988,13 +3145,6 @@ test_task_complexity_julien_recovery() {
   assert_not_contains "$corrupted_dir/revision.md" "task_complexity: extreme" || return 1
   assert_not_contains "$MOCK_LOG" "--- Julien independent review ---" || return 1
 
-  write_active_plan legacy-recovery-complexity 2026-07-17T09:00:00Z
-  : >"$MOCK_LOG"
-  legacy_state="$TEST_HOME/legacy-recovery-state"
-  env HOME="$TEST_HOME" MOCK_STATE_DIR="$legacy_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done MOCK_REVIEW=approve \
-    "$LEMURS" julien legacy-recovery-complexity --no-commit >/dev/null || return 1
-  assert_not_contains "$TEST_REPO/.lemurs/plans/legacy-recovery-complexity/plan.md" "task_complexity:" || return 1
-  assert_contains "$MOCK_LOG" "Effective task complexity profile: normal" || return 1
 }
 
 test_list_plans_order_filters_and_errors() {
@@ -3015,20 +3165,18 @@ test_list_plans_order_filters_and_errors() {
   expected_output='newest-active [active]
 tied-alpha [draft]
 tied-bravo [completed]
-malformed-status [unknown]
-legacy-active [active]
-invalid-created [draft]
-missing-everything [unknown]'
+invalid-created [unsupported]
+legacy-active [unsupported]
+malformed-status [unsupported]
+missing-everything [unsupported]'
   list_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans) || return 1
   assert_equals "$list_output" "$expected_output" || return 1
 
   active_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status active) || return 1
-  assert_equals "$active_output" 'newest-active [active]
-legacy-active [active]' || return 1
+  assert_equals "$active_output" 'newest-active [active]' || return 1
   combined_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status draft --status completed) || return 1
   assert_equals "$combined_output" 'tied-alpha [draft]
-tied-bravo [completed]
-invalid-created [draft]' || return 1
+tied-bravo [completed]' || return 1
 
   mkdir "$TEST_REPO/.lemurs/.lock" || return 1
   HOME="$TEST_HOME" "$LEMURS" list-plans >/dev/null || return 1
@@ -3147,7 +3295,20 @@ test_interactive_confirmation() {
   init_repo || return 1
   activate_plan hands-on 2 || return 1
   : >"$MOCK_LOG"
-  printf 'done\ndone\n' | env HOME="$TEST_HOME" MOCK_REJECT_PIPE_STDOUT=1 "$LEMURS" mort hands-on --interactive --no-commit >/dev/null || return 1
+  if ! interactive_output=$(
+    (
+      while [ "$(grep -c '^DONE=codex$' "$MOCK_LOG" 2>/dev/null || true)" -lt 1 ]; do sleep 0.05; done
+      sleep 0.1
+      printf 'done\n'
+      while [ "$(grep -c '^DONE=codex$' "$MOCK_LOG" 2>/dev/null || true)" -lt 2 ]; do sleep 0.05; done
+      sleep 0.1
+      printf 'done\n'
+    ) |
+      env HOME="$TEST_HOME" MOCK_REJECT_PIPE_STDOUT=1 "$LEMURS" mort hands-on --interactive --no-commit 2>&1
+  ); then
+    fail "interactive Mort failed: $interactive_output"
+    return 1
+  fi
   assert_contains "$TEST_REPO/.lemurs/plans/hands-on/plan.md" "status: completed" || return 1
   assert_contains "$MOCK_LOG" "VISIBLE=Work only on hands-on T001" || return 1
   assert_contains "$MOCK_LOG" "VISIBLE=Work only on hands-on T002" || return 1
@@ -3155,6 +3316,16 @@ test_interactive_confirmation() {
   assert_equals "$report_count" 2 || return 1
   grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md
   grep -Fq -- 'Input tokens: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || fail "interactive telemetry did not remain unavailable" || return 1
+  activate_plan interactive-four-field || return 1
+  if env HOME="$TEST_HOME" MOCK_OMIT_LEARNINGS=1 \
+    "$LEMURS" mort interactive-four-field --interactive --no-commit </dev/null >/dev/null 2>&1; then
+    fail "interactive Mort accepted a four-field result"
+    return 1
+  fi
+  assert_contains "$TEST_REPO/.lemurs/plans/interactive-four-field/plan.md" "status: active" || return 1
+  four_field_report=$(find "$TEST_REPO/.lemurs/plans/interactive-four-field/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$four_field_report" "## Retry Details" || return 1
+  assert_contains "$four_field_report" "malformed or missing outcome data" || return 1
   if printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive --verbose --no-commit >/dev/null 2>&1; then
     fail "interactive Mort accepted --verbose"
     return 1
@@ -3249,7 +3420,9 @@ EOF
   assert_not_contains "$follow_output" stale-interactive-output || return 1
 
   interactive_ready="$TEST_REPO/ready-interactive"
-  printf 'done\n' | env HOME="$TEST_HOME" MOCK_PROGRESS=interactive-only-progress \
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" MOCK_PROGRESS=interactive-only-progress \
     MOCK_READY_FILE="$interactive_ready" MOCK_RELEASE_FILE="$interactive_release" \
     "$LEMURS" mort interactive-follow --interactive --no-commit >"$TEST_REPO/interactive.out" 2>"$TEST_REPO/interactive.err" &
   active_mort_pid=$!
@@ -3581,12 +3754,15 @@ test_revision_preserves_completed_tasks() {
   new_repo "immutable-revision"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  mkdir -p "$TEST_REPO/.lemurs/plans/safe-revision/runs"
+  mkdir -p "$TEST_REPO/.lemurs/plans/safe-revision/runs" \
+    "$TEST_REPO/.lemurs/plans/safe-revision/history"
   cat >"$TEST_REPO/.lemurs/plans/safe-revision/plan.md" <<'EOF'
 ---
-lemurs: 1
+lemurs: 2
 name: safe-revision
 status: active
+task_complexity: normal
+created: 2026-07-17T10:00:00Z
 updated: 2026-07-17T10:00:00Z
 ---
 
@@ -3611,12 +3787,18 @@ Keep completed work immutable.
 - Change: Keep immutable completed behavior.
 - Done when: Completed behavior remains.
 - Verify: Compare the completed task section.
+- Approach:
+  - Retain the accepted implementation and its verification evidence.
 
 ### T002 [pending] Finish remaining work
 - Change: Implement remaining behavior.
 - Done when: Remaining behavior works.
 - Verify: Run focused tests.
+- Approach:
+  - Complete only the remaining scoped behavior.
 EOF
+  cp "$TEST_REPO/.lemurs/plans/safe-revision/plan.md" \
+    "$TEST_REPO/.lemurs/plans/safe-revision/history/activation.md" || return 1
   if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=mutate_done "$LEMURS" maurice safe-revision >/dev/null 2>&1; then
     fail "unsafe completed-task revision was approved"
     return 1
@@ -4387,14 +4569,6 @@ test_retrospective_repository_friction_inventory_and_guidance() {
     fail "malformed provider result unexpectedly completed the friction fixture"
     return 1
   fi
-  legacy_report=$(find "$TEST_REPO/.lemurs/plans/friction-selected/runs" -type f -name '*.md' | sed -n '1p')
-  awk '
-    $0 == "## Repository Learnings" { skip = 1; next }
-    skip && /^## / { skip = 0 }
-    !skip { print }
-  ' "$legacy_report" >"$legacy_report.tmp" || return 1
-  mv -f "$legacy_report.tmp" "$legacy_report" || return 1
-
   reusable_learning='Run the control-plane suite from the repository root with bash tests/run.sh.'
   env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_LEARNINGS="$reusable_learning" \
     "$LEMURS" mort friction-selected --autonomous --no-commit >/dev/null || return 1
@@ -4405,6 +4579,10 @@ test_retrospective_repository_friction_inventory_and_guidance() {
   activate_plan friction-other || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_LEARNINGS="$reusable_learning" \
     "$LEMURS" mort friction-other --autonomous --no-commit >/dev/null || return 1
+  write_list_plan friction-unsupported active missing 2026-07-17T09:00:00Z
+  mkdir -p "$TEST_REPO/.lemurs/plans/friction-unsupported/runs"
+  printf '# Mort run T001\n\n## Outcome\n\ndone\n' \
+    >"$TEST_REPO/.lemurs/plans/friction-unsupported/runs/old-report.md"
 
   cp "$TEST_REPO/.lemurs/instructions.md" "$TEST_HOME/friction-private-before" || return 1
   : >"$MOCK_LOG"
@@ -4416,6 +4594,7 @@ test_retrospective_repository_friction_inventory_and_guidance() {
 
   assert_contains "$MOCK_LOG" "--- Repository-wide execution friction inventory ---" || return 1
   assert_contains "$MOCK_LOG" "This inventory spans retained Mort reports from every live plan execution and archived restarted execution." || return 1
+  assert_contains "$MOCK_LOG" "- Unsupported plans omitted: 1." || return 1
   assert_contains "$MOCK_LOG" "- Total reports: 4" || return 1
   assert_contains "$MOCK_LOG" "- done: 3" || return 1
   assert_contains "$MOCK_LOG" "- retry: 1" || return 1
@@ -4435,6 +4614,64 @@ test_retrospective_repository_friction_inventory_and_guidance() {
   assert_contains "$friction_archive" 'Run `bash tests/run.sh` from the repository root' || return 1
   cmp -s "$TEST_HOME/friction-private-before" "$TEST_REPO/.lemurs/instructions.md" ||
     fail "retrospective guidance candidate modified the private instructions file" || return 1
+
+  complete_plan friction-invalid-report || return 1
+  invalid_report=$(find "$TEST_REPO/.lemurs/plans/friction-invalid-report/runs" -type f -name '*.md' | sed -n '1p')
+  awk '
+    $0 == "## Repository Learnings" { skip = 1; next }
+    skip && /^## / { skip = 0 }
+    !skip { print }
+  ' "$invalid_report" >"$invalid_report.tmp" || return 1
+  mv -f "$invalid_report.tmp" "$invalid_report" || return 1
+  invalid_before=$(lemurs_state_snapshot)
+  : >"$MOCK_LOG"
+  if invalid_output=$(env HOME="$TEST_HOME" "$LEMURS" maurice friction-invalid-report --retro 2>&1); then
+    fail "retrospective consumed an unsupported report inside a current plan"
+    return 1
+  fi
+  assert_output_contains "$invalid_output" "unsupported Mort report contract" || return 1
+  assert_equals "$(lemurs_state_snapshot)" "$invalid_before" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "invalid current report launched the retrospective provider" || return 1
+}
+
+test_mort_report_current_contract_rejections() {
+  for report_defect in plan task outcome telemetry learnings; do
+    new_repo "report-contract-$report_defect"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    complete_plan "report-$report_defect" || return 1
+    report_file=$(find "$TEST_REPO/.lemurs/plans/report-$report_defect/runs" \
+      -type f -name '*.md' | sed -n '1p')
+    case "$report_defect" in
+      plan) sed '/^- Plan: /d' "$report_file" >"$report_file.tmp" ;;
+      task) sed '/^- Task: /d' "$report_file" >"$report_file.tmp" ;;
+      outcome)
+        awk '
+          $0 == "## Outcome" { print; remove = 1; next }
+          remove && $0 !~ /^[[:space:]]*$/ { remove = 0; next }
+          { print }
+        ' "$report_file" >"$report_file.tmp"
+        ;;
+      telemetry) sed '/^- Provider status: /d' "$report_file" >"$report_file.tmp" ;;
+      learnings)
+        awk '
+          $0 == "## Repository Learnings" { skip = 1; next }
+          skip && /^## / { skip = 0 }
+          !skip { print }
+        ' "$report_file" >"$report_file.tmp"
+        ;;
+    esac || return 1
+    mv -f "$report_file.tmp" "$report_file" || return 1
+    report_before=$(lemurs_state_snapshot)
+    : >"$MOCK_LOG"
+    if report_output=$(env HOME="$TEST_HOME" "$LEMURS" maurice "report-$report_defect" --retro 2>&1); then
+      fail "retrospective consumed a Mort report missing $report_defect"
+      return 1
+    fi
+    assert_output_contains "$report_output" "unsupported Mort report contract" || return 1
+    assert_equals "$(lemurs_state_snapshot)" "$report_before" || return 1
+    [ ! -s "$MOCK_LOG" ] || fail "report missing $report_defect launched a provider" || return 1
+  done
 }
 
 test_retrospective_drafts_verdicts_and_archives() {
@@ -4759,8 +4996,8 @@ test_maurice_followup_source_and_origin_protection() {
   assert_contains "$valid_child/revision.md" 'status: draft' || return 1
 }
 
-test_followup_lineage_preserves_legacy_retrospective_compatibility() {
-  new_repo "followup-lineage-legacy-retrospective"
+test_followup_lineage_requires_current_retrospective_contract() {
+  new_repo "followup-lineage-current-retrospective"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   complete_plan legacy-root || return 1
@@ -4775,33 +5012,16 @@ test_followup_lineage_preserves_legacy_retrospective_compatibility() {
   assert_contains "$authoritative_child/history/origin.md" \
     "source_retrospective: $legacy_source_value" || return 1
 
+  cp "$legacy_source" "$TEST_HOME/legacy-source-backup" || return 1
   sed '/^Repository guidance candidate: none$/d' "$legacy_source" >"$legacy_source.tmp" || return 1
   mv -f "$legacy_source.tmp" "$legacy_source" || return 1
   chmod 444 "$legacy_source" 2>/dev/null || true
   assert_not_contains "$legacy_source" "Repository guidance candidate:" || return 1
-  cp "$legacy_source" "$TEST_HOME/legacy-source-backup" || return 1
-
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done \
-    "$LEMURS" mort legacy-root-followup-1 --autonomous --no-commit >/dev/null || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=save \
-    "$LEMURS" maurice --latest --follow-up >/dev/null || return 1
-  assert_dir "$TEST_REPO/.lemurs/plans/legacy-root-followup-2" || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/legacy-root-followup-2/history/origin-candidate.md" \
-    "parent_plan: legacy-root-followup-1" || return 1
-
-  legacy_candidate_warning="$TEST_REPO/legacy-candidate-warning"
-  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
-    MOCK_FOLLOWUP_SOURCE="$legacy_source_value" \
-    "$LEMURS" maurice legacy-root --follow-up >/dev/null 2>"$legacy_candidate_warning" || return 1
-  legacy_candidate_child="$TEST_REPO/.lemurs/plans/legacy-root-followup-3"
-  assert_contains "$legacy_candidate_child/history/origin.md" "source_retrospective: none" || return 1
-  assert_contains "$legacy_candidate_warning" \
-    "ignored an invalid follow-up source_retrospective edit" || return 1
-
-  env HOME="$TEST_HOME" MOCK_ACTION=activate \
-    "$LEMURS" maurice legacy-root --follow-up >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/legacy-root-followup-4/history/origin.md" \
-    "source_retrospective: none" || return 1
+  assert_unsupported_without_mutation_or_provider legacy-root-followup-1 \
+    mort legacy-root-followup-1 --autonomous --no-commit || return 1
+  chmod 644 "$legacy_source" 2>/dev/null || true
+  cp "$TEST_HOME/legacy-source-backup" "$legacy_source" || return 1
+  chmod 444 "$legacy_source" 2>/dev/null || true
 
   mv "$legacy_source" "$legacy_source.missing" || return 1
   if HOME="$TEST_HOME" "$LEMURS" maurice legacy-root-followup-1 --follow-up >/dev/null 2>&1; then
@@ -5021,7 +5241,7 @@ test_connected_revision_and_completion_history() {
   assert_contains "$escalation_revision/record.md" ".lemurs/plans/julien-escalation-history/reviews/" || return 1
 }
 
-test_completion_commits_drift_and_legacy_retrospective() {
+test_completion_commits_drift_and_current_retrospective() {
   new_repo "completion-evidence"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
@@ -5038,17 +5258,12 @@ test_completion_commits_drift_and_legacy_retrospective() {
   current_head=$(git rev-parse HEAD) || return 1
   [ "$checkpoint_head" != "$current_head" ] || fail "completion checkpoint moved with later Git drift" || return 1
 
-  write_active_plan legacy-completed 2026-07-22T12:00:00Z
-  sed -e 's/status: active/status: completed/' -e 's/### T001 \[pending\]/### T001 [done]/' \
-    "$TEST_REPO/.lemurs/plans/legacy-completed/plan.md" >"$TEST_REPO/.lemurs/plans/legacy-completed/plan.md.tmp" || return 1
-  mv -f "$TEST_REPO/.lemurs/plans/legacy-completed/plan.md.tmp" "$TEST_REPO/.lemurs/plans/legacy-completed/plan.md"
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete MOCK_RETROSPECTIVE_VERDICT=inconclusive \
-    MOCK_RETROSPECTIVE_CONFIDENCE=low MOCK_RETROSPECTIVE_ACHIEVED=0 MOCK_RETROSPECTIVE_UNCLEAR=1 \
-    MOCK_RETROSPECTIVE_EVIDENCE_GAP=1 "$LEMURS" maurice legacy-completed --retro >/dev/null || return 1
-  legacy_archive=$(find "$TEST_REPO/.lemurs/plans/legacy-completed/retrospectives" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$legacy_archive" "legacy plan lacks an activation baseline" || return 1
-  assert_contains "$MOCK_LOG" "No connected history or retained reports are available; this is a legacy best-effort review." || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete MOCK_RETROSPECTIVE_VERDICT=achieved \
+    MOCK_RETROSPECTIVE_CONFIDENCE=high MOCK_RETROSPECTIVE_ACHIEVED=2 \
+    "$LEMURS" maurice committed-completion --retro >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "history/activation.md" || return 1
+  assert_contains "$MOCK_LOG" "history/completion.md" || return 1
   assert_contains "$MOCK_LOG" "Distinguish the recorded completion checkpoint from later repository drift" || return 1
 }
 
@@ -5312,14 +5527,14 @@ run_test "interactive private repository guidance changes require post-session c
 run_test "autonomous roles always restore private repository guidance changes" test_autonomous_private_instructions_restoration
 run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
-run_test "interactive schema-1 candidates upgrade without changing completed tasks" test_schema1_interactive_upgrade_preserves_completed_tasks
-run_test "autonomous recovery preserves schema and hands decisions to Maurice" test_recovery_schema_preservation_and_maurice_handoff
+run_test "current-contract cutoff rejects old plans before mutation or provider launch" test_current_contract_rejections_before_execution
+run_test "autonomous recovery preserves the current contract and hands decisions to Maurice" test_recovery_current_contract_and_maurice_handoff
 run_test "Claude Maurice uses hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
-run_test "Mort repository learnings remain optional and persist across direct and Julien outcomes" test_mort_repository_learnings_contract_and_reports
+run_test "Mort repository learnings are required and persist across direct and Julien outcomes" test_mort_repository_learnings_contract_and_reports
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "Mort commits successful tasks by default and --no-commit opts out" test_mort_default_commits_and_opt_out
 run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
@@ -5354,16 +5569,17 @@ run_test "Maurice meetings lock only their target plans" test_maurice_meetings_l
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 run_test "retrospective selection, option conflicts, overrides, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
 run_test "retrospectives inventory repository friction without crossing the selected execution verdict boundary" test_retrospective_repository_friction_inventory_and_guidance
+run_test "Mort report consumers reject missing identity, outcome, telemetry, and learnings" test_mort_report_current_contract_rejections
 run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
 run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
 run_test "Maurice follow-up selects completed parents and inherits or overrides task complexity" test_maurice_followup_selection_complexity_and_prompt
 run_test "Maurice follow-up records siblings and causal children and resumes drafts" test_maurice_followup_lineage_activation_and_resumption
 run_test "Maurice follow-up validates retrospective evidence and protects origin metadata" test_maurice_followup_source_and_origin_protection
-run_test "promoted follow-up lineage remains compatible with legacy retrospective bodies" test_followup_lineage_preserves_legacy_retrospective_compatibility
+run_test "promoted follow-up lineage requires current retrospective bodies" test_followup_lineage_requires_current_retrospective_contract
 run_test "Maurice and Julien reject malformed or broken follow-up lineage" test_followup_lineage_rejects_malformed_and_missing_ancestors
 run_test "Maurice follow-up holds family locks without taking the repository lock" test_maurice_followup_family_locks_and_cleanup
 run_test "activation, Maurice, Julien, escalation, and completion history stays connected" test_connected_revision_and_completion_history
-run_test "completion commits, later drift, and legacy retrospective evidence are explicit" test_completion_commits_drift_and_legacy_retrospective
+run_test "completion commits, later drift, and current retrospective evidence are explicit" test_completion_commits_drift_and_current_retrospective
 run_test "Julien autonomous retrospective closes achieved goals and validates follow-up options" test_julien_autonomous_retrospective_achieved_and_options
 run_test "Julien creates collision-safe reviewed follow-ups with lineage and activation history" test_julien_followup_creation_activation_and_lineage
 run_test "Julien recursively audits follow-ups and enforces confidence and verdict gates" test_julien_recursive_followups_and_evidence_gate
