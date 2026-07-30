@@ -121,6 +121,41 @@ sequence_value() {
   }'
 }
 
+mutate_private_guidance() {
+  [ -n "${MOCK_PRIVATE_FILE:-}" ] || return 0
+  private_mock_role=mort
+  case "$prompt" in
+    *"--- Autonomous Julien retrospective ---"*) private_mock_role=maurice-retrospective ;;
+    *"--- Autonomous follow-up planning ---"*) private_mock_role=maurice-followup ;;
+    *"--- Julien recovery ---"*) private_mock_role=maurice-recovery ;;
+    *"--- Julien independent review ---"*|*"--- Julien follow-up creation review ---"*) private_mock_role=julien ;;
+    *"--- Retrospective draft ---"*) private_mock_role=maurice-retrospective ;;
+    *"--- Living plan ---"*) private_mock_role=maurice ;;
+  esac
+  [ -z "${MOCK_PRIVATE_MUTATE_ROLE:-}" ] ||
+    [ "$MOCK_PRIVATE_MUTATE_ROLE" = "$private_mock_role" ] || return 0
+  case "${MOCK_PRIVATE_ACTION:-append}" in
+    append) printf '%s\n' 'PROPOSED_PRIVATE_GUIDANCE' >>"$MOCK_PRIVATE_FILE" ;;
+    replace) printf '%s\n' 'PROPOSED_PRIVATE_GUIDANCE' >"$MOCK_PRIVATE_FILE" ;;
+    delete) rm -f "$MOCK_PRIVATE_FILE" ;;
+    directory)
+      rm -f "$MOCK_PRIVATE_FILE"
+      mkdir "$MOCK_PRIVATE_FILE"
+      ;;
+    mode) chmod 644 "$MOCK_PRIVATE_FILE" ;;
+  esac
+  if [ -n "${MOCK_PRIVATE_READY_FILE:-}" ]; then
+    : >"$MOCK_PRIVATE_READY_FILE"
+  fi
+  if [ -n "${MOCK_PRIVATE_RELEASE_FILE:-}" ]; then
+    while [ ! -f "$MOCK_PRIVATE_RELEASE_FILE" ]; do
+      sleep 0.05
+    done
+  fi
+}
+
+mutate_private_guidance
+
 enrich_unfinished_approaches() {
   approach_file=$1
   awk '
@@ -1928,16 +1963,176 @@ test_private_instructions_prompts_and_protection() {
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice private-empty --retro >/dev/null || return 1
   assert_contains "$MOCK_LOG" "--- Lemurs retrospective instructions ---" || return 1
   assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+}
 
-  cp "$private_file" "$TEST_HOME/private-before" || return 1
-  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save \
-    MOCK_RETROSPECTIVE_MUTATE_FILE="$private_file" \
-    "$LEMURS" maurice private-empty --retro >/dev/null 2>&1; then
-    fail "Maurice private-guidance mutation was accepted"
+test_interactive_private_instructions_confirmation() {
+  new_repo "private-instructions-confirmation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  private_file="$TEST_REPO/.lemurs/instructions.md"
+  printf '%s\n' 'PRIVATE_BASELINE' >"$private_file"
+  chmod 640 "$private_file" || return 1
+
+  private_no_change_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save \
+    "$LEMURS" maurice --new private-no-change 2>&1) || return 1
+  assert_output_not_contains "$private_no_change_output" "Keep changes to .lemurs/instructions.md?" || return 1
+  assert_equals "$(file_mode "$private_file")" 640 || return 1
+
+  private_yes_output=$(printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append \
+    "$LEMURS" maurice --new private-yes 2>&1) || return 1
+  assert_output_contains "$private_yes_output" "Proposed changes to .lemurs/instructions.md:" || return 1
+  assert_output_contains "$private_yes_output" "+PROPOSED_PRIVATE_GUIDANCE" || return 1
+  assert_output_contains "$private_yes_output" "Keep changes to .lemurs/instructions.md? [y/N]" || return 1
+  assert_contains "$private_file" "PROPOSED_PRIVATE_GUIDANCE" || return 1
+  assert_equals "$(file_mode "$private_file")" 600 || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/private-yes/plan.md" "status: active" || return 1
+
+  printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=save \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=delete \
+    "$LEMURS" maurice --new private-delete >/dev/null || return 1
+  [ ! -e "$private_file" ] || fail "accepted private-guidance deletion was restored" || return 1
+
+  printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=save \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=replace \
+    "$LEMURS" maurice --new private-create >/dev/null || return 1
+  assert_contains "$private_file" "PROPOSED_PRIVATE_GUIDANCE" || return 1
+  assert_equals "$(file_mode "$private_file")" 600 || return 1
+
+  printf '%s\n' 'PRIVATE_REJECTION_BASELINE' >"$private_file"
+  chmod 600 "$private_file" || return 1
+  cp "$private_file" "$TEST_HOME/private-rejection-before" || return 1
+  printf 'no\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append \
+    "$LEMURS" maurice --new private-no >/dev/null || return 1
+  cmp -s "$TEST_HOME/private-rejection-before" "$private_file" ||
+    fail "rejected private-guidance edit was not restored" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/private-no/plan.md" "status: active" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append \
+    "$LEMURS" maurice --new private-eof </dev/null >/dev/null || return 1
+  cmp -s "$TEST_HOME/private-rejection-before" "$private_file" ||
+    fail "EOF did not restore private guidance" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/private-eof/plan.md" "status: active" || return 1
+
+  complete_plan private-retro-yes || return 1
+  printf 'yes\n' | env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 MOCK_RETROSPECTIVE_PARTIAL=0 \
+    MOCK_RETROSPECTIVE_MISSED=0 MOCK_RETROSPECTIVE_UNCLEAR=0 \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append \
+    "$LEMURS" maurice private-retro-yes --retro >/dev/null || return 1
+  find "$TEST_REPO/.lemurs/plans/private-retro-yes/retrospectives" -type f -name '*.md' |
+    grep -q . || fail "accepted private-guidance edit retained an approved retrospective" || return 1
+  assert_contains "$private_file" "PROPOSED_PRIVATE_GUIDANCE" || return 1
+
+  complete_plan private-retro-no || return 1
+  cp "$private_file" "$TEST_HOME/private-retro-no-before" || return 1
+  printf 'no\n' | env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 MOCK_RETROSPECTIVE_PARTIAL=0 \
+    MOCK_RETROSPECTIVE_MISSED=0 MOCK_RETROSPECTIVE_UNCLEAR=0 \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append \
+    "$LEMURS" maurice private-retro-no --retro >/dev/null || return 1
+  find "$TEST_REPO/.lemurs/plans/private-retro-no/retrospectives" -type f -name '*.md' |
+    grep -q . || fail "restored private-guidance edit retained an approved retrospective" || return 1
+  cmp -s "$TEST_HOME/private-retro-no-before" "$private_file" ||
+    fail "retrospective rejection did not restore private guidance" || return 1
+
+  cp "$private_file" "$TEST_HOME/private-provider-failure-before" || return 1
+  if printf 'no\n' | env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_EXIT=7 \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append \
+    "$LEMURS" maurice --new private-provider-failure >/dev/null 2>&1; then
+    fail "provider failure was hidden by private-guidance restoration"
+    return 1
+  else
+    private_provider_status=$?
+  fi
+  assert_equals "$private_provider_status" 7 || return 1
+  cmp -s "$TEST_HOME/private-provider-failure-before" "$private_file" ||
+    fail "provider failure did not restore rejected private guidance" || return 1
+
+  private_interrupt_ready="$TEST_REPO/private-interrupt-ready"
+  private_interrupt_release="$TEST_REPO/private-interrupt-release"
+  private_interrupt_output="$TEST_REPO/private-interrupt-output"
+  cp "$private_file" "$TEST_HOME/private-interrupt-before" || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append \
+    MOCK_PRIVATE_READY_FILE="$private_interrupt_ready" MOCK_PRIVATE_RELEASE_FILE="$private_interrupt_release" \
+    "$LEMURS" maurice --new private-interrupt </dev/null >"$private_interrupt_output" 2>&1 &
+  private_interrupt_pid=$!
+  wait_for_file "$private_interrupt_ready" || return 1
+  kill -TERM "$private_interrupt_pid" || return 1
+  : >"$private_interrupt_release"
+  if wait "$private_interrupt_pid"; then
+    fail "interrupted Maurice session exited successfully"
+    return 1
+  else
+    private_interrupt_status=$?
+  fi
+  assert_equals "$private_interrupt_status" 130 || return 1
+  cmp -s "$TEST_HOME/private-interrupt-before" "$private_file" ||
+    fail "interruption did not restore private guidance" || return 1
+
+  if printf 'no\n' | env HOME="$TEST_HOME" MOCK_ACTION=save \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=directory \
+    "$LEMURS" maurice --new private-restore-failure >/dev/null 2>&1; then
+    fail "private-guidance restoration failure was accepted"
     return 1
   fi
-  cmp -s "$TEST_HOME/private-before" "$private_file" ||
-    fail "Maurice private-guidance mutation was not restored" || return 1
+  assert_dir "$private_file" || return 1
+  rmdir "$private_file" || return 1
+  printf '%s\n' 'PRIVATE_BASELINE_RECOVERED' >"$private_file"
+  chmod 600 "$private_file" || return 1
+}
+
+test_autonomous_private_instructions_restoration() {
+  new_repo "private-instructions-autonomous"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  private_file="$TEST_REPO/.lemurs/instructions.md"
+  printf '%s\n' 'PRIVATE_AUTONOMOUS_BASELINE' >"$private_file"
+  cp "$private_file" "$TEST_HOME/private-autonomous-before" || return 1
+
+  activate_plan private-auto-mort || return 1
+  private_mort_output=$(
+    env HOME="$TEST_HOME" MOCK_OUTCOME=done \
+      MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append MOCK_PRIVATE_MUTATE_ROLE=mort \
+      "$LEMURS" mort private-auto-mort --autonomous --no-commit 2>&1
+  ) && {
+    fail "autonomous Mort retained a private-guidance edit"
+    return 1
+  }
+  assert_output_not_contains "$private_mort_output" "Keep changes to .lemurs/instructions.md?" || return 1
+  cmp -s "$TEST_HOME/private-autonomous-before" "$private_file" ||
+    fail "autonomous Mort did not restore private guidance" || return 1
+
+  activate_plan private-auto-maurice || return 1
+  private_maurice_output=$(
+    env HOME="$TEST_HOME" MOCK_OUTCOME=blocked \
+      MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append MOCK_PRIVATE_MUTATE_ROLE=maurice-recovery \
+      "$LEMURS" julien private-auto-maurice --no-commit 2>&1
+  ) && {
+    fail "autonomous Maurice retained a private-guidance edit"
+    return 1
+  }
+  assert_output_not_contains "$private_maurice_output" "Keep changes to .lemurs/instructions.md?" || return 1
+  cmp -s "$TEST_HOME/private-autonomous-before" "$private_file" ||
+    fail "autonomous Maurice did not restore private guidance" || return 1
+
+  activate_plan private-auto-julien || return 1
+  private_julien_output=$(
+    env HOME="$TEST_HOME" MOCK_OUTCOME=blocked \
+      MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append MOCK_PRIVATE_MUTATE_ROLE=julien \
+      "$LEMURS" julien private-auto-julien --no-commit 2>&1
+  ) && {
+    fail "autonomous Julien retained a private-guidance edit"
+    return 1
+  }
+  assert_output_not_contains "$private_julien_output" "Keep changes to .lemurs/instructions.md?" || return 1
+  cmp -s "$TEST_HOME/private-autonomous-before" "$private_file" ||
+    fail "autonomous Julien did not restore private guidance" || return 1
 }
 
 test_task_header_contract_and_activation_validation() {
@@ -4564,6 +4759,117 @@ test_maurice_followup_source_and_origin_protection() {
   assert_contains "$valid_child/revision.md" 'status: draft' || return 1
 }
 
+test_followup_lineage_preserves_legacy_retrospective_compatibility() {
+  new_repo "followup-lineage-legacy-retrospective"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan legacy-root || return 1
+  archive_plan_retrospective legacy-root || return 1
+  legacy_source=$ARCHIVED_RETROSPECTIVE
+  legacy_source_value=${legacy_source#"$TEST_REPO"/}
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE="$legacy_source_value" \
+    "$LEMURS" maurice legacy-root --follow-up >/dev/null || return 1
+  authoritative_child="$TEST_REPO/.lemurs/plans/legacy-root-followup-1"
+  assert_contains "$authoritative_child/history/origin.md" \
+    "source_retrospective: $legacy_source_value" || return 1
+
+  sed '/^Repository guidance candidate: none$/d' "$legacy_source" >"$legacy_source.tmp" || return 1
+  mv -f "$legacy_source.tmp" "$legacy_source" || return 1
+  chmod 444 "$legacy_source" 2>/dev/null || true
+  assert_not_contains "$legacy_source" "Repository guidance candidate:" || return 1
+  cp "$legacy_source" "$TEST_HOME/legacy-source-backup" || return 1
+
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done \
+    "$LEMURS" mort legacy-root-followup-1 --autonomous --no-commit >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save \
+    "$LEMURS" maurice --latest --follow-up >/dev/null || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans/legacy-root-followup-2" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/legacy-root-followup-2/history/origin-candidate.md" \
+    "parent_plan: legacy-root-followup-1" || return 1
+
+  legacy_candidate_warning="$TEST_REPO/legacy-candidate-warning"
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE="$legacy_source_value" \
+    "$LEMURS" maurice legacy-root --follow-up >/dev/null 2>"$legacy_candidate_warning" || return 1
+  legacy_candidate_child="$TEST_REPO/.lemurs/plans/legacy-root-followup-3"
+  assert_contains "$legacy_candidate_child/history/origin.md" "source_retrospective: none" || return 1
+  assert_contains "$legacy_candidate_warning" \
+    "ignored an invalid follow-up source_retrospective edit" || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate \
+    "$LEMURS" maurice legacy-root --follow-up >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/legacy-root-followup-4/history/origin.md" \
+    "source_retrospective: none" || return 1
+
+  mv "$legacy_source" "$legacy_source.missing" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice legacy-root-followup-1 --follow-up >/dev/null 2>&1; then
+    fail "promoted lineage accepted a missing retrospective archive"
+    return 1
+  fi
+  mv "$legacy_source.missing" "$legacy_source" || return 1
+
+  mkdir -p "$TEST_REPO/.lemurs/plans/legacy-root/executions/1/retrospectives" || return 1
+  cp "$legacy_source" \
+    "$TEST_REPO/.lemurs/plans/legacy-root/executions/1/retrospectives/$(basename -- "$legacy_source")" ||
+    return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice legacy-root-followup-1 --follow-up >/dev/null 2>&1; then
+    fail "promoted lineage accepted an ambiguous retrospective archive"
+    return 1
+  fi
+  rm -f "$TEST_REPO/.lemurs/plans/legacy-root/executions/1/retrospectives/$(basename -- "$legacy_source")"
+  rmdir "$TEST_REPO/.lemurs/plans/legacy-root/executions/1/retrospectives" || return 1
+  rmdir "$TEST_REPO/.lemurs/plans/legacy-root/executions/1" || return 1
+  rmdir "$TEST_REPO/.lemurs/plans/legacy-root/executions" || return 1
+
+  sed 's/^plan: legacy-root$/plan: another-parent/' "$TEST_HOME/legacy-source-backup" \
+    >"$legacy_source.tmp" || return 1
+  mv -f "$legacy_source.tmp" "$legacy_source" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice legacy-root-followup-1 --follow-up >/dev/null 2>&1; then
+    fail "promoted lineage accepted a cross-parent retrospective archive"
+    return 1
+  fi
+  chmod 644 "$legacy_source" 2>/dev/null || true
+  cp "$TEST_HOME/legacy-source-backup" "$legacy_source" || return 1
+
+  sed 's/^status: completed$/status: draft/' "$TEST_HOME/legacy-source-backup" \
+    >"$legacy_source.tmp" || return 1
+  mv -f "$legacy_source.tmp" "$legacy_source" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice legacy-root-followup-1 --follow-up >/dev/null 2>&1; then
+    fail "promoted lineage accepted a non-completed retrospective archive"
+    return 1
+  fi
+  chmod 644 "$legacy_source" 2>/dev/null || true
+  cp "$TEST_HOME/legacy-source-backup" "$legacy_source" || return 1
+
+  awk '
+    /^plan: legacy-root$/ {
+      print
+      print
+      next
+    }
+    { print }
+  ' "$TEST_HOME/legacy-source-backup" >"$legacy_source.tmp" || return 1
+  mv -f "$legacy_source.tmp" "$legacy_source" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice legacy-root-followup-1 --follow-up >/dev/null 2>&1; then
+    fail "promoted lineage accepted structurally corrupted retrospective evidence"
+    return 1
+  fi
+  chmod 644 "$legacy_source" 2>/dev/null || true
+  cp "$TEST_HOME/legacy-source-backup" "$legacy_source" || return 1
+  chmod 444 "$legacy_source" 2>/dev/null || true
+
+  mv "$legacy_source" "$legacy_source.real" || return 1
+  ln -s "$(basename -- "$legacy_source.real")" "$legacy_source" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" maurice legacy-root-followup-1 --follow-up >/dev/null 2>&1; then
+    fail "promoted lineage accepted a symlink retrospective archive"
+    return 1
+  fi
+  rm -f "$legacy_source"
+  mv "$legacy_source.real" "$legacy_source" || return 1
+}
+
 test_followup_lineage_rejects_malformed_and_missing_ancestors() {
   new_repo "followup-lineage-validation"
   cd "$TEST_REPO" || return 1
@@ -5002,6 +5308,8 @@ run_test "restart-plan respects repository execution locks" test_restart_plan_re
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
 run_test "private repository guidance is idempotent, ordered, shared by every role, and protected" test_private_instructions_prompts_and_protection
+run_test "interactive private repository guidance changes require post-session confirmation" test_interactive_private_instructions_confirmation
+run_test "autonomous roles always restore private repository guidance changes" test_autonomous_private_instructions_restoration
 run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
 run_test "interactive schema-1 candidates upgrade without changing completed tasks" test_schema1_interactive_upgrade_preserves_completed_tasks
@@ -5051,6 +5359,7 @@ run_test "retrospective restores plans, preserves unexpected changes, and holds 
 run_test "Maurice follow-up selects completed parents and inherits or overrides task complexity" test_maurice_followup_selection_complexity_and_prompt
 run_test "Maurice follow-up records siblings and causal children and resumes drafts" test_maurice_followup_lineage_activation_and_resumption
 run_test "Maurice follow-up validates retrospective evidence and protects origin metadata" test_maurice_followup_source_and_origin_protection
+run_test "promoted follow-up lineage remains compatible with legacy retrospective bodies" test_followup_lineage_preserves_legacy_retrospective_compatibility
 run_test "Maurice and Julien reject malformed or broken follow-up lineage" test_followup_lineage_rejects_malformed_and_missing_ancestors
 run_test "Maurice follow-up holds family locks without taking the repository lock" test_maurice_followup_family_locks_and_cleanup
 run_test "activation, Maurice, Julien, escalation, and completion history stays connected" test_connected_revision_and_completion_history

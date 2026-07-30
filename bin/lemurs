@@ -67,6 +67,7 @@ RESTART_PLAN_DIR=""
 PRIVATE_INSTRUCTIONS_BACKUP=""
 PRIVATE_INSTRUCTIONS_FILE=""
 PRIVATE_INSTRUCTIONS_EXISTED=0
+PRIVATE_INSTRUCTIONS_MODE=""
 
 say() {
   printf '%s\n' "$*"
@@ -699,43 +700,133 @@ protect_private_instructions() {
   PRIVATE_INSTRUCTIONS_FILE="$ROOT/.lemurs/instructions.md"
   PRIVATE_INSTRUCTIONS_BACKUP=""
   PRIVATE_INSTRUCTIONS_EXISTED=0
-  if [ -f "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+  PRIVATE_INSTRUCTIONS_MODE=""
+  if [ -e "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    [ -f "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ] || {
+      warn "private repository guidance is not a regular file"
+      PRIVATE_INSTRUCTIONS_FILE=""
+      return 1
+    }
     PRIVATE_INSTRUCTIONS_EXISTED=1
     PRIVATE_INSTRUCTIONS_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-private-instructions.XXXXXX") || return 1
     cp -p "$PRIVATE_INSTRUCTIONS_FILE" "$PRIVATE_INSTRUCTIONS_BACKUP" || {
       rm -f "$PRIVATE_INSTRUCTIONS_BACKUP"
       PRIVATE_INSTRUCTIONS_BACKUP=""
+      PRIVATE_INSTRUCTIONS_FILE=""
+      return 1
+    }
+    PRIVATE_INSTRUCTIONS_MODE=$(private_instructions_mode "$PRIVATE_INSTRUCTIONS_FILE") || {
+      rm -f "$PRIVATE_INSTRUCTIONS_BACKUP"
+      PRIVATE_INSTRUCTIONS_BACKUP=""
+      PRIVATE_INSTRUCTIONS_FILE=""
+      PRIVATE_INSTRUCTIONS_EXISTED=0
       return 1
     }
   fi
 }
 
-restore_private_instructions() {
-  private_instructions_changed=0
+private_instructions_mode() {
+  private_mode_file=$1
+  if private_mode_value=$(stat -f '%Lp' "$private_mode_file" 2>/dev/null); then
+    printf '%s\n' "$private_mode_value"
+  else
+    stat -c '%a' "$private_mode_file" 2>/dev/null
+  fi
+}
+
+private_instructions_changed() {
+  [ -n "$PRIVATE_INSTRUCTIONS_FILE" ] || return 1
   if [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ]; then
-    if [ ! -f "$PRIVATE_INSTRUCTIONS_FILE" ] ||
-       ! cmp -s "$PRIVATE_INSTRUCTIONS_BACKUP" "$PRIVATE_INSTRUCTIONS_FILE"; then
-      private_instructions_changed=1
+    [ -f "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ] || return 0
+    cmp -s "$PRIVATE_INSTRUCTIONS_BACKUP" "$PRIVATE_INSTRUCTIONS_FILE" || return 0
+    private_current_mode=$(private_instructions_mode "$PRIVATE_INSTRUCTIONS_FILE") || return 0
+    [ "$private_current_mode" = "$PRIVATE_INSTRUCTIONS_MODE" ] || return 0
+    return 1
+  fi
+  [ ! -e "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ] || return 0
+  return 1
+}
+
+forget_private_instructions_snapshot() {
+  rm -f "$PRIVATE_INSTRUCTIONS_BACKUP" 2>/dev/null || true
+  PRIVATE_INSTRUCTIONS_BACKUP=""
+  PRIVATE_INSTRUCTIONS_FILE=""
+  PRIVATE_INSTRUCTIONS_EXISTED=0
+  PRIVATE_INSTRUCTIONS_MODE=""
+}
+
+restore_private_instructions() {
+  [ -n "$PRIVATE_INSTRUCTIONS_FILE" ] || return 0
+  if [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ]; then
+    if private_instructions_changed; then
+      if [ -d "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+        warn "could not restore private repository guidance over a directory"
+        return 1
+      fi
       private_instructions_replacement="$PRIVATE_INSTRUCTIONS_FILE.replacement.$$"
       if ! cp -p "$PRIVATE_INSTRUCTIONS_BACKUP" "$private_instructions_replacement" 2>/dev/null ||
          ! mv -f "$private_instructions_replacement" "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null; then
         rm -f "$private_instructions_replacement" 2>/dev/null || true
         warn "could not restore private repository guidance"
+        return 1
       fi
     fi
-  elif [ -f "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-    private_instructions_changed=1
-    rm -f "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null || warn "could not remove unauthorized private repository guidance"
+  elif private_instructions_changed; then
+    if [ -d "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+      warn "could not remove private repository guidance directory"
+      return 1
+    fi
+    if ! rm -f "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null; then
+      warn "could not remove private repository guidance"
+      return 1
+    fi
   fi
-  rm -f "$PRIVATE_INSTRUCTIONS_BACKUP" 2>/dev/null || true
-  PRIVATE_INSTRUCTIONS_BACKUP=""
-  PRIVATE_INSTRUCTIONS_FILE=""
-  PRIVATE_INSTRUCTIONS_EXISTED=0
-  if [ "$private_instructions_changed" -eq 1 ]; then
+  forget_private_instructions_snapshot
+}
+
+show_private_instructions_diff() {
+  say "Proposed changes to .lemurs/instructions.md:"
+  printf '%s\n' '--- .lemurs/instructions.md (before)' '+++ .lemurs/instructions.md (proposed)'
+  if [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ] &&
+     [ -f "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    diff -u "$PRIVATE_INSTRUCTIONS_BACKUP" "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null |
+      sed -n '3,$p' || [ "$?" -eq 1 ]
+    private_proposed_mode=$(private_instructions_mode "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null || true)
+    if [ "$private_proposed_mode" != "$PRIVATE_INSTRUCTIONS_MODE" ]; then
+      printf 'mode: %s -> %s\n' "$PRIVATE_INSTRUCTIONS_MODE" "${private_proposed_mode:-unknown}"
+    fi
+  elif [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ]; then
+    diff -u "$PRIVATE_INSTRUCTIONS_BACKUP" /dev/null 2>/dev/null |
+      sed -n '3,$p' || [ "$?" -eq 1 ]
+  elif [ -f "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    diff -u /dev/null "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null |
+      sed -n '3,$p' || [ "$?" -eq 1 ]
+  else
+    printf '%s\n' 'The proposed path is not a regular file.'
+  fi
+}
+
+keep_private_instructions() {
+  if [ -e "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    if [ ! -f "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+      warn "cannot keep private repository guidance because it is not a regular file"
+      return 1
+    fi
+    chmod 600 "$PRIVATE_INSTRUCTIONS_FILE" || {
+      warn "cannot protect private repository guidance"
+      return 1
+    }
+  fi
+  forget_private_instructions_snapshot
+}
+
+restore_changed_private_instructions() {
+  if restore_private_instructions; then
     warn "the provider changed .lemurs/instructions.md; the private guidance was restored"
+    return 0
+  else
     return 1
   fi
-  return 0
 }
 
 run_event_emit() {
@@ -780,11 +871,12 @@ signal_exit() {
   cleanup_maurice_lineage_protection
   cleanup_restart
   restore_private_instructions 2>/dev/null || true
+  forget_private_instructions_snapshot
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; restore_private_instructions 2>/dev/null || true; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1923,7 +2015,7 @@ append_private_repository_instructions() {
   [ -s "$private_instruction_file" ] || return
   PROMPT="$PROMPT
 
-Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Never edit the private guidance file.
+Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may edit the private guidance, only after an explicit user request; Lemurs displays and confirms any resulting diff. Every autonomous role must leave it unchanged.
 
 --- Private repository guidance (.lemurs/instructions.md) ---
 $(sed -n '1,$p' "$private_instruction_file")"
@@ -1958,8 +2050,18 @@ run_maurice_agent() {
   protect_private_instructions || return 1
   run_maurice_agent_unprotected "$@"
   private_agent_status=$?
-  if ! restore_private_instructions; then
-    private_agent_status=1
+  if private_instructions_changed; then
+    show_private_instructions_diff
+    if confirm "Keep changes to .lemurs/instructions.md?"; then
+      if ! keep_private_instructions; then
+        restore_private_instructions 2>/dev/null || true
+        private_agent_status=1
+      fi
+    elif ! restore_private_instructions; then
+      private_agent_status=1
+    fi
+  else
+    forget_private_instructions_snapshot
   fi
   return "$private_agent_status"
 }
@@ -2476,6 +2578,40 @@ validate_followup_source() {
   }
 }
 
+validate_promoted_followup_source() {
+  source_parent=$1
+  source_value=$2
+  resolve_followup_source_file "$source_parent" "$source_value" || return 1
+  [ "$source_value" != none ] || return 0
+  source_file=$FOLLOWUP_SOURCE_FILE
+  if ! awk '
+    NR == 1 {
+      if ($0 != "---") exit 1
+      front = 1
+      next
+    }
+    front && $0 == "---" {
+      closed = 1
+      front = 0
+      next
+    }
+    front {
+      if ($0 ~ /^plan:[[:space:]]*/) plan++
+      else if ($0 ~ /^status:[[:space:]]*/) status++
+    }
+    END { exit closed && plan == 1 && status == 1 ? 0 : 1 }
+  ' "$source_file"; then
+    warn "promoted follow-up source_retrospective has malformed lineage fields"
+    return 1
+  fi
+  source_plan=$(frontmatter_value "$source_file" plan 2>/dev/null || true)
+  source_status=$(frontmatter_value "$source_file" status 2>/dev/null || true)
+  if [ "$source_plan" != "$source_parent" ] || [ "$source_status" != completed ]; then
+    warn "promoted follow-up source_retrospective must remain a completed report for its recorded parent"
+    return 1
+  fi
+}
+
 followup_source_inventory() {
   inventory_parent=$1
   inventory_values=$(
@@ -2513,6 +2649,7 @@ followup_source_inventory() {
 read_followup_origin_metadata() {
   origin_metadata_file=$1
   origin_child_plan=$2
+  origin_lifecycle=${3:-editable}
   [ -f "$origin_metadata_file" ] || {
     warn "follow-up origin metadata is missing: $origin_metadata_file"
     return 1
@@ -2573,7 +2710,11 @@ read_followup_origin_metadata() {
     warn "follow-up origin created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
     return 1
   }
-  validate_followup_source "$origin_parent" "$origin_source" || return 1
+  if [ "$origin_lifecycle" = promoted ]; then
+    validate_promoted_followup_source "$origin_parent" "$origin_source" || return 1
+  else
+    validate_followup_source "$origin_parent" "$origin_source" || return 1
+  fi
   ORIGIN_ROOT_PLAN=$origin_root
   ORIGIN_PARENT_PLAN=$origin_parent
   ORIGIN_GENERATION=$origin_generation
@@ -2616,7 +2757,7 @@ resolve_plan_lineage() {
   fi
   [ -f "$lineage_selected_origin" ] || return 0
 
-  read_followup_origin_metadata "$lineage_selected_origin" "$lineage_selected_plan" || return 1
+  read_followup_origin_metadata "$lineage_selected_origin" "$lineage_selected_plan" promoted || return 1
   lineage_root=$ORIGIN_ROOT_PLAN
   lineage_immediate_parent=$ORIGIN_PARENT_PLAN
   lineage_generation=$ORIGIN_GENERATION
@@ -2629,7 +2770,7 @@ resolve_plan_lineage() {
       warn "follow-up lineage contains an unpromoted origin candidate"
       return 1
     fi
-    read_followup_origin_metadata "$lineage_current_origin" "$lineage_current_plan" || return 1
+    read_followup_origin_metadata "$lineage_current_origin" "$lineage_current_plan" promoted || return 1
     if [ "$ORIGIN_ROOT_PLAN" != "$lineage_root" ] ||
        [ "$ORIGIN_GENERATION" -ne "$lineage_expected_generation" ]; then
       warn "follow-up lineage root or generation is inconsistent"
@@ -2714,7 +2855,7 @@ protect_followup_origin_chain() {
   while [ -f "$ROOT/.lemurs/plans/$protected_lineage_plan/history/origin.md" ]; do
     protected_lineage_origin="$ROOT/.lemurs/plans/$protected_lineage_plan/history/origin.md"
     protect_followup_origin_file "$protected_lineage_origin"
-    read_followup_origin_metadata "$protected_lineage_origin" "$protected_lineage_plan" || die "cannot protect malformed follow-up lineage"
+    read_followup_origin_metadata "$protected_lineage_origin" "$protected_lineage_plan" promoted || die "cannot protect malformed follow-up lineage"
     protected_lineage_plan=$ORIGIN_PARENT_PLAN
   done
 }
@@ -2833,7 +2974,7 @@ Git HEAD: $retrospective_head
 Worktree state:
 $retrospective_worktree
 
-This is a completed-plan retrospective meeting. Inspect the retained history, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Treat absent activation, revision, or completion history as a prominent evidence limitation for a legacy plan. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md. Never edit plan.md, source files, another plan, .lemurs/instructions.md, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Never apply that candidate. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+This is a completed-plan retrospective meeting. Inspect the retained history, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Treat absent activation, revision, or completion history as a prominent evidence limitation for a legacy plan. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to .lemurs/instructions.md; Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
   say "Starting the retrospective with Maurice for $retrospective_plan..."
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
@@ -3005,8 +3146,11 @@ run_autonomous_role_agent() {
   protect_private_instructions || return 1
   run_autonomous_role_agent_unprotected "$@"
   private_agent_status=$?
-  if ! restore_private_instructions; then
+  if private_instructions_changed; then
+    restore_changed_private_instructions || true
     private_agent_status=1
+  else
+    forget_private_instructions_snapshot
   fi
   return "$private_agent_status"
 }
@@ -4260,7 +4404,7 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Every unfinished task in this schema-2 candidate needs a concrete nested Approach. Do not edit completed task sections. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Every unfinished task in this schema-2 candidate needs a concrete nested Approach. Do not edit completed task sections. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   say "Starting the meeting with Maurice for $maurice_plan..."
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
