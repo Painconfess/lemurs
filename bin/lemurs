@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 
-# Lemurs v1. Bash 3.2 is the portability baseline.
+# Bash 3.2 is the portability baseline.
 
 set -u
 
-LEMURS_VERSION="1.14.0"
+LEMURS_VERSION="2.0.0"
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -232,13 +232,14 @@ Accepted values and defaults:
   MODEL  A provider model name or default.
   EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
   COMPLEXITY low, normal, high. New plans default to normal. Existing plans
-             preserve their stored value when the option is omitted, and
-             legacy plans without one behave as normal. This per-plan task
-             upper bound is independent of provider models and reasoning.
+             preserve their required stored value when the option is omitted.
+             This upper bound is independent of provider models and reasoning.
   PLAN   Maurice accepts draft and active plans normally. Follow-up and
          retrospective modes accept completed plans only, and their chooser
          and --latest selection are limited to completed plans. A follow-up
          inherits the parent's task complexity unless explicitly overridden.
+         Existing plans must satisfy the Lemurs 2.0 current contract; older
+         plans are unsupported and are never migrated automatically.
 
 Examples:
   lemurs maurice --new email-registration
@@ -289,6 +290,8 @@ Accepted values and defaults:
           Value availability depends on the selected provider and model.
   Settings use invocation, project, global, then agent detection or the
   applicable built-in default precedence.
+  PLAN must satisfy the Lemurs 2.0 current contract. Unsupported plans fail
+  before provider launch and are excluded from the chooser and --latest.
   By default, Mort executes every remaining task in order, opening a fresh
   provider session, retaining a separate report, and creating a task-title
   commit for each successful task. The default requires a clean worktree at
@@ -376,6 +379,8 @@ Accepted values and defaults:
           project, global, then provider-default behavior independently.
   EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
   N       A non-negative integer. Limits reset on every explicit invocation.
+  PLAN    Must satisfy the Lemurs 2.0 current contract. Unsupported plans fail
+          before provider launch and are excluded from chooser and --latest.
   Julien always runs autonomously and escalates decisions that would change
   the approved product goal or scope. --max-followups requires --retro; zero
   audits the completed plan but never creates a follow-up. An evidenced partial
@@ -421,8 +426,10 @@ Options:
   -h, --help      Show this help page.
 
 Accepted values and defaults:
-  STATUS  draft, active, completed. With no --status option, all plans are
-          listed, including legacy or malformed plans with unknown status.
+  STATUS  draft, active, completed. With no --status option, supported plans
+          are listed first as NAME [STATUS], followed alphabetically by older
+          or malformed plans as NAME [unsupported]. Status filters apply only
+          to supported plans.
 
 Examples:
   lemurs list-plans
@@ -448,10 +455,12 @@ Options:
   -h, --help Show this help page.
 
 Accepted values and defaults:
-  PLAN must be active or completed and pass normal plan validation. Restarting
-  archives the current execution, reuses its latest approved plan, resets every
-  task to pending, and creates a fresh activation snapshot. Git and all other
-  external state remain unchanged. Dirty worktrees are allowed and recorded.
+  PLAN must be a current-contract active or completed plan. Unsupported plans
+  are excluded from the chooser and --latest and are never migrated.
+  Restarting archives the current execution, reuses its latest approved plan,
+  resets every task to pending, and creates a fresh activation snapshot. Git
+  and all other external state remain unchanged. Dirty worktrees are allowed
+  and recorded.
 
 Examples:
   lemurs restart-plan email-registration
@@ -472,13 +481,14 @@ Arguments:
   PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
 
 Options:
-  --latest   Select the most recently updated plan.
+  --latest   Select the most recently updated current-contract plan.
   --yes, -y  Skip the deletion confirmation.
   -h, --help Show this help page.
 
 Accepted values and defaults:
-  PLAN may have status draft, active, or completed. Without --yes, deletion
-  requires confirmation.
+  An explicit PLAN may be supported or unsupported. The chooser exposes both,
+  while --latest considers current-contract plans only. Without --yes,
+  deletion requires confirmation.
 
 Examples:
   lemurs delete-plan email-registration
@@ -1126,26 +1136,20 @@ validate_task_complexity_metadata() {
     front && /^task_complexity:[[:space:]]*/ { count++ }
     END { print count + 0 }
   ' "$complexity_file")
-  if [ "$complexity_count" -gt 1 ]; then
-    printf '%s: task_complexity must appear at most once\n' "$complexity_prefix" >&2
+  if [ "$complexity_count" -ne 1 ]; then
+    printf '%s: task_complexity must appear exactly once\n' "$complexity_prefix" >&2
     return 1
   fi
-  if [ "$complexity_count" -eq 1 ]; then
-    complexity_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null || true)
-    if ! validate_task_complexity_value "$complexity_value"; then
-      printf '%s: task_complexity must be low, normal, or high\n' "$complexity_prefix" >&2
-      return 1
-    fi
+  complexity_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null || true)
+  if ! validate_task_complexity_value "$complexity_value"; then
+    printf '%s: task_complexity must be low, normal, or high\n' "$complexity_prefix" >&2
+    return 1
   fi
   return 0
 }
 
 effective_task_complexity() {
-  if effective_complexity=$(frontmatter_value "$1" task_complexity 2>/dev/null); then
-    printf '%s\n' "$effective_complexity"
-  else
-    printf '%s\n' normal
-  fi
+  frontmatter_value "$1" task_complexity
 }
 
 set_task_complexity() {
@@ -1171,39 +1175,12 @@ set_task_complexity() {
   mv -f "$complexity_tmp" "$complexity_file"
 }
 
-restore_task_complexity() {
-  complexity_file=$1
-  expected_present=$2
-  expected_value=$3
-  if [ "$expected_present" -eq 1 ]; then
-    set_task_complexity "$complexity_file" "$expected_value"
-    return
-  fi
-  complexity_tmp="$complexity_file.tmp.$$"
-  awk '
-    NR == 1 { front = 1 }
-    front && /^task_complexity:[[:space:]]*/ { next }
-    front && NR > 1 && $0 == "---" { front = 0 }
-    { print }
-  ' "$complexity_file" >"$complexity_tmp" || {
-    rm -f "$complexity_tmp"
-    return 1
-  }
-  mv -f "$complexity_tmp" "$complexity_file"
-}
-
 validate_task_complexity_unchanged() {
   complexity_file=$1
-  expected_present=$2
-  expected_value=$3
+  expected_value=$2
   validate_task_complexity_metadata "$complexity_file" "lemurs: warning" || return 1
-  actual_present=0
-  actual_value=normal
-  if captured_complexity_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null); then
-    actual_present=1
-    actual_value=$captured_complexity_value
-  fi
-  if [ "$actual_present" -ne "$expected_present" ] || [ "$actual_value" != "$expected_value" ]; then
+  actual_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null || true)
+  if [ "$actual_value" != "$expected_value" ]; then
     warn "task_complexity is Lemurs-owned metadata and must be preserved"
     return 1
   fi
@@ -1297,34 +1274,12 @@ plan_schema() {
   frontmatter_value "$1" lemurs 2>/dev/null || true
 }
 
-set_plan_schema() {
-  schema_file=$1
-  schema_value=$2
-  schema_tmp="$schema_file.tmp.$$"
-  awk -v schema="$schema_value" '
-    NR == 1 { front = 1 }
-    front && /^lemurs:[[:space:]]*/ {
-      print "lemurs: " schema
-      found = 1
-      next
-    }
-    front && NR > 1 && $0 == "---" { front = 0 }
-    { print }
-    END { if (!found) exit 1 }
-  ' "$schema_file" >"$schema_tmp" || {
-    rm -f "$schema_tmp"
-    return 1
-  }
-  mv -f "$schema_tmp" "$schema_file"
-}
-
 validate_plan_schema() {
   schema_file=$1
-  expected_schema=$2
-  schema_context=$3
+  schema_context=$2
   actual_schema=$(plan_schema "$schema_file")
-  if [ "$actual_schema" != "$expected_schema" ]; then
-    printf '%s\n' "$schema_context: lemurs schema must be $expected_schema" >&2
+  if [ "$actual_schema" != 2 ]; then
+    printf '%s\n' "$schema_context: lemurs schema must be 2" >&2
     return 1
   fi
 }
@@ -1359,20 +1314,55 @@ valid_utc_timestamp() {
   '
 }
 
+validate_plan_frontmatter_contract() {
+  contract_file=$1
+  contract_name=$2
+  awk -v expected_name="$contract_name" '
+    NR == 1 {
+      if ($0 != "---") exit 1
+      front = 1
+      next
+    }
+    front && $0 == "---" {
+      closed = 1
+      front = 0
+      next
+    }
+    front {
+      if ($0 ~ /^lemurs:[[:space:]]*/) schema++
+      else if ($0 ~ /^name:[[:space:]]*/) names++
+      else if ($0 ~ /^status:[[:space:]]*/) statuses++
+      else if ($0 ~ /^task_complexity:[[:space:]]*/) complexities++
+      else if ($0 ~ /^created:[[:space:]]*/) created++
+      else if ($0 ~ /^updated:[[:space:]]*/) updated++
+    }
+    END {
+      exit closed && schema == 1 && names == 1 && statuses == 1 &&
+        complexities == 1 && created == 1 && updated == 1 ? 0 : 1
+    }
+  ' "$contract_file" || {
+    printf '%s\n' "plan validation: current frontmatter requires exactly one lemurs, name, status, task_complexity, created, and updated field" >&2
+    return 1
+  }
+  [ "$(plan_schema "$contract_file")" = 2 ] || {
+    printf '%s\n' "plan validation: lemurs schema must be 2" >&2
+    return 1
+  }
+  [ "$(frontmatter_value "$contract_file" name 2>/dev/null || true)" = "$contract_name" ] || {
+    printf '%s\n' "plan validation: frontmatter name does not match directory" >&2
+    return 1
+  }
+}
+
 validate_created_unchanged() {
   created_file=$1
-  expected_created_present=$2
-  expected_created=$3
-  actual_created_present=0
-  actual_created=""
-  if actual_created=$(frontmatter_value "$created_file" created 2>/dev/null); then
-    actual_created_present=1
-  fi
-  if [ "$actual_created_present" -ne "$expected_created_present" ] || [ "$actual_created" != "$expected_created" ]; then
+  expected_created=$2
+  actual_created=$(frontmatter_value "$created_file" created 2>/dev/null || true)
+  if [ "$actual_created" != "$expected_created" ]; then
     warn "created timestamp is immutable and must be preserved"
     return 1
   fi
-  if [ "$actual_created_present" -eq 1 ] && ! valid_utc_timestamp "$actual_created"; then
+  if ! valid_utc_timestamp "$actual_created"; then
     warn "created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
     return 1
   fi
@@ -1509,14 +1499,13 @@ task_section() {
 validate_schema2_approaches() {
   approach_file=$1
   approach_context=$2
-  [ "$(plan_schema "$approach_file")" = 2 ] || return 0
   awk -v context="$approach_context" '
     function problem(message) {
       print context ": " message > "/dev/stderr"
       invalid = 1
     }
     function finish_task() {
-      if (!in_task || (task_state != "pending" && task_state != "blocked")) return
+      if (!in_task) return
       if (!task_approach) {
         problem(task_id " is missing Approach")
       } else if (!task_approach_item) {
@@ -1559,13 +1548,18 @@ validate_schema2_approaches() {
 validate_active_plan() {
   candidate=$1
   expected_name=$2
+  validate_plan_frontmatter_contract "$candidate" "$expected_name" || return 1
   validate_task_complexity_metadata "$candidate" "plan validation" || return 1
-  if candidate_created=$(frontmatter_value "$candidate" created 2>/dev/null); then
-    if ! valid_utc_timestamp "$candidate_created"; then
-      printf '%s\n' "plan validation: created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format" >&2
-      return 1
-    fi
-  fi
+  candidate_created=$(frontmatter_value "$candidate" created 2>/dev/null || true)
+  valid_utc_timestamp "$candidate_created" || {
+    printf '%s\n' "plan validation: created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format" >&2
+    return 1
+  }
+  candidate_updated=$(frontmatter_value "$candidate" updated 2>/dev/null || true)
+  valid_utc_timestamp "$candidate_updated" || {
+    printf '%s\n' "plan validation: updated timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format" >&2
+    return 1
+  }
   awk -v expected_name="$expected_name" '
     function problem(message) {
       print "plan validation: " message > "/dev/stderr"
@@ -1634,7 +1628,7 @@ validate_active_plan() {
     END {
       finish_task()
       if (!front_closed) problem("frontmatter is not closed")
-      if (schema != "1" && schema != "2") problem("lemurs schema must be 1 or 2")
+      if (schema != "2") problem("lemurs schema must be 2")
       if (plan_name != expected_name) problem("frontmatter name does not match directory")
       if (plan_status != "active" && plan_status != "completed") problem("candidate status must be active or completed")
       if (updated == "") problem("updated timestamp is required")
@@ -1653,27 +1647,40 @@ validate_active_plan() {
 validate_draft_identity() {
   draft_file=$1
   draft_name=$2
-  expected_schema=${3:-2}
+  validate_plan_frontmatter_contract "$draft_file" "$draft_name" || return 1
   validate_task_complexity_metadata "$draft_file" "lemurs: warning" || return 1
   draft_schema=$(frontmatter_value "$draft_file" lemurs 2>/dev/null || true)
   draft_file_name=$(frontmatter_value "$draft_file" name 2>/dev/null || true)
   draft_status=$(frontmatter_value "$draft_file" status 2>/dev/null || true)
   draft_updated=$(frontmatter_value "$draft_file" updated 2>/dev/null || true)
-  if draft_created=$(frontmatter_value "$draft_file" created 2>/dev/null); then
-    if ! valid_utc_timestamp "$draft_created"; then
-      warn "draft created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
-      return 1
-    fi
-  fi
+  draft_created=$(frontmatter_value "$draft_file" created 2>/dev/null || true)
+  valid_utc_timestamp "$draft_created" || {
+    warn "draft created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
+    return 1
+  }
+  valid_utc_timestamp "$draft_updated" || {
+    warn "draft updated timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
+    return 1
+  }
   draft_frontmatter=0
   if awk 'NR == 1 && $0 == "---" { opened=1; next } opened && $0 == "---" { found=1; exit } END { exit found ? 0 : 1 }' "$draft_file"; then
     draft_frontmatter=1
   fi
-  if [ "$draft_frontmatter" -ne 1 ] || [ "$draft_schema" != "$expected_schema" ] || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ] || [ -z "$draft_updated" ]; then
-    warn "draft frontmatter must retain schema $expected_schema, its directory name, draft status, and an updated timestamp"
+  if [ "$draft_frontmatter" -ne 1 ] || [ "$draft_schema" != 2 ] || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ]; then
+    warn "draft frontmatter must retain schema 2, its directory name, draft status, and current metadata"
     return 1
   fi
-  return 0
+  validate_schema2_approaches "$draft_file" "lemurs: warning"
+}
+
+validate_current_revision_candidate() {
+  revision_file=$1
+  revision_plan=$2
+  case "$(plan_status "$revision_file")" in
+    draft) validate_draft_identity "$revision_file" "$revision_plan" ;;
+    active) validate_active_plan "$revision_file" "$revision_plan" ;;
+    *) return 1 ;;
+  esac
 }
 
 validate_revision_safety() {
@@ -1947,6 +1954,130 @@ write_completion_checkpoint() {
   }
   mv -f "$completion_tmp" "$completion_file" || return 1
   chmod 444 "$completion_file" 2>/dev/null || true
+}
+
+validate_activation_snapshot() {
+  activation_plan_dir=$1
+  activation_plan=$2
+  activation_file="$activation_plan_dir/history/activation.md"
+  [ -f "$activation_file" ] && [ ! -L "$activation_file" ] || {
+    warn "current active and completed plans require history/activation.md"
+    return 1
+  }
+  [ "$(plan_status "$activation_file")" = active ] || {
+    warn "activation snapshot must have active status"
+    return 1
+  }
+  validate_active_plan "$activation_file" "$activation_plan" || {
+    warn "activation snapshot failed current plan validation"
+    return 1
+  }
+}
+
+validate_completion_checkpoint() {
+  completion_plan_dir=$1
+  completion_plan=$2
+  completion_file="$completion_plan_dir/history/completion.md"
+  [ -f "$completion_file" ] && [ ! -L "$completion_file" ] || {
+    warn "current completed plans require history/completion.md"
+    return 1
+  }
+  completion_values=$(awk '
+    $0 == "# Completion checkpoint" { title++ }
+    /^- Plan: `[^`]+`$/ {
+      plans++
+      value = $0
+      sub(/^- Plan: `/, "", value)
+      sub(/`$/, "", value)
+      plan = value
+    }
+    /^- Completed: `[^`]+`$/ {
+      completed_fields++
+      value = $0
+      sub(/^- Completed: `/, "", value)
+      sub(/`$/, "", value)
+      completed = value
+    }
+    /^- Git HEAD: `[^`]+`$/ { heads++ }
+    /^- Worktree: `(clean|dirty)`$/ {
+      worktrees++
+      value = $0
+      sub(/^- Worktree: `/, "", value)
+      sub(/`$/, "", value)
+      worktree = value
+    }
+    $0 == "## Relevant evidence" { evidence++ }
+    END {
+      if (title == 1 && plans == 1 && completed_fields == 1 && heads == 1 &&
+          worktrees == 1 && evidence == 1) {
+        print plan "|" completed "|" worktree
+      } else {
+        exit 1
+      }
+    }
+  ' "$completion_file") || {
+    warn "completion checkpoint is malformed"
+    return 1
+  }
+  completion_recorded_plan=${completion_values%%|*}
+  completion_rest=${completion_values#*|}
+  completion_recorded_at=${completion_rest%%|*}
+  [ "$completion_recorded_plan" = "$completion_plan" ] || {
+    warn "completion checkpoint plan does not match its plan directory"
+    return 1
+  }
+  valid_utc_timestamp "$completion_recorded_at" || {
+    warn "completion checkpoint timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"
+    return 1
+  }
+}
+
+validate_current_authoritative_plan() {
+  current_plan_dir=$1
+  current_plan=$2
+  current_plan_file="$current_plan_dir/plan.md"
+  [ -d "$current_plan_dir" ] && [ ! -L "$current_plan_dir" ] &&
+    [ -f "$current_plan_file" ] && [ ! -L "$current_plan_file" ] || return 1
+  current_status=$(plan_status "$current_plan_file")
+  case "$current_status" in
+    draft)
+      validate_draft_identity "$current_plan_file" "$current_plan" || return 1
+      ;;
+    active|completed)
+      validate_active_plan "$current_plan_file" "$current_plan" || return 1
+      validate_activation_snapshot "$current_plan_dir" "$current_plan" || return 1
+      if [ "$current_status" = completed ]; then
+        validate_completion_checkpoint "$current_plan_dir" "$current_plan" || return 1
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_current_plan_contract() {
+  current_plan_dir=$1
+  current_plan=$2
+  validate_current_authoritative_plan "$current_plan_dir" "$current_plan" || return 1
+  current_origin="$current_plan_dir/history/origin.md"
+  current_candidate="$current_plan_dir/history/origin-candidate.md"
+  if [ -f "$current_origin" ] && [ -f "$current_candidate" ]; then
+    warn "plan has both authoritative and candidate follow-up origins"
+    return 1
+  fi
+  if [ -f "$current_candidate" ]; then
+    [ "$(plan_status "$current_plan_dir/plan.md")" = draft ] || return 1
+    resolve_followup_candidate_lineage "$current_plan" "$current_candidate" || return 1
+  elif [ -f "$current_origin" ]; then
+    resolve_plan_lineage "$current_plan" || return 1
+  fi
+}
+
+require_current_plan_contract() {
+  required_plan=$1
+  required_plan_dir="$ROOT/.lemurs/plans/$required_plan"
+  if ! validate_current_plan_contract "$required_plan_dir" "$required_plan"; then
+    die "unsupported Lemurs contract: $required_plan"
+  fi
 }
 
 instruction_dir() {
@@ -2337,8 +2468,8 @@ retrospective_evidence_inventory() {
   evidence_plan_dir=$1
   evidence_list=$(find "$evidence_plan_dir/history" "$evidence_plan_dir/runs" "$evidence_plan_dir/reviews" -type f -name '*.md' 2>/dev/null | LC_ALL=C sort)
   if [ -z "$evidence_list" ]; then
-    printf '%s\n' '- No connected history or retained reports are available; this is a legacy best-effort review.'
-    return
+    warn "current completed plan has no connected evidence inventory"
+    return 1
   fi
   printf '%s\n' "$evidence_list" | while IFS= read -r evidence_file; do
     evidence_relative=${evidence_file#"$evidence_plan_dir/"}
@@ -2347,63 +2478,77 @@ retrospective_evidence_inventory() {
 }
 
 retrospective_report_inventory_rows() {
-  inventory_reports=$(find "$ROOT/.lemurs/plans" -type f -path '*/runs/*.md' 2>/dev/null | LC_ALL=C sort)
-  [ -n "$inventory_reports" ] || return
-  printf '%s\n' "$inventory_reports" | while IFS= read -r inventory_report; do
-    [ -f "$inventory_report" ] || continue
-    inventory_relative=${inventory_report#"$ROOT/"}
-    inventory_tail=${inventory_relative#".lemurs/plans/"}
-    inventory_path_plan=${inventory_tail%%/*}
-    inventory_rest=${inventory_tail#*/}
-    inventory_execution=live
-    case "$inventory_rest" in
-      executions/*/runs/*)
-        inventory_archive_tail=${inventory_rest#executions/}
-        inventory_archive_number=${inventory_archive_tail%%/*}
-        inventory_execution="archived-$inventory_archive_number"
-        ;;
-      runs/*) ;;
-      *) continue ;;
-    esac
-    inventory_plan=$(sed -n 's/^- Plan: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
-    [ -n "$inventory_plan" ] || inventory_plan=$inventory_path_plan
-    inventory_task=$(sed -n 's/^- Task: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
-    [ -n "$inventory_task" ] || inventory_task=unknown
-    inventory_outcome=$(awk '
-      $0 == "## Outcome" { capture = 1; next }
-      capture && /^## / { exit }
-      capture && $0 !~ /^[[:space:]]*$/ { print; exit }
-    ' "$inventory_report")
-    [ -n "$inventory_outcome" ] || inventory_outcome=unknown
-    inventory_provider_status=$(sed -n 's/^- Provider status: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
-    inventory_contract_retry=no
-    if [ "$inventory_outcome" = retry ] && [ "$inventory_provider_status" = success ] &&
-       grep -Fq 'coding agent returned malformed or missing outcome data' "$inventory_report"; then
-      inventory_contract_retry=yes
+  inventory_omitted=0
+  for inventory_plan_dir in "$ROOT/.lemurs/plans/"*; do
+    [ -d "$inventory_plan_dir" ] || continue
+    inventory_path_plan=$(basename -- "$inventory_plan_dir")
+    inventory_plan_file="$inventory_plan_dir/plan.md"
+    [ -f "$inventory_plan_file" ] || continue
+    if ! validate_current_plan_contract "$inventory_plan_dir" "$inventory_path_plan" >/dev/null 2>&1; then
+      inventory_omitted=$((inventory_omitted + 1))
+      continue
     fi
-    inventory_learnings=$(awk '
-      $0 == "## Repository Learnings" { capture = 1; next }
-      capture && /^## / { exit }
-      capture && $0 !~ /^[[:space:]]*$/ {
-        if (text != "") text = text " "
-        text = text $0
-      }
-      END { if (text != "") print text }
-    ' "$inventory_report")
-    case "$inventory_learnings" in
-      ""|"None reported"|none|None|NONE) inventory_learnings="" ;;
-    esac
-    inventory_learnings=$(printf '%s' "$inventory_learnings" | tr '	' ' ')
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$inventory_plan" "$inventory_execution" "$inventory_task" "$inventory_outcome" \
-      "$inventory_contract_retry" "$inventory_learnings" "$inventory_relative"
+    inventory_reports=$(find "$inventory_plan_dir" -type f -path '*/runs/*.md' 2>/dev/null | LC_ALL=C sort)
+    [ -n "$inventory_reports" ] || continue
+    while IFS= read -r inventory_report; do
+      [ -f "$inventory_report" ] || continue
+      validate_mort_report "$inventory_report" "$inventory_path_plan" || return 1
+      inventory_relative=${inventory_report#"$ROOT/"}
+      inventory_tail=${inventory_relative#".lemurs/plans/"}
+      inventory_rest=${inventory_tail#*/}
+      inventory_execution=live
+      case "$inventory_rest" in
+        executions/*/runs/*)
+          inventory_archive_tail=${inventory_rest#executions/}
+          inventory_archive_number=${inventory_archive_tail%%/*}
+          inventory_execution="archived-$inventory_archive_number"
+          ;;
+        runs/*) ;;
+        *) continue ;;
+      esac
+      inventory_plan=$(sed -n 's/^- Plan: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
+      inventory_task=$(sed -n 's/^- Task: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
+      inventory_outcome=$(awk '
+        $0 == "## Outcome" { capture = 1; next }
+        capture && /^## / { exit }
+        capture && $0 !~ /^[[:space:]]*$/ { print; exit }
+      ' "$inventory_report")
+      inventory_provider_status=$(sed -n 's/^- Provider status: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
+      inventory_contract_retry=no
+      if [ "$inventory_outcome" = retry ] && [ "$inventory_provider_status" = success ] &&
+         grep -Fq 'coding agent returned malformed or missing outcome data' "$inventory_report"; then
+        inventory_contract_retry=yes
+      fi
+      inventory_learnings=$(awk '
+        $0 == "## Repository Learnings" { capture = 1; next }
+        capture && /^## / { exit }
+        capture && $0 !~ /^[[:space:]]*$/ {
+          if (text != "") text = text " "
+          text = text $0
+        }
+        END { if (text != "") print text }
+      ' "$inventory_report")
+      case "$inventory_learnings" in
+        "None reported"|none|None|NONE) inventory_learnings="" ;;
+      esac
+      inventory_learnings=$(printf '%s' "$inventory_learnings" | tr '	' ' ')
+      printf 'ROW\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$inventory_plan" "$inventory_execution" "$inventory_task" "$inventory_outcome" \
+        "$inventory_contract_retry" "$inventory_learnings" "$inventory_relative"
+    done <<EOF
+$inventory_reports
+EOF
   done
+  printf 'OMITTED\t%s\n' "$inventory_omitted"
 }
 
 retrospective_friction_inventory() {
-  inventory_rows=$(retrospective_report_inventory_rows)
+  inventory_payload=$(retrospective_report_inventory_rows) || return 1
+  inventory_omitted=$(printf '%s\n' "$inventory_payload" | awk -F '	' '$1 == "OMITTED" { print $2; exit }')
+  inventory_rows=$(printf '%s\n' "$inventory_payload" | awk -F '	' '$1 == "ROW" { sub(/^ROW\t/, ""); print }')
   printf '%s\n' '--- Repository-wide execution friction inventory ---'
   printf '%s\n\n' 'This inventory spans retained Mort reports from every live plan execution and archived restarted execution. It may inform operational lessons only. The selected plan'\''s current live execution remains the sole verdict boundary; no other plan or archived execution can prove or disprove its outcome.'
+  printf -- '- Unsupported plans omitted: %s.\n' "${inventory_omitted:-0}"
   if [ -z "$inventory_rows" ]; then
     printf '%s\n' '- No retained Mort reports are available repository-wide.'
     return
@@ -2584,32 +2729,17 @@ validate_promoted_followup_source() {
   resolve_followup_source_file "$source_parent" "$source_value" || return 1
   [ "$source_value" != none ] || return 0
   source_file=$FOLLOWUP_SOURCE_FILE
-  if ! awk '
-    NR == 1 {
-      if ($0 != "---") exit 1
-      front = 1
-      next
-    }
-    front && $0 == "---" {
-      closed = 1
-      front = 0
-      next
-    }
-    front {
-      if ($0 ~ /^plan:[[:space:]]*/) plan++
-      else if ($0 ~ /^status:[[:space:]]*/) status++
-    }
-    END { exit closed && plan == 1 && status == 1 ? 0 : 1 }
-  ' "$source_file"; then
-    warn "promoted follow-up source_retrospective has malformed lineage fields"
-    return 1
-  fi
   source_plan=$(frontmatter_value "$source_file" plan 2>/dev/null || true)
   source_status=$(frontmatter_value "$source_file" status 2>/dev/null || true)
+  source_created=$(frontmatter_value "$source_file" created 2>/dev/null || true)
   if [ "$source_plan" != "$source_parent" ] || [ "$source_status" != completed ]; then
     warn "promoted follow-up source_retrospective must remain a completed report for its recorded parent"
     return 1
   fi
+  validate_retrospective_report "$source_file" "$source_parent" "$source_created" || {
+    warn "promoted follow-up source_retrospective failed report validation"
+    return 1
+  }
 }
 
 followup_source_inventory() {
@@ -2724,6 +2854,7 @@ read_followup_origin_metadata() {
 
 validate_completed_lineage_plan() {
   lineage_plan=$1
+  lineage_plan_dir="$ROOT/.lemurs/plans/$lineage_plan"
   lineage_plan_file="$ROOT/.lemurs/plans/$lineage_plan/plan.md"
   [ -f "$lineage_plan_file" ] || {
     warn "follow-up lineage references a missing plan: $lineage_plan"
@@ -2733,7 +2864,7 @@ validate_completed_lineage_plan() {
     warn "follow-up lineage parent must be completed: $lineage_plan"
     return 1
   }
-  validate_active_plan "$lineage_plan_file" "$lineage_plan" || {
+  validate_current_authoritative_plan "$lineage_plan_dir" "$lineage_plan" || {
     warn "follow-up lineage references an invalid completed plan: $lineage_plan"
     return 1
   }
@@ -2922,10 +3053,14 @@ cmd_maurice_retrospective() {
   retrospective_plan_file="$retrospective_plan_dir/plan.md"
   retrospective_file="$retrospective_plan_dir/retrospective.md"
   [ -f "$retrospective_plan_file" ] || die "plan not found: $retrospective_plan"
+  retrospective_inventory=$(retrospective_friction_inventory) ||
+    die "unsupported Mort report contract in a current plan"
+  retrospective_evidence=$(retrospective_evidence_inventory "$retrospective_plan_dir")
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$retrospective_plan"
   [ "$(plan_status "$retrospective_plan_file")" = completed ] || die "Maurice retrospective accepts completed plans only"
-  validate_active_plan "$retrospective_plan_file" "$retrospective_plan" || die "completed plan failed validation"
+  validate_current_plan_contract "$retrospective_plan_dir" "$retrospective_plan" ||
+    die "unsupported Lemurs contract: $retrospective_plan"
   if [ ! -f "$retrospective_file" ]; then
     create_retrospective_draft "$retrospective_plan_dir" "$retrospective_plan" || die "cannot create retrospective draft"
   fi
@@ -2965,16 +3100,16 @@ Edit this file directly: $retrospective_file
 $(sed -n '1,$p' "$retrospective_file")
 
 --- Evidence inventory ---
-$(retrospective_evidence_inventory "$retrospective_plan_dir")
+$retrospective_evidence
 
-$(retrospective_friction_inventory)
+$retrospective_inventory
 
 --- Current repository state ---
 Git HEAD: $retrospective_head
 Worktree state:
 $retrospective_worktree
 
-This is a completed-plan retrospective meeting. Inspect the retained history, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Treat absent activation, revision, or completion history as a prominent evidence limitation for a legacy plan. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to .lemurs/instructions.md; Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, Julien escalation reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to .lemurs/instructions.md; Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
   say "Starting the retrospective with Maurice for $retrospective_plan..."
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
@@ -3277,43 +3412,65 @@ run_mort_agent() {
       printf '%s\n' "Codex CLI is not installed." | tee "$output_file"
       return 127
     fi
-    if [ "$selected_mode" = autonomous ]; then
-      run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
-      return "$?"
-    else
-      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        codex -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
-      elif [ "$selected_model" = default ]; then
-        codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
-      elif [ "$selected_reasoning_effort" = default ]; then
-        codex --model "$selected_model" -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
-      else
-        codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT" -c "sandbox_workspace_write.network_access=true" "$SESSION_PROMPT"
-      fi
-    fi
-  else
-    if ! command -v claude >/dev/null 2>&1; then
-      printf '%s\n' "Claude Code CLI is not installed." | tee "$output_file"
+  elif ! command -v claude >/dev/null 2>&1; then
+    printf '%s\n' "Claude Code CLI is not installed." | tee "$output_file"
+    return 127
+  fi
+  if [ "$selected_mode" = interactive ]; then
+    command -v script >/dev/null 2>&1 || {
+      printf '%s\n' "The script utility is required for interactive Mort result capture." >"$output_file"
       return 127
-    fi
-    if [ "$selected_mode" = autonomous ]; then
-      run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
-      return "$?"
-    else
-      set -o pipefail
-      if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-        claude --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_model" = default ]; then
-        claude --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
-      elif [ "$selected_reasoning_effort" = default ]; then
-        claude --model "$selected_model" --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
-      else
-        claude --model "$selected_model" --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT" "$SESSION_PROMPT" 2>&1 | tee "$output_file"
+    }
+    interactive_command='
+      if [ "$LEMURS_INTERACTIVE_AGENT" = codex ]; then
+        if [ "$LEMURS_INTERACTIVE_MODEL" = default ] && [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
+          exec codex --no-alt-screen -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+        elif [ "$LEMURS_INTERACTIVE_MODEL" = default ]; then
+          exec codex --no-alt-screen -c "model_reasoning_effort=$LEMURS_INTERACTIVE_REASONING" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+        elif [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
+          exec codex --no-alt-screen --model "$LEMURS_INTERACTIVE_MODEL" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+        else
+          exec codex --no-alt-screen --model "$LEMURS_INTERACTIVE_MODEL" -c "model_reasoning_effort=$LEMURS_INTERACTIVE_REASONING" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+        fi
       fi
-      command_status=$?
-      set +o pipefail
-      return "$command_status"
-    fi
+      if [ "$LEMURS_INTERACTIVE_MODEL" = default ] && [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
+        exec claude --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+      elif [ "$LEMURS_INTERACTIVE_MODEL" = default ]; then
+        exec claude --effort "$LEMURS_INTERACTIVE_REASONING" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+      elif [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
+        exec claude --model "$LEMURS_INTERACTIVE_MODEL" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+      else
+        exec claude --model "$LEMURS_INTERACTIVE_MODEL" --effort "$LEMURS_INTERACTIVE_REASONING" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+      fi
+    '
+    case "$(uname -s 2>/dev/null)" in
+      Darwin|FreeBSD)
+        env \
+          LEMURS_INTERACTIVE_AGENT="$selected_agent" \
+          LEMURS_INTERACTIVE_MODEL="$selected_model" \
+          LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
+          LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
+          LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
+          script -q -e "$output_file" /bin/sh -c "$interactive_command"
+        ;;
+      *)
+        env \
+          LEMURS_INTERACTIVE_AGENT="$selected_agent" \
+          LEMURS_INTERACTIVE_MODEL="$selected_model" \
+          LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
+          LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
+          LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
+          script -q -e -c "$interactive_command" "$output_file"
+        ;;
+    esac
+    return "$?"
+  fi
+  if [ "$selected_agent" = codex ]; then
+    run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
+    return "$?"
+  else
+    run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
+    return "$?"
   fi
 }
 
@@ -3325,6 +3482,8 @@ latest_plan() {
     [ -d "$latest_dir" ] || continue
     latest_file="$latest_dir/plan.md"
     [ -f "$latest_file" ] || continue
+    latest_candidate_name=$(basename -- "$latest_dir")
+    validate_current_plan_contract "$latest_dir" "$latest_candidate_name" >/dev/null 2>&1 || continue
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
       mort|julien) [ "$latest_status" = active ] || continue ;;
@@ -3336,7 +3495,6 @@ latest_plan() {
       delete-plan) ;;
     esac
     latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
-    latest_candidate_name=$(basename -- "$latest_dir")
     if [ -z "$latest_name" ] || [[ "$latest_candidate" > "$latest_updated" ]] || { [ "$latest_candidate" = "$latest_updated" ] && [[ "$latest_candidate_name" > "$latest_name" ]]; }; then
       latest_name=$latest_candidate_name
       latest_updated=$latest_candidate
@@ -3350,7 +3508,7 @@ latest_plan() {
       mort|julien) die "no active plans found" ;;
       julien-retro) die "no active or completed plans found" ;;
       restart-plan) die "no active or completed plans found" ;;
-      delete-plan) die "no plans found" ;;
+      delete-plan) die "no supported plans found" ;;
     esac
   fi
   printf '%s\n' "$latest_name"
@@ -3373,6 +3531,17 @@ choose_plan_interactively() {
     [ -d "$choice_dir" ] || continue
     choice_file="$choice_dir/plan.md"
     [ -f "$choice_file" ] || continue
+    choice_name=$(basename -- "$choice_dir")
+    choice_supported=1
+    validate_current_plan_contract "$choice_dir" "$choice_name" >/dev/null 2>&1 || choice_supported=0
+    if [ "$command_kind" != delete-plan ] && [ "$choice_supported" -ne 1 ]; then
+      continue
+    fi
+    if [ "$command_kind" = delete-plan ] && [ "$choice_supported" -ne 1 ]; then
+      found=1
+      say "  $choice_name [unsupported]"
+      continue
+    fi
     choice_status=$(plan_status "$choice_file")
     case "$command_kind" in
       mort|julien) [ "$choice_status" = active ] || continue ;;
@@ -3384,7 +3553,6 @@ choose_plan_interactively() {
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
     esac
     found=1
-    choice_name=$(basename -- "$choice_dir")
     if select_task "$choice_file"; then
       say "  $choice_name [$choice_status] - $TASK_ID [$TASK_STATUS] $TASK_TITLE"
     else
@@ -3683,6 +3851,7 @@ cmd_restart_plan() {
     die "plan not found or unsafe: $restart_plan"
   [ -f "$restart_plan_file" ] && [ ! -L "$restart_plan_file" ] ||
     die "plan not found or unsafe: $restart_plan"
+  require_current_plan_contract "$restart_plan"
 
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$restart_plan"
@@ -3695,8 +3864,8 @@ cmd_restart_plan() {
     active|completed) ;;
     *) die "restart-plan accepts active or completed plans only (found '${restart_source_status:-missing}')" ;;
   esac
-  validate_active_plan "$restart_plan_file" "$restart_plan" ||
-    die "plan failed validation and cannot be restarted"
+  validate_current_plan_contract "$restart_plan_dir" "$restart_plan" ||
+    die "unsupported Lemurs contract: $restart_plan"
   [ ! -e "$restart_plan_dir/history/origin-candidate.md" ] ||
     die "active or completed plan contains an unpromoted follow-up origin candidate"
   resolve_plan_lineage "$restart_plan" ||
@@ -3802,7 +3971,8 @@ cmd_list_plans() {
 
   list_count=0
   list_match_count=0
-  list_rows=""
+  list_supported_rows=""
+  list_unsupported_rows=""
   list_separator=$(printf '\t')
   for list_dir in "$ROOT/.lemurs/plans/"*; do
     [ -d "$list_dir" ] || continue
@@ -3810,11 +3980,15 @@ cmd_list_plans() {
     [ -f "$list_file" ] || continue
     list_count=$((list_count + 1))
     list_name=$(basename -- "$list_dir")
+    if ! validate_current_plan_contract "$list_dir" "$list_name" >/dev/null 2>&1; then
+      if [ "$list_filtering" -eq 0 ]; then
+        list_match_count=$((list_match_count + 1))
+        list_unsupported_rows="${list_unsupported_rows}${list_name}
+"
+      fi
+      continue
+    fi
     list_status=$(plan_status "$list_file")
-    case "$list_status" in
-      draft|active|completed) ;;
-      *) list_status=unknown ;;
-    esac
     if [ "$list_filtering" -eq 1 ]; then
       case "$list_statuses" in
         *"|$list_status|"*) ;;
@@ -3834,7 +4008,7 @@ cmd_list_plans() {
     else
       list_sort_group=1
     fi
-    list_rows="${list_rows}${list_sort_group}${list_separator}${list_time}${list_separator}${list_name}${list_separator}${list_status}
+    list_supported_rows="${list_supported_rows}${list_sort_group}${list_separator}${list_time}${list_separator}${list_name}${list_separator}${list_status}
 "
   done
 
@@ -3846,9 +4020,15 @@ cmd_list_plans() {
     say "No plans match the selected status filters."
     return
   fi
-  printf '%s' "$list_rows" |
-    LC_ALL=C sort -t "$list_separator" -k1,1n -k2,2r -k3,3 |
-    awk -F "$list_separator" '{ printf "%s [%s]\n", $3, $4 }'
+  if [ -n "$list_supported_rows" ]; then
+    printf '%s' "$list_supported_rows" |
+      LC_ALL=C sort -t "$list_separator" -k1,1n -k2,2r -k3,3 |
+      awk -F "$list_separator" '{ printf "%s [%s]\n", $3, $4 }'
+  fi
+  if [ -n "$list_unsupported_rows" ]; then
+    printf '%s' "$list_unsupported_rows" | sed '/^$/d' | LC_ALL=C sort |
+      awk '{ printf "%s [unsupported]\n", $0 }'
+  fi
 }
 
 confirm() {
@@ -4155,6 +4335,28 @@ cmd_maurice() {
     maurice_new=$CHOSEN_NEW
   fi
   validate_plan_name "$maurice_plan"
+  if [ "$maurice_new" -eq 0 ]; then
+    require_current_plan_contract "$maurice_plan"
+    if [ "$maurice_retrospective" -eq 1 ]; then
+      retrospective_friction_inventory >/dev/null ||
+        die "unsupported Mort report contract in a current plan"
+    fi
+    maurice_preflight_dir="$ROOT/.lemurs/plans/$maurice_plan"
+    maurice_preflight_file="$maurice_preflight_dir/plan.md"
+    if [ "$maurice_followup" -eq 0 ] && [ "$maurice_retrospective" -eq 0 ] &&
+       [ -f "$maurice_preflight_dir/revision.md" ]; then
+      maurice_preflight_created=$(frontmatter_value "$maurice_preflight_file" created 2>/dev/null || true)
+      validate_current_revision_candidate "$maurice_preflight_dir/revision.md" "$maurice_plan" >/dev/null 2>&1 &&
+        validate_created_unchanged "$maurice_preflight_dir/revision.md" "$maurice_preflight_created" >/dev/null 2>&1 ||
+        die "unsupported Lemurs contract: revision candidate for $maurice_plan"
+    fi
+    if [ "$maurice_followup" -eq 0 ] && [ "$maurice_retrospective" -eq 0 ] &&
+       [ "$(plan_status "$maurice_preflight_file")" = active ] &&
+       latest_julien_escalation "$maurice_preflight_dir"; then
+      maurice_escalation_evidence "$LATEST_JULIEN_ESCALATION" >/dev/null ||
+        die "unsupported Lemurs contract: Julien escalation for $maurice_plan"
+    fi
+  fi
   [ -z "$maurice_agent" ] || validate_setting agent "$maurice_agent"
   resolve_setting agent "$maurice_agent"
   maurice_agent=$RESOLVED_VALUE
@@ -4264,24 +4466,15 @@ cmd_maurice() {
     fi
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
-  validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "plan has invalid task_complexity metadata"
-  maurice_source_schema=$(plan_schema "$plan_dir/plan.md")
-  case "$maurice_source_schema" in
-    1|2) ;;
-    *) die "plan has unsupported lemurs schema: ${maurice_source_schema:-missing}" ;;
-  esac
+  validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "unsupported Lemurs contract: $maurice_plan"
   maurice_approved_task_complexity=$(effective_task_complexity "$plan_dir/plan.md")
-  maurice_created_present=0
-  maurice_created=""
-  if maurice_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null); then
-    maurice_created_present=1
-  fi
+  maurice_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null) ||
+    die "unsupported Lemurs contract: $maurice_plan"
   current_status=$(plan_status "$plan_dir/plan.md")
   case "$current_status" in
     draft)
       meeting_file="$plan_dir/plan.md"
       meeting_kind=draft
-      set_plan_schema "$meeting_file" 2 || die "cannot upgrade draft to lemurs schema 2"
       if [ -n "$maurice_task_complexity_option" ]; then
         set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update task complexity"
       fi
@@ -4292,9 +4485,11 @@ cmd_maurice() {
       if [ ! -f "$meeting_file" ]; then
         cp "$plan_dir/plan.md" "$meeting_file" || die "cannot create safe revision"
       else
-        validate_task_complexity_metadata "$meeting_file" "lemurs" || die "revision has invalid task_complexity metadata"
+        validate_current_revision_candidate "$meeting_file" "$maurice_plan" ||
+          die "unsupported Lemurs contract: revision candidate for $maurice_plan"
+        validate_created_unchanged "$meeting_file" "$maurice_created" ||
+          die "unsupported Lemurs contract: revision candidate for $maurice_plan"
       fi
-      set_plan_schema "$meeting_file" 2 || die "cannot upgrade revision candidate to lemurs schema 2"
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot normalize revision candidate"
       if [ -n "$maurice_task_complexity_option" ]; then
         set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update revision task complexity"
@@ -4367,14 +4562,11 @@ This is an interactive, manually approved follow-up. The lineage records structu
   fi
   maurice_escalation_evidence=""
   if [ "$meeting_kind" = revision ] && latest_julien_escalation "$plan_dir"; then
-    maurice_escalation_evidence=$(maurice_escalation_evidence "$LATEST_JULIEN_ESCALATION")
+    maurice_escalation_evidence=$(maurice_escalation_evidence "$LATEST_JULIEN_ESCALATION") ||
+      die "unsupported Lemurs contract: Julien escalation for $maurice_plan"
   fi
   validate_task_complexity_metadata "$meeting_file" "lemurs" || die "candidate has invalid task_complexity metadata"
-  maurice_task_complexity_present=0
   maurice_task_complexity=$(effective_task_complexity "$meeting_file")
-  if frontmatter_value "$meeting_file" task_complexity >/dev/null 2>&1; then
-    maurice_task_complexity_present=1
-  fi
   maurice_complexity_transition=""
   if [ "$meeting_kind" = revision ]; then
     maurice_approved_complexity_rank=$(task_complexity_rank "$maurice_approved_task_complexity")
@@ -4404,7 +4596,7 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Every unfinished task in this schema-2 candidate needs a concrete nested Approach. Do not edit completed task sections. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve schema 2 and all Lemurs-owned metadata. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   say "Starting the meeting with Maurice for $maurice_plan..."
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
@@ -4459,8 +4651,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     fi
   fi
   if [ "$maurice_lineage_invalid" -eq 1 ]; then
-    restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
-    set_plan_schema "$meeting_file" 2 2>/dev/null || true
+    set_task_complexity "$meeting_file" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-followup-lineage
     cleanup_maurice_lineage_protection
@@ -4471,31 +4662,29 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   MAURICE_ORIGIN_CANDIDATE_RESTORE=0
   cleanup_maurice_lineage_protection
   if [ "$maurice_status" -ne 0 ]; then
-    restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
-    set_plan_schema "$meeting_file" 2 2>/dev/null || true
+    set_task_complexity "$meeting_file" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history provider-failed
     warn "Maurice exited with status $maurice_status; the living draft or revision was retained"
     release_lock
     return "$maurice_status"
   fi
-  if ! validate_task_complexity_unchanged "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity"; then
-    restore_task_complexity "$meeting_file" "$maurice_task_complexity_present" "$maurice_task_complexity" 2>/dev/null || true
+  if ! validate_task_complexity_unchanged "$meeting_file" "$maurice_task_complexity"; then
+    set_task_complexity "$meeting_file" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-task-complexity
     warn "candidate was retained for the next Maurice session"
     release_lock
     return 1
   fi
-  if ! validate_plan_schema "$meeting_file" 2 "lemurs: warning"; then
-    set_plan_schema "$meeting_file" 2 2>/dev/null || true
+  if ! validate_plan_schema "$meeting_file" "lemurs: warning"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-schema
     warn "candidate was retained for the next Maurice session"
     release_lock
     return 1
   fi
-  if ! validate_created_unchanged "$meeting_file" "$maurice_created_present" "$maurice_created"; then
+  if ! validate_created_unchanged "$meeting_file" "$maurice_created"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-created-metadata
     warn "candidate was retained for the next Maurice session"
@@ -4529,7 +4718,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     return
   fi
   if [ "$candidate_status" = draft ]; then
-    if ! validate_draft_identity "$meeting_file" "$maurice_plan" 2; then
+    if ! validate_draft_identity "$meeting_file" "$maurice_plan"; then
       [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-draft
       warn "invalid draft was retained for recovery"
       release_lock
@@ -4603,14 +4792,113 @@ parse_result_field() {
   result_file=$1
   result_prefix=$2
   awk -v prefix="$result_prefix" '
-    index($0, prefix) == 1 {
-      value = substr($0, length(prefix) + 1)
+    index($0, prefix) > 0 {
+      value = substr($0, index($0, prefix) + length(prefix))
       sub(/^[[:space:]]*/, "", value)
       sub(/\r$/, "", value)
       found = 1
     }
     END { if (found) print value; else exit 1 }
   ' "$result_file"
+}
+
+validate_mort_report() {
+  mort_report=$1
+  mort_expected_plan=${2:-}
+  [ -f "$mort_report" ] && [ ! -L "$mort_report" ] || {
+    warn "Mort report is missing or unsafe: $mort_report"
+    return 1
+  }
+  mort_report_values=$(awk '
+    function nonempty_after(prefix, value) {
+      value = substr($0, length(prefix) + 1)
+      return value ~ /[^[:space:]]/
+    }
+    /^# Mort run T[0-9][0-9][0-9]$/ {
+      titles++
+      header_task = $4
+    }
+    /^- Plan: `[^`]+`$/ {
+      plans++
+      value = $0
+      sub(/^- Plan: `/, "", value)
+      sub(/`$/, "", value)
+      plan = value
+    }
+    /^- Task: `T[0-9][0-9][0-9]` — [^[:space:]].*$/ {
+      tasks++
+      value = $0
+      sub(/^- Task: `/, "", value)
+      sub(/`.*/, "", value)
+      task = value
+    }
+    /^- Agent: `[^`]+`$/ { agents++ }
+    /^- Mode: `[^`]+`$/ { modes++ }
+    /^- Model: `[^`]+`$/ { models++ }
+    /^- Reasoning effort: `[^`]+`$/ { efforts++ }
+    /^- Started: `[^`]+`$/ { started++ }
+    /^- Finished: `[^`]+`$/ { finished++ }
+    /^- Elapsed seconds: `[^`]+`$/ { elapsed++ }
+    /^- Provider status: `[^`]+`$/ {
+      provider_statuses++
+      value = $0
+      sub(/^- Provider status: `/, "", value)
+      sub(/`$/, "", value)
+      provider_status = value
+    }
+    /^- Input tokens: `[^`]+`$/ { input++ }
+    /^- Cached input tokens: `[^`]+`$/ { cached++ }
+    /^- Output tokens: `[^`]+`$/ { output++ }
+    /^- Context remaining: `[^`]+`$/ { context++ }
+    /^## / {
+      section = $0
+      if ($0 == "## Outcome") outcomes++
+      else if ($0 == "## Implementation Summary") summaries++
+      else if ($0 == "## Verification") verifications++
+      else if ($0 == "## Repository Learnings") learnings++
+      else if ($0 == "## Retry Details") retry_details++
+      else if ($0 == "## Blocked Details") blocked_details++
+      next
+    }
+    section == "## Outcome" && $0 !~ /^[[:space:]]*$/ {
+      outcome_lines++
+      outcome = $0
+    }
+    section == "## Implementation Summary" && $0 !~ /^[[:space:]]*$/ { summary_lines++ }
+    section == "## Verification" && $0 !~ /^[[:space:]]*$/ { verification_lines++ }
+    section == "## Repository Learnings" && $0 !~ /^[[:space:]]*$/ { learning_lines++ }
+    section == "## Retry Details" && $0 !~ /^[[:space:]]*$/ { retry_detail_lines++ }
+    section == "## Blocked Details" && $0 !~ /^[[:space:]]*$/ { blocked_detail_lines++ }
+    END {
+      valid = titles == 1 && plans == 1 && tasks == 1 && header_task == task &&
+        agents == 1 && modes == 1 && models == 1 && efforts == 1 &&
+        started == 1 && finished == 1 && elapsed == 1 && provider_statuses == 1 &&
+        input == 1 && cached == 1 && output == 1 && context == 1 &&
+        outcomes == 1 && outcome_lines == 1 &&
+        summaries == 1 && summary_lines > 0 &&
+        verifications == 1 && verification_lines > 0 &&
+        learnings == 1 && learning_lines > 0
+      if (outcome == "done") {
+        valid = valid && retry_details == 0 && blocked_details == 0
+      } else if (outcome == "retry") {
+        valid = valid && retry_details == 1 && retry_detail_lines > 0 && blocked_details == 0
+      } else if (outcome == "blocked") {
+        valid = valid && blocked_details == 1 && blocked_detail_lines > 0 && retry_details == 0
+      } else {
+        valid = 0
+      }
+      if (valid) print plan "|" task "|" outcome "|" provider_status
+      else exit 1
+    }
+  ' "$mort_report") || {
+    warn "unsupported Mort report contract: ${mort_report#"$ROOT"/}"
+    return 1
+  }
+  mort_report_plan=${mort_report_values%%|*}
+  if [ -n "$mort_expected_plan" ] && [ "$mort_report_plan" != "$mort_expected_plan" ]; then
+    warn "Mort report plan does not match its containing plan: ${mort_report#"$ROOT"/}"
+    return 1
+  fi
 }
 
 write_run_report() {
@@ -4941,6 +5229,7 @@ cmd_mort() {
     mort_plan=$CHOSEN_PLAN
   fi
   validate_plan_name "$mort_plan"
+  require_current_plan_contract "$mort_plan"
   [ -z "$mort_agent" ] || validate_setting agent "$mort_agent"
   [ -z "$mort_mode" ] || validate_setting mort_mode "$mort_mode"
   resolve_setting agent "$mort_agent"
@@ -4986,7 +5275,8 @@ cmd_mort() {
   acquire_plan_lock "$mort_plan"
   current_status=$(plan_status "$plan_file")
   [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
-  validate_active_plan "$plan_file" "$mort_plan" || die "active plan failed validation"
+  validate_current_plan_contract "$plan_dir" "$mort_plan" ||
+    die "unsupported Lemurs contract: $mort_plan"
   if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
   fi
@@ -5081,7 +5371,7 @@ $(sed -n '1,$p' "$plan_file")
 --- Selected task ---
 $task_text
 
-Execute exactly this one task in a fresh session, then stop. File order is execution order. Do not work on later tasks. Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints; a legacy schema-1 task may omit it. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+Execute exactly this one task in a fresh session, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
 
 End your final response with exactly these five single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
@@ -5119,7 +5409,8 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
     parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
     parsed_learnings=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
     structured_result=1
-    if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
+    if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] ||
+       [ -z "$parsed_details" ] || [ -z "$parsed_learnings" ]; then
       structured_result=0
     fi
     [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
@@ -5132,6 +5423,9 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
     result_details=$parsed_details
     if [ "$agent_status" -ne 0 ]; then
       result_details="The coding agent exited with status $agent_status. $parsed_details"
+    elif [ "$structured_result" -ne 1 ]; then
+      result_outcome=retry
+      result_details="The coding agent returned malformed or missing outcome data. $parsed_details"
     elif [ "$mort_mode" = interactive ]; then
       printf 'Confirm task outcome (done/blocked/pending) [pending]: '
       IFS= read -r interactive_outcome || interactive_outcome=""
@@ -5142,15 +5436,10 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
         *) result_outcome=retry; result_details="Unrecognized confirmation; the task was left pending. $parsed_details" ;;
       esac
     else
-      if [ "$structured_result" -eq 1 ]; then
-        case "$parsed_outcome" in
-          done|blocked|retry) result_outcome=$parsed_outcome ;;
-          *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $parsed_details" ;;
-        esac
-      else
-        result_outcome=retry
-        result_details="The coding agent returned malformed or missing outcome data. $parsed_details"
-      fi
+      case "$parsed_outcome" in
+        done|blocked|retry) result_outcome=$parsed_outcome ;;
+        *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $parsed_details" ;;
+      esac
     fi
     rm -f "$MORT_TASK_OUTPUT_FILE"
     MORT_TASK_OUTPUT_FILE=""
@@ -5257,6 +5546,7 @@ latest_task_report() {
 
 report_details() {
   details_report=$1
+  validate_mort_report "$details_report" || return 1
   awk '
     /^## (Blocked|Retry) Details$/ { capture = 1; next }
     capture && /^## / { exit }
@@ -5264,7 +5554,10 @@ report_details() {
       if (text != "") text = text " "
       text = text $0
     }
-    END { if (text != "") print text }
+    END {
+      if (text != "") print text
+      else exit 1
+    }
   ' "$details_report"
 }
 
@@ -5280,17 +5573,24 @@ latest_julien_escalation() {
 
 maurice_escalation_evidence() {
   escalation_report=$1
-  printf '\n--- Retained Julien escalation evidence ---\n'
-  sed -n '1,$p' "$escalation_report"
   escalation_mort_report=$(sed -n 's/^Mort report: `\(.*\)`$/\1/p' "$escalation_report" | sed -n '1p')
   case "$escalation_mort_report" in
     "$ROOT"/.lemurs/plans/*/runs/*.md)
-      if [ -f "$escalation_mort_report" ]; then
-        printf '\n--- Triggering Mort evidence ---\n'
-        maurice_recovery_report "$escalation_mort_report"
-      fi
+      [ -f "$escalation_mort_report" ] || {
+        warn "Julien escalation references a missing Mort report"
+        return 1
+      }
+      validate_mort_report "$escalation_mort_report" || return 1
+      ;;
+    *)
+      warn "Julien escalation does not reference a current Mort report"
+      return 1
       ;;
   esac
+  printf '\n--- Retained Julien escalation evidence ---\n'
+  sed -n '1,$p' "$escalation_report"
+  printf '\n--- Triggering Mort evidence ---\n'
+  maurice_recovery_report "$escalation_mort_report"
   printf '\nUse this retained evidence to present the consequential unresolved decision to the user. Reinspect the repository where needed, then ask rather than inventing the missing preference.\n'
 }
 
@@ -5389,7 +5689,7 @@ $(sed -n '1,$p' "$JULIEN_PLAN_FILE")
 --- Selected task ---
 $task_text
 
-Execute exactly this one task in a fresh autonomous session, then stop. File order is execution order. Do not work on later tasks. Treat any supplied Approach as binding for behavior, architecture, interfaces, and constraints; a legacy schema-1 task may omit it. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+Execute exactly this one task in a fresh autonomous session, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
 
 End your final response with exactly these five single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
@@ -5411,7 +5711,8 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
   parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
   parsed_learnings=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
   julien_structured_result=1
-  if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] || [ -z "$parsed_details" ]; then
+  if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] ||
+     [ -z "$parsed_details" ] || [ -z "$parsed_learnings" ]; then
     julien_structured_result=0
   fi
   [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
@@ -5456,8 +5757,8 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
 }
 
 julien_run_maurice_recovery() {
-  validate_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" "lemurs: warning" || return 1
-  validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" || return 1
+  validate_plan_schema "$JULIEN_REVISION_FILE" "lemurs: warning" || return 1
+  validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY" || return 1
   validate_schema2_approaches "$JULIEN_REVISION_FILE" "lemurs: warning" || return 1
   rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || return 1
   JULIEN_RECOVERY_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-recovery.XXXXXX") || return 1
@@ -5527,8 +5828,6 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
   if [ "$julien_maurice_status" -ne 0 ]; then
-    restore_task_complexity "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" 2>/dev/null || true
-    set_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" 2>/dev/null || true
     cp "$JULIEN_RECOVERY_BACKUP" "$JULIEN_REVISION_FILE" 2>/dev/null || true
     rm -f "$JULIEN_RECOVERY_BACKUP"
     JULIEN_RECOVERY_BACKUP=""
@@ -5536,10 +5835,10 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   fi
   if [ ! -f "$JULIEN_REVISION_FILE" ] ||
     ! rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" ||
-    ! validate_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" "lemurs: warning" ||
-    ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY" ||
-    ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED" ||
-    ! validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" "$JULIEN_PLAN_SCHEMA" ||
+    ! validate_plan_schema "$JULIEN_REVISION_FILE" "lemurs: warning" ||
+    ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY" ||
+    ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED" ||
+    ! validate_draft_identity "$JULIEN_REVISION_FILE" "$JULIEN_PLAN" ||
     ! validate_schema2_approaches "$JULIEN_REVISION_FILE" "lemurs: warning"; then
     cp "$JULIEN_RECOVERY_BACKUP" "$JULIEN_REVISION_FILE" 2>/dev/null || true
     rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" 2>/dev/null || true
@@ -5618,13 +5917,13 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
 }
 
 julien_apply_revision() {
-  if ! validate_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" "lemurs: warning"; then
+  if ! validate_plan_schema "$JULIEN_REVISION_FILE" "lemurs: warning"; then
     return 1
   fi
-  if ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED_PRESENT" "$JULIEN_CREATED"; then
+  if ! validate_created_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_CREATED"; then
     return 1
   fi
-  if ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY_PRESENT" "$JULIEN_TASK_COMPLEXITY"; then
+  if ! validate_task_complexity_unchanged "$JULIEN_REVISION_FILE" "$JULIEN_TASK_COMPLEXITY"; then
     return 1
   fi
   rewrite_metadata "$JULIEN_REVISION_FILE" active "$(utc_iso)" || return 1
@@ -5665,6 +5964,11 @@ julien_run_autonomous_retrospective() {
   JULIEN_RETRO_CONFIDENCE=unknown
   JULIEN_RETRO_FAILURE_REASON=""
   JULIEN_RETRO_FAILURE_DECISION="Review the retained retrospective draft and decide whether the completion loop may continue."
+  retrospective_inventory=$(retrospective_friction_inventory) || {
+    JULIEN_RETRO_FAILURE_REASON="A current plan contains an unsupported Mort report contract."
+    return 1
+  }
+  retrospective_evidence=$(retrospective_evidence_inventory "$retrospective_plan_dir")
   if [ ! -f "$retrospective_file" ]; then
     create_retrospective_draft "$retrospective_plan_dir" "$retrospective_plan" || {
       JULIEN_RETRO_FAILURE_REASON="Lemurs could not create the autonomous retrospective draft."
@@ -5715,9 +6019,9 @@ Edit this file directly: $retrospective_file
 $(sed -n '1,$p' "$retrospective_file")
 
 --- Evidence inventory ---
-$(retrospective_evidence_inventory "$retrospective_plan_dir")
+$retrospective_evidence
 
-$(retrospective_friction_inventory)
+$retrospective_inventory
 
 --- Current repository state ---
 Git HEAD: $retrospective_head
@@ -6012,8 +6316,8 @@ julien_run_followup_maurice() {
   followup_file=$JULIEN_FOLLOWUP_FILE
   followup_created=$JULIEN_FOLLOWUP_CREATED
   validate_draft_identity "$followup_file" "$JULIEN_FOLLOWUP_PLAN" || return 1
-  validate_created_unchanged "$followup_file" 1 "$followup_created" || return 1
-  validate_task_complexity_unchanged "$followup_file" 1 "$JULIEN_TASK_COMPLEXITY" || return 1
+  validate_created_unchanged "$followup_file" "$followup_created" || return 1
+  validate_task_complexity_unchanged "$followup_file" "$JULIEN_TASK_COMPLEXITY" || return 1
 
   JULIEN_PROTECTED_PLAN_FILE=$JULIEN_PLAN_FILE
   JULIEN_PROTECTED_PLAN_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-parent.XXXXXX") || die "cannot protect completed parent plan"
@@ -6132,8 +6436,8 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
     return 1
   fi
   rewrite_metadata "$followup_file" draft "$(utc_iso)" || return 1
-  if ! validate_created_unchanged "$followup_file" 1 "$followup_created" ||
-     ! validate_task_complexity_unchanged "$followup_file" 1 "$JULIEN_TASK_COMPLEXITY" ||
+  if ! validate_created_unchanged "$followup_file" "$followup_created" ||
+     ! validate_task_complexity_unchanged "$followup_file" "$JULIEN_TASK_COMPLEXITY" ||
      ! validate_draft_identity "$followup_file" "$JULIEN_FOLLOWUP_PLAN"; then
     JULIEN_FOLLOWUP_FAILURE_REASON="Maurice produced an invalid follow-up plan draft."
     JULIEN_FOLLOWUP_FAILURE_DECISION="Correct the retained draft's identity, metadata, or structure before continuing."
@@ -6229,8 +6533,8 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
 }
 
 julien_activate_followup() {
-  if ! validate_created_unchanged "$JULIEN_FOLLOWUP_FILE" 1 "$JULIEN_FOLLOWUP_CREATED" ||
-     ! validate_task_complexity_unchanged "$JULIEN_FOLLOWUP_FILE" 1 "$JULIEN_TASK_COMPLEXITY"; then
+  if ! validate_created_unchanged "$JULIEN_FOLLOWUP_FILE" "$JULIEN_FOLLOWUP_CREATED" ||
+     ! validate_task_complexity_unchanged "$JULIEN_FOLLOWUP_FILE" "$JULIEN_TASK_COMPLEXITY"; then
     return 1
   fi
   rewrite_metadata "$JULIEN_FOLLOWUP_FILE" active "$(utc_iso)" || return 1
@@ -6248,9 +6552,7 @@ julien_switch_to_followup() {
   JULIEN_PLAN_DIR=$JULIEN_FOLLOWUP_DIR
   JULIEN_PLAN_FILE=$JULIEN_FOLLOWUP_FILE
   JULIEN_REVISION_FILE="$JULIEN_PLAN_DIR/revision.md"
-  JULIEN_CREATED_PRESENT=1
   JULIEN_CREATED=$JULIEN_FOLLOWUP_CREATED
-  JULIEN_TASK_COMPLEXITY_PRESENT=1
   JULIEN_TASK_COMPLEXITY=$(effective_task_complexity "$JULIEN_PLAN_FILE")
   JULIEN_GENERATION=$JULIEN_FOLLOWUP_GENERATION
   JULIEN_CURRENT_TASK=""
@@ -6447,6 +6749,25 @@ cmd_julien() {
     JULIEN_PLAN=$CHOSEN_PLAN
   fi
   validate_plan_name "$JULIEN_PLAN"
+  require_current_plan_contract "$JULIEN_PLAN"
+  julien_preflight_dir="$ROOT/.lemurs/plans/$JULIEN_PLAN"
+  julien_preflight_file="$julien_preflight_dir/plan.md"
+  if [ "$JULIEN_RETRO" -eq 1 ]; then
+    retrospective_friction_inventory >/dev/null ||
+      die "unsupported Mort report contract in a current plan"
+  elif select_task "$julien_preflight_file" && [ "$TASK_STATUS" = blocked ] &&
+       latest_task_report "$julien_preflight_dir/runs" "$TASK_ID"; then
+    validate_mort_report "$LATEST_TASK_REPORT" "$JULIEN_PLAN" ||
+      die "unsupported Mort report contract: ${LATEST_TASK_REPORT#"$ROOT"/}"
+  fi
+  if [ -f "$julien_preflight_dir/revision.md" ]; then
+    julien_preflight_created=$(frontmatter_value "$julien_preflight_file" created 2>/dev/null || true)
+    julien_preflight_complexity=$(effective_task_complexity "$julien_preflight_file")
+    validate_current_revision_candidate "$julien_preflight_dir/revision.md" "$JULIEN_PLAN" >/dev/null 2>&1 &&
+      validate_created_unchanged "$julien_preflight_dir/revision.md" "$julien_preflight_created" >/dev/null 2>&1 &&
+      validate_task_complexity_unchanged "$julien_preflight_dir/revision.md" "$julien_preflight_complexity" >/dev/null 2>&1 ||
+      die "unsupported Lemurs contract: revision candidate for $JULIEN_PLAN"
+  fi
   [ -z "$JULIEN_AGENT" ] || validate_setting agent "$JULIEN_AGENT"
   resolve_setting agent "$JULIEN_AGENT"
   JULIEN_AGENT=$RESOLVED_VALUE
@@ -6482,14 +6803,11 @@ cmd_julien() {
   else
     [ "$julien_initial_status" = active ] || die "Julien accepts active plans only"
   fi
-  validate_active_plan "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" || die "active plan failed validation"
-  JULIEN_PLAN_SCHEMA=$(plan_schema "$JULIEN_PLAN_FILE")
-  JULIEN_CREATED_PRESENT=0
-  JULIEN_CREATED=""
-  if JULIEN_CREATED=$(frontmatter_value "$JULIEN_PLAN_FILE" created 2>/dev/null); then JULIEN_CREATED_PRESENT=1; fi
-  JULIEN_TASK_COMPLEXITY_PRESENT=0
+  validate_current_plan_contract "$JULIEN_PLAN_DIR" "$JULIEN_PLAN" ||
+    die "unsupported Lemurs contract: $JULIEN_PLAN"
+  JULIEN_CREATED=$(frontmatter_value "$JULIEN_PLAN_FILE" created 2>/dev/null) ||
+    die "unsupported Lemurs contract: $JULIEN_PLAN"
   JULIEN_TASK_COMPLEXITY=$(effective_task_complexity "$JULIEN_PLAN_FILE")
-  if frontmatter_value "$JULIEN_PLAN_FILE" task_complexity >/dev/null 2>&1; then JULIEN_TASK_COMPLEXITY_PRESENT=1; fi
   julien_initialize_lineage
   if [ "$JULIEN_COMMIT" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
@@ -6653,7 +6971,8 @@ cmd_julien() {
     else
       if latest_task_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_TASK_ID"; then
         JULIEN_BLOCKER_REPORT=$LATEST_TASK_REPORT
-        JULIEN_MORT_DETAILS=$(report_details "$JULIEN_BLOCKER_REPORT")
+        JULIEN_MORT_DETAILS=$(report_details "$JULIEN_BLOCKER_REPORT") ||
+          die "unsupported Mort report contract: ${JULIEN_BLOCKER_REPORT#"$ROOT"/}"
       else
         JULIEN_BLOCKER_REPORT=""
         JULIEN_MORT_DETAILS="The task was already blocked and has no retained Mort report."
@@ -6678,7 +6997,6 @@ cmd_julien() {
     if [ ! -f "$JULIEN_REVISION_FILE" ]; then
       cp "$JULIEN_PLAN_FILE" "$JULIEN_REVISION_FILE" || die "cannot create recovery revision"
     fi
-    set_plan_schema "$JULIEN_REVISION_FILE" "$JULIEN_PLAN_SCHEMA" || die "cannot preserve recovery revision schema"
     rewrite_metadata "$JULIEN_REVISION_FILE" draft "$(utc_iso)" || die "cannot normalize recovery revision"
     JULIEN_REVIEW_RESPONSES=0
     if ! julien_run_maurice_recovery; then

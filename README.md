@@ -2,7 +2,7 @@
 
 Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execution. It wraps the installed Codex or Claude Code CLI; it does not use provider APIs.
 
-Maurice runs structured planning meetings inside a Git repository. Every unfinished task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Julien adds an autonomous recovery cycle: it runs Mort, asks Maurice for a narrow recovery revision when a task blocks, reviews that proposal independently, and resumes execution only after an evidence-backed approval. Plans and retained reports live in the gitignored `.lemurs/` directory.
+Maurice runs structured planning meetings inside a Git repository. Every task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Julien adds an autonomous recovery cycle: it runs Mort, asks Maurice for a narrow recovery revision when a task blocks, reviews that proposal independently, and resumes execution only after an evidence-backed approval. Plans and retained reports live in the gitignored `.lemurs/` directory.
 
 After a plan completes, `lemurs maurice PLAN --retro` runs an evidence-led review of whether the goal was actually achieved. The completed plan stays immutable regardless of the verdict.
 
@@ -25,6 +25,12 @@ git pull --ff-only
 ./install.sh
 lemurs --version
 ```
+
+### Upgrading to 2.0
+
+Lemurs 2.0 is a deliberate current-contract cutoff. Operational workflows accept only schema-2 plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
+
+Explicitly selecting an unsupported plan for Maurice, Mort, Julien, restart, or retrospective work fails before plan mutation or provider launch. `--latest` and operational choosers ignore unsupported plans. `list-plans` identifies them as `[unsupported]`, while an explicit `delete-plan PLAN` can still remove them.
 
 ## Start a repository
 
@@ -55,13 +61,13 @@ lemurs maurice email-registration --task-complexity normal
 lemurs maurice --latest --task-complexity high
 ```
 
-`low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Maurice, or Julien provider models and reasoning effort. Every schema-2 unfinished task requires at least one nested `Approach` item regardless of profile. Existing plans preserve their profile when the option is omitted; legacy schema-1 plans without the field behave as `normal`.
+`low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Maurice, or Julien provider models and reasoning effort. Every task, including a completed task, requires at least one nested `Approach` item regardless of profile. Existing current plans preserve their required profile when the option is omitted.
 
 New Maurice drafts use plan schema 2. Maurice inspects relevant code, tests, configuration, instructions, documentation, and focused non-mutating checks before interrupting the user only for consequential uncertainty. Each task approach captures stable implementation intent, meaningful component or interface anchors, sequencing, compatibility and failure constraints, and testing—not line numbers or an exhaustive file list. Shared architecture belongs under `Decisions`; task-specific implementation belongs under `Approach`. Before one final approval request, Maurice walks through scope, decisions, task order, approaches, risks, and verification.
 
 Under `## Tasks`, every task header uses exactly `### TNNN [pending|done|blocked] Title`, with three digits, a non-empty title, and file order matching execution order. Level-three headings are reserved for tasks and are invalid everywhere else; use task fields, nested bullets, or lower-level headings for task details.
 
-Schema-1 active and completed plans remain executable and retrospectable without migration. Opening a schema-1 draft or an interactive revision candidate with Maurice upgrades the candidate to schema 2; every unfinished task must gain a valid approach before activation, while completed task sections remain byte-for-byte unchanged. Autonomous Julien recovery instead preserves the active plan's schema.
+Schema 2 is the only supported plan contract. Schema-1 plans and candidates are not executable, retrospectable, restartable, or eligible for follow-up creation, and opening them never triggers migration.
 
 ## Interactive follow-up plans
 
@@ -77,7 +83,7 @@ lemurs maurice --follow-up
 
 Follow-up ancestry is structural, not a failure verdict. Interactive Maurice receives the validated root, completed immediate parent, lineage, and selected source retrospective, but the human may approve related work beyond the parent's acceptance criteria or the root's original scope. Bug fixes, enhancements, acceptance shortfalls, and other related work therefore use the same `--follow-up` workflow rather than a separate bug-fix mode.
 
-New interactive drafts retain editable `history/origin-candidate.md` metadata. Maurice may change only `source_retrospective`, either leaving it `none` or choosing one exact value from the supplied inventory of archived, completed retrospectives belonging to the immediate parent and materially supporting the work. A live `retrospective.md` report is not eligible. No verdict gate applies. Activation validates the candidate under the current retrospective rules and atomically promotes it to read-only `history/origin.md`; an invalid edit to the optional source is discarded so an otherwise valid, explicitly approved transition can continue, while any structural lineage mutation restores the last valid candidate and leaves the plan in draft. Later lineage checks verify that an authoritative origin's unique, non-symlink archive still belongs to its recorded parent and remains completed, without retroactively applying newer report-body requirements. Julien-created origins remain immutable and require their archived retrospective, while retained Julien follow-up drafts can be resumed with ordinary `lemurs maurice PLAN`.
+New interactive drafts retain editable `history/origin-candidate.md` metadata. Maurice may change only `source_retrospective`, either leaving it `none` or choosing one exact value from the supplied inventory of archived, completed retrospectives belonging to the immediate parent and materially supporting the work. A live `retrospective.md` report is not eligible. No verdict gate applies. Activation validates the candidate under the current retrospective rules and atomically promotes it to read-only `history/origin.md`; an invalid edit to the optional source is discarded so an otherwise valid, explicitly approved transition can continue, while any structural lineage mutation restores the last valid candidate and leaves the plan in draft. Later lineage checks fully validate that an authoritative origin's unique, non-symlink archived retrospective still satisfies the current report contract and belongs to its recorded completed parent. Julien-created origins remain immutable and require their archived retrospective, while retained Julien follow-up drafts can be resumed with ordinary `lemurs maurice PLAN`.
 
 ## Completed-plan retrospectives
 
@@ -92,7 +98,7 @@ Retrospective selection is completed-only. This mode rejects `--new` and `--task
 
 Maurice inspects the plan history and implementation before opening with a provisional verdict. It focuses discussion on acceptance exceptions, consequential revisions, blockers, uncertain decisions, and evidence gaps; focused checks are run only when retained evidence is missing, stale, or contradictory. It distinguishes the completion checkpoint from later Git drift and asks for explicit approval before finalizing. A draft is resumable at `.lemurs/plans/PLAN/retrospective.md`. After approval, Lemurs validates it and archives a read-only, collision-safe timestamped report under `.lemurs/plans/PLAN/retrospectives/`. A later invocation starts an independent retrospective.
 
-Each retrospective also receives a compact repository-wide operational inventory of all retained live and restarted-execution Mort reports. It totals outcomes, groups repeated attempts by plan, execution, and task, identifies provider-success attempts that became retries because the result contract was missing, and groups structured repository learnings with counts and evidence paths. This wider evidence may inform `Lessons` only. The selected plan's current live execution remains the sole boundary for its verdict, confidence, acceptance classifications, and next step.
+Each retrospective also receives a compact repository-wide operational inventory of retained live and restarted-execution Mort reports. Entire unsupported plans are omitted and their count is disclosed. Every report inside an otherwise current plan must satisfy the current Mort report structure; an unsupported report stops the retrospective instead of being partially interpreted. The inventory totals outcomes, groups repeated attempts by plan, execution, and task, identifies provider-success attempts that became retries because the result contract was missing, and groups structured repository learnings with counts and evidence paths. This wider evidence may inform `Lessons` only. The selected plan's current live execution remains the sole boundary for its verdict, confidence, acceptance classifications, and next step.
 
 Under `Lessons`, Maurice must record either `Repository guidance candidate: none` or a copy-ready fenced Markdown candidate. A candidate is allowed only when current repository inspection confirms it is still applicable and it has repeated evidence or one materially costly incident. Maurice never applies the recommendation automatically. In an interactive retrospective, the user may explicitly ask Maurice to edit `.lemurs/instructions.md`, and Lemurs separately confirms the resulting diff after the session; autonomous retrospectives never retain such edits.
 
@@ -100,7 +106,7 @@ Verdicts are `achieved`, `partially-achieved`, `not-achieved`, or `inconclusive`
 
 That last rule applies to interactive `maurice --retro`. With the explicit `julien --retro` option, Maurice instead leaves an autonomous audit in draft, Lemurs validates its structure, acceptance totals, and verdict coherence, and Lemurs archives it itself. High- or medium-confidence `achieved` closes successfully. High- or medium-confidence `partially-achieved` or `not-achieved` can enter the separately reviewed follow-up flow. Any low-confidence or `inconclusive` result escalates.
 
-Connected plan evidence begins at activation:
+Connected plan evidence is mandatory from activation:
 
 ```text
 history/activation.md
@@ -113,7 +119,7 @@ history/revisions/REVISION-ID/
 history/completion.md
 ```
 
-Interactive Maurice revisions retain a material change summary and rationale. Julien recovery records link the triggering Mort report and retain each Maurice proposal, Julien verdict and feedback item, and the applied snapshot or escalation outcome. Completion checkpoints record time, Git HEAD, worktree state, and relevant report and commit references. A dirty completion checkpoint explicitly notes that Git alone cannot reconstruct the exact uncommitted delivery. Legacy completed plans remain reviewable on a best-effort basis with their missing history called out.
+Interactive Maurice revisions retain a material change summary and rationale. Julien recovery records link the triggering Mort report and retain each Maurice proposal, Julien verdict and feedback item, and the applied snapshot or escalation outcome. Completion checkpoints record time, Git HEAD, worktree state, and relevant report and commit references. A dirty completion checkpoint explicitly notes that Git alone cannot reconstruct the exact uncommitted delivery. Active and completed plans without a valid activation snapshot are unsupported; completed plans also require a valid completion checkpoint.
 
 ## Restarting a plan
 
@@ -127,7 +133,7 @@ lemurs restart-plan email-registration --yes
 
 Restarting always resets every task to `pending`, changes the live plan to `active`, updates its `updated` timestamp, and creates a fresh activation snapshot. It preserves the plan schema, name, `created` timestamp, task-complexity profile, approved content, and stable task IDs. An outstanding `revision.md`, retrospective draft, or other unapplied candidate is archived and is never applied by restart.
 
-The replaced live execution is retained read-only under `.lemurs/plans/PLAN/executions/N/`. The first restart treats a legacy live plan as execution 1; subsequent restarts archive executions 2, 3, and so on without nesting or overwriting earlier archives. Each archive keeps the prior plan, activation and revision history, Mort reports, Julien reviews, completion evidence, retrospectives, drafts, and their relative evidence links together. The new live execution contains only the reset plan, an empty run area, its fresh activation, immutable follow-up origin when applicable, and collision-safe restart records under `history/restarts/`.
+The replaced live execution is retained read-only under `.lemurs/plans/PLAN/executions/N/`. Restarts archive executions 1, 2, 3, and so on without nesting or overwriting earlier archives. Each archive keeps the prior plan, activation and revision history, Mort reports, Julien reviews, completion evidence, retrospectives, drafts, and their relative evidence links together. The new live execution contains only the reset plan, an empty run area, its fresh activation, immutable follow-up origin when applicable, and collision-safe restart records under `history/restarts/`.
 
 Normal Maurice, Mort, and Julien work uses only the live execution. Prior reports, reviews, completion checkpoints, retrospectives, and drafts under `executions/N/` do not affect task selection, recovery, completion, or a new retrospective verdict. Retained Mort reports may appear only in the repository-wide retrospective friction inventory as operational lesson evidence. Follow-up origin is plan identity rather than execution evidence, so it remains live across restarts. Existing descendants can still resolve a source retrospective after the parent execution containing it is archived.
 
@@ -246,7 +252,7 @@ blocked before Mort would launch a provider records `not run` in its retained
 report instead. Successful run totals aggregate token categories only when every
 started session provides that category; context remaining is not aggregated.
 
-Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable repository-specific execution facts and corrected setup or verification paths discovered after avoidable detours. Generic advice and task-specific implementation details do not belong there; `none` is valid. Every new run report contains `## Repository Learnings` for `done`, `retry`, and `blocked` outcomes. For compatibility with older providers and fixtures, omitting this field does not invalidate an otherwise complete result or force a retry; the report records `None reported`. Existing reports without the section remain readable.
+Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable repository-specific execution facts and corrected setup or verification paths discovered after avoidable detours. Generic advice and task-specific implementation details do not belong there; `none` is valid. All five Mort result fields are required in autonomous and interactive execution, so omitting `LEMURS_LEARNINGS` makes the attempt a retry. Every new run report contains `## Repository Learnings` for `done`, `retry`, and `blocked` outcomes. Reports missing this or any other required identity, outcome, telemetry, summary, or verification field are unsupported when consumed.
 
 TTY decoration is conservative. Capable UTF-8 terminals may receive restrained
 color and status symbols; `NO_COLOR`, redirected output, `TERM=dumb`, and
@@ -292,11 +298,11 @@ Without a plan argument, Maurice, Mort, Julien, `restart-plan`, and `delete-plan
 
 Lock contention is fail-fast. Normal Maurice planning locks only its target plan, so meetings for different plans may overlap each other and may run while Mort or Julien works on another plan. Interactive follow-up planning holds the validated root, immediate-parent, and generated-child plan locks in stable ancestry order without taking the repository execution lock, so unrelated plan families remain available. A Maurice retrospective holds both the repository execution lock and its target plan lock so the audited repository state cannot change through Mort or Julien during the meeting. Mort and Julien also hold both locks for their complete run: they remain mutually exclusive across the repository, and Maurice cannot open the plan they are executing. Initialization and project configuration require the repository lock. Direct restart and deletion require both the repository lock and their target plan lock. The repository execution owner remains available at `.lemurs/.lock/pid` for `lemurs follow`, while per-plan owners are recorded under `.lemurs/.locks/plans/PLAN/pid`. Maurice-requested deletion still asks for confirmation; if execution owns the repository lock, Lemurs restores a valid draft candidate and retains the plan.
 
-`list-plans` prints plans from newest to oldest by creation time. Repeat `--status` to include any of several statuses, such as `lemurs list-plans --status draft --status completed`; without filters, it includes every plan. Legacy plans without creation metadata use their last-updated time for ordering.
+`list-plans` prints supported plans from newest to oldest by creation time as `NAME [STATUS]`, then prints unsupported plans alphabetically as `NAME [unsupported]`. Repeat `--status` to include any of several current statuses, such as `lemurs list-plans --status draft --status completed`; status filters apply only to supported plans.
 
 The underlying coding agent identifies itself as Maurice during planning, Mort during implementation, and Julien during recovery review; Lemurs does not assign a role name or persona to the user. Maurice opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Maurice saves unfinished meetings as drafts and asks for approval inside the meeting. Once Maurice marks a plan or interactive revision active, Lemurs validates and applies it without a duplicate CLI approval prompt. Active-plan candidates use `revision.md`, retained candidates are normalized to draft, and completed task sections remain immutable. Mort treats each approved approach as binding for behavior, architecture, interfaces, and constraints, while adapting harmless repository drift in names, paths, or local mechanics and reporting that adaptation. Material divergence requiring a consequential decision is a blocker. Autonomous Maurice recovery proposals remain drafts until Julien approves them. If you explicitly ask Maurice to delete the current plan, Lemurs retains the separate destructive confirmation. Mort and Julien accept active plans only and never skip a blocked task.
 
-`delete-plan` removes a plan created in collaboration with Maurice. It accepts draft, active, and completed plans and asks for confirmation before permanently removing the plan, its live data, and every archived execution; pass `--yes` (or `-y`) to skip confirmation in scripts. Follow-up plans remain independently named plans, so delete a lineage in the order you intend.
+`delete-plan` removes a plan created in collaboration with Maurice. Explicit names may identify supported or unsupported plans, and its chooser exposes both; `delete-plan --latest` considers current-contract plans only. Deletion asks for confirmation before permanently removing the plan, its live data, and every archived execution; pass `--yes` (or `-y`) to skip confirmation in scripts. Follow-up plans remain independently named plans, so delete a lineage in the order you intend.
 
 ## Test
 
@@ -326,5 +332,5 @@ finish and return success before claiming full-suite verification; it prints
 and watches the exact dispatched run and shows failed-step logs on failure.
 
 Run relevant focused checks manually in Windows Git Bash after installation
-changes or Windows-specific work. Linux compatibility is best-effort in v1; no
+changes or Windows-specific work. Linux compatibility is best-effort; no
 multi-platform CI matrix is maintained.
