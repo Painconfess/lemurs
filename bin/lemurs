@@ -14,6 +14,9 @@ RESOLVED_VALUE=""
 RESOLVED_SOURCE=""
 CODEX_EFFECTIVE_MODEL=""
 CODEX_DEFAULT_REASONING_EFFORT=""
+ROLE_LAUNCH_EFFORT=""
+ROLE_MODEL_DISPLAY=""
+ROLE_EFFORT_DISPLAY=""
 FOLLOW_TAIL_PID=""
 FOLLOW_RELAY_PID=""
 FOLLOW_TEMP_DIR=""
@@ -21,6 +24,12 @@ FOLLOW_CAPTURE_OPEN=0
 MORT_OUTPUT_FILE=""
 RUN_EVENT_FILE=""
 MORT_TASK_OUTPUT_FILE=""
+MORT_PARSED_OUTCOME=""
+MORT_PARSED_SUMMARY=""
+MORT_PARSED_VERIFICATION=""
+MORT_PARSED_DETAILS=""
+MORT_PARSED_LEARNINGS=""
+MORT_STRUCTURED_RESULT=0
 RUN_DIRECT_VERBOSE=0
 ROLE_OUTPUT_FILE=""
 JULIEN_RECOVERY_BACKUP=""
@@ -51,6 +60,11 @@ RETROSPECTIVE_CONTROL_AFTER=""
 RETROSPECTIVE_PLAN_FILE=""
 RETROSPECTIVE_REPORT_FILE=""
 RETROSPECTIVE_KEEP_REPORT=0
+RETROSPECTIVE_PLAN_CHANGED=0
+RETROSPECTIVE_REPORT_REMOVED=0
+RETROSPECTIVE_TRACKED_CHANGED=0
+RETROSPECTIVE_CONTROL_CHANGED=0
+RETROSPECTIVE_UNEXPECTED=0
 JULIEN_PROTECTED_PLAN_BACKUP=""
 JULIEN_PROTECTED_PLAN_FILE=""
 JULIEN_EDITABLE_BACKUP=""
@@ -618,6 +632,11 @@ cleanup_retrospective() {
   RETROSPECTIVE_PLAN_FILE=""
   RETROSPECTIVE_REPORT_FILE=""
   RETROSPECTIVE_KEEP_REPORT=0
+  RETROSPECTIVE_PLAN_CHANGED=0
+  RETROSPECTIVE_REPORT_REMOVED=0
+  RETROSPECTIVE_TRACKED_CHANGED=0
+  RETROSPECTIVE_CONTROL_CHANGED=0
+  RETROSPECTIVE_UNEXPECTED=0
 }
 
 cleanup_julien_protection() {
@@ -2177,7 +2196,37 @@ build_base_prompt() {
   append_private_repository_instructions
 }
 
+build_mort_task_prompt() {
+  local selected_agent=$1
+  local plan_file=$2
+  local plan_name=$3
+  local task_id=$4
+  local task_title=$5
+  local session_kind=$6
+  local task_text
+  task_text=$(task_section "$plan_file" "$task_id")
+  build_base_prompt mort "$selected_agent"
+  PROMPT="$PROMPT
+
+--- Active plan ---
+$(sed -n '1,$p' "$plan_file")
+
+--- Selected task ---
+$task_text
+
+Execute exactly this one task in a fresh $session_kind, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+
+End your final response with exactly these five single-line fields:
+LEMURS_OUTCOME: done|blocked|retry
+LEMURS_SUMMARY: concise implementation summary
+LEMURS_VERIFICATION: commands run and results
+LEMURS_DETAILS: blocker or retry details, or none
+LEMURS_LEARNINGS: concise durable repository-specific execution facts and corrected setup/verification path, or none"
+  SESSION_PROMPT="Work only on $plan_name $task_id: $task_title"
+}
+
 run_maurice_agent() {
+  local private_agent_status
   protect_private_instructions || return 1
   run_maurice_agent_unprotected "$@"
   private_agent_status=$?
@@ -2198,31 +2247,30 @@ run_maurice_agent() {
 }
 
 run_maurice_agent_unprotected() {
-  selected_agent=$1
-  selected_model=$2
-  selected_reasoning_effort=$3
+  local selected_agent=$1
+  local selected_model=$2
+  local selected_reasoning_effort=$3
+  local -a provider_args
   if [ "$selected_agent" = codex ]; then
     command -v codex >/dev/null 2>&1 || die "Codex CLI is not installed"
-    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-      codex -c "developer_instructions=$PROMPT"
-    elif [ "$selected_model" = default ]; then
-      codex -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT"
-    elif [ "$selected_reasoning_effort" = default ]; then
-      codex --model "$selected_model" -c "developer_instructions=$PROMPT"
-    else
-      codex --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" -c "developer_instructions=$PROMPT"
+    provider_args=(codex)
+    if [ "$selected_model" != default ]; then
+      provider_args+=(--model "$selected_model")
     fi
+    if [ "$selected_reasoning_effort" != default ]; then
+      provider_args+=(-c "model_reasoning_effort=$selected_reasoning_effort")
+    fi
+    "${provider_args[@]}" -c "developer_instructions=$PROMPT"
   else
     command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not installed"
-    if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-      claude --append-system-prompt "$PROMPT"
-    elif [ "$selected_model" = default ]; then
-      claude --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT"
-    elif [ "$selected_reasoning_effort" = default ]; then
-      claude --model "$selected_model" --append-system-prompt "$PROMPT"
-    else
-      claude --model "$selected_model" --effort "$selected_reasoning_effort" --append-system-prompt "$PROMPT"
+    provider_args=(claude)
+    if [ "$selected_model" != default ]; then
+      provider_args+=(--model "$selected_model")
     fi
+    if [ "$selected_reasoning_effort" != default ]; then
+      provider_args+=(--effort "$selected_reasoning_effort")
+    fi
+    "${provider_args[@]}" --append-system-prompt "$PROMPT"
   fi
 }
 
@@ -2462,6 +2510,58 @@ capture_plan_control_state() {
       cksum "$control_file"
     done
   } >"$control_output"
+}
+
+begin_retrospective_protection() {
+  local plan_file=$1
+  local report_file=$2
+  local temp_scope=$3
+  RETROSPECTIVE_PLAN_FILE=$plan_file
+  RETROSPECTIVE_REPORT_FILE=$report_file
+  RETROSPECTIVE_KEEP_REPORT=1
+  RETROSPECTIVE_PLAN_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-$temp_scope-plan.XXXXXX") || die "cannot protect completed plan"
+  RETROSPECTIVE_REPORT_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-$temp_scope-report.XXXXXX") || die "cannot protect retrospective draft"
+  RETROSPECTIVE_TRACKED_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-$temp_scope-tracked-before.XXXXXX") || die "cannot capture worktree state"
+  RETROSPECTIVE_TRACKED_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-$temp_scope-tracked-after.XXXXXX") || die "cannot capture worktree state"
+  RETROSPECTIVE_CONTROL_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-$temp_scope-control-before.XXXXXX") || die "cannot capture Lemurs state"
+  RETROSPECTIVE_CONTROL_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-$temp_scope-control-after.XXXXXX") || die "cannot capture Lemurs state"
+  cp "$plan_file" "$RETROSPECTIVE_PLAN_BACKUP" || die "cannot protect completed plan"
+  cp "$report_file" "$RETROSPECTIVE_REPORT_BACKUP" || die "cannot protect retrospective draft"
+  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_BEFORE"
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_BEFORE" "$report_file"
+}
+
+audit_retrospective_protection() {
+  local plan_file=$RETROSPECTIVE_PLAN_FILE
+  local report_file=$RETROSPECTIVE_REPORT_FILE
+  local replacement
+  RETROSPECTIVE_PLAN_CHANGED=0
+  RETROSPECTIVE_REPORT_REMOVED=0
+  RETROSPECTIVE_TRACKED_CHANGED=0
+  RETROSPECTIVE_CONTROL_CHANGED=0
+  RETROSPECTIVE_UNEXPECTED=0
+  if [ ! -f "$plan_file" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$plan_file"; then
+    RETROSPECTIVE_PLAN_CHANGED=1
+    replacement="$plan_file.replacement.$$"
+    cp "$RETROSPECTIVE_PLAN_BACKUP" "$replacement" &&
+      mv -f "$replacement" "$plan_file" ||
+      die "cannot restore immutable completed plan"
+  fi
+  if [ ! -f "$report_file" ]; then
+    RETROSPECTIVE_REPORT_REMOVED=1
+    cp "$RETROSPECTIVE_REPORT_BACKUP" "$report_file" ||
+      die "cannot restore retrospective draft"
+  fi
+  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_AFTER"
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_AFTER" "$report_file"
+  if ! cmp -s "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER"; then
+    RETROSPECTIVE_TRACKED_CHANGED=1
+    RETROSPECTIVE_UNEXPECTED=1
+  fi
+  if ! cmp -s "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER"; then
+    RETROSPECTIVE_CONTROL_CHANGED=1
+    RETROSPECTIVE_UNEXPECTED=1
+  fi
 }
 
 retrospective_evidence_inventory() {
@@ -3067,19 +3167,7 @@ cmd_maurice_retrospective() {
   retrospective_created=$(frontmatter_value "$retrospective_file" created 2>/dev/null || true)
   validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created" || die "retrospective draft failed validation"
 
-  RETROSPECTIVE_PLAN_FILE=$retrospective_plan_file
-  RETROSPECTIVE_REPORT_FILE=$retrospective_file
-  RETROSPECTIVE_KEEP_REPORT=1
-  RETROSPECTIVE_PLAN_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-plan.XXXXXX") || die "cannot protect completed plan"
-  RETROSPECTIVE_REPORT_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-report.XXXXXX") || die "cannot protect retrospective draft"
-  RETROSPECTIVE_TRACKED_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-tracked-before.XXXXXX") || die "cannot capture worktree state"
-  RETROSPECTIVE_TRACKED_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-tracked-after.XXXXXX") || die "cannot capture worktree state"
-  RETROSPECTIVE_CONTROL_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-control-before.XXXXXX") || die "cannot capture Lemurs state"
-  RETROSPECTIVE_CONTROL_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-retrospective-control-after.XXXXXX") || die "cannot capture Lemurs state"
-  cp "$retrospective_plan_file" "$RETROSPECTIVE_PLAN_BACKUP" || die "cannot protect completed plan"
-  cp "$retrospective_file" "$RETROSPECTIVE_REPORT_BACKUP" || die "cannot protect retrospective draft"
-  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_BEFORE"
-  capture_plan_control_state "$RETROSPECTIVE_CONTROL_BEFORE" "$retrospective_file"
+  begin_retrospective_protection "$retrospective_plan_file" "$retrospective_file" retrospective
 
   retrospective_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
   [ -n "$retrospective_head" ] || retrospective_head=unavailable
@@ -3114,31 +3202,23 @@ This is a completed-plan retrospective meeting. Inspect the required activation 
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
 
-  retrospective_plan_changed=0
-  if [ ! -f "$retrospective_plan_file" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_plan_file"; then
-    retrospective_plan_changed=1
-    retrospective_replacement="$retrospective_plan_file.replacement.$$"
-    cp "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_replacement" && mv -f "$retrospective_replacement" "$retrospective_plan_file" || die "cannot restore immutable completed plan"
+  audit_retrospective_protection
+  if [ "$RETROSPECTIVE_PLAN_CHANGED" -eq 1 ]; then
     warn "Maurice changed the immutable completed plan; plan.md was restored"
   fi
-  if [ ! -f "$retrospective_file" ]; then
-    cp "$RETROSPECTIVE_REPORT_BACKUP" "$retrospective_file" || die "cannot restore retrospective draft"
+  if [ "$RETROSPECTIVE_REPORT_REMOVED" -eq 1 ]; then
     warn "Maurice removed the retrospective draft; the prior draft was restored"
     retrospective_agent_status=1
   fi
-  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_AFTER"
-  capture_plan_control_state "$RETROSPECTIVE_CONTROL_AFTER" "$retrospective_file"
-  retrospective_unexpected=0
-  if ! cmp -s "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER"; then
-    retrospective_unexpected=1
+  if [ "$RETROSPECTIVE_TRACKED_CHANGED" -eq 1 ]; then
     warn "Maurice made unexpected tracked-worktree changes; they were preserved for inspection"
     git -C "$ROOT" status --short --untracked-files=no >&2 2>/dev/null || true
   fi
-  if ! cmp -s "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER"; then
-    retrospective_unexpected=1
+  if [ "$RETROSPECTIVE_CONTROL_CHANGED" -eq 1 ]; then
     warn "Maurice changed Lemurs data outside retrospective.md; those changes were preserved for inspection"
   fi
-  if [ "$retrospective_agent_status" -ne 0 ] || [ "$retrospective_plan_changed" -eq 1 ] || [ "$retrospective_unexpected" -eq 1 ]; then
+  if [ "$retrospective_agent_status" -ne 0 ] || [ "$RETROSPECTIVE_PLAN_CHANGED" -eq 1 ] ||
+     [ "$RETROSPECTIVE_UNEXPECTED" -eq 1 ]; then
     warn "retrospective draft was retained for the next Maurice session"
     cleanup_retrospective
     release_lock
@@ -3238,46 +3318,45 @@ normalize_autonomous_session() {
 }
 
 run_structured_codex() {
-  selected_model=$1
-  selected_reasoning_effort=$2
-  selected_access=$3
+  local selected_model=$1
+  local selected_reasoning_effort=$2
+  local selected_access=$3
+  local -a provider_args
+  provider_args=(exec --json)
+  if [ "$selected_model" != default ]; then
+    provider_args+=(--model "$selected_model")
+  fi
+  if [ "$selected_reasoning_effort" != default ]; then
+    provider_args+=(-c "model_reasoning_effort=$selected_reasoning_effort")
+  fi
   if [ "$selected_access" = read ]; then
-    sandbox_args="--sandbox read-only"
+    provider_args+=(--sandbox read-only)
   else
-    sandbox_args="-c sandbox_workspace_write.network_access=true"
+    provider_args+=(-c sandbox_workspace_write.network_access=true)
   fi
-  if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-    codex exec --json $sandbox_args "$PROMPT"
-  elif [ "$selected_model" = default ]; then
-    codex exec --json -c "model_reasoning_effort=$selected_reasoning_effort" $sandbox_args "$PROMPT"
-  elif [ "$selected_reasoning_effort" = default ]; then
-    codex exec --json --model "$selected_model" $sandbox_args "$PROMPT"
-  else
-    codex exec --json --model "$selected_model" -c "model_reasoning_effort=$selected_reasoning_effort" $sandbox_args "$PROMPT"
-  fi
+  codex "${provider_args[@]}" "$PROMPT"
 }
 
 run_structured_claude() {
-  selected_model=$1
-  selected_reasoning_effort=$2
-  selected_access=$3
+  local selected_model=$1
+  local selected_reasoning_effort=$2
+  local selected_access=$3
+  local -a provider_args
+  provider_args=(--output-format stream-json --verbose)
   if [ "$selected_access" = read ]; then
-    access_args="--permission-mode plan"
-  else
-    access_args=""
+    provider_args+=(--permission-mode plan)
   fi
-  if [ "$selected_model" = default ] && [ "$selected_reasoning_effort" = default ]; then
-    claude --output-format stream-json --verbose $access_args -p "$PROMPT"
-  elif [ "$selected_model" = default ]; then
-    claude --output-format stream-json --verbose $access_args --effort "$selected_reasoning_effort" -p "$PROMPT"
-  elif [ "$selected_reasoning_effort" = default ]; then
-    claude --output-format stream-json --verbose $access_args --model "$selected_model" -p "$PROMPT"
-  else
-    claude --output-format stream-json --verbose $access_args --model "$selected_model" --effort "$selected_reasoning_effort" -p "$PROMPT"
+  if [ "$selected_model" != default ]; then
+    provider_args+=(--model "$selected_model")
   fi
+  if [ "$selected_reasoning_effort" != default ]; then
+    provider_args+=(--effort "$selected_reasoning_effort")
+  fi
+  claude "${provider_args[@]}" -p "$PROMPT"
 }
 
 run_autonomous_role_agent() {
+  local private_agent_status
   protect_private_instructions || return 1
   run_autonomous_role_agent_unprotected "$@"
   private_agent_status=$?
@@ -3291,44 +3370,37 @@ run_autonomous_role_agent() {
 }
 
 run_autonomous_role_agent_unprotected() {
-  selected_agent=$1
-  output_file=$2
-  selected_model=$3
-  selected_reasoning_effort=$4
-  selected_access=$5
-  raw_output="$output_file.raw.$$"
+  local selected_agent=$1
+  local output_file=$2
+  local selected_model=$3
+  local selected_reasoning_effort=$4
+  local selected_access=$5
+  local selected_command
+  local structured_runner
+  local raw_output="$output_file.raw.$$"
+  local session_start
+  local session_finish
+  local command_status
   SESSION_STDERR_FILE="$output_file.stderr.$$"
   : >"$output_file" || die "cannot create role output capture"
   if [ "$selected_agent" = codex ]; then
-    if ! command -v codex >/dev/null 2>&1; then
-      printf '%s\n' "Codex CLI is not installed." >"$output_file"
-      return 127
-    fi
-    session_start=$(date +%s)
-    set -o pipefail
-    run_structured_codex "$selected_model" "$selected_reasoning_effort" "$selected_access" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
-      case "$decoded_kind" in
-        narration|tool)
-          [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
-          ;;
-      esac
-    done
-    command_status=$?
-    set +o pipefail
-    session_finish=$(date +%s)
-    normalize_autonomous_session "$selected_agent" "$raw_output" "$output_file" "$SESSION_STDERR_FILE" "$session_start" "$session_finish" "$command_status"
-    rm -f "$raw_output" "$SESSION_STDERR_FILE"
-    SESSION_STDERR_FILE=""
-    return "$command_status"
+    selected_command=codex
+    structured_runner=run_structured_codex
+  else
+    selected_command=claude
+    structured_runner=run_structured_claude
   fi
-
-  if ! command -v claude >/dev/null 2>&1; then
-    printf '%s\n' "Claude Code CLI is not installed." >"$output_file"
+  if ! command -v "$selected_command" >/dev/null 2>&1; then
+    if [ "$selected_agent" = codex ]; then
+      printf '%s\n' "Codex CLI is not installed." >"$output_file"
+    else
+      printf '%s\n' "Claude Code CLI is not installed." >"$output_file"
+    fi
     return 127
   fi
   session_start=$(date +%s)
   set -o pipefail
-  run_structured_claude "$selected_model" "$selected_reasoning_effort" "$selected_access" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
+  "$structured_runner" "$selected_model" "$selected_reasoning_effort" "$selected_access" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
     case "$decoded_kind" in
       narration|tool)
         [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
@@ -3401,12 +3473,36 @@ resolve_codex_default_reasoning_effort() {
   return 1
 }
 
+resolve_autonomous_role_runtime() {
+  local selected_agent=$1
+  local selected_model=$2
+  local selected_effort=$3
+  ROLE_LAUNCH_EFFORT=$selected_effort
+  if [ "$selected_agent" = codex ] && [ "$selected_effort" = default ] &&
+     resolve_codex_default_reasoning_effort "$selected_model"; then
+    ROLE_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT
+  fi
+  if [ "$selected_model" = default ]; then
+    ROLE_MODEL_DISPLAY="provider default"
+  else
+    ROLE_MODEL_DISPLAY=$selected_model
+  fi
+  if [ "$selected_effort" != default ]; then
+    ROLE_EFFORT_DISPLAY=$selected_effort
+  elif [ "$selected_agent" = codex ] && [ "$ROLE_LAUNCH_EFFORT" != default ]; then
+    ROLE_EFFORT_DISPLAY="model default ($ROLE_LAUNCH_EFFORT)"
+  else
+    ROLE_EFFORT_DISPLAY="provider configured/default"
+  fi
+}
+
 run_mort_agent() {
-  selected_agent=$1
-  selected_mode=$2
-  output_file=$3
-  selected_model=$4
-  selected_reasoning_effort=$5
+  local selected_agent=$1
+  local selected_mode=$2
+  local output_file=$3
+  local selected_model=$4
+  local selected_reasoning_effort=$5
+  local interactive_command
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
       printf '%s\n' "Codex CLI is not installed." | tee "$output_file"
@@ -3423,25 +3519,23 @@ run_mort_agent() {
     }
     interactive_command='
       if [ "$LEMURS_INTERACTIVE_AGENT" = codex ]; then
-        if [ "$LEMURS_INTERACTIVE_MODEL" = default ] && [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
-          exec codex --no-alt-screen -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
-        elif [ "$LEMURS_INTERACTIVE_MODEL" = default ]; then
-          exec codex --no-alt-screen -c "model_reasoning_effort=$LEMURS_INTERACTIVE_REASONING" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
-        elif [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
-          exec codex --no-alt-screen --model "$LEMURS_INTERACTIVE_MODEL" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
-        else
-          exec codex --no-alt-screen --model "$LEMURS_INTERACTIVE_MODEL" -c "model_reasoning_effort=$LEMURS_INTERACTIVE_REASONING" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+        set -- codex --no-alt-screen
+        if [ "$LEMURS_INTERACTIVE_MODEL" != default ]; then
+          set -- "$@" --model "$LEMURS_INTERACTIVE_MODEL"
         fi
+        if [ "$LEMURS_INTERACTIVE_REASONING" != default ]; then
+          set -- "$@" -c "model_reasoning_effort=$LEMURS_INTERACTIVE_REASONING"
+        fi
+        exec "$@" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
       fi
-      if [ "$LEMURS_INTERACTIVE_MODEL" = default ] && [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
-        exec claude --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
-      elif [ "$LEMURS_INTERACTIVE_MODEL" = default ]; then
-        exec claude --effort "$LEMURS_INTERACTIVE_REASONING" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
-      elif [ "$LEMURS_INTERACTIVE_REASONING" = default ]; then
-        exec claude --model "$LEMURS_INTERACTIVE_MODEL" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
-      else
-        exec claude --model "$LEMURS_INTERACTIVE_MODEL" --effort "$LEMURS_INTERACTIVE_REASONING" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+      set -- claude
+      if [ "$LEMURS_INTERACTIVE_MODEL" != default ]; then
+        set -- "$@" --model "$LEMURS_INTERACTIVE_MODEL"
       fi
+      if [ "$LEMURS_INTERACTIVE_REASONING" != default ]; then
+        set -- "$@" --effort "$LEMURS_INTERACTIVE_REASONING"
+      fi
+      exec "$@" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
     '
     case "$(uname -s 2>/dev/null)" in
       Darwin|FreeBSD)
@@ -3465,13 +3559,7 @@ run_mort_agent() {
     esac
     return "$?"
   fi
-  if [ "$selected_agent" = codex ]; then
-    run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
-    return "$?"
-  else
-    run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
-    return "$?"
-  fi
+  run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
 }
 
 latest_plan() {
@@ -4802,6 +4890,27 @@ parse_result_field() {
   ' "$result_file"
 }
 
+parse_mort_task_result() {
+  local result_file=$1
+  MORT_PARSED_OUTCOME=$(parse_result_field "$result_file" 'LEMURS_OUTCOME:' 2>/dev/null || true)
+  MORT_PARSED_SUMMARY=$(parse_result_field "$result_file" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+  MORT_PARSED_VERIFICATION=$(parse_result_field "$result_file" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
+  MORT_PARSED_DETAILS=$(parse_result_field "$result_file" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  MORT_PARSED_LEARNINGS=$(parse_result_field "$result_file" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
+  MORT_STRUCTURED_RESULT=1
+  if [ -z "$MORT_PARSED_OUTCOME" ] || [ -z "$MORT_PARSED_SUMMARY" ] ||
+     [ -z "$MORT_PARSED_VERIFICATION" ] || [ -z "$MORT_PARSED_DETAILS" ] ||
+     [ -z "$MORT_PARSED_LEARNINGS" ]; then
+    MORT_STRUCTURED_RESULT=0
+  fi
+  [ -n "$MORT_PARSED_SUMMARY" ] || MORT_PARSED_SUMMARY="No structured summary was returned."
+  [ -n "$MORT_PARSED_VERIFICATION" ] || MORT_PARSED_VERIFICATION="No structured verification result was returned."
+  [ -n "$MORT_PARSED_DETAILS" ] || MORT_PARSED_DETAILS="No additional details were returned."
+  case "$MORT_PARSED_LEARNINGS" in
+    ""|none|None|NONE) MORT_PARSED_LEARNINGS="None reported" ;;
+  esac
+}
+
 validate_mort_report() {
   mort_report=$1
   mort_expected_plan=${2:-}
@@ -5360,26 +5469,8 @@ cmd_mort() {
     fi
     reset_automatic_commit_result "$mort_commit"
 
-    task_text=$(task_section "$plan_file" "$TASK_ID")
     task_position "$plan_file" "$TASK_ID" || die "cannot determine task position"
-    build_base_prompt mort "$mort_agent"
-    PROMPT="$PROMPT
-
---- Active plan ---
-$(sed -n '1,$p' "$plan_file")
-
---- Selected task ---
-$task_text
-
-Execute exactly this one task in a fresh session, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
-
-End your final response with exactly these five single-line fields:
-LEMURS_OUTCOME: done|blocked|retry
-LEMURS_SUMMARY: concise implementation summary
-LEMURS_VERIFICATION: commands run and results
-LEMURS_DETAILS: blocker or retry details, or none
-LEMURS_LEARNINGS: concise durable repository-specific execution facts and corrected setup/verification path, or none"
-    SESSION_PROMPT="Work only on $mort_plan $TASK_ID: $TASK_TITLE"
+    build_mort_task_prompt "$mort_agent" "$plan_file" "$mort_plan" "$TASK_ID" "$TASK_TITLE" session
     MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
     if [ "$mort_mode" = autonomous ]; then
       run_lifecycle "Task $TASK_ORDINAL/$TASK_TOTAL: $TASK_ID - $TASK_TITLE"
@@ -5389,11 +5480,7 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
     fi
     mort_interrupted=0
     trap 'mort_interrupted=1' HUP INT TERM
-    if [ "$mort_mode" = autonomous ]; then
-      run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
-    else
-      run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
-    fi
+    run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
     agent_status=$?
     trap 'signal_exit' HUP INT TERM
     if [ "$mort_interrupted" -eq 1 ]; then
@@ -5403,42 +5490,27 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
       add_session_to_run_totals
       run_lifecycle "Mort session finished: status $SESSION_STATUS, elapsed ${SESSION_ELAPSED_SECONDS}s, input $(session_value_or_unavailable SESSION_INPUT_TOKENS), cached $(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS), output $(session_value_or_unavailable SESSION_OUTPUT_TOKENS), context remaining $(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
     fi
-    parsed_outcome=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_OUTCOME:' 2>/dev/null || true)
-    parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
-    parsed_verification=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
-    parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
-    parsed_learnings=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
-    structured_result=1
-    if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] ||
-       [ -z "$parsed_details" ] || [ -z "$parsed_learnings" ]; then
-      structured_result=0
-    fi
-    [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
-    [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
-    [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
-    case "$parsed_learnings" in
-      ""|none|None|NONE) parsed_learnings="None reported" ;;
-    esac
+    parse_mort_task_result "$MORT_TASK_OUTPUT_FILE"
     result_outcome=retry
-    result_details=$parsed_details
+    result_details=$MORT_PARSED_DETAILS
     if [ "$agent_status" -ne 0 ]; then
-      result_details="The coding agent exited with status $agent_status. $parsed_details"
-    elif [ "$structured_result" -ne 1 ]; then
+      result_details="The coding agent exited with status $agent_status. $MORT_PARSED_DETAILS"
+    elif [ "$MORT_STRUCTURED_RESULT" -ne 1 ]; then
       result_outcome=retry
-      result_details="The coding agent returned malformed or missing outcome data. $parsed_details"
+      result_details="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS"
     elif [ "$mort_mode" = interactive ]; then
       printf 'Confirm task outcome (done/blocked/pending) [pending]: '
       IFS= read -r interactive_outcome || interactive_outcome=""
       case "$interactive_outcome" in
         done) result_outcome=done ;;
         blocked) result_outcome=blocked ;;
-        ""|pending|retry) result_outcome=retry; result_details="The task was left pending. $parsed_details" ;;
-        *) result_outcome=retry; result_details="Unrecognized confirmation; the task was left pending. $parsed_details" ;;
+        ""|pending|retry) result_outcome=retry; result_details="The task was left pending. $MORT_PARSED_DETAILS" ;;
+        *) result_outcome=retry; result_details="Unrecognized confirmation; the task was left pending. $MORT_PARSED_DETAILS" ;;
       esac
     else
-      case "$parsed_outcome" in
-        done|blocked|retry) result_outcome=$parsed_outcome ;;
-        *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $parsed_details" ;;
+      case "$MORT_PARSED_OUTCOME" in
+        done|blocked|retry) result_outcome=$MORT_PARSED_OUTCOME ;;
+        *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS" ;;
       esac
     fi
     rm -f "$MORT_TASK_OUTPUT_FILE"
@@ -5469,7 +5541,7 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
       REPORT_SESSION_OUTPUT_TOKENS=unavailable
       REPORT_SESSION_CONTEXT_REMAINING=unavailable
     fi
-    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$parsed_summary" "$parsed_verification" "$result_details" "$parsed_learnings"
+    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$result_details" "$MORT_PARSED_LEARNINGS"
     if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
       update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
       if [ "$(plan_status "$plan_file")" = completed ]; then
@@ -5679,25 +5751,8 @@ julien_escalate() {
 
 julien_run_mort_turn() {
   reset_automatic_commit_result "$JULIEN_COMMIT"
-  task_text=$(task_section "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID")
-  build_base_prompt mort "$JULIEN_AGENT"
-  PROMPT="$PROMPT
-
---- Active plan ---
-$(sed -n '1,$p' "$JULIEN_PLAN_FILE")
-
---- Selected task ---
-$task_text
-
-Execute exactly this one task in a fresh autonomous session, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
-
-End your final response with exactly these five single-line fields:
-LEMURS_OUTCOME: done|blocked|retry
-LEMURS_SUMMARY: concise implementation summary
-LEMURS_VERIFICATION: commands run and results
-LEMURS_DETAILS: blocker or retry details, or none
-LEMURS_LEARNINGS: concise durable repository-specific execution facts and corrected setup/verification path, or none"
-  SESSION_PROMPT="Work only on $JULIEN_PLAN $JULIEN_TASK_ID: $JULIEN_TASK_TITLE"
+  build_mort_task_prompt "$JULIEN_AGENT" "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" \
+    "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "autonomous session"
   MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-mort.XXXXXX") || die "cannot create Mort task output capture"
   run_lifecycle "Mort attempt $JULIEN_MORT_ATTEMPT/$JULIEN_MORT_ATTEMPT_TOTAL for task $TASK_ORDINAL/$TASK_TOTAL: $JULIEN_TASK_ID - $JULIEN_TASK_TITLE"
   run_lifecycle "Mort session started: $JULIEN_AGENT (model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY)"
@@ -5705,33 +5760,18 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
   julien_mort_status=$?
   julien_session_finished Mort
 
-  parsed_outcome=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_OUTCOME:' 2>/dev/null || true)
-  parsed_summary=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
-  parsed_verification=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
-  parsed_details=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
-  parsed_learnings=$(parse_result_field "$MORT_TASK_OUTPUT_FILE" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
-  julien_structured_result=1
-  if [ -z "$parsed_outcome" ] || [ -z "$parsed_summary" ] || [ -z "$parsed_verification" ] ||
-     [ -z "$parsed_details" ] || [ -z "$parsed_learnings" ]; then
-    julien_structured_result=0
-  fi
-  [ -n "$parsed_summary" ] || parsed_summary="No structured summary was returned."
-  [ -n "$parsed_verification" ] || parsed_verification="No structured verification result was returned."
-  [ -n "$parsed_details" ] || parsed_details="No additional details were returned."
-  case "$parsed_learnings" in
-    ""|none|None|NONE) parsed_learnings="None reported" ;;
-  esac
+  parse_mort_task_result "$MORT_TASK_OUTPUT_FILE"
   JULIEN_MORT_OUTCOME=retry
-  JULIEN_MORT_DETAILS=$parsed_details
+  JULIEN_MORT_DETAILS=$MORT_PARSED_DETAILS
   if [ "$julien_mort_status" -ne 0 ]; then
-    JULIEN_MORT_DETAILS="The coding agent exited with status $julien_mort_status. $parsed_details"
-  elif [ "$julien_structured_result" -eq 1 ]; then
-    case "$parsed_outcome" in
-      done|blocked|retry) JULIEN_MORT_OUTCOME=$parsed_outcome ;;
-      *) JULIEN_MORT_DETAILS="The coding agent returned malformed outcome data. $parsed_details" ;;
+    JULIEN_MORT_DETAILS="The coding agent exited with status $julien_mort_status. $MORT_PARSED_DETAILS"
+  elif [ "$MORT_STRUCTURED_RESULT" -eq 1 ]; then
+    case "$MORT_PARSED_OUTCOME" in
+      done|blocked|retry) JULIEN_MORT_OUTCOME=$MORT_PARSED_OUTCOME ;;
+      *) JULIEN_MORT_DETAILS="The coding agent returned malformed outcome data. $MORT_PARSED_DETAILS" ;;
     esac
   else
-    JULIEN_MORT_DETAILS="The coding agent returned malformed or missing outcome data. $parsed_details"
+    JULIEN_MORT_DETAILS="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS"
   fi
   rm -f "$MORT_TASK_OUTPUT_FILE"
   MORT_TASK_OUTPUT_FILE=""
@@ -5743,7 +5783,7 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
     esac
   fi
   julien_set_report_session_from_current
-  write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$parsed_summary" "$parsed_verification" "$JULIEN_MORT_DETAILS" "$parsed_learnings"
+  write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$JULIEN_MORT_DETAILS" "$MORT_PARSED_LEARNINGS"
   if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
     update_task_state "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" "$JULIEN_MORT_OUTCOME" || die "cannot update plan task state"
     if [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ]; then
@@ -5986,19 +6026,7 @@ julien_run_autonomous_retrospective() {
   }
   retrospective_counts "$retrospective_plan_dir"
 
-  RETROSPECTIVE_PLAN_FILE=$retrospective_plan_file
-  RETROSPECTIVE_REPORT_FILE=$retrospective_file
-  RETROSPECTIVE_KEEP_REPORT=1
-  RETROSPECTIVE_PLAN_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-plan.XXXXXX") || die "cannot protect completed plan"
-  RETROSPECTIVE_REPORT_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-report.XXXXXX") || die "cannot protect retrospective draft"
-  RETROSPECTIVE_TRACKED_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-tracked-before.XXXXXX") || die "cannot capture worktree state"
-  RETROSPECTIVE_TRACKED_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-tracked-after.XXXXXX") || die "cannot capture worktree state"
-  RETROSPECTIVE_CONTROL_BEFORE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-control-before.XXXXXX") || die "cannot capture Lemurs state"
-  RETROSPECTIVE_CONTROL_AFTER=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retro-control-after.XXXXXX") || die "cannot capture Lemurs state"
-  cp "$retrospective_plan_file" "$RETROSPECTIVE_PLAN_BACKUP" || die "cannot protect completed plan"
-  cp "$retrospective_file" "$RETROSPECTIVE_REPORT_BACKUP" || die "cannot protect retrospective draft"
-  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_BEFORE"
-  capture_plan_control_state "$RETROSPECTIVE_CONTROL_BEFORE" "$retrospective_file"
+  begin_retrospective_protection "$retrospective_plan_file" "$retrospective_file" julien-retro
 
   retrospective_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
   [ -n "$retrospective_head" ] || retrospective_head=unavailable
@@ -6046,32 +6074,21 @@ LEMURS_DETAILS: blocking evidence gap or unresolved decision, or none"
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
 
-  retrospective_plan_changed=0
-  if [ ! -f "$retrospective_plan_file" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_plan_file"; then
-    retrospective_plan_changed=1
-    retrospective_replacement="$retrospective_plan_file.replacement.$$"
-    cp "$RETROSPECTIVE_PLAN_BACKUP" "$retrospective_replacement" && mv -f "$retrospective_replacement" "$retrospective_plan_file" || die "cannot restore immutable completed plan"
+  audit_retrospective_protection
+  if [ "$RETROSPECTIVE_PLAN_CHANGED" -eq 1 ]; then
     warn "Maurice changed the immutable completed plan; plan.md was restored"
   fi
-  retrospective_report_removed=0
-  if [ ! -f "$retrospective_file" ]; then
-    retrospective_report_removed=1
-    cp "$RETROSPECTIVE_REPORT_BACKUP" "$retrospective_file" || die "cannot restore retrospective draft"
+  if [ "$RETROSPECTIVE_REPORT_REMOVED" -eq 1 ]; then
     warn "Maurice removed the retrospective draft; the prior draft was restored"
   fi
-  capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_AFTER"
-  capture_plan_control_state "$RETROSPECTIVE_CONTROL_AFTER" "$retrospective_file"
-  retrospective_unexpected=0
-  if ! cmp -s "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER"; then
-    retrospective_unexpected=1
+  if [ "$RETROSPECTIVE_TRACKED_CHANGED" -eq 1 ]; then
     warn "Maurice made unexpected tracked-worktree changes during the autonomous retrospective"
   fi
-  if ! cmp -s "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER"; then
-    retrospective_unexpected=1
+  if [ "$RETROSPECTIVE_CONTROL_CHANGED" -eq 1 ]; then
     warn "Maurice changed Lemurs data outside retrospective.md during the autonomous retrospective"
   fi
-  if [ "$retrospective_agent_status" -ne 0 ] || [ "$retrospective_plan_changed" -eq 1 ] ||
-     [ "$retrospective_report_removed" -eq 1 ] || [ "$retrospective_unexpected" -eq 1 ]; then
+  if [ "$retrospective_agent_status" -ne 0 ] || [ "$RETROSPECTIVE_PLAN_CHANGED" -eq 1 ] ||
+     [ "$RETROSPECTIVE_REPORT_REMOVED" -eq 1 ] || [ "$RETROSPECTIVE_UNEXPECTED" -eq 1 ]; then
     JULIEN_RETRO_FAILURE_REASON="The autonomous retrospective provider failed or made an unauthorized repository or control-state change."
     rewrite_metadata "$retrospective_file" draft "$(utc_iso)" 2>/dev/null || true
     cleanup_retrospective
@@ -6815,44 +6832,18 @@ cmd_julien() {
   if [ "$JULIEN_COMMIT" -eq 0 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     warn "the Git worktree is dirty; Mort will preserve existing changes"
   fi
-  JULIEN_MORT_LAUNCH_EFFORT=$JULIEN_MORT_EFFORT
-  JULIEN_MAURICE_LAUNCH_EFFORT=$JULIEN_MAURICE_EFFORT
-  JULIEN_JULIEN_LAUNCH_EFFORT=$JULIEN_JULIEN_EFFORT
-  if [ "$JULIEN_AGENT" = codex ]; then
-    if [ "$JULIEN_MORT_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_MORT_MODEL"; then JULIEN_MORT_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
-    if [ "$JULIEN_MAURICE_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_MAURICE_MODEL"; then JULIEN_MAURICE_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
-    if [ "$JULIEN_JULIEN_EFFORT" = default ] && resolve_codex_default_reasoning_effort "$JULIEN_JULIEN_MODEL"; then JULIEN_JULIEN_LAUNCH_EFFORT=$CODEX_DEFAULT_REASONING_EFFORT; fi
-  fi
-  if [ "$JULIEN_MORT_MODEL" = default ]; then JULIEN_MORT_MODEL_DISPLAY="provider default"; else JULIEN_MORT_MODEL_DISPLAY=$JULIEN_MORT_MODEL; fi
-  if [ "$JULIEN_MORT_EFFORT" = default ]; then
-    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_MORT_LAUNCH_EFFORT" != default ]; then
-      JULIEN_MORT_EFFORT_DISPLAY="model default ($JULIEN_MORT_LAUNCH_EFFORT)"
-    else
-      JULIEN_MORT_EFFORT_DISPLAY="provider configured/default"
-    fi
-  else
-    JULIEN_MORT_EFFORT_DISPLAY=$JULIEN_MORT_EFFORT
-  fi
-  if [ "$JULIEN_MAURICE_MODEL" = default ]; then JULIEN_MAURICE_MODEL_DISPLAY="provider default"; else JULIEN_MAURICE_MODEL_DISPLAY=$JULIEN_MAURICE_MODEL; fi
-  if [ "$JULIEN_MAURICE_EFFORT" = default ]; then
-    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_MAURICE_LAUNCH_EFFORT" != default ]; then
-      JULIEN_MAURICE_EFFORT_DISPLAY="model default ($JULIEN_MAURICE_LAUNCH_EFFORT)"
-    else
-      JULIEN_MAURICE_EFFORT_DISPLAY="provider configured/default"
-    fi
-  else
-    JULIEN_MAURICE_EFFORT_DISPLAY=$JULIEN_MAURICE_EFFORT
-  fi
-  if [ "$JULIEN_JULIEN_MODEL" = default ]; then JULIEN_JULIEN_MODEL_DISPLAY="provider default"; else JULIEN_JULIEN_MODEL_DISPLAY=$JULIEN_JULIEN_MODEL; fi
-  if [ "$JULIEN_JULIEN_EFFORT" = default ]; then
-    if [ "$JULIEN_AGENT" = codex ] && [ "$JULIEN_JULIEN_LAUNCH_EFFORT" != default ]; then
-      JULIEN_JULIEN_EFFORT_DISPLAY="model default ($JULIEN_JULIEN_LAUNCH_EFFORT)"
-    else
-      JULIEN_JULIEN_EFFORT_DISPLAY="provider configured/default"
-    fi
-  else
-    JULIEN_JULIEN_EFFORT_DISPLAY=$JULIEN_JULIEN_EFFORT
-  fi
+  resolve_autonomous_role_runtime "$JULIEN_AGENT" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_EFFORT"
+  JULIEN_MORT_LAUNCH_EFFORT=$ROLE_LAUNCH_EFFORT
+  JULIEN_MORT_MODEL_DISPLAY=$ROLE_MODEL_DISPLAY
+  JULIEN_MORT_EFFORT_DISPLAY=$ROLE_EFFORT_DISPLAY
+  resolve_autonomous_role_runtime "$JULIEN_AGENT" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_EFFORT"
+  JULIEN_MAURICE_LAUNCH_EFFORT=$ROLE_LAUNCH_EFFORT
+  JULIEN_MAURICE_MODEL_DISPLAY=$ROLE_MODEL_DISPLAY
+  JULIEN_MAURICE_EFFORT_DISPLAY=$ROLE_EFFORT_DISPLAY
+  resolve_autonomous_role_runtime "$JULIEN_AGENT" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_EFFORT"
+  JULIEN_JULIEN_LAUNCH_EFFORT=$ROLE_LAUNCH_EFFORT
+  JULIEN_JULIEN_MODEL_DISPLAY=$ROLE_MODEL_DISPLAY
+  JULIEN_JULIEN_EFFORT_DISPLAY=$ROLE_EFFORT_DISPLAY
   RUN_EVENT_FILE="$ROOT/.lemurs/.run-events.autonomous.$$"
   : >"$RUN_EVENT_FILE" || die "cannot create autonomous run event stream"
   RUN_DIRECT_VERBOSE=$julien_verbose
