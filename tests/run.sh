@@ -126,9 +126,10 @@ mutate_private_guidance() {
   private_mock_role=mort
   case "$prompt" in
     *"--- Autonomous Julien retrospective ---"*) private_mock_role=maurice-retrospective ;;
+    *"--- Autonomous initial planning ---"*) private_mock_role=maurice-initial ;;
     *"--- Autonomous follow-up planning ---"*) private_mock_role=maurice-followup ;;
     *"--- Julien recovery ---"*) private_mock_role=maurice-recovery ;;
-    *"--- Julien independent review ---"*|*"--- Julien follow-up creation review ---"*) private_mock_role=julien ;;
+    *"--- Julien independent review ---"*|*"--- Julien initial planning review ---"*|*"--- Julien follow-up creation review ---"*) private_mock_role=julien ;;
     *"--- Retrospective draft ---"*) private_mock_role=maurice-retrospective ;;
     *"--- Living plan ---"*) private_mock_role=maurice ;;
   esac
@@ -274,6 +275,22 @@ EOF
     fi
     exit "${MOCK_FOLLOWUP_REVIEW_EXIT:-0}"
     ;;
+  *"--- Julien initial planning review ---"*)
+    mock_pause initial-review
+    initial_review=$(sequence_value MOCK_INITIAL_REVIEW_SEQUENCE "${MOCK_INITIAL_REVIEW:-approve}")
+    if [ "${MOCK_INITIAL_REVIEW_MUTATE:-0}" = 1 ]; then
+      initial_review_file=$(printf '%s\n' "$prompt" | sed -n 's/^Initial plan file: //p' | sed -n '1p')
+      printf '%s\n' 'unauthorized Julien review mutation' >>"$initial_review_file"
+    fi
+    printf 'LEMURS_REVIEW: %s\n' "$initial_review"
+    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_INITIAL_REVIEW_FEEDBACK:-initial plan completely and safely covers the exact request}"
+    if [ "$initial_review" = escalate ]; then
+      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_INITIAL_USER_DECISION:-choose the unresolved product behavior}"
+    else
+      printf 'LEMURS_USER_DECISION: none\n'
+    fi
+    exit "${MOCK_INITIAL_REVIEW_EXIT:-0}"
+    ;;
   *"--- Julien independent review ---"*)
     mock_pause julien-review
     mock_review=$(sequence_value MOCK_REVIEW_SEQUENCE "${MOCK_REVIEW:-approve}")
@@ -343,6 +360,77 @@ EOF
     printf 'LEMURS_SUMMARY: %s\n' "${MOCK_FOLLOWUP_SUMMARY:-bounded follow-up proposal}"
     printf 'LEMURS_DETAILS: %s\n' "${MOCK_FOLLOWUP_DETAILS:-none}"
     exit "${MOCK_FOLLOWUP_EXIT:-0}"
+    ;;
+  *"--- Autonomous initial planning ---"*)
+    mock_pause initial-planning
+    plan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
+    plan_name=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | sed -n '1p')
+    request_file=$(printf '%s\n' "$prompt" | sed -n 's/^Retained request file: //p' | sed -n '1p')
+    initial_result=$(sequence_value MOCK_INITIAL_RESULT_SEQUENCE "${MOCK_INITIAL_RESULT:-proposed}")
+    case "${MOCK_INITIAL_ACTION:-propose}" in
+      propose)
+        plan_schema=$(sed -n 's/^lemurs:[[:space:]]*//p' "$plan_file" | sed -n '1p')
+        plan_created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file" | sed -n '1p')
+        plan_task_complexity=$(sed -n 's/^task_complexity:[[:space:]]*//p' "$plan_file" | sed -n '1p')
+        cat >"$plan_file" <<EOF
+---
+lemurs: $plan_schema
+name: $plan_name
+status: draft
+task_complexity: $plan_task_complexity
+created: $plan_created
+updated: 2026-07-30T10:00:00Z
+---
+
+# Autonomous initial plan
+
+## Goal
+Deliver the exact user-authorized outcome.
+
+## Acceptance Criteria
+- The requested behavior is observable.
+- Existing behavior remains unchanged.
+
+## Scope
+- Includes: the exact requested implementation and focused verification.
+- Excludes: unrelated product behavior and unrequested changes.
+
+## Decisions
+- Follow repository evidence and preserve current interfaces.
+
+## Tasks
+
+### T001 [pending] Implement the authorized outcome
+- Change: Add the exact requested behavior.
+- Approach:
+  - Extend the existing component boundary in dependency order without broadening scope.
+  - Preserve compatibility and cover success and expected failure paths with focused tests.
+- Done when: The requested behavior works without regressions.
+- Verify: Run focused tests and the relevant regression checks.
+EOF
+        ;;
+      invalid) ;;
+      mutate_complexity)
+        sed 's/^task_complexity: .*/task_complexity: extreme/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      mutate_created)
+        sed 's/^created: .*/created: 2000-01-01T00:00:00Z/' "$plan_file" >"$plan_file.tmp"
+        mv -f "$plan_file.tmp" "$plan_file"
+        ;;
+      remove) rm -f "$plan_file" ;;
+    esac
+    if [ "${MOCK_INITIAL_MUTATE_REQUEST:-0}" = 1 ]; then
+      chmod 644 "$request_file" 2>/dev/null || true
+      printf '%s\n' 'unauthorized request mutation' >>"$request_file"
+    fi
+    if [ -n "${MOCK_INITIAL_MUTATE_FILE:-}" ]; then
+      printf '%s\n' 'unauthorized initial planning mutation' >>"$MOCK_INITIAL_MUTATE_FILE"
+    fi
+    printf 'LEMURS_PLANNING: %s\n' "$initial_result"
+    printf 'LEMURS_SUMMARY: %s\n' "${MOCK_INITIAL_SUMMARY:-complete executable initial plan}"
+    printf 'LEMURS_DETAILS: %s\n' "${MOCK_INITIAL_DETAILS:-none}"
+    exit "${MOCK_INITIAL_EXIT:-0}"
     ;;
   *"--- Julien recovery ---"*)
     mock_pause maurice-recovery
@@ -1260,7 +1348,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "config       Show, get, or set Lemurs configuration." || return 1
   assert_output_contains "$root_help" "maurice      Create, revise, or retrospect on a plan with a coding agent." || return 1
   assert_output_contains "$root_help" "mort         Execute remaining tasks in an active plan." || return 1
-  assert_output_contains "$root_help" "julien       Execute a plan with autonomous blocker recovery." || return 1
+  assert_output_contains "$root_help" "julien       Create or execute a plan with autonomous planning and recovery." || return 1
   assert_output_contains "$root_help" "follow       Follow autonomous Mort and Julien runs." || return 1
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
   assert_output_contains "$root_help" "restart-plan Restart an active or completed plan with fresh task state." || return 1
@@ -1290,7 +1378,7 @@ test_command_specific_help() {
         help_usage="lemurs mort [PLAN] [OPTIONS]"
         ;;
       julien)
-        help_purpose="Execute an active plan with autonomous blocker recovery."
+        help_purpose="Create or execute a plan with autonomous planning and blocker recovery."
         help_usage="lemurs julien [PLAN] [OPTIONS]"
         ;;
       follow)
@@ -2967,7 +3055,8 @@ test_task_complexity_profiles_and_lifecycle() {
   assert_output_contains "$maurice_help" "independent of provider models and reasoning" || return 1
   assert_output_not_contains "$init_help" "--task-complexity" || return 1
   assert_output_not_contains "$mort_help" "--task-complexity" || return 1
-  assert_output_not_contains "$julien_help" "--task-complexity" || return 1
+  assert_output_contains "$julien_help" "--task-complexity COMPLEXITY" || return 1
+  assert_output_contains "$julien_help" "--new PLAN --prompt PROMPT" || return 1
 
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --task-complexity low --new profile-low >/dev/null || return 1
@@ -5489,6 +5578,292 @@ test_julien_followup_carries_execution_options() {
   assert_output_contains "$option_output" 'Plan transition: option-chain-root -> option-chain-root-followup-1' || return 1
 }
 
+test_julien_initial_planning_cli_validation() {
+  new_repo "julien-initial-cli"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan existing-initial-name || return 1
+  : >"$MOCK_LOG"
+
+  if HOME="$TEST_HOME" "$LEMURS" julien --new missing-prompt --no-commit >/dev/null 2>&1; then
+    fail "Julien --new accepted a missing prompt"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien --new blank-prompt --prompt $' \n\t ' --no-commit >/dev/null 2>&1; then
+    fail "Julien --new accepted a blank prompt"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien existing-initial-name --prompt goal --no-commit >/dev/null 2>&1; then
+    fail "Julien accepted --prompt without --new"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien existing-initial-name --task-complexity low --no-commit >/dev/null 2>&1; then
+    fail "Julien accepted --task-complexity without --new"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien --new latest-conflict --prompt goal --latest --no-commit >/dev/null 2>&1; then
+    fail "Julien accepted --new with --latest"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien --new ../unsafe --prompt goal --no-commit >/dev/null 2>&1; then
+    fail "Julien accepted an unsafe new-plan name"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien --new existing-initial-name --prompt goal --no-commit >/dev/null 2>&1; then
+    fail "Julien overwrote an existing plan"
+    return 1
+  fi
+  if HOME="$TEST_HOME" "$LEMURS" julien --new invalid-complexity --prompt goal \
+    --task-complexity extreme --no-commit >/dev/null 2>&1; then
+    fail "Julien accepted an invalid new-plan task complexity"
+    return 1
+  fi
+
+  for rejected_plan in missing-prompt blank-prompt latest-conflict invalid-complexity; do
+    [ ! -e "$TEST_REPO/.lemurs/plans/$rejected_plan" ] ||
+      fail "rejected Julien invocation created $rejected_plan" || return 1
+  done
+  assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "rejected Julien invocation retained the repository lock" || return 1
+}
+
+test_julien_initial_planning_success_options_and_retrospective() {
+  new_repo "julien-initial-success"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  initial_request=$'Add an exact parser behavior.\nPreserve existing public interfaces and failure messages.\n'
+  printf '%s' "$initial_request" >"$TEST_HOME/expected-request"
+  : >"$MOCK_LOG"
+  initial_output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" \
+    "$LEMURS" julien --new exact-initial --prompt "$initial_request" \
+    --task-complexity high --mort-model mort/initial --mort-reasoning-effort high \
+    --maurice-model maurice/initial --maurice-reasoning-effort medium \
+    --julien-model julien/initial --julien-reasoning-effort low \
+    --max-retries 2 --max-blocker-cycles 4 --no-commit --verbose) || return 1
+  initial_dir="$TEST_REPO/.lemurs/plans/exact-initial"
+  request_file="$initial_dir/history/creation/request.txt"
+  assert_contains "$initial_dir/plan.md" 'status: completed' || return 1
+  assert_contains "$initial_dir/plan.md" 'task_complexity: high' || return 1
+  cmp -s "$TEST_HOME/expected-request" "$request_file" ||
+    fail "Julien did not retain the exact prompt bytes" || return 1
+  assert_equals "$(file_mode "$request_file")" 444 || return 1
+  assert_file "$initial_dir/history/creation/proposal-1.md" || return 1
+  assert_file "$initial_dir/history/creation/review-1.md" || return 1
+  assert_file "$initial_dir/history/activation.md" || return 1
+  assert_contains "$initial_dir/history/creation/record.md" 'Result: `activated`' || return 1
+  assert_contains "$initial_dir/history/activation.md" 'status: active' || return 1
+  assert_contains "$MOCK_LOG" 'Add an exact parser behavior.' || return 1
+  assert_contains "$MOCK_LOG" 'Preserve existing public interfaces and failure messages.' || return 1
+  assert_contains "$MOCK_LOG" 'Effective task complexity profile: high' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model maurice/initial -c model_reasoning_effort=medium' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model julien/initial -c model_reasoning_effort=low --sandbox read-only' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model mort/initial -c model_reasoning_effort=high' || return 1
+  assert_output_contains "$initial_output" 'Initial plan proposal started: exact-initial' || return 1
+  assert_output_contains "$initial_output" 'Initial plan review 1/2: exact-initial' || return 1
+  assert_output_contains "$initial_output" 'Initial plan activated: exact-initial' || return 1
+  assert_output_contains "$initial_output" 'Mort attempt 1/3 for task 1/1' || return 1
+  assert_output_contains "$initial_output" 'sessions: 3;' || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "successful initial plan retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/exact-initial" ] ||
+    fail "successful initial plan retained its plan lock" || return 1
+
+  retro_output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 "$LEMURS" julien --new initial-retro \
+    --prompt "Deliver and audit the requested behavior." --retro --no-commit) || return 1
+  retro_archive=$(find "$TEST_REPO/.lemurs/plans/initial-retro/retrospectives" -type f -name '*.md' | sed -n '1p')
+  assert_file "$retro_archive" || return 1
+  assert_contains "$retro_archive" 'verdict: achieved' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/initial-retro/plan.md" 'task_complexity: normal' || return 1
+  assert_output_contains "$retro_output" 'Retrospective audit started: initial-retro' || return 1
+  assert_output_contains "$retro_output" 'Goal achieved: initial-retro' || return 1
+  assert_output_contains "$retro_output" 'sessions: 4;' || return 1
+}
+
+test_julien_initial_planning_revisions_escalation_and_maurice_handoff() {
+  new_repo "julien-initial-revisions"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  revised_state="$TEST_HOME/initial-revised-state"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$revised_state" \
+    MOCK_INITIAL_REVIEW_SEQUENCE=revise,approve "$LEMURS" julien \
+    --new revised-initial --prompt "Implement the bounded revised behavior." \
+    --review-rounds 1 --no-commit >/dev/null || return 1
+  revised_history="$TEST_REPO/.lemurs/plans/revised-initial/history/creation"
+  assert_file "$revised_history/proposal-1.md" || return 1
+  assert_file "$revised_history/proposal-2.md" || return 1
+  assert_file "$revised_history/review-1.md" || return 1
+  assert_file "$revised_history/review-2.md" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/revised-initial/plan.md" 'status: completed' || return 1
+
+  escalation_request=$'Build the retained behavior.\nKeep compatibility evidence explicit.'
+  if env HOME="$TEST_HOME" MOCK_INITIAL_REVIEW=revise "$LEMURS" julien \
+    --new escalated-initial --prompt "$escalation_request" \
+    --review-rounds 0 --no-commit >/dev/null 2>&1; then
+    fail "exhausted initial planning review unexpectedly succeeded"
+    return 1
+  fi
+  escalated_dir="$TEST_REPO/.lemurs/plans/escalated-initial"
+  assert_contains "$escalated_dir/plan.md" 'status: draft' || return 1
+  escalation_report=$(find "$escalated_dir/reviews" -type f -name '*initial-planning*.md' | sed -n '1p')
+  assert_file "$escalation_report" || return 1
+  assert_contains "$escalation_report" 'review-round limit was exhausted' || return 1
+  assert_contains "$escalation_report" 'Run `lemurs maurice escalated-initial`' || return 1
+  if find "$escalated_dir/runs" -type f -name '*.md' | grep -q .; then
+    fail "Mort launched after initial planning escalation"
+    return 1
+  fi
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice escalated-initial >/dev/null || return 1
+  assert_contains "$MOCK_LOG" 'Build the retained behavior.' || return 1
+  assert_contains "$MOCK_LOG" 'Keep compatibility evidence explicit.' || return 1
+  assert_contains "$MOCK_LOG" '# Julien initial planning review 1' || return 1
+  assert_contains "$MOCK_LOG" 'Do not ask the user to restate the original goal.' || return 1
+
+  if env HOME="$TEST_HOME" MOCK_INITIAL_RESULT=blocked \
+    MOCK_INITIAL_DETAILS="choose whether compatibility may break" "$LEMURS" julien \
+    --new blocked-initial --prompt "Change the behavior within authorized bounds." \
+    --no-commit >/dev/null 2>&1; then
+    fail "blocked initial planning unexpectedly launched execution"
+    return 1
+  fi
+  blocked_dir="$TEST_REPO/.lemurs/plans/blocked-initial"
+  assert_contains "$blocked_dir/plan.md" 'status: draft' || return 1
+  blocked_report=$(find "$blocked_dir/reviews" -type f -name '*initial-planning*.md' | sed -n '1p')
+  assert_contains "$blocked_report" 'choose whether compatibility may break' || return 1
+  assert_contains "$blocked_dir/history/creation/record.md" 'Result: `escalated`' || return 1
+}
+
+test_julien_initial_planning_failures_protection_dirty_state_and_locks() {
+  new_repo "julien-initial-invalid"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  if env HOME="$TEST_HOME" MOCK_INITIAL_ACTION=invalid "$LEMURS" julien \
+    --new invalid-initial --prompt "Replace all scaffold content." --no-commit >/dev/null 2>&1; then
+    fail "invalid initial draft was activated"
+    return 1
+  fi
+  invalid_dir="$TEST_REPO/.lemurs/plans/invalid-initial"
+  assert_contains "$invalid_dir/plan.md" 'status: draft' || return 1
+  invalid_report=$(find "$invalid_dir/reviews" -type f -name '*initial-planning*.md' | sed -n '1p')
+  assert_contains "$invalid_report" 'failed Lemurs identity, metadata, schema, task-approach, or active-plan validation' || return 1
+  if find "$invalid_dir/runs" -type f -name '*.md' | grep -q .; then
+    fail "Mort launched for an invalid initial draft"
+    return 1
+  fi
+
+  if env HOME="$TEST_HOME" MOCK_INITIAL_EXIT=17 "$LEMURS" julien \
+    --new failed-provider-initial --prompt "Plan despite a provider failure." \
+    --no-commit >/dev/null 2>&1; then
+    fail "failed initial planning provider was accepted"
+    return 1
+  fi
+  provider_dir="$TEST_REPO/.lemurs/plans/failed-provider-initial"
+  assert_contains "$provider_dir/plan.md" 'status: draft' || return 1
+  provider_report=$(find "$provider_dir/reviews" -type f -name '*initial-planning*.md' | sed -n '1p')
+  assert_contains "$provider_report" 'provider session failed with status 17' || return 1
+
+  protected_request=$'Keep these exact bytes.\nDo not permit request mutation.'
+  printf '%s' "$protected_request" >"$TEST_HOME/protected-request"
+  if env HOME="$TEST_HOME" MOCK_INITIAL_MUTATE_REQUEST=1 "$LEMURS" julien \
+    --new request-protected --prompt "$protected_request" --no-commit >/dev/null 2>&1; then
+    fail "initial planning request mutation was accepted"
+    return 1
+  fi
+  request_dir="$TEST_REPO/.lemurs/plans/request-protected"
+  cmp -s "$TEST_HOME/protected-request" "$request_dir/history/creation/request.txt" ||
+    fail "initial planning request mutation was not restored exactly" || return 1
+  assert_equals "$(file_mode "$request_dir/history/creation/request.txt")" 444 || return 1
+
+  new_repo "julien-initial-tracked-protection"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  printf '%s\n' protected >protected.txt
+  git add protected.txt && git commit -qm "Add protected fixture" || return 1
+  if env HOME="$TEST_HOME" MOCK_INITIAL_MUTATE_FILE="$TEST_REPO/protected.txt" \
+    "$LEMURS" julien --new tracked-protected --prompt "Do not edit implementation yet." \
+    --no-commit >/dev/null 2>&1; then
+    fail "tracked mutation during initial planning was accepted"
+    return 1
+  fi
+  tracked_report=$(find "$TEST_REPO/.lemurs/plans/tracked-protected/reviews" -type f -name '*initial-planning*.md' | sed -n '1p')
+  assert_contains "$tracked_report" 'unauthorized tracked-worktree, request, or Lemurs control-state change' || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed tracked-protection run retained repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/tracked-protected" ] ||
+    fail "failed tracked-protection run retained plan lock" || return 1
+
+  new_repo "julien-initial-control-protection"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  printf '%s\n' retained-control >"$TEST_REPO/.lemurs/control-note"
+  if env HOME="$TEST_HOME" MOCK_INITIAL_MUTATE_FILE="$TEST_REPO/.lemurs/control-note" \
+    "$LEMURS" julien --new control-protected --prompt "Keep unrelated control state unchanged." \
+    --no-commit >/dev/null 2>&1; then
+    fail "Lemurs control-state mutation during initial planning was accepted"
+    return 1
+  fi
+  control_report=$(find "$TEST_REPO/.lemurs/plans/control-protected/reviews" -type f -name '*initial-planning*.md' | sed -n '1p')
+  assert_contains "$control_report" 'unauthorized tracked-worktree, request, or Lemurs control-state change' || return 1
+
+  new_repo "julien-initial-review-protection"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  if env HOME="$TEST_HOME" MOCK_INITIAL_REVIEW_MUTATE=1 "$LEMURS" julien \
+    --new review-protected --prompt "Julien must review read-only." --no-commit >/dev/null 2>&1; then
+    fail "Julien review mutation was accepted"
+    return 1
+  fi
+  assert_not_contains "$TEST_REPO/.lemurs/plans/review-protected/plan.md" \
+    'unauthorized Julien review mutation' || return 1
+
+  new_repo "julien-initial-private-protection"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  private_file="$TEST_REPO/.lemurs/instructions.md"
+  printf '%s\n' 'retain private guidance' >"$private_file"
+  chmod 600 "$private_file"
+  if env HOME="$TEST_HOME" MOCK_PRIVATE_FILE="$private_file" \
+    MOCK_PRIVATE_MUTATE_ROLE=maurice-initial "$LEMURS" julien \
+    --new private-planning-protected --prompt "Keep private guidance unchanged." \
+    --no-commit >/dev/null 2>&1; then
+    fail "Maurice initial planning private-guidance mutation was accepted"
+    return 1
+  fi
+  assert_equals "$(sed -n '1p' "$private_file")" 'retain private guidance' || return 1
+  assert_equals "$(file_mode "$private_file")" 600 || return 1
+  if env HOME="$TEST_HOME" MOCK_PRIVATE_FILE="$private_file" \
+    MOCK_PRIVATE_MUTATE_ROLE=julien "$LEMURS" julien \
+    --new private-review-protected --prompt "Keep private guidance unchanged during review." \
+    --no-commit >/dev/null 2>&1; then
+    fail "Julien initial review private-guidance mutation was accepted"
+    return 1
+  fi
+  assert_equals "$(sed -n '1p' "$private_file")" 'retain private guidance' || return 1
+  assert_equals "$(file_mode "$private_file")" 600 || return 1
+
+  new_repo "julien-initial-dirty"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  printf '%s\n' original >dirty.txt
+  git add dirty.txt && git commit -qm "Add dirty fixture" || return 1
+  printf '%s\n' user-change >>dirty.txt
+  : >"$MOCK_LOG"
+  if HOME="$TEST_HOME" "$LEMURS" julien --new dirty-rejected \
+    --prompt "Respect the clean-worktree rule." >/dev/null 2>&1; then
+    fail "commit-enabled initial planning accepted a dirty worktree"
+    return 1
+  fi
+  [ ! -e "$TEST_REPO/.lemurs/plans/dirty-rejected" ] ||
+    fail "dirty-worktree rejection created an initial plan" || return 1
+  assert_not_contains "$MOCK_LOG" 'PROVIDER=' || return 1
+  env HOME="$TEST_HOME" "$LEMURS" julien --new dirty-preserved \
+    --prompt "Preserve the user's dirty change." --no-commit >/dev/null || return 1
+  assert_contains "$TEST_REPO/dirty.txt" 'user-change' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/dirty-preserved/plan.md" 'status: completed' || return 1
+}
+
 run_test() {
   test_name=$1
   shift
@@ -5585,6 +5960,10 @@ run_test "Julien creates collision-safe reviewed follow-ups with lineage and act
 run_test "Julien recursively audits follow-ups and enforces confidence and verdict gates" test_julien_recursive_followups_and_evidence_gate
 run_test "Julien follow-up creation supports bounded revisions and retains invalid drafts" test_julien_followup_review_revisions_and_invalid_drafts
 run_test "Julien carries commit, model, reasoning, and verbose options across follow-ups" test_julien_followup_carries_execution_options
+run_test "Julien initial planning validates CLI authority before provider launch" test_julien_initial_planning_cli_validation
+run_test "Julien initial planning retains exact prompts and carries execution and retrospective options" test_julien_initial_planning_success_options_and_retrospective
+run_test "Julien initial planning supports bounded revisions, escalation, and Maurice handoff" test_julien_initial_planning_revisions_escalation_and_maurice_handoff
+run_test "Julien initial planning protects state, retains failures, enforces dirty rules, and cleans locks" test_julien_initial_planning_failures_protection_dirty_state_and_locks
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

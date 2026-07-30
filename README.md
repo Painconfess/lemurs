@@ -2,7 +2,7 @@
 
 Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execution. It wraps the installed Codex or Claude Code CLI; it does not use provider APIs.
 
-Maurice runs structured planning meetings inside a Git repository. Every task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Julien adds an autonomous recovery cycle: it runs Mort, asks Maurice for a narrow recovery revision when a task blocks, reviews that proposal independently, and resumes execution only after an evidence-backed approval. Plans and retained reports live in the gitignored `.lemurs/` directory.
+Maurice runs structured planning meetings inside a Git repository. Every task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. Julien can start from an exact user-supplied goal, have Maurice create the plan autonomously, review it independently, and launch Mort only after approval. During execution, Julien also asks Maurice for a narrow recovery revision when a task blocks, reviews that proposal independently, and resumes only after an evidence-backed approval. Plans and retained reports live in the gitignored `.lemurs/` directory.
 
 After a plan completes, `lemurs maurice PLAN --retro` runs an evidence-led review of whether the goal was actually achieved. The completed plan stays immutable regardless of the verdict.
 
@@ -38,8 +38,8 @@ Explicitly selecting an unsupported plan for Maurice, Mort, Julien, restart, or 
 cd path/to/git-repository
 lemurs init --agent codex --mort-mode autonomous \
   --mort-model default --mort-reasoning-effort default
-lemurs maurice --new email-registration --task-complexity normal
-lemurs julien email-registration
+lemurs julien --new email-registration \
+  --prompt "Add verified email registration" --task-complexity normal
 ```
 
 `init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. It also creates an empty `.lemurs/instructions.md` with mode `600` when that file is absent and reports its absolute path. Rerunning `init` never replaces or rewrites an existing private-instructions file. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Maurice recovery sessions receive outbound network access within the workspace-write sandbox. Interactive Maurice retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
@@ -59,6 +59,8 @@ Maurice stores a per-plan task-complexity upper bound that controls how aggressi
 lemurs maurice --new email-registration --task-complexity low
 lemurs maurice email-registration --task-complexity normal
 lemurs maurice --latest --task-complexity high
+lemurs julien --new email-registration \
+  --prompt "Add verified email registration" --task-complexity low
 ```
 
 `low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Maurice, or Julien provider models and reasoning effort. Every task, including a completed task, requires at least one nested `Approach` item regardless of profile. Existing current plans preserve their required profile when the option is omitted.
@@ -277,7 +279,21 @@ lemurs julien email-registration
 
 ## Autonomous recovery with Julien
 
-Run Julien on an active plan when implementation should continue through recoverable blockers without another interactive planning meeting:
+Create and execute a plan end to end from an exact user-authorized goal:
+
+```bash
+lemurs julien --new email-registration \
+  --prompt "Add verified email registration without changing existing sign-in"
+lemurs julien --new parser-hardening \
+  --prompt $'Harden malformed-input handling.\nPreserve the public parser API.' \
+  --task-complexity low --retro
+```
+
+`--prompt` and `--task-complexity` are new-plan-only, and a new plan requires a nonblank prompt. Maurice receives that exact prompt as its complete authority, inspects the repository, and may edit only the new schema-2 `plan.md`. It must produce a complete executable draft without asking questions or implementing code; a consequential choice that repository evidence cannot settle is reported as blocked. Julien then reviews the request, repository evidence, complexity profile, and draft read-only. `--review-rounds` bounds Maurice revise-and-review responses. Mort is never launched until Julien approves and Lemurs validates and atomically activates the plan.
+
+The exact prompt bytes are retained read-only at `.lemurs/plans/PLAN/history/creation/request.txt`. The same creation directory records each Maurice proposal, each Julien review, the final activation or escalation, and links the activation snapshot. A provider failure, malformed or unsafe draft, unauthorized tracked or Lemurs-control mutation, unresolved decision, explicit escalation, or exhausted review limit exits nonzero, retains the draft and evidence, writes an actionable report under `reviews/`, and directs the user to `lemurs maurice PLAN`. That meeting receives the retained request and review record so the user does not need to restate the goal. Existing Julien options—including role model and reasoning overrides, retry and review limits, `--no-commit`, `--verbose`, and `--retro`—continue across planning and execution.
+
+Run Julien on an existing active plan when implementation should continue through recoverable blockers without another interactive planning meeting:
 
 ```bash
 lemurs julien email-registration
