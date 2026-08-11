@@ -125,7 +125,7 @@ help_init() {
 Initialize Lemurs in a Git repository.
 
 Usage:
-  lemurs init [--agent AGENT] [--mort-mode MODE]
+  lemurs init [--mort-mode MODE]
               [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
               [--maurice-model MODEL] [--maurice-reasoning-effort EFFORT]
               [--julien-model MODEL] [--julien-reasoning-effort EFFORT]
@@ -134,7 +134,6 @@ Arguments:
   None.
 
 Options:
-  --agent AGENT                  Set the coding agent.
   --mort-mode MODE               Set the Mort session mode.
   --mort-model MODEL             Set the model used by Mort.
   --mort-reasoning-effort EFFORT Set the reasoning effort used by Mort.
@@ -149,7 +148,11 @@ Options:
 Accepted values and defaults:
   With no option, init checks existing project configuration, then global
   configuration, before using the fallback described for each setting.
-  AGENT   codex, claude. The fallback detects Codex and then Claude Code.
+  Providers are configuration-only. mort_agent, maurice_agent, and
+  julien_agent each accept codex or claude and must be configured before that
+  role runs. Init retains project values, copies available global values into
+  the project, and reports missing roles as unconfigured without detecting or
+  selecting a provider.
   MODE    autonomous, interactive. The built-in default is autonomous.
   MODEL   A provider model name or default. The built-in default is default,
           which omits the provider model override.
@@ -159,7 +162,10 @@ Accepted values and defaults:
           Value availability depends on the selected provider and model.
 
 Examples:
-  lemurs init --agent codex
+  lemurs init
+  lemurs config set mort-agent codex
+  lemurs config set maurice-agent claude
+  lemurs config set julien-agent claude
   lemurs init --mort-mode interactive --mort-model default
   lemurs init --mort-reasoning-effort high
   lemurs init --maurice-model default --julien-reasoning-effort high
@@ -186,9 +192,11 @@ Options:
   -h, --help Show this help page.
 
 Accepted values and defaults:
-  agent
-    codex, claude. With no configured value, Lemurs detects Codex and then
-    Claude Code.
+  mort_agent, mort-agent; maurice_agent, maurice-agent;
+  julien_agent, julien-agent
+    codex, claude. Each role provider is required before that role runs.
+    Resolution uses project configuration, then global configuration. There
+    is no provider detection, cross-role fallback, or invocation override.
   mort_mode, mort-mode
     autonomous, interactive. The built-in default is autonomous.
   mort_model, mort-model
@@ -208,6 +216,9 @@ Accepted values and defaults:
 
 Examples:
   lemurs config
+  lemurs config set mort-agent codex
+  lemurs config set maurice-agent claude
+  lemurs config set julien-agent claude
   lemurs config get mort-mode
   lemurs config set mort_model provider/model-name
   lemurs config --global set mort-reasoning-effort medium
@@ -234,15 +245,14 @@ Options:
   --follow-up                   Create a related plan from a completed parent.
   --retro                       Review a completed plan and save a retrospective.
   --task-complexity COMPLEXITY  Set the plan's task-splitting upper bound.
-  --agent AGENT                 Use codex or claude for this meeting.
   --model MODEL                 Override the provider model for this meeting.
   --reasoning-effort EFFORT
                                 Override reasoning effort for this meeting.
   -h, --help                    Show this help page.
 
 Accepted values and defaults:
-  AGENT  codex, claude. Resolution uses the invocation option, project setting,
-         global setting, then detection of Codex followed by Claude Code.
+  Maurice requires maurice_agent. It resolves project configuration, then
+  global configuration, with no provider flag, detection, or role fallback.
   MODEL  A provider model name or default.
   EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
   COMPLEXITY low, normal, high. New plans default to normal. Existing plans
@@ -259,7 +269,6 @@ Examples:
   lemurs maurice --new email-registration
   lemurs maurice --new email-registration --task-complexity low
   lemurs maurice email-registration --task-complexity normal
-  lemurs maurice email-registration --agent claude
   lemurs maurice email-registration --model default
   lemurs maurice --latest
   lemurs maurice email-registration --follow-up
@@ -285,7 +294,6 @@ Options:
   --latest                  Select the most recently updated active plan.
   --one-task                Execute only the first unfinished task.
   --no-commit               Do not commit successful tasks.
-  --agent AGENT             Use codex or claude for this run.
   --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
   --model MODEL             Override the provider model for this run.
@@ -293,8 +301,8 @@ Options:
   -h, --help                Show this help page.
 
 Accepted values and defaults:
-  AGENT   codex, claude. With no configured agent, Lemurs detects Codex and
-          then Claude Code.
+  Mort requires mort_agent. It resolves project configuration, then global
+  configuration, with no provider flag, detection, or role fallback.
   MODE    autonomous, interactive. The built-in default is autonomous.
   MODEL   A provider model name or default. default omits the provider model
           override, preserving provider-selected behavior.
@@ -302,7 +310,7 @@ Accepted values and defaults:
           For Codex, default uses the selected model's advertised default.
           For Claude, default preserves the provider's configured effort.
           Value availability depends on the selected provider and model.
-  Settings use invocation, project, global, then agent detection or the
+  Model, effort, and mode settings use invocation, project, global, then the
   applicable built-in default precedence.
   PLAN must satisfy the Lemurs 2.0 current contract. Unsupported plans fail
   before provider launch and are excluded from the chooser and --latest.
@@ -376,7 +384,6 @@ Options:
   --prompt PROMPT                  Supply the required goal for --new.
   --task-complexity COMPLEXITY     Set a new plan's task-splitting upper bound.
   --latest                         Select the most recently updated eligible plan.
-  --agent AGENT                    Use codex or claude for every role.
   --mort-model MODEL               Override the model used by Mort.
   --mort-reasoning-effort EFFORT   Override Mort reasoning effort.
   --maurice-model MODEL            Override the model used by Maurice.
@@ -394,7 +401,9 @@ Options:
   -h, --help                       Show this help page.
 
 Accepted values and defaults:
-  AGENT   codex, claude. All roles share the configured provider.
+  Julien requires mort_agent, maurice_agent, and julien_agent before changing
+  a plan or launching a provider. Each resolves project configuration, then
+  global configuration, without provider flags, detection, or role fallback.
   MODEL   A provider model name or default. Each role resolves invocation,
           project, global, then provider-default behavior independently.
   EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
@@ -989,7 +998,12 @@ global_config_path() {
 
 normalize_key() {
   case "$1" in
-    agent) printf '%s\n' agent ;;
+    agent)
+      die "configuration key 'agent' was removed; configure mort-agent, maurice-agent, and julien-agent separately"
+      ;;
+    mort_agent|mort-agent) printf '%s\n' mort_agent ;;
+    maurice_agent|maurice-agent) printf '%s\n' maurice_agent ;;
+    julien_agent|julien-agent) printf '%s\n' julien_agent ;;
     mort_mode|mort-mode) printf '%s\n' mort_mode ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
@@ -1003,9 +1017,9 @@ normalize_key() {
 
 validate_setting() {
   case "$1" in
-    agent)
+    mort_agent|maurice_agent|julien_agent)
       case "$2" in codex|claude) return 0 ;; esac
-      die "agent must be 'codex' or 'claude'"
+      die "$1 must be 'codex' or 'claude'"
       ;;
     mort_mode)
       case "$2" in autonomous|interactive) return 0 ;; esac
@@ -1061,16 +1075,6 @@ config_write() {
   mv -f "$config_tmp" "$config_file" || die "cannot replace configuration: $config_file"
 }
 
-detect_agent() {
-  if command -v codex >/dev/null 2>&1; then
-    printf '%s\n' codex
-  elif command -v claude >/dev/null 2>&1; then
-    printf '%s\n' claude
-  else
-    return 1
-  fi
-}
-
 resolve_setting() {
   setting_key=$1
   invocation_value=${2:-}
@@ -1090,21 +1094,58 @@ resolve_setting() {
     RESOLVED_SOURCE=global
     return
   fi
-  if [ "$setting_key" = agent ]; then
-    if detected_value=$(detect_agent); then
-      RESOLVED_VALUE=$detected_value
-      RESOLVED_SOURCE=detected
-      return
-    fi
-    die "no coding agent found; install Codex or Claude Code, or configure agent explicitly"
-  fi
   case "$setting_key" in
+    mort_agent|maurice_agent|julien_agent)
+      RESOLVED_VALUE=""
+      RESOLVED_SOURCE=unconfigured
+      return
+      ;;
     mort_mode) RESOLVED_VALUE=autonomous ;;
     mort_model|maurice_model|julien_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
+}
+
+role_agent_key_alias() {
+  case "$1" in
+    mort_agent) printf '%s\n' mort-agent ;;
+    maurice_agent) printf '%s\n' maurice-agent ;;
+    julien_agent) printf '%s\n' julien-agent ;;
+    *) die "unknown role provider setting: $1" ;;
+  esac
+}
+
+require_role_agent() {
+  required_agent_key=$1
+  required_agent_value=$2
+  if [ -z "$required_agent_value" ]; then
+    required_agent_alias=$(role_agent_key_alias "$required_agent_key")
+    die "$required_agent_key is not configured; run 'lemurs config set $required_agent_alias codex' or choose claude"
+  fi
+  validate_setting "$required_agent_key" "$required_agent_value"
+}
+
+require_julien_role_agents() {
+  missing_role_agents=""
+  [ -n "$JULIEN_MORT_AGENT" ] || missing_role_agents="mort_agent"
+  if [ -z "$JULIEN_MAURICE_AGENT" ]; then
+    missing_role_agents="${missing_role_agents}${missing_role_agents:+, }maurice_agent"
+  fi
+  if [ -z "$JULIEN_JULIEN_AGENT" ]; then
+    missing_role_agents="${missing_role_agents}${missing_role_agents:+, }julien_agent"
+  fi
+  if [ -n "$missing_role_agents" ]; then
+    die "Julien requires mort_agent, maurice_agent, and julien_agent; unconfigured: $missing_role_agents. Run 'lemurs config set mort-agent codex', 'lemurs config set maurice-agent claude', and 'lemurs config set julien-agent claude' as appropriate"
+  fi
+  validate_setting mort_agent "$JULIEN_MORT_AGENT"
+  validate_setting maurice_agent "$JULIEN_MAURICE_AGENT"
+  validate_setting julien_agent "$JULIEN_JULIEN_AGENT"
+}
+
+removed_agent_option() {
+  die "--agent was removed; configure mort-agent, maurice-agent, and julien-agent separately"
 }
 
 validate_plan_name() {
@@ -4181,7 +4222,9 @@ confirm() {
 }
 
 cmd_init() {
-  init_agent=""
+  init_mort_agent=""
+  init_maurice_agent=""
+  init_julien_agent=""
   init_mode=""
   init_model=""
   init_reasoning_effort=""
@@ -4191,11 +4234,7 @@ cmd_init() {
   init_julien_reasoning_effort=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --agent)
-        [ "$#" -ge 2 ] || die "--agent requires a value"
-        init_agent=$2
-        shift 2
-        ;;
+      --agent|--agent=*) removed_agent_option ;;
       --mort-mode)
         [ "$#" -ge 2 ] || die "--mort-mode requires a value"
         init_mode=$2
@@ -4241,8 +4280,12 @@ cmd_init() {
     esac
   done
   require_git_root
-  resolve_setting agent "$init_agent"
-  init_agent=$RESOLVED_VALUE
+  resolve_setting mort_agent ""
+  init_mort_agent=$RESOLVED_VALUE
+  resolve_setting maurice_agent ""
+  init_maurice_agent=$RESOLVED_VALUE
+  resolve_setting julien_agent ""
+  init_julien_agent=$RESOLVED_VALUE
   resolve_setting mort_mode "$init_mode"
   init_mode=$RESOLVED_VALUE
   resolve_setting mort_model "$init_model"
@@ -4257,7 +4300,9 @@ cmd_init() {
   init_julien_model=$RESOLVED_VALUE
   resolve_setting julien_reasoning_effort "$init_julien_reasoning_effort"
   init_julien_reasoning_effort=$RESOLVED_VALUE
-  validate_setting agent "$init_agent"
+  [ -z "$init_mort_agent" ] || validate_setting mort_agent "$init_mort_agent"
+  [ -z "$init_maurice_agent" ] || validate_setting maurice_agent "$init_maurice_agent"
+  [ -z "$init_julien_agent" ] || validate_setting julien_agent "$init_julien_agent"
   validate_setting mort_mode "$init_mode"
   validate_setting mort_model "$init_model"
   validate_setting mort_reasoning_effort "$init_reasoning_effort"
@@ -4274,7 +4319,9 @@ cmd_init() {
   elif [ ! -f "$private_instructions" ]; then
     die "private repository guidance path is not a regular file: $private_instructions"
   fi
-  config_write "$ROOT/.lemurs/config" agent "$init_agent"
+  [ -z "$init_mort_agent" ] || config_write "$ROOT/.lemurs/config" mort_agent "$init_mort_agent"
+  [ -z "$init_maurice_agent" ] || config_write "$ROOT/.lemurs/config" maurice_agent "$init_maurice_agent"
+  [ -z "$init_julien_agent" ] || config_write "$ROOT/.lemurs/config" julien_agent "$init_julien_agent"
   config_write "$ROOT/.lemurs/config" mort_mode "$init_mode"
   config_write "$ROOT/.lemurs/config" mort_model "$init_model"
   config_write "$ROOT/.lemurs/config" mort_reasoning_effort "$init_reasoning_effort"
@@ -4292,7 +4339,9 @@ cmd_init() {
   release_lock
   say "Initialized Lemurs in $ROOT"
   say "private_instructions=$private_instructions"
-  say "agent=$init_agent"
+  say "mort_agent=${init_mort_agent:-unconfigured}"
+  say "maurice_agent=${init_maurice_agent:-unconfigured}"
+  say "julien_agent=${init_julien_agent:-unconfigured}"
   say "mort_mode=$init_mode"
   say "mort_model=$init_model"
   say "mort_reasoning_effort=$init_reasoning_effort"
@@ -4300,6 +4349,12 @@ cmd_init() {
   say "maurice_reasoning_effort=$init_maurice_reasoning_effort"
   say "julien_model=$init_julien_model"
   say "julien_reasoning_effort=$init_julien_reasoning_effort"
+  if [ -z "$init_mort_agent" ] || [ -z "$init_maurice_agent" ] || [ -z "$init_julien_agent" ]; then
+    say "Configure each unconfigured role before running it:"
+    [ -n "$init_mort_agent" ] || say "  lemurs config set mort-agent codex        # or claude"
+    [ -n "$init_maurice_agent" ] || say "  lemurs config set maurice-agent claude   # or codex"
+    [ -n "$init_julien_agent" ] || say "  lemurs config set julien-agent claude    # or codex"
+  fi
 }
 
 cmd_config() {
@@ -4317,9 +4372,15 @@ cmd_config() {
     if git_root=$(git rev-parse --show-toplevel 2>/dev/null); then
       ROOT=$(CDPATH= cd -- "$git_root" 2>/dev/null && pwd -P)
     fi
-    resolve_setting agent ""
-    display_agent=$RESOLVED_VALUE
-    display_agent_source=$RESOLVED_SOURCE
+    resolve_setting mort_agent ""
+    display_mort_agent=${RESOLVED_VALUE:-unconfigured}
+    display_mort_agent_source=$RESOLVED_SOURCE
+    resolve_setting maurice_agent ""
+    display_maurice_agent=${RESOLVED_VALUE:-unconfigured}
+    display_maurice_agent_source=$RESOLVED_SOURCE
+    resolve_setting julien_agent ""
+    display_julien_agent=${RESOLVED_VALUE:-unconfigured}
+    display_julien_agent_source=$RESOLVED_SOURCE
     resolve_setting mort_mode ""
     display_mode=$RESOLVED_VALUE
     display_mode_source=$RESOLVED_SOURCE
@@ -4341,7 +4402,9 @@ cmd_config() {
     resolve_setting julien_reasoning_effort ""
     display_julien_reasoning_effort=$RESOLVED_VALUE
     display_julien_reasoning_effort_source=$RESOLVED_SOURCE
-    say "agent=$display_agent ($display_agent_source)"
+    say "mort_agent=$display_mort_agent ($display_mort_agent_source)"
+    say "maurice_agent=$display_maurice_agent ($display_maurice_agent_source)"
+    say "julien_agent=$display_julien_agent ($display_julien_agent_source)"
     say "mort_mode=$display_mode ($display_mode_source)"
     say "mort_model=$display_model ($display_model_source)"
     say "mort_reasoning_effort=$display_reasoning_effort ($display_reasoning_effort_source)"
@@ -4354,7 +4417,7 @@ cmd_config() {
   case "$config_action" in
     get)
       [ "$#" -eq 2 ] || die "usage: lemurs config [--global] get KEY"
-      config_key=$(normalize_key "$2")
+      config_key=$(normalize_key "$2") || exit $?
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
         config_read "$config_file" "$config_key" || die "global setting is not configured: $config_key"
@@ -4363,12 +4426,13 @@ cmd_config() {
           ROOT=$(CDPATH= cd -- "$git_root" 2>/dev/null && pwd -P)
         fi
         resolve_setting "$config_key" ""
+        [ -n "$RESOLVED_VALUE" ] || die "setting is not configured: $config_key"
         say "$RESOLVED_VALUE"
       fi
       ;;
     set)
       [ "$#" -eq 3 ] || die "usage: lemurs config [--global] set KEY VALUE"
-      config_key=$(normalize_key "$2")
+      config_key=$(normalize_key "$2") || exit $?
       config_value=$3
       validate_setting "$config_key" "$config_value"
       if [ "$config_global" -eq 1 ]; then
@@ -4426,11 +4490,7 @@ cmd_maurice() {
         maurice_task_complexity_option=$2
         shift 2
         ;;
-      --agent)
-        [ "$#" -ge 2 ] || die "--agent requires a value"
-        maurice_agent=$2
-        shift 2
-        ;;
+      --agent|--agent=*) removed_agent_option ;;
       --model)
         [ "$#" -ge 2 ] || die "--model requires a value"
         validate_setting maurice_model "$2"
@@ -4501,14 +4561,13 @@ cmd_maurice() {
       fi
     fi
   fi
-  [ -z "$maurice_agent" ] || validate_setting agent "$maurice_agent"
-  resolve_setting agent "$maurice_agent"
+  resolve_setting maurice_agent ""
   maurice_agent=$RESOLVED_VALUE
+  require_role_agent maurice_agent "$maurice_agent"
   resolve_setting maurice_model "$maurice_model"
   maurice_model=$RESOLVED_VALUE
   resolve_setting maurice_reasoning_effort "$maurice_reasoning_effort"
   maurice_reasoning_effort=$RESOLVED_VALUE
-  validate_setting agent "$maurice_agent"
   validate_setting maurice_model "$maurice_model"
   validate_setting maurice_reasoning_effort "$maurice_reasoning_effort"
   maurice_launch_reasoning_effort=$maurice_reasoning_effort
@@ -5362,11 +5421,7 @@ cmd_mort() {
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
       --no-commit) mort_commit=0; shift ;;
-      --agent)
-        [ "$#" -ge 2 ] || die "--agent requires a value"
-        mort_agent=$2
-        shift 2
-        ;;
+      --agent|--agent=*) removed_agent_option ;;
       --model)
         [ "$#" -ge 2 ] || die "--model requires a value"
         validate_setting mort_model "$2"
@@ -5398,17 +5453,16 @@ cmd_mort() {
   fi
   validate_plan_name "$mort_plan"
   require_current_plan_contract "$mort_plan"
-  [ -z "$mort_agent" ] || validate_setting agent "$mort_agent"
   [ -z "$mort_mode" ] || validate_setting mort_mode "$mort_mode"
-  resolve_setting agent "$mort_agent"
+  resolve_setting mort_agent ""
   mort_agent=$RESOLVED_VALUE
+  require_role_agent mort_agent "$mort_agent"
   resolve_setting mort_mode "$mort_mode"
   mort_mode=$RESOLVED_VALUE
   resolve_setting mort_model "$mort_model"
   mort_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$mort_reasoning_effort"
   mort_reasoning_effort=$RESOLVED_VALUE
-  validate_setting agent "$mort_agent"
   validate_setting mort_mode "$mort_mode"
   validate_setting mort_model "$mort_model"
   validate_setting mort_reasoning_effort "$mort_reasoning_effort"
@@ -5842,12 +5896,12 @@ julien_escalate() {
 
 julien_run_mort_turn() {
   reset_automatic_commit_result "$JULIEN_COMMIT"
-  build_mort_task_prompt "$JULIEN_AGENT" "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" \
+  build_mort_task_prompt "$JULIEN_MORT_AGENT" "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" \
     "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "autonomous session"
   MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-mort.XXXXXX") || die "cannot create Mort task output capture"
   run_lifecycle "Mort attempt $JULIEN_MORT_ATTEMPT/$JULIEN_MORT_ATTEMPT_TOTAL for task $TASK_ORDINAL/$TASK_TOTAL: $JULIEN_TASK_ID - $JULIEN_TASK_TITLE"
-  run_lifecycle "Mort session started: $JULIEN_AGENT (model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY)"
-  run_mort_agent "$JULIEN_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT"
+  run_lifecycle "Mort session started: $JULIEN_MORT_AGENT (model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY)"
+  run_mort_agent "$JULIEN_MORT_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT"
   julien_mort_status=$?
   julien_session_finished Mort
 
@@ -5874,7 +5928,7 @@ julien_run_mort_turn() {
     esac
   fi
   julien_set_report_session_from_current
-  write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$JULIEN_MORT_DETAILS" "$MORT_PARSED_LEARNINGS"
+  write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_MORT_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$JULIEN_MORT_DETAILS" "$MORT_PARSED_LEARNINGS"
   if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
     update_task_state "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" "$JULIEN_MORT_OUTCOME" || die "cannot update plan task state"
     if [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ]; then
@@ -5898,7 +5952,7 @@ julien_run_maurice_recovery() {
     JULIEN_RECOVERY_BACKUP=""
     return 1
   }
-  build_base_prompt maurice "$JULIEN_AGENT"
+  build_base_prompt maurice "$JULIEN_MAURICE_AGENT"
   PROMPT="$PROMPT
 
 --- Julien recovery ---
@@ -5938,8 +5992,8 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   else
     run_lifecycle "Maurice response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
   fi
-  run_lifecycle "Maurice session started: $JULIEN_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
   julien_maurice_status=$?
   julien_session_finished Maurice
   julien_recovery_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RECOVERY:' 2>/dev/null || true)
@@ -5983,7 +6037,7 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
 }
 
 julien_run_review() {
-  build_base_prompt julien "$JULIEN_AGENT"
+  build_base_prompt julien "$JULIEN_JULIEN_AGENT"
   PROMPT="$PROMPT
 
 --- Julien independent review ---
@@ -6017,8 +6071,8 @@ LEMURS_FEEDBACK: concise evidence-based review
 LEMURS_USER_DECISION: exact decision required from the user, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-review.XXXXXX") || die "cannot create Julien output capture"
   run_lifecycle "Julien review $JULIEN_REVIEW_ATTEMPT/$JULIEN_REVIEW_ATTEMPT_TOTAL for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
-  run_lifecycle "Julien session started: $JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
+  run_lifecycle "Julien session started: $JULIEN_JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
   julien_review_status=$?
   julien_session_finished Julien
   JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
@@ -6123,7 +6177,7 @@ julien_run_autonomous_retrospective() {
   [ -n "$retrospective_head" ] || retrospective_head=unavailable
   retrospective_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
   [ -n "$retrospective_worktree" ] || retrospective_worktree=clean
-  build_retrospective_prompt "$JULIEN_AGENT"
+  build_retrospective_prompt "$JULIEN_MAURICE_AGENT"
   PROMPT="$PROMPT
 
 --- Autonomous Julien retrospective ---
@@ -6155,8 +6209,8 @@ LEMURS_SUMMARY: concise evidence-based audit summary
 LEMURS_DETAILS: blocking evidence gap or unresolved decision, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retrospective.XXXXXX") || die "cannot create retrospective output capture"
   run_lifecycle "Retrospective audit started: $retrospective_plan"
-  run_lifecycle "Maurice session started: $JULIEN_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
   retrospective_agent_status=$?
   julien_session_finished Maurice
   retrospective_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RETROSPECTIVE:' 2>/dev/null || true)
@@ -6535,7 +6589,7 @@ julien_run_initial_maurice() {
   [ -n "$initial_head" ] || initial_head=unavailable
   initial_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
   [ -n "$initial_worktree" ] || initial_worktree=clean
-  build_base_prompt maurice "$JULIEN_AGENT"
+  build_base_prompt maurice "$JULIEN_MAURICE_AGENT"
   PROMPT="$PROMPT
 
 --- Autonomous initial planning ---
@@ -6578,8 +6632,8 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
   else
     run_lifecycle "Initial plan response $JULIEN_INITIAL_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS: $JULIEN_PLAN"
   fi
-  run_lifecycle "Maurice session started: $JULIEN_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
   initial_maurice_status=$?
   julien_session_finished Maurice
   initial_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PLANNING:' 2>/dev/null || true)
@@ -6656,7 +6710,7 @@ julien_run_initial_review() {
   [ -n "$initial_head" ] || initial_head=unavailable
   initial_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
   [ -n "$initial_worktree" ] || initial_worktree=clean
-  build_base_prompt julien "$JULIEN_AGENT"
+  build_base_prompt julien "$JULIEN_JULIEN_AGENT"
   PROMPT="$PROMPT
 
 --- Julien initial planning review ---
@@ -6715,8 +6769,8 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-initial-review-output.XXXXXX") ||
     die "cannot create initial review output capture"
   run_lifecycle "Initial plan review $JULIEN_INITIAL_REVIEW_ATTEMPT/$JULIEN_INITIAL_REVIEW_ATTEMPT_TOTAL: $JULIEN_PLAN"
-  run_lifecycle "Julien session started: $JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
+  run_lifecycle "Julien session started: $JULIEN_JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
   initial_review_status=$?
   julien_session_finished Julien
   JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
@@ -6884,7 +6938,7 @@ julien_run_followup_maurice() {
   capture_tracked_worktree_state "$followup_tracked_before"
   capture_plan_control_state "$followup_control_before" "$followup_file"
 
-  build_base_prompt maurice "$JULIEN_AGENT"
+  build_base_prompt maurice "$JULIEN_MAURICE_AGENT"
   followup_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
   [ -n "$followup_head" ] || followup_head=unavailable
   followup_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
@@ -6938,8 +6992,8 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
   else
     run_lifecycle "Follow-up proposal response $JULIEN_FOLLOWUP_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS: $JULIEN_FOLLOWUP_PLAN"
   fi
-  run_lifecycle "Maurice session started: $JULIEN_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
   followup_maurice_status=$?
   julien_session_finished Maurice
   followup_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FOLLOWUP:' 2>/dev/null || true)
@@ -6998,7 +7052,7 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
 }
 
 julien_run_followup_review() {
-  build_base_prompt julien "$JULIEN_AGENT"
+  build_base_prompt julien "$JULIEN_JULIEN_AGENT"
   PROMPT="$PROMPT
 
 --- Julien follow-up creation review ---
@@ -7045,8 +7099,8 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
   capture_plan_control_state "$review_control_before" ""
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-followup-review-output.XXXXXX") || die "cannot create follow-up review output capture"
   run_lifecycle "Follow-up review $JULIEN_FOLLOWUP_REVIEW_ATTEMPT/$JULIEN_FOLLOWUP_REVIEW_ATTEMPT_TOTAL: $JULIEN_FOLLOWUP_PLAN"
-  run_lifecycle "Julien session started: $JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
+  run_lifecycle "Julien session started: $JULIEN_JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
+  run_autonomous_role_agent "$JULIEN_JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
   followup_review_status=$?
   julien_session_finished Julien
   JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
@@ -7187,7 +7241,9 @@ cmd_julien() {
   require_initialized
   reset_automatic_commit_result 0
   JULIEN_PLAN=""
-  JULIEN_AGENT=""
+  JULIEN_MORT_AGENT=""
+  JULIEN_MAURICE_AGENT=""
+  JULIEN_JULIEN_AGENT=""
   JULIEN_NEW=0
   JULIEN_INITIAL_PROMPT=""
   julien_prompt_set=0
@@ -7231,11 +7287,7 @@ cmd_julien() {
         shift 2
         ;;
       --latest) julien_latest=1; shift ;;
-      --agent)
-        [ "$#" -ge 2 ] || die "--agent requires a value"
-        JULIEN_AGENT=$2
-        shift 2
-        ;;
+      --agent|--agent=*) removed_agent_option ;;
       --mort-model)
         [ "$#" -ge 2 ] || die "--mort-model requires a value"
         validate_setting mort_model "$2"
@@ -7362,9 +7414,13 @@ cmd_julien() {
         die "unsupported Lemurs contract: revision candidate for $JULIEN_PLAN"
     fi
   fi
-  [ -z "$JULIEN_AGENT" ] || validate_setting agent "$JULIEN_AGENT"
-  resolve_setting agent "$JULIEN_AGENT"
-  JULIEN_AGENT=$RESOLVED_VALUE
+  resolve_setting mort_agent ""
+  JULIEN_MORT_AGENT=$RESOLVED_VALUE
+  resolve_setting maurice_agent ""
+  JULIEN_MAURICE_AGENT=$RESOLVED_VALUE
+  resolve_setting julien_agent ""
+  JULIEN_JULIEN_AGENT=$RESOLVED_VALUE
+  require_julien_role_agents
   resolve_setting mort_model "$julien_mort_model_option"
   JULIEN_MORT_MODEL=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$julien_mort_effort_option"
@@ -7377,7 +7433,6 @@ cmd_julien() {
   JULIEN_JULIEN_MODEL=$RESOLVED_VALUE
   resolve_setting julien_reasoning_effort "$julien_julien_effort_option"
   JULIEN_JULIEN_EFFORT=$RESOLVED_VALUE
-  validate_setting agent "$JULIEN_AGENT"
   validate_setting mort_model "$JULIEN_MORT_MODEL"
   validate_setting mort_reasoning_effort "$JULIEN_MORT_EFFORT"
   validate_setting maurice_model "$JULIEN_MAURICE_MODEL"
@@ -7422,15 +7477,15 @@ cmd_julien() {
     JULIEN_TASK_COMPLEXITY=$(effective_task_complexity "$JULIEN_PLAN_FILE")
     julien_initialize_lineage
   fi
-  resolve_autonomous_role_runtime "$JULIEN_AGENT" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_EFFORT"
+  resolve_autonomous_role_runtime "$JULIEN_MORT_AGENT" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_EFFORT"
   JULIEN_MORT_LAUNCH_EFFORT=$ROLE_LAUNCH_EFFORT
   JULIEN_MORT_MODEL_DISPLAY=$ROLE_MODEL_DISPLAY
   JULIEN_MORT_EFFORT_DISPLAY=$ROLE_EFFORT_DISPLAY
-  resolve_autonomous_role_runtime "$JULIEN_AGENT" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_EFFORT"
+  resolve_autonomous_role_runtime "$JULIEN_MAURICE_AGENT" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_EFFORT"
   JULIEN_MAURICE_LAUNCH_EFFORT=$ROLE_LAUNCH_EFFORT
   JULIEN_MAURICE_MODEL_DISPLAY=$ROLE_MODEL_DISPLAY
   JULIEN_MAURICE_EFFORT_DISPLAY=$ROLE_EFFORT_DISPLAY
-  resolve_autonomous_role_runtime "$JULIEN_AGENT" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_EFFORT"
+  resolve_autonomous_role_runtime "$JULIEN_JULIEN_AGENT" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_EFFORT"
   JULIEN_JULIEN_LAUNCH_EFFORT=$ROLE_LAUNCH_EFFORT
   JULIEN_JULIEN_MODEL_DISPLAY=$ROLE_MODEL_DISPLAY
   JULIEN_JULIEN_EFFORT_DISPLAY=$ROLE_EFFORT_DISPLAY

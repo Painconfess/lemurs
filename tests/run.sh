@@ -1073,7 +1073,10 @@ new_repo() {
 }
 
 init_repo() {
-  HOME="$TEST_HOME" "$LEMURS" init --agent codex >/dev/null
+  HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null
 }
 
 prepare_commit_repo() {
@@ -1363,7 +1366,7 @@ test_command_specific_help() {
     case "$help_command" in
       init)
         help_purpose="Initialize Lemurs in a Git repository."
-        help_usage="lemurs init [--agent AGENT]"
+        help_usage="lemurs init [--mort-mode MODE]"
         ;;
       config)
         help_purpose="Show, get, or set Lemurs configuration."
@@ -1432,6 +1435,9 @@ test_command_specific_help() {
   assert_output_contains "$julien_help" "current/(max-retries + 1)" || return 1
   assert_output_contains "$julien_help" "response current/review-rounds" || return 1
   assert_output_contains "$julien_help" "current/(review-rounds + 1)" || return 1
+  assert_output_not_contains "$init_help" "--agent" || return 1
+  assert_output_not_contains "$mort_help" "--agent" || return 1
+  assert_output_not_contains "$julien_help" "--agent" || return 1
   assert_output_contains "$init_help" "default uses the selected model's advertised default" || return 1
   assert_output_contains "$mort_help" "default uses the selected model's advertised default" || return 1
   assert_output_contains "$init_help" "selected provider and model" || return 1
@@ -1447,8 +1453,11 @@ test_command_specific_help() {
   assert_output_contains "$follow_help" "JSON events, hidden reasoning, and thinking content are never" || return 1
   assert_output_contains "$follow_help" "messages are written to stderr" || return 1
 
-  assert_output_contains "$config_help" "agent" || return 1
+  assert_output_contains "$config_help" "mort_agent, mort-agent" || return 1
+  assert_output_contains "$config_help" "maurice_agent, maurice-agent" || return 1
+  assert_output_contains "$config_help" "julien_agent, julien-agent" || return 1
   assert_output_contains "$config_help" "codex, claude" || return 1
+  assert_output_contains "$config_help" "is no provider detection, cross-role fallback, or invocation override." || return 1
   assert_output_contains "$config_help" "mort_mode, mort-mode" || return 1
   assert_output_contains "$config_help" "autonomous, interactive" || return 1
   assert_output_contains "$config_help" "mort_model, mort-model" || return 1
@@ -1484,43 +1493,99 @@ test_install_and_upgrade() {
 test_init_and_config_precedence() {
   new_repo "config repo with spaces"
   cd "$TEST_REPO" || return 1
-  HOME="$TEST_HOME" "$LEMURS" config --global set agent claude >/dev/null || return 1
-  HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set mort-agent claude >/dev/null || return 1
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init) || return 1
+  assert_output_contains "$init_output" "mort_agent=claude" || return 1
+  assert_output_contains "$init_output" "maurice_agent=unconfigured" || return 1
+  assert_output_contains "$init_output" "julien_agent=unconfigured" || return 1
+  assert_output_contains "$init_output" "lemurs config set maurice-agent claude" || return 1
+  assert_output_contains "$init_output" "lemurs config set julien-agent claude" || return 1
+  assert_contains "$TEST_REPO/.lemurs/config" "mort_agent=claude" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/config" "maurice_agent=" || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/config" "julien_agent=" || return 1
   private_instructions="$TEST_REPO/.lemurs/instructions.md"
   assert_file "$private_instructions" || return 1
   [ ! -s "$private_instructions" ] || fail "init created non-empty private guidance" || return 1
   assert_equals "$(file_mode "$private_instructions")" 600 || return 1
+
+  write_active_plan mort-only 2026-07-17T09:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort mort-only --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
+  : >"$MOCK_LOG"
+  if missing_maurice_output=$(HOME="$TEST_HOME" "$LEMURS" maurice --new missing-maurice 2>&1); then
+    fail "Maurice ran without maurice_agent"
+    return 1
+  fi
+  assert_output_contains "$missing_maurice_output" "maurice_agent is not configured" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/missing-maurice" ] || fail "missing Maurice provider mutated plan state" || return 1
+  if missing_julien_output=$(HOME="$TEST_HOME" "$LEMURS" julien --new missing-julien --prompt "Do not mutate without all providers." --no-commit 2>&1); then
+    fail "Julien ran without all role providers"
+    return 1
+  fi
+  assert_output_contains "$missing_julien_output" "unconfigured: maurice_agent, julien_agent" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/missing-julien" ] || fail "missing Julien providers mutated plan state" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "missing role providers launched a provider" || return 1
+
   printf 'private setup fact\nsecond line without replacement' >"$private_instructions" || return 1
   private_checksum_before=$(cksum "$private_instructions")
-  initial_agent=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
-  assert_equals "$initial_agent" claude || return 1
-  reinit_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex) || return 1
+  printf '%s\n' 'agent=codex' >>"$TEST_REPO/.lemurs/config"
+  HOME="$TEST_HOME" "$LEMURS" config --global set maurice_agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set mort_agent codex >/dev/null || return 1
+  reinit_output=$(HOME="$TEST_HOME" "$LEMURS" init) || return 1
   private_announced="$(CDPATH= cd -- "$TEST_REPO/.lemurs" && pwd -P)/instructions.md"
   assert_output_contains "$reinit_output" "private_instructions=$private_announced" || return 1
   assert_equals "$(cksum "$private_instructions")" "$private_checksum_before" || return 1
   assert_dir "$TEST_REPO/.lemurs/plans" || return 1
   ignore_count=$(grep -Fxc '/.lemurs/' "$TEST_REPO/.gitignore")
   assert_equals "$ignore_count" 1 || return 1
-  effective_agent=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
-  assert_equals "$effective_agent" codex || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get mort-agent)" claude || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get maurice_agent)" claude || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get julien-agent)" codex || return 1
+  assert_contains "$TEST_REPO/.lemurs/config" "maurice_agent=claude" || return 1
+  assert_contains "$TEST_REPO/.lemurs/config" "agent=codex" || return 1
   HOME="$TEST_HOME" "$LEMURS" config set mort-mode interactive >/dev/null || return 1
   effective_mode=$(HOME="$TEST_HOME" "$LEMURS" config get mort_mode)
   assert_equals "$effective_mode" interactive || return 1
   display=$(HOME="$TEST_HOME" "$LEMURS" config)
-  case "$display" in *"agent=codex (project)"*"mort_mode=interactive (project)"*) ;; *) fail "effective configuration did not report project sources"; return 1 ;; esac
-  write_active_plan invocation-flags 2026-07-17T10:00:00Z
+  case "$display" in
+    *"mort_agent=claude (project)"*"maurice_agent=claude (project)"*"julien_agent=codex (project)"*"mort_mode=interactive (project)"*) ;;
+    *) fail "effective role configuration did not report project sources"; return 1 ;;
+  esac
+
+  for invalid_role in mort-agent maurice_agent julien-agent; do
+    if HOME="$TEST_HOME" "$LEMURS" config set "$invalid_role" other >/dev/null 2>&1; then
+      fail "invalid role provider was accepted: $invalid_role"
+      return 1
+    fi
+  done
+
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-flags --agent claude --autonomous --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
-  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-flags/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Mode: `autonomous`'
+  for removed_command in \
+    "config set agent claude" \
+    "config get agent" \
+    "init --agent codex" \
+    "init --agent=codex" \
+    "mort --agent claude" \
+    "maurice --agent claude" \
+    "julien --agent claude"; do
+    if removed_output=$(HOME="$TEST_HOME" "$LEMURS" $removed_command 2>&1); then
+      fail "removed shared-provider interface was accepted: $removed_command"
+      return 1
+    fi
+    assert_output_contains "$removed_output" "was removed" || return 1
+  done
+  assert_contains "$TEST_REPO/.lemurs/config" "agent=codex" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "removed provider interfaces launched a provider"
 }
 
 test_mort_model_config_and_precedence() {
   new_repo "model precedence"
   cd "$TEST_REPO" || return 1
   HOME="$TEST_HOME" "$LEMURS" config --global set mort_model global/model >/dev/null || return 1
-  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex --mort-model init/model) || return 1
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --mort-model init/model) || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   case "$init_output" in *"mort_model=init/model"*) ;; *) fail "init did not report its Mort model"; return 1 ;; esac
   assert_contains "$TEST_REPO/.lemurs/config" "mort_model=init/model" || return 1
   configured_global=$(HOME="$TEST_HOME" "$LEMURS" config --global get mort-model) || return 1
@@ -1565,7 +1630,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
 
   write_active_plan codex-autonomous-model 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --agent codex --autonomous --model o3 --no-commit >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --autonomous --model o3 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
 
@@ -1573,29 +1638,30 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --agent codex --interactive --model openai/gpt-5.4 --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --interactive --model openai/gpt-5.4 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model openai/gpt-5.4 -c" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/codex-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `openai/gpt-5.4`' || return 1
 
   write_active_plan claude-autonomous-model 2026-07-17T12:00:00Z
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --agent claude --autonomous --model sonnet --no-commit >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --autonomous --model sonnet --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet -p" || return 1
 
   write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --agent claude --interactive --model anthropic/claude-sonnet-4-5 --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --interactive --model anthropic/claude-sonnet-4-5 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `anthropic/claude-sonnet-4-5`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-model configured-but-mort-only >/dev/null || return 1
   : >"$MOCK_LOG"
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-model --agent codex >/dev/null || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-model >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   assert_not_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true"
 }
@@ -1620,11 +1686,12 @@ test_mort_model_default_and_validation() {
   assert_contains "$report_file" 'Model: `provider default`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort_model configured/model >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   write_active_plan invocation-default 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default --agent claude --interactive --model default --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default --interactive --model default --no-commit >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `provider default`' || return 1
@@ -1658,7 +1725,8 @@ test_mort_reasoning_effort_config_and_precedence() {
   new_repo "reasoning effort precedence"
   cd "$TEST_REPO" || return 1
   HOME="$TEST_HOME" "$LEMURS" config --global set mort_reasoning_effort xhigh >/dev/null || return 1
-  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex --mort-reasoning-effort high) || return 1
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --mort-reasoning-effort high) || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   case "$init_output" in *"mort_reasoning_effort=high"*) ;; *) fail "init did not report Mort reasoning effort"; return 1 ;; esac
   assert_contains "$TEST_REPO/.lemurs/config" "mort_reasoning_effort=high" || return 1
   configured_global=$(HOME="$TEST_HOME" "$LEMURS" config --global get mort-reasoning-effort) || return 1
@@ -1703,26 +1771,27 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
 
   write_active_plan codex-autonomous-reasoning 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-reasoning --agent codex --autonomous --model o3 --reasoning-effort high --no-commit >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-reasoning --autonomous --model o3 --reasoning-effort high --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3 -c model_reasoning_effort=high" || return 1
 
   write_active_plan codex-interactive-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-reasoning --agent codex --interactive --reasoning-effort max --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-reasoning --interactive --reasoning-effort max --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=max -c developer_instructions=" || return 1
 
   write_active_plan claude-autonomous-reasoning 2026-07-17T12:00:00Z
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --agent claude --autonomous --model sonnet --reasoning-effort high --no-commit >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --autonomous --model sonnet --reasoning-effort high --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet --effort high -p" || return 1
 
   write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-reasoning --agent claude --interactive --reasoning-effort xhigh --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-reasoning --interactive --reasoning-effort xhigh --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--effort xhigh --append-system-prompt" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `xhigh`' || return 1
@@ -1730,15 +1799,16 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set maurice-reasoning-effort none >/dev/null || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-reasoning --agent codex >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-reasoning >/dev/null || return 1
   assert_contains "$MOCK_LOG" "model_reasoning_effort=none" || return 1
   assert_not_contains "$MOCK_LOG" "model_reasoning_effort=high" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort default >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   write_active_plan provider-default-reasoning 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
-  default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default-reasoning --agent codex --autonomous --no-commit) || return 1
+  default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default-reasoning --autonomous --no-commit) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   case "$default_output" in *"reasoning effort: model default (low)"*) ;; *) fail "model-default reasoning effort was not included in startup output"; return 1 ;; esac
@@ -1749,24 +1819,25 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort interactive-model-default-reasoning --agent codex --interactive --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort interactive-model-default-reasoning --interactive --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=low -c developer_instructions=" || return 1
 
   write_active_plan selected-model-default-reasoning 2026-07-17T14:30:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort selected-model-default-reasoning --agent codex --interactive --model mock-high-model --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort selected-model-default-reasoning --interactive --model mock-high-model --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model mock-high-model -c model_reasoning_effort=high -c developer_instructions=" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/selected-model-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `model default (high)`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   write_active_plan invocation-default-reasoning 2026-07-17T15:00:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default-reasoning --agent claude --interactive --reasoning-effort default --no-commit >/dev/null || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default-reasoning --interactive --reasoning-effort default --no-commit >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `provider default`'
@@ -2557,7 +2628,8 @@ test_claude_starts_maurice_without_synthetic_prompt() {
   new_repo "claude-maurice-opener"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new claude-plan --agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
+  printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new claude-plan >/dev/null || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   assert_contains "$MOCK_LOG" "--append-system-prompt" || return 1
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Maurice received a synthetic visible prompt"
@@ -2822,10 +2894,11 @@ test_mort_one_task_composes_with_execution_options() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   activate_plan single-step 2 || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   one_task_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort --latest --one-task --agent claude --interactive --model sonnet --reasoning-effort high --no-commit) || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort --latest --one-task --interactive --model sonnet --reasoning-effort high --no-commit) || return 1
   plan_file="$TEST_REPO/.lemurs/plans/single-step/plan.md"
   assert_contains "$plan_file" "status: active" || return 1
   assert_contains "$plan_file" "### T001 [done]" || return 1
@@ -4299,45 +4372,69 @@ test_julien_repeated_blocker_and_provider_failures() {
 test_julien_role_configuration_and_overrides() {
   new_repo "julien role config"
   cd "$TEST_REPO" || return 1
+  printf '%s\n' 'MIXED_AGENTS_GUIDANCE' >AGENTS.md
+  printf '%s\n' 'MIXED_CLAUDE_GUIDANCE' >CLAUDE.md
+  HOME="$TEST_HOME" "$LEMURS" config --global set mort-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set maurice_agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set julien-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config --global set maurice-model global/maurice >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config --global set julien_reasoning_effort xhigh >/dev/null || return 1
-  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --agent codex --maurice-model project/maurice \
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init --maurice-model project/maurice \
     --maurice-reasoning-effort medium --julien-model project/julien --julien-reasoning-effort high) || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien_agent claude >/dev/null || return 1
   assert_output_contains "$init_output" "maurice_model=project/maurice" || return 1
   assert_contains "$TEST_REPO/.lemurs/config" "julien_model=project/julien" || return 1
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get maurice-model)" "project/maurice" || return 1
   config_output=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  assert_output_contains "$config_output" "mort_agent=codex (project)" || return 1
+  assert_output_contains "$config_output" "maurice_agent=claude (project)" || return 1
+  assert_output_contains "$config_output" "julien_agent=claude (project)" || return 1
   assert_output_contains "$config_output" "julien_reasoning_effort=high (project)" || return 1
 
   activate_plan role-overrides || return 1
   role_state="$TEST_REPO/role-state"
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_STATE_DIR="$role_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+  role_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$role_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
     MOCK_REVIEW=approve "$LEMURS" julien role-overrides \
     --mort-model invocation/mort --mort-reasoning-effort high \
     --maurice-model invocation/maurice --maurice-reasoning-effort medium \
-    --julien-model invocation/julien --julien-reasoning-effort low --no-commit >/dev/null || return 1
+    --julien-model invocation/julien --julien-reasoning-effort low --no-commit) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/mort -c model_reasoning_effort=high" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/maurice -c model_reasoning_effort=medium" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/julien -c model_reasoning_effort=low" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model invocation/maurice --effort medium -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode plan --model invocation/julien --effort low -p" || return 1
+  assert_output_contains "$role_output" "Mort session started: codex (model: invocation/mort, reasoning effort: high)" || return 1
+  assert_output_contains "$role_output" "Maurice session started: claude (model: invocation/maurice, reasoning effort: medium)" || return 1
+  assert_output_contains "$role_output" "Julien session started: claude (model: invocation/julien, reasoning effort: low)" || return 1
+  assert_contains "$MOCK_LOG" "Primary AGENTS.md (repository-root)" || return 1
+  assert_contains "$MOCK_LOG" "Primary CLAUDE.md (repository-root)" || return 1
+  assert_contains "$MOCK_LOG" "MIXED_AGENTS_GUIDANCE" || return 1
+  assert_contains "$MOCK_LOG" "MIXED_CLAUDE_GUIDANCE" || return 1
   assert_contains "$MOCK_LOG" "refer to yourself as Julien" || return 1
   assert_contains "$MOCK_LOG" "Do not modify any file" || return 1
+  for role_report in "$TEST_REPO/.lemurs/plans/role-overrides/runs/"*.md; do
+    assert_contains "$role_report" 'Agent: `codex`' || return 1
+  done
 
-  activate_plan claude-role-overrides || return 1
-  claude_state="$TEST_REPO/claude-state"
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_STATE_DIR="$claude_state" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
-    MOCK_REVIEW=approve "$LEMURS" julien claude-role-overrides --agent claude \
-    --mort-model claude/mort --mort-reasoning-effort high \
-    --maurice-model claude/maurice --maurice-reasoning-effort medium \
-    --julien-model claude/julien --julien-reasoning-effort low --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/mort --effort high -p" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model claude/maurice --effort medium -p" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode plan --model claude/julien --effort low -p" || return 1
+  initial_output=$(env HOME="$TEST_HOME" MOCK_REVIEW=approve "$LEMURS" julien \
+    --new mixed-initial --prompt "Exercise mixed-provider initial planning." \
+    --mort-model initial/mort --mort-reasoning-effort high \
+    --maurice-model initial/maurice --maurice-reasoning-effort medium \
+    --julien-model initial/julien --julien-reasoning-effort low --no-commit) || return 1
+  assert_output_contains "$initial_output" "Maurice session started: claude (model: initial/maurice, reasoning effort: medium)" || return 1
+  assert_output_contains "$initial_output" "Julien session started: claude (model: initial/julien, reasoning effort: low)" || return 1
+  assert_output_contains "$initial_output" "Mort session started: codex (model: initial/mort, reasoning effort: high)" || return 1
+  assert_contains "$MOCK_LOG" "--- Autonomous initial planning ---" || return 1
+  assert_contains "$MOCK_LOG" "--- Julien initial planning review ---" || return 1
+  initial_report=$(find "$TEST_REPO/.lemurs/plans/mixed-initial/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$initial_report" 'Agent: `codex`' || return 1
 
   activate_plan latest-julien || return 1
+  : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien --latest --no-commit >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/latest-julien/plan.md" "status: completed"
+  assert_contains "$TEST_REPO/.lemurs/plans/latest-julien/plan.md" "status: completed" || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=codex"
 }
 
 test_mort_allows_different_plan_maurice() {
@@ -4378,7 +4475,7 @@ test_mort_allows_different_plan_maurice() {
     return 1
   fi
   assert_output_contains "$same_plan_output" "plan 'execution-plan' is locked by another Lemurs process" || return 1
-  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null 2>&1; then
     fail "project configuration ignored Mort's repository lock"
     return 1
   fi
@@ -4472,7 +4569,7 @@ test_julien_allows_different_plan_maurice_during_recovery() {
     return 1
   fi
   assert_output_contains "$same_plan_output" "plan 'recovery-plan' is locked by another Lemurs process" || return 1
-  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null 2>&1; then
     fail "project configuration ignored Julien's repository lock"
     return 1
   fi
@@ -4528,7 +4625,7 @@ test_maurice_meetings_lock_only_their_plan() {
   fi
   assert_output_contains "$deletion_output" "plan 'meeting-one' is locked by another Lemurs process" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "failed deletion retained the repository lock" || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "project configuration retained the repository lock" || return 1
 
   : >"$meeting_release"
@@ -4544,7 +4641,7 @@ test_lock_rejects_concurrent_change() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   mkdir "$TEST_REPO/.lemurs/.lock" || return 1
-  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null 2>&1; then
     rmdir "$TEST_REPO/.lemurs/.lock"
     fail "concurrent state mutation ignored the lock"
     return 1
@@ -4558,7 +4655,7 @@ test_lock_rejects_concurrent_change() {
   assert_dir "$TEST_REPO/.lemurs/plans/locked-plan" || return 1
   assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
   rmdir "$TEST_REPO/.lemurs/.lock"
-  configured=$(HOME="$TEST_HOME" "$LEMURS" config get agent)
+  configured=$(HOME="$TEST_HOME" "$LEMURS" config get mort-agent)
   assert_equals "$configured" codex || return 1
 
   activate_plan loop-locked 2 || return 1
@@ -4577,7 +4674,7 @@ test_lock_rejects_concurrent_change() {
   loop_mort_pid=$!
   wait_for_file "$loop_ready" || return 1
   assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
-  if HOME="$TEST_HOME" "$LEMURS" config set agent claude >/dev/null 2>&1; then
+  if HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null 2>&1; then
     fail "Mort released the repository lock between task sessions"
     return 1
   fi
@@ -4602,9 +4699,10 @@ test_retrospective_selection_options_and_prompt() {
   sed 's/^updated: .*/updated: 2099-12-31T23:59:59Z/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" || return 1
   mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
 
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice --latest --retro \
-    --agent claude --model retrospective/model --reasoning-effort high >/dev/null || return 1
+    --model retrospective/model --reasoning-effort high >/dev/null || return 1
   assert_file "$TEST_REPO/.lemurs/plans/completed-latest/retrospective.md" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" ] || fail "retrospective --latest selected the wrong completed plan" || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
@@ -4894,9 +4992,10 @@ test_maurice_followup_selection_complexity_and_prompt() {
   activate_plan active-parent || return 1
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new follow-root-followup-1 >/dev/null || return 1
 
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice follow-root --follow-up \
-    --agent claude --model follow/model --reasoning-effort high >/dev/null || return 1
+    --model follow/model --reasoning-effort high >/dev/null || return 1
   child_dir="$TEST_REPO/.lemurs/plans/follow-root-followup-2"
   assert_contains "$child_dir/plan.md" 'status: draft' || return 1
   assert_contains "$child_dir/plan.md" 'task_complexity: high' || return 1
@@ -5361,6 +5460,8 @@ test_julien_autonomous_retrospective_achieved_and_options() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   activate_plan achieved-root || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   achieved_output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
     MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=medium \
@@ -5370,6 +5471,10 @@ test_julien_autonomous_retrospective_achieved_and_options() {
   assert_file "$achieved_archive" || return 1
   assert_contains "$achieved_archive" 'status: completed' || return 1
   assert_output_contains "$achieved_output" "Retrospective audit started: achieved-root" || return 1
+  assert_output_contains "$achieved_output" "Mort session started: codex" || return 1
+  assert_output_contains "$achieved_output" "Maurice session started: claude" || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=codex" || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   assert_output_contains "$achieved_output" "Retrospective result: achieved (medium confidence)" || return 1
   assert_output_contains "$achieved_output" "Achieved closure: achieved-root" || return 1
   assert_output_contains "$achieved_output" "sessions: 2; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
@@ -5409,6 +5514,8 @@ test_julien_followup_creation_activation_and_lineage() {
   init_repo || return 1
   activate_plan closure-root || return 1
   activate_plan closure-root-followup-1 || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
   state_dir="$TEST_HOME/followup-state"
   : >"$MOCK_LOG"
   followup_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" \
@@ -5434,6 +5541,11 @@ test_julien_followup_creation_activation_and_lineage() {
   assert_contains "$child_dir/history/creation/record.md" 'Result: `activated`' || return 1
   assert_output_contains "$followup_output" "Follow-up proposal started: closure-root-followup-2" || return 1
   assert_output_contains "$followup_output" "Follow-up review 1/2: closure-root-followup-2" || return 1
+  assert_output_contains "$followup_output" "Maurice session started: claude" || return 1
+  assert_output_contains "$followup_output" "Julien session started: claude" || return 1
+  assert_output_contains "$followup_output" "Mort session started: codex" || return 1
+  child_report=$(find "$child_dir/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$child_report" 'Agent: `codex`' || return 1
   assert_output_contains "$followup_output" "Plan transition: closure-root -> closure-root-followup-2" || return 1
   assert_output_contains "$followup_output" "sessions: 6; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "follow-up chain retained repository lock" || return 1
