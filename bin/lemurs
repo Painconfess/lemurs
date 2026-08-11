@@ -2223,7 +2223,7 @@ append_private_repository_instructions() {
   [ -s "$private_instruction_file" ] || return
   PROMPT="$PROMPT
 
-Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Mort implementation sessions may maintain it with durable repository knowledge; every other autonomous role must leave it unchanged. Interactive Maurice may edit it only after an explicit user request, and Lemurs displays and confirms that diff.
+Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may edit the private guidance, only after an explicit user request; Lemurs displays and confirms any resulting diff. Every autonomous role must leave it unchanged.
 
 --- Private repository guidance (.lemurs/instructions.md) ---
 $(sed -n '1,$p' "$private_instruction_file")"
@@ -2272,7 +2272,7 @@ $(sed -n '1,$p' "$plan_file")
 --- Selected task ---
 $task_text
 
-Execute exactly this one task in a fresh $session_kind, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs except .lemurs/instructions.md as allowed by the Mort instructions. Preserve unrelated dirty-worktree changes.
+Execute exactly this one task in a fresh $session_kind, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
 
 End your final response with exactly these five single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
@@ -3592,28 +3592,6 @@ resolve_autonomous_role_runtime() {
 }
 
 run_mort_agent() {
-  local private_agent_status
-  protect_private_instructions || return 1
-  run_mort_agent_unprotected "$@"
-  private_agent_status=$?
-  if private_instructions_changed; then
-    if [ "$private_agent_status" -eq 0 ]; then
-      if keep_private_instructions; then
-        say "Mort updated .lemurs/instructions.md automatically"
-      else
-        restore_private_instructions 2>/dev/null || true
-        private_agent_status=1
-      fi
-    else
-      restore_changed_private_instructions || true
-    fi
-  else
-    forget_private_instructions_snapshot
-  fi
-  return "$private_agent_status"
-}
-
-run_mort_agent_unprotected() {
   local selected_agent=$1
   local selected_mode=$2
   local output_file=$3
@@ -3676,7 +3654,7 @@ run_mort_agent_unprotected() {
     esac
     return "$?"
   fi
-  run_autonomous_role_agent_unprotected "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
+  run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
 }
 
 latest_plan() {

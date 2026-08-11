@@ -2389,7 +2389,7 @@ test_interactive_private_instructions_confirmation() {
   chmod 600 "$private_file" || return 1
 }
 
-test_mort_private_instructions_updates_and_other_autonomous_restoration() {
+test_autonomous_private_instructions_restoration() {
   new_repo "private-instructions-autonomous"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
@@ -2402,23 +2402,13 @@ test_mort_private_instructions_updates_and_other_autonomous_restoration() {
     env HOME="$TEST_HOME" MOCK_OUTCOME=done \
       MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append MOCK_PRIVATE_MUTATE_ROLE=mort \
       "$LEMURS" mort private-auto-mort --autonomous --no-commit 2>&1
-  ) || return 1
-  assert_output_not_contains "$private_mort_output" "Keep changes to .lemurs/instructions.md?" || return 1
-  assert_output_contains "$private_mort_output" "Mort updated .lemurs/instructions.md automatically" || return 1
-  assert_contains "$private_file" "PROPOSED_PRIVATE_GUIDANCE" || return 1
-  assert_equals "$(file_mode "$private_file")" 600 || return 1
-  assert_contains "$MOCK_LOG" "Mort implementation sessions may maintain it with durable repository knowledge" || return 1
-  cp "$private_file" "$TEST_HOME/private-autonomous-before" || return 1
-
-  activate_plan private-auto-mort-failure || return 1
-  if env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_EXIT=7 \
-    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=append MOCK_PRIVATE_MUTATE_ROLE=mort \
-    "$LEMURS" mort private-auto-mort-failure --autonomous --no-commit >/dev/null 2>&1; then
-    fail "failed Mort session retained a private-guidance edit"
+  ) && {
+    fail "autonomous Mort retained a private-guidance edit"
     return 1
-  fi
+  }
+  assert_output_not_contains "$private_mort_output" "Keep changes to .lemurs/instructions.md?" || return 1
   cmp -s "$TEST_HOME/private-autonomous-before" "$private_file" ||
-    fail "failed Mort session did not restore private guidance" || return 1
+    fail "autonomous Mort did not restore private guidance" || return 1
 
   activate_plan private-auto-maurice || return 1
   private_maurice_output=$(
@@ -6021,7 +6011,7 @@ run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
 run_test "private repository guidance is idempotent, ordered, shared by every role, and protected" test_private_instructions_prompts_and_protection
 run_test "interactive private repository guidance changes require post-session confirmation" test_interactive_private_instructions_confirmation
-run_test "Mort automatically keeps private repository guidance updates while other autonomous roles restore them" test_mort_private_instructions_updates_and_other_autonomous_restoration
+run_test "autonomous roles always restore private repository guidance changes" test_autonomous_private_instructions_restoration
 run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
 run_test "current-contract cutoff rejects old plans before mutation or provider launch" test_current_contract_rejections_before_execution
