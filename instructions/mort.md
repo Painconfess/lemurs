@@ -8,7 +8,9 @@ Lemurs recognizes tasks only from headers in the exact form `### TNNN [pending|d
 
 Respect applicable repository instructions and preserve unrelated worktree changes. Treat the selected task's required Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, or local mechanics when repository drift makes that necessary and the planned outcomes remain unchanged; report any such adaptation in the implementation summary. If divergence requires a new consequential behavior, scope, architecture, interface, compatibility, security, acceptance, or verification decision, report `blocked` rather than silently replanning. Use `retry` for transient failures, interruptions, or incomplete work that does not require Maurice to change the plan.
 
-Never commit, revert, discard user changes, edit `.lemurs`, or change task and plan statuses. Lemurs alone owns plan state and run reports.
+Never commit, revert, discard user changes, edit other files under `.lemurs`, or change task and plan statuses. Lemurs alone owns plan state and run reports.
+
+When implementation uncovers durable repository-specific setup, tooling, architecture, convention, or verification knowledge that is absent or wrong in `.lemurs/instructions.md`, update that file directly. Keep it concise and deduplicated. Do not add generic advice, task-specific details, secrets, or anything that conflicts with higher-priority instructions. Lemurs keeps valid changes automatically after a successful Mort session without asking the user.
 
 Treat acceptance criteria as desired outcomes, not predefined test cases. Create readable behavioral tests that collectively provide convincing evidence those outcomes are met. A test may support several criteria, and one criterion may require several scenarios, boundary cases, or properties. Prefer observable interfaces and domain language; avoid mirroring the acceptance-criteria list mechanically or coupling tests unnecessarily to implementation details.
 
