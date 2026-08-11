@@ -36,13 +36,18 @@ Explicitly selecting an unsupported plan for Maurice, Mort, Julien, restart, or 
 
 ```bash
 cd path/to/git-repository
-lemurs init --agent codex --mort-mode autonomous \
+lemurs init --mort-mode autonomous \
   --mort-model default --mort-reasoning-effort default
+lemurs config set mort-agent codex
+lemurs config set maurice-agent claude
+lemurs config set julien-agent claude
 lemurs julien --new email-registration \
   --prompt "Add verified email registration" --task-complexity normal
 ```
 
-`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. It also creates an empty `.lemurs/instructions.md` with mode `600` when that file is absent and reports its absolute path. Rerunning `init` never replaces or rewrites an existing private-instructions file. With no configured agent, it detects Codex first and then Claude Code. Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Maurice recovery sessions receive outbound network access within the workspace-write sandbox. Interactive Maurice retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, Mort lets the selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
+`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. It also creates an empty `.lemurs/instructions.md` with mode `600` when that file is absent and reports its absolute path. Rerunning `init` never replaces or rewrites an existing private-instructions file. Providers are required configuration rather than `init` or command options: `mort_agent`, `maurice_agent`, and `julien_agent` each accept `codex` or `claude`. Init retains existing project values, copies available global values into the project, and finishes successfully while reporting any missing roles as `unconfigured`; it never detects a provider or borrows another role's value.
+
+Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Maurice recovery sessions receive outbound network access within the workspace-write sandbox. Interactive Maurice retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, each role lets its selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
 Use `.lemurs/instructions.md` for local repository facts that should reach Maurice, Mort, Julien, and retrospectives without being checked in:
 
@@ -81,7 +86,7 @@ lemurs maurice --latest --follow-up
 lemurs maurice --follow-up
 ```
 
-`--follow-up` cannot be combined with `--new` or `--retro`. It retains the normal Maurice provider options and inherits the parent's effective task-complexity profile unless `--task-complexity` overrides it. Generated names share Julien's first-unused `ROOT-followup-N` namespace. Selecting the root creates another first-generation sibling; selecting a completed follow-up creates a causal child whose name still uses the root.
+`--follow-up` cannot be combined with `--new` or `--retro`. It uses `maurice_agent`, retains the normal Maurice model and reasoning-effort options, and inherits the parent's effective task-complexity profile unless `--task-complexity` overrides it. Generated names share Julien's first-unused `ROOT-followup-N` namespace. Selecting the root creates another first-generation sibling; selecting a completed follow-up creates a causal child whose name still uses the root.
 
 Follow-up ancestry is structural, not a failure verdict. Interactive Maurice receives the validated root, completed immediate parent, lineage, and selected source retrospective, but the human may approve related work beyond the parent's acceptance criteria or the root's original scope. Bug fixes, enhancements, acceptance shortfalls, and other related work therefore use the same `--follow-up` workflow rather than a separate bug-fix mode.
 
@@ -96,7 +101,7 @@ lemurs maurice email-registration --retro
 lemurs maurice --latest --retro --model default --reasoning-effort high
 ```
 
-Retrospective selection is completed-only. This mode rejects `--new` and `--task-complexity`, holds both the repository execution lock and target plan lock, and uses the normal Maurice agent, model, reasoning-effort configuration, and override precedence.
+Retrospective selection is completed-only. This mode rejects `--new` and `--task-complexity`, holds both the repository execution lock and target plan lock, and uses `maurice_agent` plus the normal Maurice model and reasoning-effort configuration and override precedence.
 
 Maurice inspects the plan history and implementation before opening with a provisional verdict. It focuses discussion on acceptance exceptions, consequential revisions, blockers, uncertain decisions, and evidence gaps; focused checks are run only when retained evidence is missing, stale, or contradictory. It distinguishes the completion checkpoint from later Git drift and asks for explicit approval before finalizing. A draft is resumable at `.lemurs/plans/PLAN/retrospective.md`. After approval, Lemurs validates it and archives a read-only, collision-safe timestamped report under `.lemurs/plans/PLAN/retrospectives/`. A later invocation starts an independent retrospective.
 
@@ -169,7 +174,19 @@ lemurs restart-plan --help
 lemurs delete-plan --help
 ```
 
-Configuration precedence is invocation flag, project configuration, global configuration, then agent detection or the applicable default. Global configuration is stored under `$XDG_CONFIG_HOME/lemurs/config`, falling back to `$HOME/.config/lemurs/config`.
+Global configuration is stored under `$XDG_CONFIG_HOME/lemurs/config`, falling back to `$HOME/.config/lemurs/config`.
+
+Provider selection is configuration-only and role-specific:
+
+```bash
+lemurs config set mort-agent codex
+lemurs config set maurice-agent claude
+lemurs config set julien-agent claude
+```
+
+The underscore aliases `mort_agent`, `maurice_agent`, and `julien_agent` are equivalent. Each provider resolves project configuration, then global configuration, and is otherwise unconfigured. Direct Mort requires only `mort_agent`; direct Maurice planning, retrospective, and follow-up work requires only `maurice_agent`; Julien requires all three before it creates, revises, or executes a plan. There is no provider detection, cross-role fallback, or provider invocation flag. The removed `agent` key and `--agent` options fail with migration guidance. Existing `agent=...` lines are ignored and left untouched.
+
+Mode, model, and reasoning settings continue to use invocation option, project configuration, global configuration, then their applicable built-in or provider-aware default.
 
 Mort has one model setting shared by both providers. Set it for one project with either accepted key spelling, or globally for all projects:
 
@@ -179,7 +196,7 @@ lemurs config set mort_model claude-sonnet-4-5
 lemurs config --global set mort-model provider/model-name
 ```
 
-For a Mort run, model precedence is `lemurs mort --model MODEL`, project `mort_model`, global `mort_model`, then the provider default. `lemurs init --mort-model MODEL` initializes or updates the project setting using the same project/global/default resolution. Model names are passed through unchanged for Codex or Claude Code to validate, so switching providers while retaining an incompatible model uses that provider's normal failure and Mort retry flow. Use `default` to restore provider-selected behavior; Lemurs then omits the provider's `--model` flag:
+For a Mort run, model precedence is `lemurs mort --model MODEL`, project `mort_model`, global `mort_model`, then the provider default. `lemurs init --mort-model MODEL` initializes or updates the project setting using the same project/global/default resolution. Model names are passed through unchanged for Codex or Claude Code to validate, so changing `mort_agent` while retaining an incompatible model uses that provider's normal failure and Mort retry flow. Use `default` to restore provider-selected behavior; Lemurs then omits the provider's `--model` flag:
 
 ```bash
 lemurs config set mort-model default
@@ -196,7 +213,7 @@ lemurs config --global set mort-reasoning-effort medium
 
 Reasoning-effort precedence is `lemurs mort --reasoning-effort EFFORT`, project `mort_reasoning_effort`, global `mort_reasoning_effort`, then `default`. `lemurs init --mort-reasoning-effort EFFORT` initializes or updates the project setting with the same resolution. Supported values are `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; availability still depends on the selected provider and model. Lemurs sends an explicit effort to Codex as the invocation-scoped `model_reasoning_effort` setting and to Claude Code with `--effort`.
 
-Use `default` to select the model's advertised default reasoning effort with Codex, independently of `model_reasoning_effort` in Codex configuration. Claude Code receives no reasoning-effort override and retains its own configured/default behavior. If the installed Codex CLI cannot identify the model or its default effort, Mort warns and falls back to Codex's configured/default behavior:
+Use `default` to select the model's advertised default reasoning effort with Codex, independently of `model_reasoning_effort` in Codex configuration. Lemurs reads the effective Codex model only to resolve that model-default effort; it does not change Codex's own [default model configuration](https://learn.chatgpt.com/docs/config-file/config-basic). Claude Code receives no reasoning-effort override and retains its own configured/default behavior. If the installed Codex CLI cannot identify the model or its default effort, Mort warns and falls back to Codex's configured/default behavior:
 
 ```bash
 lemurs config set mort-reasoning-effort default
@@ -212,7 +229,20 @@ lemurs config set julien-model default
 lemurs config set julien-reasoning-effort high
 ```
 
-All three roles share the configured `agent` provider. `lemurs maurice --model` and `--reasoning-effort` override Maurice for one interactive meeting. `lemurs julien` accepts role-prefixed overrides such as `--mort-model`, `--maurice-model`, `--julien-model`, and their reasoning-effort counterparts. Every role uses invocation, project, global, then its provider-aware default precedence.
+`lemurs maurice --model` and `--reasoning-effort` override Maurice for one interactive meeting. `lemurs julien` accepts role-prefixed overrides such as `--mort-model`, `--maurice-model`, `--julien-model`, and their reasoning-effort counterparts. Julien routes Mort execution and reports through `mort_agent`, all Maurice planning, recovery, retrospective, and follow-up turns through `maurice_agent`, and every Julien review through `julien_agent`. Each role resolves its model-default reasoning against its own provider and preserves that provider's argument syntax.
+
+A mixed Julien run can therefore use Codex for implementation and Claude Code for both planning and review:
+
+```bash
+lemurs config set mort-agent codex
+lemurs config set mort-model gpt-5.4
+lemurs config set mort-reasoning-effort high
+lemurs config set maurice-agent claude
+lemurs config set maurice-model sonnet
+lemurs config set julien-agent claude
+lemurs config set julien-model opus
+lemurs julien email-registration --no-commit
+```
 
 ## Autonomous terminal output
 
