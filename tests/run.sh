@@ -1666,6 +1666,68 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   assert_not_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true"
 }
 
+test_mort_writable_roots_configuration_and_launch_paths() {
+  new_repo "Mort writable roots"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  writable_roots="$TEST_TMP/android state,$TEST_TMP/gradle cache,$TEST_TMP/android sdk"
+  mkdir -p "$TEST_TMP/android state" "$TEST_TMP/gradle cache" "$TEST_TMP/android sdk" || return 1
+
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get mort-writable-roots)" none || return 1
+  if HOME="$TEST_HOME" "$LEMURS" config --global set mort-writable-roots "$writable_roots" >/dev/null 2>&1; then
+    fail "project-only Mort writable roots were accepted globally"
+    return 1
+  fi
+  for invalid_roots in relative / '/tmp,,/var/tmp'; do
+    if HOME="$TEST_HOME" "$LEMURS" config set mort-writable-roots "$invalid_roots" >/dev/null 2>&1; then
+      fail "invalid Mort writable roots were accepted: $invalid_roots"
+      return 1
+    fi
+  done
+  HOME="$TEST_HOME" "$LEMURS" config set mort-writable-roots "$writable_roots" >/dev/null || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get mort_writable_roots)" "$writable_roots" || return 1
+  display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  case "$display" in *"mort_writable_roots=$writable_roots (project)"*) ;; *) fail "Mort writable roots were not displayed"; return 1 ;; esac
+
+  write_active_plan codex-autonomous-roots 2026-07-17T10:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-roots --autonomous --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
+  assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
+
+  write_active_plan codex-interactive-roots 2026-07-17T11:00:00Z
+  : >"$MOCK_LOG"
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-roots --interactive --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
+  write_active_plan claude-autonomous-roots 2026-07-17T12:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-roots --autonomous --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
+
+  write_active_plan claude-interactive-roots 2026-07-17T13:00:00Z
+  : >"$MOCK_LOG"
+  confirmation_baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-roots --interactive --no-commit >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
+
+  write_active_plan julien-roots 2026-07-17T14:00:00Z
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien julien-roots --no-commit >/dev/null || return 1
+  root_launches=$(grep -c -- "--add-dir $TEST_TMP/android state" "$MOCK_LOG")
+  assert_equals "$root_launches" 1 || return 1
+
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new permissions-guidance >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "identify commands that require Mort to write outside the repository" || return 1
+  assert_contains "$MOCK_LOG" "lemurs config set mort-writable-roots '/absolute/one,/absolute/two'" || return 1
+  assert_not_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state" || return 1
+}
+
 test_mort_model_default_and_validation() {
   new_repo "model default and validation"
   cd "$TEST_REPO" || return 1
@@ -5999,6 +6061,7 @@ run_test "root and command-specific help is detailed, safe, and repository-indep
 run_test "initialization and configuration precedence" test_init_and_config_precedence
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort models reach every launch path without affecting Maurice" test_mort_model_launch_paths_and_maurice_isolation
+run_test "Mort writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
 run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation
 run_test "Mort reasoning-effort configuration and precedence" test_mort_reasoning_effort_config_and_precedence
 run_test "Mort reasoning effort reaches every launch path and preserves defaults" test_mort_reasoning_effort_launch_paths_and_defaults

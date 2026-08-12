@@ -207,6 +207,9 @@ Accepted values and defaults:
     uses the selected model's advertised default with Codex and preserves the
     provider's configured effort with Claude. Explicit value availability and
     compatibility depend on the selected provider and model.
+  mort_writable_roots, mort-writable-roots
+    A project-only comma-separated list of absolute directories Mort may write
+    outside the repository, or none. The built-in default is none.
   maurice_model, maurice-model; julien_model, julien-model
     Provider model names or default, with the same precedence and provider
     behavior as mort_model.
@@ -221,6 +224,7 @@ Examples:
   lemurs config set julien-agent claude
   lemurs config get mort-mode
   lemurs config set mort_model provider/model-name
+  lemurs config set mort-writable-roots '/path/one,/path/two'
   lemurs config --global set mort-reasoning-effort medium
 EOF
 }
@@ -1007,6 +1011,7 @@ normalize_key() {
     mort_mode|mort-mode) printf '%s\n' mort_mode ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
+    mort_writable_roots|mort-writable-roots) printf '%s\n' mort_writable_roots ;;
     maurice_model|maurice-model) printf '%s\n' maurice_model ;;
     maurice_reasoning_effort|maurice-reasoning-effort) printf '%s\n' maurice_reasoning_effort ;;
     julien_model|julien-model) printf '%s\n' julien_model ;;
@@ -1035,7 +1040,37 @@ validate_setting() {
       case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
       die "$1 must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
       ;;
+    mort_writable_roots)
+      case "$2" in
+        none) return 0 ;;
+        ""|*$'\n'*|*$'\r'*|,*|*,|*,,*)
+          die "$1 must be 'none' or a comma-separated list of absolute directories"
+          ;;
+      esac
+      # ponytail: comma separation preserves the flat config; use structured config if comma-bearing paths matter.
+      split_mort_writable_roots "$2"
+      for writable_root in "${MORT_WRITABLE_ROOT_ITEMS[@]}"; do
+        case "$writable_root" in
+          /*|[A-Za-z]:[\\/]*) ;;
+          *) die "$1 entries must be absolute directories: $writable_root" ;;
+        esac
+        case "$writable_root" in
+          /|[A-Za-z]:/|[A-Za-z]:\\) die "$1 must not grant a filesystem root" ;;
+        esac
+      done
+      return 0
+      ;;
   esac
+}
+
+split_mort_writable_roots() {
+  local roots=$1
+  local old_ifs=$IFS
+  MORT_WRITABLE_ROOT_ITEMS=()
+  [ "$roots" = none ] && return
+  IFS=,
+  read -r -a MORT_WRITABLE_ROOT_ITEMS <<<"$roots"
+  IFS=$old_ifs
 }
 
 config_read() {
@@ -1088,11 +1123,13 @@ resolve_setting() {
     RESOLVED_SOURCE=project
     return
   fi
-  global_file=$(global_config_path)
-  if global_value=$(config_read "$global_file" "$setting_key" 2>/dev/null); then
-    RESOLVED_VALUE=$global_value
-    RESOLVED_SOURCE=global
-    return
+  if [ "$setting_key" != mort_writable_roots ]; then
+    global_file=$(global_config_path)
+    if global_value=$(config_read "$global_file" "$setting_key" 2>/dev/null); then
+      RESOLVED_VALUE=$global_value
+      RESOLVED_SOURCE=global
+      return
+    fi
   fi
   case "$setting_key" in
     mort_agent|maurice_agent|julien_agent)
@@ -1103,6 +1140,7 @@ resolve_setting() {
     mort_mode) RESOLVED_VALUE=autonomous ;;
     mort_model|maurice_model|julien_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
+    mort_writable_roots) RESOLVED_VALUE=none ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -3416,6 +3454,8 @@ run_structured_codex() {
   local selected_model=$1
   local selected_reasoning_effort=$2
   local selected_access=$3
+  local selected_writable_roots=${4:-none}
+  local writable_root
   local -a provider_args
   provider_args=(exec --json)
   if [ "$selected_model" != default ]; then
@@ -3428,6 +3468,12 @@ run_structured_codex() {
     provider_args+=(--sandbox read-only)
   else
     provider_args+=(-c sandbox_workspace_write.network_access=true)
+    if [ "$selected_writable_roots" != none ]; then
+      split_mort_writable_roots "$selected_writable_roots"
+      for writable_root in "${MORT_WRITABLE_ROOT_ITEMS[@]}"; do
+        provider_args+=(--add-dir "$writable_root")
+      done
+    fi
   fi
   codex "${provider_args[@]}" "$PROMPT"
 }
@@ -3436,6 +3482,8 @@ run_structured_claude() {
   local selected_model=$1
   local selected_reasoning_effort=$2
   local selected_access=$3
+  local selected_writable_roots=${4:-none}
+  local writable_root
   local -a provider_args
   provider_args=(--output-format stream-json --verbose)
   if [ "$selected_access" = read ]; then
@@ -3446,6 +3494,12 @@ run_structured_claude() {
   fi
   if [ "$selected_reasoning_effort" != default ]; then
     provider_args+=(--effort "$selected_reasoning_effort")
+  fi
+  if [ "$selected_access" != read ] && [ "$selected_writable_roots" != none ]; then
+    split_mort_writable_roots "$selected_writable_roots"
+    for writable_root in "${MORT_WRITABLE_ROOT_ITEMS[@]}"; do
+      provider_args+=(--add-dir "$writable_root")
+    done
   fi
   claude "${provider_args[@]}" -p "$PROMPT"
 }
@@ -3470,6 +3524,7 @@ run_autonomous_role_agent_unprotected() {
   local selected_model=$3
   local selected_reasoning_effort=$4
   local selected_access=$5
+  local selected_writable_roots=${6:-none}
   local selected_command
   local structured_runner
   local raw_output="$output_file.raw.$$"
@@ -3495,7 +3550,7 @@ run_autonomous_role_agent_unprotected() {
   fi
   session_start=$(date +%s)
   set -o pipefail
-  "$structured_runner" "$selected_model" "$selected_reasoning_effort" "$selected_access" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
+  "$structured_runner" "$selected_model" "$selected_reasoning_effort" "$selected_access" "$selected_writable_roots" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
     case "$decoded_kind" in
       narration|tool)
         [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
@@ -3597,6 +3652,7 @@ run_mort_agent() {
   local output_file=$3
   local selected_model=$4
   local selected_reasoning_effort=$5
+  local selected_writable_roots=${6:-none}
   local interactive_command
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
@@ -3621,6 +3677,14 @@ run_mort_agent() {
         if [ "$LEMURS_INTERACTIVE_REASONING" != default ]; then
           set -- "$@" -c "model_reasoning_effort=$LEMURS_INTERACTIVE_REASONING"
         fi
+        writable_roots=$LEMURS_INTERACTIVE_WRITABLE_ROOTS
+        while [ "$writable_roots" != none ]; do
+          case "$writable_roots" in
+            *,*) writable_root=${writable_roots%%,*}; writable_roots=${writable_roots#*,} ;;
+            *) writable_root=$writable_roots; writable_roots=none ;;
+          esac
+          set -- "$@" --add-dir "$writable_root"
+        done
         exec "$@" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
       fi
       set -- claude
@@ -3630,6 +3694,14 @@ run_mort_agent() {
       if [ "$LEMURS_INTERACTIVE_REASONING" != default ]; then
         set -- "$@" --effort "$LEMURS_INTERACTIVE_REASONING"
       fi
+      writable_roots=$LEMURS_INTERACTIVE_WRITABLE_ROOTS
+      while [ "$writable_roots" != none ]; do
+        case "$writable_roots" in
+          *,*) writable_root=${writable_roots%%,*}; writable_roots=${writable_roots#*,} ;;
+          *) writable_root=$writable_roots; writable_roots=none ;;
+        esac
+        set -- "$@" --add-dir "$writable_root"
+      done
       exec "$@" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
     '
     case "$(uname -s 2>/dev/null)" in
@@ -3638,6 +3710,7 @@ run_mort_agent() {
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
+          LEMURS_INTERACTIVE_WRITABLE_ROOTS="$selected_writable_roots" \
           LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
           LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
           script -q -e "$output_file" /bin/sh -c "$interactive_command"
@@ -3647,6 +3720,7 @@ run_mort_agent() {
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
+          LEMURS_INTERACTIVE_WRITABLE_ROOTS="$selected_writable_roots" \
           LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
           LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
           script -q -e -c "$interactive_command" "$output_file"
@@ -3654,7 +3728,7 @@ run_mort_agent() {
     esac
     return "$?"
   fi
-  run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write
+  run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write "$selected_writable_roots"
 }
 
 latest_plan() {
@@ -4390,6 +4464,9 @@ cmd_config() {
     resolve_setting mort_reasoning_effort ""
     display_reasoning_effort=$RESOLVED_VALUE
     display_reasoning_effort_source=$RESOLVED_SOURCE
+    resolve_setting mort_writable_roots ""
+    display_writable_roots=$RESOLVED_VALUE
+    display_writable_roots_source=$RESOLVED_SOURCE
     resolve_setting maurice_model ""
     display_maurice_model=$RESOLVED_VALUE
     display_maurice_model_source=$RESOLVED_SOURCE
@@ -4408,6 +4485,7 @@ cmd_config() {
     say "mort_mode=$display_mode ($display_mode_source)"
     say "mort_model=$display_model ($display_model_source)"
     say "mort_reasoning_effort=$display_reasoning_effort ($display_reasoning_effort_source)"
+    say "mort_writable_roots=$display_writable_roots ($display_writable_roots_source)"
     say "maurice_model=$display_maurice_model ($display_maurice_model_source)"
     say "maurice_reasoning_effort=$display_maurice_reasoning_effort ($display_maurice_reasoning_effort_source)"
     say "julien_model=$display_julien_model ($display_julien_model_source)"
@@ -4418,6 +4496,9 @@ cmd_config() {
     get)
       [ "$#" -eq 2 ] || die "usage: lemurs config [--global] get KEY"
       config_key=$(normalize_key "$2") || exit $?
+      if [ "$config_global" -eq 1 ] && [ "$config_key" = mort_writable_roots ]; then
+        die "mort_writable_roots is project-only"
+      fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
         config_read "$config_file" "$config_key" || die "global setting is not configured: $config_key"
@@ -4435,6 +4516,9 @@ cmd_config() {
       config_key=$(normalize_key "$2") || exit $?
       config_value=$3
       validate_setting "$config_key" "$config_value"
+      if [ "$config_global" -eq 1 ] && [ "$config_key" = mort_writable_roots ]; then
+        die "mort_writable_roots is project-only"
+      fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
         mkdir -p "$(dirname -- "$config_file")" || die "cannot create global configuration directory"
@@ -5411,6 +5495,7 @@ cmd_mort() {
   mort_mode=""
   mort_model=""
   mort_reasoning_effort=""
+  mort_writable_roots=""
   mort_latest=0
   mort_verbose=0
   mort_one_task=0
@@ -5463,9 +5548,12 @@ cmd_mort() {
   mort_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$mort_reasoning_effort"
   mort_reasoning_effort=$RESOLVED_VALUE
+  resolve_setting mort_writable_roots ""
+  mort_writable_roots=$RESOLVED_VALUE
   validate_setting mort_mode "$mort_mode"
   validate_setting mort_model "$mort_model"
   validate_setting mort_reasoning_effort "$mort_reasoning_effort"
+  validate_setting mort_writable_roots "$mort_writable_roots"
   if [ "$mort_verbose" -eq 1 ] && [ "$mort_mode" != autonomous ]; then
     die "--verbose is only supported for autonomous Mort execution"
   fi
@@ -5593,7 +5681,7 @@ cmd_mort() {
     fi
     mort_interrupted=0
     trap 'mort_interrupted=1' HUP INT TERM
-    run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
+    run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort" "$mort_writable_roots"
     agent_status=$?
     trap 'signal_exit' HUP INT TERM
     if [ "$mort_interrupted" -eq 1 ]; then
@@ -5901,7 +5989,7 @@ julien_run_mort_turn() {
   MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-mort.XXXXXX") || die "cannot create Mort task output capture"
   run_lifecycle "Mort attempt $JULIEN_MORT_ATTEMPT/$JULIEN_MORT_ATTEMPT_TOTAL for task $TASK_ORDINAL/$TASK_TOTAL: $JULIEN_TASK_ID - $JULIEN_TASK_TITLE"
   run_lifecycle "Mort session started: $JULIEN_MORT_AGENT (model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY)"
-  run_mort_agent "$JULIEN_MORT_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT"
+  run_mort_agent "$JULIEN_MORT_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT" "$JULIEN_MORT_WRITABLE_ROOTS"
   julien_mort_status=$?
   julien_session_finished Mort
 
@@ -7242,6 +7330,7 @@ cmd_julien() {
   reset_automatic_commit_result 0
   JULIEN_PLAN=""
   JULIEN_MORT_AGENT=""
+  JULIEN_MORT_WRITABLE_ROOTS=""
   JULIEN_MAURICE_AGENT=""
   JULIEN_JULIEN_AGENT=""
   JULIEN_NEW=0
@@ -7425,6 +7514,8 @@ cmd_julien() {
   JULIEN_MORT_MODEL=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$julien_mort_effort_option"
   JULIEN_MORT_EFFORT=$RESOLVED_VALUE
+  resolve_setting mort_writable_roots ""
+  JULIEN_MORT_WRITABLE_ROOTS=$RESOLVED_VALUE
   resolve_setting maurice_model "$julien_maurice_model_option"
   JULIEN_MAURICE_MODEL=$RESOLVED_VALUE
   resolve_setting maurice_reasoning_effort "$julien_maurice_effort_option"
@@ -7435,6 +7526,7 @@ cmd_julien() {
   JULIEN_JULIEN_EFFORT=$RESOLVED_VALUE
   validate_setting mort_model "$JULIEN_MORT_MODEL"
   validate_setting mort_reasoning_effort "$JULIEN_MORT_EFFORT"
+  validate_setting mort_writable_roots "$JULIEN_MORT_WRITABLE_ROOTS"
   validate_setting maurice_model "$JULIEN_MAURICE_MODEL"
   validate_setting maurice_reasoning_effort "$JULIEN_MAURICE_EFFORT"
   validate_setting julien_model "$JULIEN_JULIEN_MODEL"
