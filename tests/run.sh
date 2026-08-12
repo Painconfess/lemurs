@@ -5829,9 +5829,9 @@ test_julien_initial_planning_success_options_and_retrospective() {
   assert_contains "$MOCK_LOG" 'Add an exact parser behavior.' || return 1
   assert_contains "$MOCK_LOG" 'Preserve existing public interfaces and failure messages.' || return 1
   assert_contains "$MOCK_LOG" 'Effective task complexity profile: high' || return 1
-  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model maurice/initial -c model_reasoning_effort=medium' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model maurice/initial -c model_reasoning_effort=medium --sandbox workspace-write' || return 1
   assert_contains "$MOCK_LOG" 'ARGS=exec --json --model julien/initial -c model_reasoning_effort=low --sandbox read-only' || return 1
-  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model mort/initial -c model_reasoning_effort=high' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=exec --json --model mort/initial -c model_reasoning_effort=high --sandbox workspace-write' || return 1
   assert_output_contains "$initial_output" 'Initial plan proposal started: exact-initial' || return 1
   assert_output_contains "$initial_output" 'Initial plan review 1/2: exact-initial' || return 1
   assert_output_contains "$initial_output" 'Initial plan activated: exact-initial' || return 1

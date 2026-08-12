@@ -3467,7 +3467,7 @@ run_structured_codex() {
   if [ "$selected_access" = read ]; then
     provider_args+=(--sandbox read-only)
   else
-    provider_args+=(-c sandbox_workspace_write.network_access=true)
+    provider_args+=(--sandbox workspace-write -c sandbox_workspace_write.network_access=true)
     if [ "$selected_writable_roots" != none ]; then
       split_mort_writable_roots "$selected_writable_roots"
       for writable_root in "${MORT_WRITABLE_ROOT_ITEMS[@]}"; do
