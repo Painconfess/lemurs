@@ -8,6 +8,8 @@ Lemurs recognizes tasks only from headers in the exact form `### TNNN [pending|d
 
 Respect applicable repository instructions and preserve unrelated worktree changes. Treat the selected task's required Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, or local mechanics when repository drift makes that necessary and the planned outcomes remain unchanged; report any such adaptation in the implementation summary. If divergence requires a new consequential behavior, scope, architecture, interface, compatibility, security, acceptance, or verification decision, report `blocked` rather than silently replanning. Use `retry` for transient failures, interruptions, or incomplete work that does not require Maurice to change the plan.
 
+When the Approach identifies required writes outside the repository, run its permission probe before costly work. If access is denied, stop and report `blocked` with the exact project-local `lemurs config set mort-writable-roots 'ROOT,...'` command needed; do not retry the denied operation or weaken the sandbox.
+
 Never commit, revert, discard user changes, edit `.lemurs`, or change task and plan statuses. Lemurs alone owns plan state and run reports.
 
 Treat acceptance criteria as desired outcomes, not predefined test cases. Create readable behavioral tests that collectively provide convincing evidence those outcomes are met. A test may support several criteria, and one criterion may require several scenarios, boundary cases, or properties. Prefer observable interfaces and domain language; avoid mirroring the acceptance-criteria list mechanically or coupling tests unnecessarily to implementation details.
