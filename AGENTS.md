@@ -4,15 +4,15 @@ Do not use an installed `lemurs mort` or `lemurs julien` to implement changes to
 
 For implementation tasks, run focused local checks with `TEST_FILTER="…"` and `bash tests/run.sh`, then commit only the task's changes once the snapshot is clean. Never include unrelated user edits in the commit. If unrelated edits prevent a clean snapshot, stop and report the blocker.
 
-Never publish directly from `master`; create or use a descriptive non-master feature branch. After committing, run the full suite with:
+Never publish directly from `master`; create or use a descriptive non-master feature branch. After committing, push the branch and create a pull request against `master`. Do not manually dispatch the full suite; the pull request runs it.
 
 ```bash
 GH_CONFIG_DIR="$HOME/.config/gh-personal" \
-  bash tests/remote.sh --push
+  gh pr create --base master --fill
 ```
 
-Keep the work GitHub account as the normal `gh` profile. Use the isolated personal profile only for this repository's remote tests. Treat `--push` as standing authorization for a normal, non-force update of the same-named feature branch. Never amend published history or force-push.
+Keep the work GitHub account as the normal `gh` profile. Use the isolated personal profile for this repository's pull request commands. Pushing the same-named feature branch normally is standing authorization; never amend published history or force-push.
 
-Remote tests cover only a clean committed snapshot. Await the exact dispatched GitHub Actions run and require its successful result before claiming full-suite verification. If the run fails, fix the issue in a new commit, publish normally, and rerun the full suite.
+Await the exact pull request's checks. If they fail, fix the issue in a new commit and push normally so the pull request reruns them. Once all checks pass, merge the pull request without waiting for user confirmation, switch to `master`, and pull the merged commit with `git pull --ff-only`. Do not claim full-suite verification until the pull request checks succeed.
 
-Explicit user instructions may opt out of committing, publishing, or remote verification.
+Explicit user instructions may opt out of committing, publishing, pull request creation or merging, or remote verification.
