@@ -231,6 +231,8 @@ lemurs config set julien-reasoning-effort high
 
 `lemurs maurice --model` and `--reasoning-effort` override Maurice for one interactive meeting. `lemurs julien` accepts role-prefixed overrides such as `--mort-model`, `--maurice-model`, `--julien-model`, and their reasoning-effort counterparts. Julien routes Mort execution and reports through `mort_agent`, all Maurice planning, recovery, retrospective, and follow-up turns through `maurice_agent`, and every Julien review through `julien_agent`. Each role resolves its model-default reasoning against its own provider and preserves that provider's argument syntax.
 
+Interactive Claude Maurice meetings use Claude Code's Auto permission mode. They require a current Claude Code provider and model that support Auto; explicit `ask` rules and required human interaction may still prompt.
+
 A mixed Julien run can therefore use Codex for implementation and Claude Code for both planning and review:
 
 ```bash

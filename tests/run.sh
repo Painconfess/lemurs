@@ -53,8 +53,13 @@ prompt=""
 visible_prompt=""
 hidden_prompt_next=0
 hidden_prompt_option=""
+permission_mode_next=0
 structured_output=0
 for argument in "$@"; do
+  if [ "$permission_mode_next" -eq 1 ]; then
+    permission_mode_next=0
+    continue
+  fi
   if [ "$hidden_prompt_next" -eq 1 ]; then
     if [ "$hidden_prompt_option" = --append-system-prompt ]; then
       prompt=$argument
@@ -66,6 +71,7 @@ for argument in "$@"; do
     continue
   fi
   case "$argument" in
+    --permission-mode) permission_mode_next=1; continue ;;
     -c|--append-system-prompt)
       hidden_prompt_next=1
       hidden_prompt_option=$argument
@@ -1649,6 +1655,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --autonomous --model sonnet --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet -p" || return 1
+  assert_not_contains "$MOCK_LOG" "--permission-mode" || return 1
 
   write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -1656,6 +1663,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --interactive --model anthropic/claude-sonnet-4-5 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt" || return 1
+  assert_not_contains "$MOCK_LOG" "--permission-mode" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `anthropic/claude-sonnet-4-5`' || return 1
 
@@ -1663,6 +1671,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   : >"$MOCK_LOG"
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-model >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
+  assert_not_contains "$MOCK_LOG" "--permission-mode" || return 1
   assert_not_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true"
 }
 
@@ -2693,7 +2702,7 @@ test_claude_starts_maurice_without_synthetic_prompt() {
   HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new claude-plan >/dev/null || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
-  assert_contains "$MOCK_LOG" "--append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --append-system-prompt" || return 1
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Maurice received a synthetic visible prompt"
 }
 
@@ -4768,8 +4777,7 @@ test_retrospective_selection_options_and_prompt() {
   assert_file "$TEST_REPO/.lemurs/plans/completed-latest/retrospective.md" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" ] || fail "retrospective --latest selected the wrong completed plan" || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
-  assert_contains "$MOCK_LOG" "--model retrospective/model" || return 1
-  assert_contains "$MOCK_LOG" "--effort high" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --model retrospective/model --effort high --append-system-prompt" || return 1
   assert_contains "$MOCK_LOG" "Inspect evidence before asking the user questions" || return 1
   assert_contains "$MOCK_LOG" "Open the discussion with a provisional verdict" || return 1
   assert_contains "$MOCK_LOG" "Run only focused checks needed" || return 1
@@ -5067,8 +5075,7 @@ test_maurice_followup_selection_complexity_and_prompt() {
   assert_contains "$child_dir/history/origin-candidate.md" 'source_retrospective: none' || return 1
   [ ! -e "$child_dir/history/origin.md" ] || fail "draft follow-up gained an authoritative origin" || return 1
   assert_contains "$MOCK_LOG" 'PROVIDER=claude' || return 1
-  assert_contains "$MOCK_LOG" '--model follow/model' || return 1
-  assert_contains "$MOCK_LOG" '--effort high' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=--permission-mode auto --model follow/model --effort high --append-system-prompt' || return 1
   assert_contains "$MOCK_LOG" 'The lineage records structural ancestry only' || return 1
   assert_contains "$MOCK_LOG" "outside the immediate parent's criteria or the root's original scope" || return 1
   assert_contains "$MOCK_LOG" 'do not require a retrospective verdict' || return 1
@@ -6079,7 +6086,7 @@ run_test "task headers are explicit and malformed headings remain drafts" test_t
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
 run_test "current-contract cutoff rejects old plans before mutation or provider launch" test_current_contract_rejections_before_execution
 run_test "autonomous recovery preserves the current contract and hands decisions to Maurice" test_recovery_current_contract_and_maurice_handoff
-run_test "Claude Maurice uses hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
+run_test "Claude Maurice uses Auto permissions and hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request

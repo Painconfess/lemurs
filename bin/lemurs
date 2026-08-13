@@ -2359,7 +2359,7 @@ run_maurice_agent_unprotected() {
     "${provider_args[@]}" -c "developer_instructions=$PROMPT"
   else
     command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not installed"
-    provider_args=(claude)
+    provider_args=(claude --permission-mode auto)
     if [ "$selected_model" != default ]; then
       provider_args+=(--model "$selected_model")
     fi
