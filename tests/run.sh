@@ -1648,7 +1648,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --autonomous --model sonnet --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode acceptEdits --model sonnet -p" || return 1
 
   write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -1847,7 +1847,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --autonomous --model sonnet --reasoning-effort high --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model sonnet --effort high -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode acceptEdits --model sonnet --effort high -p" || return 1
 
   write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -4463,7 +4463,7 @@ test_julien_role_configuration_and_overrides() {
     --maurice-model invocation/maurice --maurice-reasoning-effort medium \
     --julien-model invocation/julien --julien-reasoning-effort low --no-commit) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/mort -c model_reasoning_effort=high" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --model invocation/maurice --effort medium -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode acceptEdits --model invocation/maurice --effort medium -p" || return 1
   assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode plan --model invocation/julien --effort low -p" || return 1
   assert_output_contains "$role_output" "Mort session started: codex (model: invocation/mort, reasoning effort: high)" || return 1
   assert_output_contains "$role_output" "Maurice session started: claude (model: invocation/maurice, reasoning effort: medium)" || return 1

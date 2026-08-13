@@ -3488,6 +3488,8 @@ run_structured_claude() {
   provider_args=(--output-format stream-json --verbose)
   if [ "$selected_access" = read ]; then
     provider_args+=(--permission-mode plan)
+  else
+    provider_args+=(--permission-mode acceptEdits)
   fi
   if [ "$selected_model" != default ]; then
     provider_args+=(--model "$selected_model")
