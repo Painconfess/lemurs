@@ -82,6 +82,11 @@ PRIVATE_INSTRUCTIONS_BACKUP=""
 PRIVATE_INSTRUCTIONS_FILE=""
 PRIVATE_INSTRUCTIONS_EXISTED=0
 PRIVATE_INSTRUCTIONS_MODE=""
+KNOWLEDGE_FILE=""
+KNOWLEDGE_BASELINE=""
+KNOWLEDGE_CANDIDATE_FILE=""
+KNOWLEDGE_LOCK_DIR=""
+KNOWLEDGE_WRITABLE=0
 
 say() {
   printf '%s\n' "$*"
@@ -755,6 +760,111 @@ cleanup_restart() {
   RESTART_PLAN_DIR=""
 }
 
+ensure_repository_knowledge() {
+  KNOWLEDGE_FILE="$ROOT/.lemurs/knowledge.md"
+  if [ ! -e "$KNOWLEDGE_FILE" ] && [ ! -L "$KNOWLEDGE_FILE" ]; then
+    (umask 077 && set -C && : >"$KNOWLEDGE_FILE") 2>/dev/null || true
+  fi
+  [ -f "$KNOWLEDGE_FILE" ] && [ ! -L "$KNOWLEDGE_FILE" ] || {
+    warn "repository knowledge path is not a regular file: $KNOWLEDGE_FILE"
+    return 1
+  }
+  chmod 600 "$KNOWLEDGE_FILE" || {
+    warn "cannot protect repository knowledge: $KNOWLEDGE_FILE"
+    return 1
+  }
+}
+
+cleanup_repository_knowledge() {
+  if [ -n "$KNOWLEDGE_CANDIDATE_FILE" ] && [ -d "$KNOWLEDGE_CANDIDATE_FILE" ] && [ ! -L "$KNOWLEDGE_CANDIDATE_FILE" ]; then
+    rm -rf "$KNOWLEDGE_CANDIDATE_FILE" 2>/dev/null || true
+  else
+    rm -f "$KNOWLEDGE_CANDIDATE_FILE" 2>/dev/null || true
+  fi
+  rm -f "$KNOWLEDGE_BASELINE" 2>/dev/null || true
+  if [ -n "$KNOWLEDGE_LOCK_DIR" ]; then
+    rm -f "$KNOWLEDGE_LOCK_DIR/pid" 2>/dev/null || true
+    rmdir "$KNOWLEDGE_LOCK_DIR" 2>/dev/null || true
+  fi
+  if [ -n "$KNOWLEDGE_FILE" ] && [ -f "$KNOWLEDGE_FILE" ] && [ ! -L "$KNOWLEDGE_FILE" ]; then
+    chmod 600 "$KNOWLEDGE_FILE" 2>/dev/null || true
+  fi
+  KNOWLEDGE_BASELINE=""
+  KNOWLEDGE_CANDIDATE_FILE=""
+  KNOWLEDGE_LOCK_DIR=""
+  KNOWLEDGE_WRITABLE=0
+}
+
+begin_repository_knowledge_session() {
+  knowledge_role=$1
+  cleanup_repository_knowledge
+  ensure_repository_knowledge || die "cannot prepare repository knowledge"
+  KNOWLEDGE_BASELINE=$(mktemp "${TMPDIR:-/tmp}/lemurs-knowledge.XXXXXX") || die "cannot snapshot repository knowledge"
+  cp "$KNOWLEDGE_FILE" "$KNOWLEDGE_BASELINE" || die "cannot snapshot repository knowledge"
+  KNOWLEDGE_WRITABLE=0
+  if [ "$knowledge_role" = mort ] || [ "$knowledge_role" = maurice ]; then
+    KNOWLEDGE_CANDIDATE_FILE=$(mktemp "$ROOT/.lemurs/.knowledge-candidate.XXXXXX") || die "cannot create repository knowledge candidate"
+    cp "$KNOWLEDGE_FILE" "$KNOWLEDGE_CANDIDATE_FILE" || die "cannot initialize repository knowledge candidate"
+    chmod 600 "$KNOWLEDGE_CANDIDATE_FILE" || die "cannot protect repository knowledge candidate"
+    KNOWLEDGE_WRITABLE=1
+  fi
+  chmod 400 "$KNOWLEDGE_FILE" || die "cannot protect repository knowledge during provider session"
+}
+
+discard_repository_knowledge_candidate() {
+  cleanup_repository_knowledge
+}
+
+retain_repository_knowledge_candidate() {
+  knowledge_source=$1
+  knowledge_display=${knowledge_source#"$ROOT"/}
+  [ "$KNOWLEDGE_WRITABLE" -eq 1 ] || {
+    cleanup_repository_knowledge
+    return 0
+  }
+  if [ ! -f "$KNOWLEDGE_CANDIDATE_FILE" ] || [ -L "$KNOWLEDGE_CANDIDATE_FILE" ]; then
+    warn "discarded unsafe repository knowledge candidate for $knowledge_display"
+    cleanup_repository_knowledge
+    return 0
+  fi
+  if cmp -s "$KNOWLEDGE_BASELINE" "$KNOWLEDGE_CANDIDATE_FILE"; then
+    cleanup_repository_knowledge
+    return 0
+  fi
+  KNOWLEDGE_LOCK_DIR="$ROOT/.lemurs/.knowledge.lock"
+  if ! mkdir "$KNOWLEDGE_LOCK_DIR" 2>/dev/null; then
+    warn "repository knowledge changed concurrently; discarded candidate for $knowledge_display"
+    KNOWLEDGE_LOCK_DIR=""
+    cleanup_repository_knowledge
+    return 0
+  fi
+  printf '%s\n' "$$" >"$KNOWLEDGE_LOCK_DIR/pid" 2>/dev/null || true
+  if [ ! -f "$KNOWLEDGE_FILE" ] || [ -L "$KNOWLEDGE_FILE" ] ||
+     ! cmp -s "$KNOWLEDGE_BASELINE" "$KNOWLEDGE_FILE"; then
+    warn "repository knowledge changed concurrently; discarded candidate for $knowledge_display"
+    cleanup_repository_knowledge
+    return 0
+  fi
+  knowledge_counts=$(diff -u "$KNOWLEDGE_BASELINE" "$KNOWLEDGE_CANDIDATE_FILE" 2>/dev/null | awk '
+    /^--- / || /^\+\+\+ / { next }
+    /^-/ { removed++ }
+    /^\+/ { added++ }
+    END { print added + 0, removed + 0 }
+  ' || true)
+  knowledge_added=${knowledge_counts%% *}
+  knowledge_removed=${knowledge_counts#* }
+  knowledge_replacement="$KNOWLEDGE_FILE.replacement.$$"
+  if ! (umask 077 && cp "$KNOWLEDGE_CANDIDATE_FILE" "$knowledge_replacement") ||
+     ! chmod 600 "$knowledge_replacement" ||
+     ! mv -f "$knowledge_replacement" "$KNOWLEDGE_FILE"; then
+    rm -f "$knowledge_replacement" 2>/dev/null || true
+    cleanup_repository_knowledge
+    die "cannot update repository knowledge"
+  fi
+  say "Knowledge updated: +$knowledge_added -$knowledge_removed lines; source: $knowledge_display"
+  cleanup_repository_knowledge
+}
+
 protect_private_instructions() {
   PRIVATE_INSTRUCTIONS_FILE="$ROOT/.lemurs/instructions.md"
   PRIVATE_INSTRUCTIONS_BACKUP=""
@@ -929,13 +1039,14 @@ signal_exit() {
   cleanup_julien_protection
   cleanup_maurice_lineage_protection
   cleanup_restart
+  cleanup_repository_knowledge
   restore_private_instructions 2>/dev/null || true
   forget_private_instructions_snapshot
   release_lock
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -2267,6 +2378,25 @@ Instruction precedence for this session is: Lemurs workflow and format contracts
 $(sed -n '1,$p' "$private_instruction_file")"
 }
 
+append_repository_knowledge() {
+  knowledge_role=$1
+  begin_repository_knowledge_session "$knowledge_role"
+  PROMPT="$PROMPT
+
+Repository knowledge is fallible, lowest-priority factual context. Lemurs workflow contracts, applicable checked-in and private repository instructions, and current repository evidence all override it. Verify relevant facts before relying on them.
+
+Repository knowledge file (read-only during this session): $KNOWLEDGE_FILE
+
+--- Repository knowledge (.lemurs/knowledge.md) ---
+$(sed -n '1,$p' "$KNOWLEDGE_FILE")"
+  if [ "$KNOWLEDGE_WRITABLE" -eq 1 ]; then
+    PROMPT="$PROMPT
+
+Writable repository knowledge candidate: $KNOWLEDGE_CANDIDATE_FILE
+Maintain only that candidate as concise Markdown repository facts. Every fact needs evidence as a repository path or repeatable command. Add newly verified durable facts, correct inaccurate facts, and remove stale facts; leaving it unchanged is valid. Do not put policy, authorization, user preferences, or guardrails there. The candidate is the sole permitted .lemurs edit in addition to the workflow artifact explicitly assigned to you. Never edit the read-only knowledge file directly. Lemurs retains the candidate only after this session succeeds and its normal artifact validation passes."
+  fi
+}
+
 process_instruction_scope() {
   scope_dir=$1
   scope_agent=$2
@@ -2290,6 +2420,7 @@ build_base_prompt() {
   append_file_to_prompt "Lemurs plan format contract" "$installed_dir/plan.md"
   append_repository_instructions "$selected_agent"
   append_private_repository_instructions
+  append_repository_knowledge "$role"
 }
 
 build_mort_task_prompt() {
@@ -2377,6 +2508,7 @@ build_retrospective_prompt() {
   append_file_to_prompt "Lemurs retrospective instructions" "$installed_dir/retrospective.md"
   append_repository_instructions "$selected_agent"
   append_private_repository_instructions
+  append_repository_knowledge maurice
 }
 
 retrospective_counts() {
@@ -2623,14 +2755,14 @@ capture_autonomous_creation_control_state() {
   {
     find "$ROOT/.lemurs" -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_dir; do
       case "$control_dir" in
-        "$ROOT/.lemurs/.lock"|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks"|"$ROOT/.lemurs/.locks/"*) continue ;;
+        "$ROOT/.lemurs/.knowledge.lock"|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/.lock"|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks"|"$ROOT/.lemurs/.locks/"*) continue ;;
       esac
       printf '%s\n' "$control_dir"
     done
     find "$ROOT/.lemurs" -type f -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_file; do
       [ "$control_file" != "$control_draft" ] || continue
       case "$control_file" in
-        "$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
+        "$ROOT/.lemurs/knowledge.md"|"$ROOT/.lemurs/.knowledge-candidate."*|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/knowledge.md.replacement."*|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
       esac
       control_mode=$(private_instructions_mode "$control_file" 2>/dev/null || printf '%s' unknown)
       printf '%s ' "$control_mode"
@@ -2638,7 +2770,7 @@ capture_autonomous_creation_control_state() {
     done
     find "$ROOT/.lemurs" -type l -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_link; do
       case "$control_link" in
-        "$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
+        "$ROOT/.lemurs/knowledge.md"|"$ROOT/.lemurs/.knowledge-candidate."*|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/knowledge.md.replacement."*|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
       esac
       printf '%s -> %s\n' "$control_link" "$(readlink "$control_link" 2>/dev/null || true)"
     done
@@ -3367,6 +3499,7 @@ This is a completed-plan retrospective meeting. Inspect the required activation 
   retrospective_status=$(frontmatter_value "$retrospective_file" status 2>/dev/null || true)
   rewrite_metadata "$retrospective_file" "$retrospective_status" "$(utc_iso)" || die "cannot update retrospective timestamp"
   if [ "$retrospective_status" = draft ]; then
+    retain_repository_knowledge_candidate "$retrospective_file"
     cleanup_retrospective
     release_lock
     say "Retrospective draft saved: $retrospective_plan"
@@ -3377,6 +3510,7 @@ This is a completed-plan retrospective meeting. Inspect the required activation 
   rm -f "$retrospective_file" || die "cannot remove archived retrospective draft"
   RETROSPECTIVE_KEEP_REPORT=0
   retrospective_archive_display=${RETROSPECTIVE_ARCHIVE#"$ROOT"/}
+  retain_repository_knowledge_candidate "$RETROSPECTIVE_ARCHIVE"
   cleanup_retrospective
   release_lock
   say "Retrospective archived: $retrospective_archive_display"
@@ -3516,6 +3650,9 @@ run_autonomous_role_agent() {
     private_agent_status=1
   else
     forget_private_instructions_snapshot
+  fi
+  if [ "$KNOWLEDGE_WRITABLE" -eq 0 ]; then
+    cleanup_repository_knowledge
   fi
   return "$private_agent_status"
 }
@@ -4395,6 +4532,7 @@ cmd_init() {
   elif [ ! -f "$private_instructions" ]; then
     die "private repository guidance path is not a regular file: $private_instructions"
   fi
+  ensure_repository_knowledge || die "cannot initialize repository knowledge"
   [ -z "$init_mort_agent" ] || config_write "$ROOT/.lemurs/config" mort_agent "$init_mort_agent"
   [ -z "$init_maurice_agent" ] || config_write "$ROOT/.lemurs/config" maurice_agent "$init_maurice_agent"
   [ -z "$init_julien_agent" ] || config_write "$ROOT/.lemurs/config" julien_agent "$init_julien_agent"
@@ -4415,6 +4553,7 @@ cmd_init() {
   release_lock
   say "Initialized Lemurs in $ROOT"
   say "private_instructions=$private_instructions"
+  say "knowledge=$KNOWLEDGE_FILE"
   say "mort_agent=${init_mort_agent:-unconfigured}"
   say "maurice_agent=${init_maurice_agent:-unconfigured}"
   say "julien_agent=${init_julien_agent:-unconfigured}"
@@ -4540,6 +4679,7 @@ cmd_config() {
 
 cmd_maurice() {
   require_initialized
+  ensure_repository_knowledge || die "cannot prepare repository knowledge"
   maurice_plan=""
   maurice_agent=""
   maurice_model=""
@@ -4994,6 +5134,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
         say "Plan kept: $maurice_plan"
         return 1
       fi
+      retain_repository_knowledge_candidate "$meeting_file"
       remove_plan_directory "$maurice_plan"
       release_lock
       say "Plan deleted: $maurice_plan"
@@ -5005,6 +5146,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore revision status"
       finish_interactive_revision_history deletion-cancelled
     fi
+    retain_repository_knowledge_candidate "$meeting_file"
     release_lock
     say "Plan kept: $maurice_plan"
     return
@@ -5024,6 +5166,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     fi
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot update draft timestamp"
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history draft-retained
+    retain_repository_knowledge_candidate "$meeting_file"
     release_lock
     if [ "$meeting_kind" = revision ]; then
       say "Revision draft saved: $maurice_plan"
@@ -5077,6 +5220,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     save_activation_snapshot "$plan_dir"
     say "Plan activated: $maurice_plan"
   fi
+  retain_repository_knowledge_candidate "$plan_dir/plan.md"
   release_lock
 }
 
@@ -5491,6 +5635,7 @@ cmd_follow() {
 
 cmd_mort() {
   require_initialized
+  ensure_repository_knowledge || die "cannot prepare repository knowledge"
   reset_automatic_commit_result 0
   mort_plan=""
   mort_agent=""
@@ -5694,6 +5839,10 @@ cmd_mort() {
       run_lifecycle "Mort session finished: status $SESSION_STATUS, elapsed ${SESSION_ELAPSED_SECONDS}s, input $(session_value_or_unavailable SESSION_INPUT_TOKENS), cached $(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS), output $(session_value_or_unavailable SESSION_OUTPUT_TOKENS), context remaining $(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
     fi
     parse_mort_task_result "$MORT_TASK_OUTPUT_FILE"
+    mort_knowledge_valid=0
+    if [ "$agent_status" -eq 0 ] && [ "$MORT_STRUCTURED_RESULT" -eq 1 ]; then
+      case "$MORT_PARSED_OUTCOME" in done|blocked|retry) mort_knowledge_valid=1 ;; esac
+    fi
     result_outcome=retry
     result_details=$MORT_PARSED_DETAILS
     if [ "$agent_status" -ne 0 ]; then
@@ -5745,6 +5894,12 @@ cmd_mort() {
       REPORT_SESSION_CONTEXT_REMAINING=unavailable
     fi
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$result_details" "$MORT_PARSED_LEARNINGS"
+    validate_mort_report "$LAST_REPORT" "$mort_plan" || die "new Mort report failed validation"
+    if [ "$mort_knowledge_valid" -eq 1 ]; then
+      retain_repository_knowledge_candidate "$LAST_REPORT"
+    else
+      discard_repository_knowledge_candidate
+    fi
     if [ "$result_outcome" = done ] || [ "$result_outcome" = blocked ]; then
       update_task_state "$plan_file" "$TASK_ID" "$result_outcome" || die "cannot update plan task state"
       if [ "$(plan_status "$plan_file")" = completed ]; then
@@ -5996,6 +6151,10 @@ julien_run_mort_turn() {
   julien_session_finished Mort
 
   parse_mort_task_result "$MORT_TASK_OUTPUT_FILE"
+  julien_mort_knowledge_valid=0
+  if [ "$julien_mort_status" -eq 0 ] && [ "$MORT_STRUCTURED_RESULT" -eq 1 ]; then
+    case "$MORT_PARSED_OUTCOME" in done|blocked|retry) julien_mort_knowledge_valid=1 ;; esac
+  fi
   JULIEN_MORT_OUTCOME=retry
   JULIEN_MORT_DETAILS=$MORT_PARSED_DETAILS
   if [ "$julien_mort_status" -ne 0 ]; then
@@ -6019,6 +6178,12 @@ julien_run_mort_turn() {
   fi
   julien_set_report_session_from_current
   write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_MORT_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$JULIEN_MORT_DETAILS" "$MORT_PARSED_LEARNINGS"
+  validate_mort_report "$LAST_REPORT" "$JULIEN_PLAN" || die "new Mort report failed validation"
+  if [ "$julien_mort_knowledge_valid" -eq 1 ]; then
+    retain_repository_knowledge_candidate "$LAST_REPORT"
+  else
+    discard_repository_knowledge_candidate
+  fi
   if [ "$JULIEN_MORT_OUTCOME" = done ] || [ "$JULIEN_MORT_OUTCOME" = blocked ]; then
     update_task_state "$JULIEN_PLAN_FILE" "$JULIEN_TASK_ID" "$JULIEN_MORT_OUTCOME" || die "cannot update plan task state"
     if [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ]; then
@@ -6123,6 +6288,10 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   fi
   rm -f "$JULIEN_RECOVERY_BACKUP"
   JULIEN_RECOVERY_BACKUP=""
+  case "$julien_recovery_result" in
+    proposed|blocked) retain_repository_knowledge_candidate "$JULIEN_REVISION_FILE" ;;
+    *) discard_repository_knowledge_candidate ;;
+  esac
   run_lifecycle "Maurice proposal ready: $JULIEN_REVISION_FILE"
 }
 
@@ -6340,6 +6509,11 @@ LEMURS_DETAILS: blocking evidence gap or unresolved decision, or none"
     blocked)
       JULIEN_RETRO_FAILURE_REASON="Maurice could not complete the autonomous retrospective: $retrospective_details"
       rewrite_metadata "$retrospective_file" draft "$(utc_iso)" 2>/dev/null || true
+      if validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created"; then
+        retain_repository_knowledge_candidate "$retrospective_file"
+      else
+        discard_repository_knowledge_candidate
+      fi
       cleanup_retrospective
       return 1
       ;;
@@ -6366,6 +6540,7 @@ LEMURS_DETAILS: blocking evidence gap or unresolved decision, or none"
   JULIEN_RETRO_PATH=$RETROSPECTIVE_ARCHIVE
   JULIEN_RETRO_VERDICT=$(frontmatter_value "$RETROSPECTIVE_ARCHIVE" verdict 2>/dev/null || true)
   JULIEN_RETRO_CONFIDENCE=$(frontmatter_value "$RETROSPECTIVE_ARCHIVE" confidence 2>/dev/null || true)
+  retain_repository_knowledge_candidate "$RETROSPECTIVE_ARCHIVE"
   cleanup_retrospective
   run_lifecycle "Retrospective result: $JULIEN_RETRO_VERDICT ($JULIEN_RETRO_CONFIDENCE confidence)"
   run_lifecycle "Retrospective: $JULIEN_RETRO_ARCHIVE"
@@ -6775,23 +6950,35 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
     JULIEN_INITIAL_FAILURE_REASON="Maurice made an unauthorized tracked-worktree, request, or Lemurs control-state change during initial planning."
     return 1
   fi
+  initial_artifact_valid=0
+  if validate_created_unchanged "$initial_file" "$JULIEN_CREATED" &&
+     validate_task_complexity_unchanged "$initial_file" "$JULIEN_TASK_COMPLEXITY" &&
+     validate_draft_identity "$initial_file" "$JULIEN_PLAN"; then
+    initial_artifact_valid=1
+  fi
   if [ "$initial_result" = blocked ]; then
+    if [ "$initial_artifact_valid" -eq 1 ]; then
+      retain_repository_knowledge_candidate "$initial_file"
+    else
+      discard_repository_knowledge_candidate
+    fi
     JULIEN_INITIAL_FAILURE_REASON="Maurice reported that initial planning requires a user decision: $initial_details"
     JULIEN_INITIAL_FAILURE_DECISION=$initial_details
     return 1
   fi
   if [ "$initial_result" != proposed ]; then
+    discard_repository_knowledge_candidate
     JULIEN_INITIAL_FAILURE_REASON="Maurice returned malformed initial planning result fields."
     JULIEN_INITIAL_FAILURE_DECISION="Review and correct the retained initial draft before continuing."
     return 1
   fi
-  if ! validate_created_unchanged "$initial_file" "$JULIEN_CREATED" ||
-     ! validate_task_complexity_unchanged "$initial_file" "$JULIEN_TASK_COMPLEXITY" ||
-     ! validate_draft_identity "$initial_file" "$JULIEN_PLAN"; then
+  if [ "$initial_artifact_valid" -ne 1 ]; then
+    discard_repository_knowledge_candidate
     JULIEN_INITIAL_FAILURE_REASON="Maurice produced an invalid initial plan draft."
     JULIEN_INITIAL_FAILURE_DECISION="Correct the retained draft's identity, metadata, schema, or task approaches before continuing."
     return 1
   fi
+  retain_repository_knowledge_candidate "$initial_file"
   run_lifecycle "Initial plan proposal ready: $initial_file"
 }
 
@@ -7120,24 +7307,36 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
     JULIEN_FOLLOWUP_FAILURE_DECISION="Review the retained follow-up draft and decide whether it may be revised or activated."
     return 1
   fi
+  followup_artifact_valid=0
+  if rewrite_metadata "$followup_file" draft "$(utc_iso)" &&
+     validate_created_unchanged "$followup_file" "$followup_created" &&
+     validate_task_complexity_unchanged "$followup_file" "$JULIEN_TASK_COMPLEXITY" &&
+     validate_draft_identity "$followup_file" "$JULIEN_FOLLOWUP_PLAN"; then
+    followup_artifact_valid=1
+  fi
   if [ "$followup_result" = blocked ]; then
+    if [ "$followup_artifact_valid" -eq 1 ]; then
+      retain_repository_knowledge_candidate "$followup_file"
+    else
+      discard_repository_knowledge_candidate
+    fi
     JULIEN_FOLLOWUP_FAILURE_REASON="Maurice reported that follow-up planning requires a user decision: $followup_details"
     JULIEN_FOLLOWUP_FAILURE_DECISION="$followup_details"
     return 1
   fi
   if [ "$followup_result" != proposed ]; then
+    discard_repository_knowledge_candidate
     JULIEN_FOLLOWUP_FAILURE_REASON="Maurice returned malformed follow-up planning output."
     JULIEN_FOLLOWUP_FAILURE_DECISION="Review and correct the retained follow-up draft before continuing."
     return 1
   fi
-  rewrite_metadata "$followup_file" draft "$(utc_iso)" || return 1
-  if ! validate_created_unchanged "$followup_file" "$followup_created" ||
-     ! validate_task_complexity_unchanged "$followup_file" "$JULIEN_TASK_COMPLEXITY" ||
-     ! validate_draft_identity "$followup_file" "$JULIEN_FOLLOWUP_PLAN"; then
+  if [ "$followup_artifact_valid" -ne 1 ]; then
+    discard_repository_knowledge_candidate
     JULIEN_FOLLOWUP_FAILURE_REASON="Maurice produced an invalid follow-up plan draft."
     JULIEN_FOLLOWUP_FAILURE_DECISION="Correct the retained draft's identity, metadata, or structure before continuing."
     return 1
   fi
+  retain_repository_knowledge_candidate "$followup_file"
   run_lifecycle "Follow-up proposal ready: $followup_file"
 }
 
@@ -7329,6 +7528,7 @@ julien_initialize_lineage() {
 
 cmd_julien() {
   require_initialized
+  ensure_repository_knowledge || die "cannot prepare repository knowledge"
   reset_automatic_commit_result 0
   JULIEN_PLAN=""
   JULIEN_MORT_AGENT=""

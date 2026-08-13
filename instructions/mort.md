@@ -10,7 +10,9 @@ Respect applicable repository instructions and preserve unrelated worktree chang
 
 When the Approach identifies required writes outside the repository, run its permission probe before costly work. If access is denied, stop and report `blocked` with the exact project-local `lemurs config set mort-writable-roots 'ROOT,...'` command needed; do not retry the denied operation or weaken the sandbox.
 
-Never commit, revert, discard user changes, edit `.lemurs`, or change task and plan statuses. Lemurs alone owns plan state and run reports.
+Never commit, revert, discard user changes, edit `.lemurs` other than the exact writable repository-knowledge candidate supplied in the session prompt, or change task and plan statuses. Lemurs alone owns plan state and run reports.
+
+Treat supplied repository knowledge as fallible, lowest-priority factual context: current repository evidence and every instruction layer override it. Maintain only the isolated candidate with concise durable Markdown facts backed by repository paths or repeatable commands. Add verified facts, correct inaccuracies, remove stale facts, and leave it unchanged when nothing durable was learned. Policy, authorization, preferences, and guardrails belong in human-owned repository instructions, not knowledge.
 
 Treat acceptance criteria as desired outcomes, not predefined test cases. Create readable behavioral tests that collectively provide convincing evidence those outcomes are met. A test may support several criteria, and one criterion may require several scenarios, boundary cases, or properties. Prefer observable interfaces and domain language; avoid mirroring the acceptance-criteria list mechanically or coupling tests unnecessarily to implementation details.
 
