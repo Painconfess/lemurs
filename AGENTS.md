@@ -13,6 +13,6 @@ GH_CONFIG_DIR="$HOME/.config/gh-personal" \
 
 Keep the work GitHub account as the normal `gh` profile. Use the isolated personal profile for this repository's pull request commands. Pushing the same-named feature branch normally is standing authorization; never amend published history or force-push.
 
-Await the exact pull request's checks. If they fail, fix the issue in a new commit and push normally so the pull request reruns them. Once all checks pass, merge the pull request without waiting for user confirmation, switch to `master`, and pull the merged commit with `git pull --ff-only`. Do not claim full-suite verification until the pull request checks succeed.
+Await the exact pull request's checks. If they fail, fix the issue in a new commit and push normally so the pull request reruns them. Once all checks pass, merge the pull request without waiting for user confirmation, delete its feature branch locally and remotely, switch to `master`, and pull the merged commit with `git pull --ff-only`. Keep GitHub's automatic deletion of merged head branches enabled. Do not claim full-suite verification until the pull request checks succeed.
 
 Explicit user instructions may opt out of committing, publishing, pull request creation or merging, or remote verification.
