@@ -163,6 +163,46 @@ mutate_private_guidance() {
 
 mutate_private_guidance
 
+mutate_repository_knowledge() {
+  [ -n "${MOCK_KNOWLEDGE_ACTION:-}" ] || return 0
+  knowledge_mock_role=mort
+  case "$prompt" in
+    *"--- Autonomous Julien retrospective ---"*) knowledge_mock_role=maurice-retrospective ;;
+    *"--- Autonomous initial planning ---"*) knowledge_mock_role=maurice-initial ;;
+    *"--- Autonomous follow-up planning ---"*) knowledge_mock_role=maurice-followup ;;
+    *"--- Julien recovery ---"*) knowledge_mock_role=maurice-recovery ;;
+    *"--- Julien independent review ---"*|*"--- Julien initial planning review ---"*|*"--- Julien follow-up creation review ---"*) knowledge_mock_role=julien ;;
+    *"--- Retrospective draft ---"*) knowledge_mock_role=maurice-retrospective ;;
+    *"--- Living plan ---"*) knowledge_mock_role=maurice ;;
+  esac
+  [ -z "${MOCK_KNOWLEDGE_MUTATE_ROLE:-}" ] ||
+    [ "$MOCK_KNOWLEDGE_MUTATE_ROLE" = "$knowledge_mock_role" ] || return 0
+  knowledge_candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Writable repository knowledge candidate: //p' | sed -n '1p')
+  if [ -z "$knowledge_candidate" ]; then
+    printf 'KNOWLEDGE_CANDIDATE=none ROLE=%s\n' "$knowledge_mock_role" >>"${MOCK_LOG:?}"
+    return 0
+  fi
+  printf 'KNOWLEDGE_CANDIDATE=writable ROLE=%s\n' "$knowledge_mock_role" >>"${MOCK_LOG:?}"
+  case "$MOCK_KNOWLEDGE_ACTION" in
+    append) printf '%s\n' "${MOCK_KNOWLEDGE_CONTENT:-- Verified by \`bash tests/run.sh\` (tests/run.sh).}" >>"$knowledge_candidate" ;;
+    replace) printf '%s\n' "${MOCK_KNOWLEDGE_CONTENT:-- Verified by \`bash tests/run.sh\` (tests/run.sh).}" >"$knowledge_candidate" ;;
+    empty) : >"$knowledge_candidate" ;;
+    delete) rm -f "$knowledge_candidate" ;;
+    directory)
+      rm -f "$knowledge_candidate"
+      mkdir "$knowledge_candidate"
+      ;;
+  esac
+  if [ -n "${MOCK_KNOWLEDGE_CONCURRENT_CONTENT:-}" ]; then
+    knowledge_file=$(printf '%s\n' "$prompt" | sed -n 's/^Repository knowledge file (read-only during this session): //p' | sed -n '1p')
+    knowledge_concurrent="$knowledge_file.concurrent.$$"
+    (umask 077 && printf '%s\n' "$MOCK_KNOWLEDGE_CONCURRENT_CONTENT" >"$knowledge_concurrent")
+    mv -f "$knowledge_concurrent" "$knowledge_file"
+  fi
+}
+
+mutate_repository_knowledge
+
 enrich_unfinished_approaches() {
   approach_file=$1
   awk '
@@ -1586,6 +1626,258 @@ test_init_and_config_precedence() {
   [ ! -s "$MOCK_LOG" ] || fail "removed provider interfaces launched a provider"
 }
 
+test_repository_knowledge_initialization_and_lazy_creation() {
+  new_repo "repository-knowledge-init"
+  cd "$TEST_REPO" || return 1
+  init_output=$(HOME="$TEST_HOME" "$LEMURS" init) || return 1
+  knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+  assert_file "$knowledge_file" || return 1
+  [ ! -s "$knowledge_file" ] || fail "init created non-empty repository knowledge" || return 1
+  assert_equals "$(file_mode "$knowledge_file")" 600 || return 1
+  knowledge_announced="$(CDPATH= cd -- "$TEST_REPO/.lemurs" && pwd -P)/knowledge.md"
+  assert_output_contains "$init_output" "knowledge=$knowledge_announced" || return 1
+
+  printf '%s\n' '- Existing fact (`bin/lemurs`).' >"$knowledge_file" || return 1
+  knowledge_checksum=$(cksum "$knowledge_file")
+  HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  assert_equals "$(cksum "$knowledge_file")" "$knowledge_checksum" || return 1
+  assert_equals "$(file_mode "$knowledge_file")" 600 || return 1
+
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  rm -f "$knowledge_file" || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new lazy-maurice >/dev/null || return 1
+  assert_file "$knowledge_file" || return 1
+  assert_equals "$(file_mode "$knowledge_file")" 600 || return 1
+
+  rm -f "$knowledge_file" || return 1
+  write_active_plan lazy-mort 2026-08-13T10:00:00Z || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort lazy-mort --autonomous --no-commit >/dev/null || return 1
+  assert_file "$knowledge_file" || return 1
+  assert_equals "$(file_mode "$knowledge_file")" 600 || return 1
+
+  rm -f "$knowledge_file" || return 1
+  mkdir "$knowledge_file" || return 1
+  : >"$MOCK_LOG"
+  if unsafe_directory_output=$(HOME="$TEST_HOME" "$LEMURS" maurice --new unsafe-knowledge-directory 2>&1); then
+    fail "Maurice accepted a directory at the repository knowledge path"
+    return 1
+  fi
+  assert_output_contains "$unsafe_directory_output" "repository knowledge path is not a regular file" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "unsafe knowledge path launched a provider" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/unsafe-knowledge-directory" ] || fail "unsafe knowledge path created a plan" || return 1
+  rmdir "$knowledge_file" || return 1
+
+  knowledge_target="$TEST_REPO/knowledge-target.md"
+  printf '%s\n' 'target stays private' >"$knowledge_target" || return 1
+  ln -s "$knowledge_target" "$knowledge_file" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" init >/dev/null 2>&1; then
+    fail "init accepted a symlink at the repository knowledge path"
+    return 1
+  fi
+  assert_contains "$knowledge_target" 'target stays private' || return 1
+  rm -f "$knowledge_file" || return 1
+}
+
+test_repository_knowledge_add_correct_remove_and_noop() {
+  new_repo "repository-knowledge-updates"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+
+  printf '%s\n' '- Existing fact (`old/path`).' >"$knowledge_file" || return 1
+  activate_plan knowledge-add || return 1
+  add_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_CONTENT='- Added fact (`bash tests/run.sh`).' \
+    "$LEMURS" mort knowledge-add --autonomous --no-commit) || return 1
+  assert_contains "$knowledge_file" '- Added fact (`bash tests/run.sh`).' || return 1
+  assert_output_contains "$add_output" 'Knowledge updated: +1 -0 lines; source: .lemurs/plans/knowledge-add/runs/' || return 1
+  assert_output_not_contains "$add_output" 'Existing fact' || return 1
+
+  activate_plan knowledge-correct || return 1
+  correction_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=replace \
+    MOCK_KNOWLEDGE_CONTENT='- Corrected fact (`bin/lemurs`).' \
+    "$LEMURS" mort knowledge-correct --autonomous --no-commit) || return 1
+  assert_equals "$(sed -n '1p' "$knowledge_file")" '- Corrected fact (`bin/lemurs`).' || return 1
+  assert_output_contains "$correction_output" 'Knowledge updated: +1 -2 lines; source: .lemurs/plans/knowledge-correct/runs/' || return 1
+  assert_output_not_contains "$correction_output" 'old/path' || return 1
+
+  activate_plan knowledge-remove || return 1
+  removal_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=empty \
+    "$LEMURS" mort knowledge-remove --autonomous --no-commit) || return 1
+  [ ! -s "$knowledge_file" ] || fail "empty knowledge candidate did not remove stale facts" || return 1
+  assert_output_contains "$removal_output" 'Knowledge updated: +0 -1 lines; source: .lemurs/plans/knowledge-remove/runs/' || return 1
+
+  activate_plan knowledge-unchanged || return 1
+  unchanged_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done \
+    "$LEMURS" mort knowledge-unchanged --autonomous --no-commit) || return 1
+  assert_output_not_contains "$unchanged_output" 'Knowledge updated:' || return 1
+}
+
+test_repository_knowledge_valid_and_invalid_outcomes() {
+  new_repo "repository-knowledge-validation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+
+  activate_plan knowledge-retry || return 1
+  if retry_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_CONTENT='- Retry fact (`tests/run.sh`).' \
+    "$LEMURS" mort knowledge-retry --autonomous --no-commit 2>&1); then
+    fail "knowledge retry fixture unexpectedly completed"
+    return 1
+  fi
+  assert_contains "$knowledge_file" '- Retry fact (`tests/run.sh`).' || return 1
+  assert_output_contains "$retry_output" 'Knowledge updated: +1 -0 lines;' || return 1
+
+  activate_plan knowledge-blocked || return 1
+  if blocked_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_CONTENT='- Blocked fact (`tests/run.sh`).' \
+    "$LEMURS" mort knowledge-blocked --autonomous --no-commit 2>&1); then
+    fail "knowledge blocked fixture unexpectedly completed"
+    return 1
+  fi
+  assert_contains "$knowledge_file" '- Blocked fact (`tests/run.sh`).' || return 1
+  assert_output_contains "$blocked_output" 'Knowledge updated: +1 -0 lines;' || return 1
+
+  knowledge_before=$(cksum "$knowledge_file")
+  activate_plan knowledge-malformed || return 1
+  if env HOME="$TEST_HOME" MOCK_MALFORMED=1 MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_CONTENT='- Must be discarded (`bad`).' \
+    "$LEMURS" mort knowledge-malformed --autonomous --no-commit >/dev/null 2>&1; then
+    fail "malformed knowledge fixture unexpectedly completed"
+    return 1
+  fi
+  assert_equals "$(cksum "$knowledge_file")" "$knowledge_before" || return 1
+}
+
+test_repository_knowledge_unsafe_candidates_and_conflicts() {
+  new_repo "repository-knowledge-conflicts"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+  printf '%s\n' '- Baseline fact (`bin/lemurs`).' >"$knowledge_file" || return 1
+  knowledge_before=$(cksum "$knowledge_file")
+
+  activate_plan knowledge-unsafe-candidate || return 1
+  unsafe_candidate_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=directory \
+    "$LEMURS" mort knowledge-unsafe-candidate --autonomous --no-commit 2>&1) || return 1
+  assert_output_contains "$unsafe_candidate_output" 'discarded unsafe repository knowledge candidate' || return 1
+  assert_equals "$(cksum "$knowledge_file")" "$knowledge_before" || return 1
+
+  activate_plan knowledge-conflict || return 1
+  conflict_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_CONTENT='- Losing fact (`candidate`).' \
+    MOCK_KNOWLEDGE_CONCURRENT_CONTENT='- Concurrent fact (`bin/lemurs`).' \
+    "$LEMURS" mort knowledge-conflict --autonomous --no-commit 2>&1) || return 1
+  assert_equals "$(sed -n '1p' "$knowledge_file")" '- Concurrent fact (`bin/lemurs`).' || return 1
+  assert_output_contains "$conflict_output" 'repository knowledge changed concurrently; discarded candidate for .lemurs/plans/knowledge-conflict/runs/' || return 1
+  assert_output_contains "$conflict_output" 'Plan completed: knowledge-conflict' || return 1
+  assert_equals "$(file_mode "$knowledge_file")" 600 || return 1
+  [ "$(find "$TEST_REPO/.lemurs" -maxdepth 1 \( -name '.knowledge-candidate.*' -o -name '.knowledge.lock' \) | wc -l | tr -d ' ')" -eq 0 ] ||
+    fail "repository knowledge temporary state was not cleaned up" || return 1
+}
+
+test_repository_knowledge_maurice_workflows() {
+  new_repo "repository-knowledge-workflows"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+
+  : >"$MOCK_LOG"
+  planning_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace \
+    MOCK_KNOWLEDGE_MUTATE_ROLE=maurice MOCK_KNOWLEDGE_CONTENT='- Planning fact (`bin/lemurs`).' \
+    "$LEMURS" maurice --new knowledge-planning) || return 1
+  assert_contains "$MOCK_LOG" '--- Repository knowledge (.lemurs/knowledge.md) ---' || return 1
+  assert_contains "$MOCK_LOG" 'fallible, lowest-priority factual context' || return 1
+  assert_contains "$MOCK_LOG" 'Writable repository knowledge candidate:' || return 1
+  assert_contains "$knowledge_file" '- Planning fact (`bin/lemurs`).' || return 1
+  assert_output_contains "$planning_output" 'source: .lemurs/plans/knowledge-planning/plan.md' || return 1
+
+  activate_plan knowledge-revision || return 1
+  revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_MUTATE_ROLE=maurice MOCK_KNOWLEDGE_CONTENT='- Revision fact (`tests/run.sh`).' \
+    "$LEMURS" maurice knowledge-revision) || return 1
+  assert_contains "$knowledge_file" '- Revision fact (`tests/run.sh`).' || return 1
+  assert_output_contains "$revision_output" 'source: .lemurs/plans/knowledge-revision/revision.md' || return 1
+
+  complete_plan knowledge-retrospective || return 1
+  private_checksum=$(cksum "$TEST_REPO/.lemurs/instructions.md")
+  retrospective_output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_MUTATE_ROLE=maurice-retrospective \
+    MOCK_KNOWLEDGE_CONTENT='- Retrospective fact (`.lemurs/plans/knowledge-retrospective/history/completion.md`).' \
+    "$LEMURS" maurice knowledge-retrospective --retro) || return 1
+  assert_contains "$knowledge_file" '- Retrospective fact (`.lemurs/plans/knowledge-retrospective/history/completion.md`).' || return 1
+  assert_output_contains "$retrospective_output" 'source: .lemurs/plans/knowledge-retrospective/retrospectives/' || return 1
+  assert_equals "$(cksum "$TEST_REPO/.lemurs/instructions.md")" "$private_checksum" || return 1
+
+  activate_plan knowledge-recovery || return 1
+  if recovery_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_RECOVERY_RESULT=blocked \
+    MOCK_RECOVERY_DETAILS='user decision required' MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_MUTATE_ROLE=maurice-recovery \
+    MOCK_KNOWLEDGE_CONTENT='- Recovery fact (`.lemurs/plans/knowledge-recovery/runs`).' \
+    "$LEMURS" julien knowledge-recovery --no-commit 2>&1); then
+    fail "blocked recovery knowledge fixture unexpectedly completed"
+    return 1
+  fi
+  assert_contains "$knowledge_file" '- Recovery fact (`.lemurs/plans/knowledge-recovery/runs`).' || return 1
+  assert_output_contains "$recovery_output" 'source: .lemurs/plans/knowledge-recovery/revision.md' || return 1
+}
+
+test_repository_knowledge_julien_review_and_initial_planning() {
+  new_repo "repository-knowledge-julien"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+  printf '%s\n' '- Baseline fact (`bin/lemurs`).' >"$knowledge_file" || return 1
+
+  activate_plan knowledge-julien-read-only || return 1
+  knowledge_checksum=$(cksum "$knowledge_file")
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_REVIEW=escalate \
+    MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_MUTATE_ROLE=julien \
+    MOCK_KNOWLEDGE_CONTENT='- Unauthorized Julien fact (`none`).' \
+    "$LEMURS" julien knowledge-julien-read-only --no-commit >/dev/null 2>&1; then
+    fail "Julien read-only fixture unexpectedly completed"
+    return 1
+  fi
+  assert_equals "$(cksum "$knowledge_file")" "$knowledge_checksum" || return 1
+  assert_contains "$MOCK_LOG" 'KNOWLEDGE_CANDIDATE=none ROLE=julien' || return 1
+  assert_contains "$MOCK_LOG" '--sandbox read-only' || return 1
+
+  initial_output=$(env HOME="$TEST_HOME" MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_MUTATE_ROLE=maurice-initial \
+    MOCK_KNOWLEDGE_CONTENT='- Initial planning fact (`.lemurs/plans/knowledge-initial/history/creation/request.txt`).' \
+    "$LEMURS" julien --new knowledge-initial --prompt 'Implement the verified behavior.' --no-commit) || return 1
+  assert_contains "$knowledge_file" '- Initial planning fact (`.lemurs/plans/knowledge-initial/history/creation/request.txt`).' || return 1
+  assert_output_contains "$initial_output" 'source: .lemurs/plans/knowledge-initial/plan.md' || return 1
+}
+
+test_repository_knowledge_julien_followup() {
+  new_repo "repository-knowledge-followup"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+
+  complete_plan knowledge-followup-root || return 1
+  followup_state="$TEST_HOME/knowledge-followup-state"
+  followup_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$followup_state" \
+    MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT_SEQUENCE=partially-achieved,achieved \
+    MOCK_RETROSPECTIVE_CONFIDENCE_SEQUENCE=high,high \
+    MOCK_RETROSPECTIVE_ACHIEVED_SEQUENCE=1,2 MOCK_RETROSPECTIVE_PARTIAL_SEQUENCE=1,0 \
+    MOCK_RETROSPECTIVE_MISSED_SEQUENCE=0,0 MOCK_RETROSPECTIVE_UNCLEAR_SEQUENCE=0,0 \
+    MOCK_KNOWLEDGE_ACTION=append MOCK_KNOWLEDGE_MUTATE_ROLE=maurice-followup \
+    MOCK_KNOWLEDGE_CONTENT='- Follow-up fact (`.lemurs/plans/knowledge-followup-root-followup-1/history/origin.md`).' \
+    "$LEMURS" julien knowledge-followup-root --retro --max-followups 1 --no-commit) || return 1
+  assert_contains "$knowledge_file" '- Follow-up fact (`.lemurs/plans/knowledge-followup-root-followup-1/history/origin.md`).' || return 1
+  assert_output_contains "$followup_output" 'source: .lemurs/plans/knowledge-followup-root-followup-1/plan.md' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/knowledge-followup-root-followup-1/history/origin.md" 'source_retrospective:' || return 1
+}
+
 test_mort_model_config_and_precedence() {
   new_repo "model precedence"
   cd "$TEST_REPO" || return 1
@@ -2292,6 +2584,7 @@ test_private_instructions_prompts_and_protection() {
   : >"$MOCK_LOG"
   activate_plan private-empty 2 || return 1
   assert_not_contains "$MOCK_LOG" "Private repository guidance (.lemurs/instructions.md)" || return 1
+  assert_contains "$MOCK_LOG" "--- Repository knowledge (.lemurs/knowledge.md) ---" || return 1
 
   rm -f "$private_file" || return 1
   : >"$MOCK_LOG"
@@ -2300,21 +2593,26 @@ test_private_instructions_prompts_and_protection() {
 
   printf '%s\n' 'CHECKED_REPOSITORY_GUIDANCE' >AGENTS.md
   printf '%s\n' 'PRIVATE_REPOSITORY_GUIDANCE_MARKER' >"$private_file"
+  printf '%s\n' 'REPOSITORY_KNOWLEDGE_MARKER' >"$TEST_REPO/.lemurs/knowledge.md"
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new private-maurice >/dev/null || return 1
   assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+  assert_contains "$MOCK_LOG" "REPOSITORY_KNOWLEDGE_MARKER" || return 1
   assert_contains "$MOCK_LOG" "Lemurs workflow and format contracts are authoritative" || return 1
   assert_contains "$MOCK_LOG" "checked-in AGENTS.md and CLAUDE.md repository instructions come next" || return 1
   built_in_line=$(grep -n -- '--- Lemurs maurice instructions ---' "$MOCK_LOG" | sed -n '1s/:.*//p')
   checked_line=$(grep -n -- '--- Primary AGENTS.md (repository-root) ---' "$MOCK_LOG" | sed -n '1s/:.*//p')
   private_line=$(grep -n -- '--- Private repository guidance (.lemurs/instructions.md) ---' "$MOCK_LOG" | sed -n '1s/:.*//p')
+  knowledge_line=$(grep -n -- '--- Repository knowledge (.lemurs/knowledge.md) ---' "$MOCK_LOG" | sed -n '1s/:.*//p')
   [ "$built_in_line" -lt "$checked_line" ] || fail "checked-in guidance preceded Lemurs workflow rules" || return 1
   [ "$checked_line" -lt "$private_line" ] || fail "private guidance preceded checked-in repository instructions" || return 1
+  [ "$private_line" -lt "$knowledge_line" ] || fail "repository knowledge was not the lowest-priority prompt layer" || return 1
 
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort private-empty --one-task --autonomous --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "--- Lemurs mort instructions ---" || return 1
   assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+  assert_contains "$MOCK_LOG" "REPOSITORY_KNOWLEDGE_MARKER" || return 1
 
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" julien private-empty --no-commit >/dev/null || return 1
@@ -2330,6 +2628,7 @@ test_private_instructions_prompts_and_protection() {
   fi
   assert_contains "$MOCK_LOG" "--- Lemurs maurice instructions ---" || return 1
   assert_contains "$MOCK_LOG" "--- Lemurs julien instructions ---" || return 1
+  assert_contains "$MOCK_LOG" "REPOSITORY_KNOWLEDGE_MARKER" || return 1
   private_prompt_count=$(grep -Fc -- '--- Private repository guidance (.lemurs/instructions.md) ---' "$MOCK_LOG")
   [ "$private_prompt_count" -ge 3 ] || fail "private guidance did not reach Mort, Maurice, and Julien" || return 1
 
@@ -2337,6 +2636,7 @@ test_private_instructions_prompts_and_protection() {
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice private-empty --retro >/dev/null || return 1
   assert_contains "$MOCK_LOG" "--- Lemurs retrospective instructions ---" || return 1
   assert_contains "$MOCK_LOG" "PRIVATE_REPOSITORY_GUIDANCE_MARKER" || return 1
+  assert_contains "$MOCK_LOG" "REPOSITORY_KNOWLEDGE_MARKER" || return 1
 }
 
 test_interactive_private_instructions_confirmation() {
@@ -6070,6 +6370,13 @@ run_test "remote test runner rejects unsafe snapshots and publishes only with ex
 run_test "remote test runner selects the exact dispatch and propagates its result" test_remote_runner_discovery_and_results
 run_test "root and command-specific help is detailed, safe, and repository-independent" test_command_specific_help
 run_test "initialization and configuration precedence" test_init_and_config_precedence
+run_test "repository knowledge initializes safely and appears lazily in existing projects" test_repository_knowledge_initialization_and_lazy_creation
+run_test "repository knowledge supports add correction removal and unchanged candidates" test_repository_knowledge_add_correct_remove_and_noop
+run_test "repository knowledge retains valid blocked and retry outcomes but rejects malformed sessions" test_repository_knowledge_valid_and_invalid_outcomes
+run_test "repository knowledge rejects unsafe candidates and protects concurrent winners" test_repository_knowledge_unsafe_candidates_and_conflicts
+run_test "repository knowledge spans direct and autonomous Maurice workflows" test_repository_knowledge_maurice_workflows
+run_test "repository knowledge reaches initial planning while Julien reviews remain read-only" test_repository_knowledge_julien_review_and_initial_planning
+run_test "repository knowledge is maintained through autonomous follow-up planning" test_repository_knowledge_julien_followup
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort models reach every launch path without affecting Maurice" test_mort_model_launch_paths_and_maurice_isolation
 run_test "Mort writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
