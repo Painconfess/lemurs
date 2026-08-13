@@ -2359,7 +2359,7 @@ run_maurice_agent_unprotected() {
     "${provider_args[@]}" -c "developer_instructions=$PROMPT"
   else
     command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not installed"
-    provider_args=(claude)
+    provider_args=(claude --permission-mode auto)
     if [ "$selected_model" != default ]; then
       provider_args+=(--model "$selected_model")
     fi
@@ -3488,8 +3488,8 @@ run_structured_claude() {
   provider_args=(--output-format stream-json --verbose)
   if [ "$selected_access" = read ]; then
     provider_args+=(--permission-mode plan)
-  else
-    provider_args+=(--permission-mode acceptEdits)
+  elif [ "$selected_access" = auto ]; then
+    provider_args+=(--permission-mode auto)
   fi
   if [ "$selected_model" != default ]; then
     provider_args+=(--model "$selected_model")
@@ -6083,7 +6083,7 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
     run_lifecycle "Maurice response $JULIEN_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS for blocker cycle $JULIEN_BLOCKER_CYCLES/$JULIEN_MAX_BLOCKER_CYCLES: $JULIEN_TASK_ID"
   fi
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   julien_maurice_status=$?
   julien_session_finished Maurice
   julien_recovery_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RECOVERY:' 2>/dev/null || true)
@@ -6300,7 +6300,7 @@ LEMURS_DETAILS: blocking evidence gap or unresolved decision, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-retrospective.XXXXXX") || die "cannot create retrospective output capture"
   run_lifecycle "Retrospective audit started: $retrospective_plan"
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   retrospective_agent_status=$?
   julien_session_finished Maurice
   retrospective_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RETROSPECTIVE:' 2>/dev/null || true)
@@ -6723,7 +6723,7 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
     run_lifecycle "Initial plan response $JULIEN_INITIAL_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS: $JULIEN_PLAN"
   fi
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   initial_maurice_status=$?
   julien_session_finished Maurice
   initial_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PLANNING:' 2>/dev/null || true)
@@ -7083,7 +7083,7 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
     run_lifecycle "Follow-up proposal response $JULIEN_FOLLOWUP_REVIEW_RESPONSES/$JULIEN_REVIEW_ROUNDS: $JULIEN_FOLLOWUP_PLAN"
   fi
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
-  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" write
+  run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   followup_maurice_status=$?
   julien_session_finished Maurice
   followup_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FOLLOWUP:' 2>/dev/null || true)
