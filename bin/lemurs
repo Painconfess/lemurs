@@ -5,6 +5,7 @@
 set -u
 
 LEMURS_VERSION="2.0.0"
+MAX_RETRIES_DEFAULT=3
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
@@ -307,6 +308,7 @@ Options:
   --interactive             Run the provider interactively.
   --model MODEL             Override the provider model for this run.
   --reasoning-effort EFFORT Override reasoning effort for this run.
+  --max-retries N           Retry one task up to N times (default 3, autonomous only).
   -h, --help                Show this help page.
 
 Accepted values and defaults:
@@ -319,6 +321,7 @@ Accepted values and defaults:
           For Codex, default uses the selected model's advertised default.
           For Claude, default preserves the provider's configured effort.
           Value availability depends on the selected provider and model.
+  N       A non-negative integer. The limit resets for each task.
   Model, effort, and mode settings use invocation, project, global, then the
   applicable built-in default precedence.
   PLAN must satisfy the Lemurs 2.0 current contract. Unsupported plans fail
@@ -336,6 +339,7 @@ Examples:
   lemurs mort email-registration
   lemurs mort email-registration --one-task
   lemurs mort email-registration --no-commit
+  lemurs mort email-registration --max-retries 3
   lemurs mort --latest --autonomous --model default
   lemurs mort email-registration --reasoning-effort high
 EOF
@@ -1652,6 +1656,27 @@ session_value_or_unavailable() {
   printf '%s\n' "$value"
 }
 
+format_lifecycle_number() {
+  lifecycle_number=$1
+  case "$lifecycle_number" in
+    ""|*[!0-9]*) printf '%s\n' "$lifecycle_number" ;;
+    *)
+      printf '%s\n' "$lifecycle_number" | awk '{
+        grouped = ""
+        while (length($0) > 3) {
+          grouped = " " substr($0, length($0) - 2) grouped
+          $0 = substr($0, 1, length($0) - 3)
+        }
+        print $0 grouped
+      }'
+      ;;
+  esac
+}
+
+session_lifecycle_value() {
+  format_lifecycle_number "$(session_value_or_unavailable "$1")"
+}
+
 reset_run_totals() {
   RUN_SESSION_COUNT=0
   RUN_INPUT_TOKENS=0
@@ -1678,13 +1703,18 @@ add_session_to_run_totals() {
   esac
 }
 
-julien_session_finished() {
+session_finished() {
   session_role=$1
   add_session_to_run_totals
-  run_lifecycle "$session_role session finished: status $SESSION_STATUS, elapsed ${SESSION_ELAPSED_SECONDS}s, input $(session_value_or_unavailable SESSION_INPUT_TOKENS), cached $(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS), output $(session_value_or_unavailable SESSION_OUTPUT_TOKENS), context remaining $(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
+  session_line="$session_role session finished: status $SESSION_STATUS, elapsed $(session_lifecycle_value SESSION_ELAPSED_SECONDS)s, input $(session_lifecycle_value SESSION_INPUT_TOKENS), cached $(session_lifecycle_value SESSION_CACHED_INPUT_TOKENS), output $(session_lifecycle_value SESSION_OUTPUT_TOKENS)"
+  case "${SESSION_CONTEXT_REMAINING:-unavailable}" in
+    ""|unavailable) ;;
+    *) session_line="$session_line, context remaining $(session_lifecycle_value SESSION_CONTEXT_REMAINING)" ;;
+  esac
+  run_lifecycle "$session_line"
 }
 
-julien_set_report_session_from_current() {
+set_report_session_from_current() {
   REPORT_SESSION_STARTED_AT=$(session_value_or_unavailable SESSION_STARTED_AT)
   REPORT_SESSION_FINISHED_AT=$(session_value_or_unavailable SESSION_FINISHED_AT)
   REPORT_SESSION_ELAPSED_SECONDS=$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)
@@ -1699,17 +1729,17 @@ run_total_value() {
   total_value=$1
   total_available=$2
   if [ "$total_available" -eq 1 ]; then
-    printf '%s\n' "$total_value"
+    format_lifecycle_number "$total_value"
   else
     printf '%s\n' unavailable
   fi
 }
 
-julien_run_summary() {
+run_summary() {
   summary_outcome=$1
   RUN_FINISHED_EPOCH=$(date +%s)
   RUN_FINISHED_AT=$(date -u -r "$RUN_FINISHED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
-  run_lifecycle "Run summary: $summary_outcome in $((RUN_FINISHED_EPOCH - RUN_STARTED_EPOCH))s; sessions: $RUN_SESSION_COUNT; input tokens: $(run_total_value "$RUN_INPUT_TOKENS" "$RUN_INPUT_AVAILABLE"); cached input tokens: $(run_total_value "$RUN_CACHED_INPUT_TOKENS" "$RUN_CACHED_AVAILABLE"); output tokens: $(run_total_value "$RUN_OUTPUT_TOKENS" "$RUN_OUTPUT_AVAILABLE")"
+  run_lifecycle "Run summary: $summary_outcome in $(format_lifecycle_number "$((RUN_FINISHED_EPOCH - RUN_STARTED_EPOCH))")s; sessions: $(format_lifecycle_number "$RUN_SESSION_COUNT"); input tokens: $(run_total_value "$RUN_INPUT_TOKENS" "$RUN_INPUT_AVAILABLE"); cached input tokens: $(run_total_value "$RUN_CACHED_INPUT_TOKENS" "$RUN_CACHED_AVAILABLE"); output tokens: $(run_total_value "$RUN_OUTPUT_TOKENS" "$RUN_OUTPUT_AVAILABLE")"
 }
 
 task_section() {
@@ -5661,6 +5691,8 @@ cmd_mort() {
   mort_verbose=0
   mort_one_task=0
   mort_commit=1
+  mort_max_retries=$MAX_RETRIES_DEFAULT
+  mort_max_retries_set=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --verbose) mort_verbose=1; shift ;;
@@ -5678,6 +5710,13 @@ cmd_mort() {
         [ "$#" -ge 2 ] || die "--reasoning-effort requires a value"
         validate_setting mort_reasoning_effort "$2"
         mort_reasoning_effort=$2
+        shift 2
+        ;;
+      --max-retries)
+        [ "$#" -ge 2 ] || die "--max-retries requires a value"
+        validate_nonnegative_integer --max-retries "$2"
+        mort_max_retries=$2
+        mort_max_retries_set=1
         shift 2
         ;;
       --autonomous) mort_mode=autonomous; shift ;;
@@ -5717,6 +5756,9 @@ cmd_mort() {
   validate_setting mort_writable_roots "$mort_writable_roots"
   if [ "$mort_verbose" -eq 1 ] && [ "$mort_mode" != autonomous ]; then
     die "--verbose is only supported for autonomous Mort execution"
+  fi
+  if [ "$mort_max_retries_set" -eq 1 ] && [ "$mort_mode" != autonomous ]; then
+    die "--max-retries is only supported for autonomous Mort execution"
   fi
   if [ "$mort_mode" = autonomous ]; then
     RUN_DIRECT_VERBOSE=$mort_verbose
@@ -5792,15 +5834,15 @@ cmd_mort() {
   if [ "$mort_mode" = autonomous ]; then
     run_lifecycle "Plan: $mort_plan"
   fi
+  mort_current_task=""
+  mort_retry_count=0
 
   while :; do
     if ! select_task "$plan_file"; then
       current_status=$(plan_status "$plan_file")
       [ "$current_status" = completed ] || die "active plan contains no unfinished task"
       if [ "$mort_mode" = autonomous ]; then
-        RUN_FINISHED_EPOCH=$(date +%s)
-        RUN_FINISHED_AT=$(date -u -r "$RUN_FINISHED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
-        run_lifecycle "Run summary: completed in $((RUN_FINISHED_EPOCH - RUN_STARTED_EPOCH))s; sessions: $RUN_SESSION_COUNT; input tokens: $(run_total_value "$RUN_INPUT_TOKENS" "$RUN_INPUT_AVAILABLE"); cached input tokens: $(run_total_value "$RUN_CACHED_INPUT_TOKENS" "$RUN_CACHED_AVAILABLE"); output tokens: $(run_total_value "$RUN_OUTPUT_TOKENS" "$RUN_OUTPUT_AVAILABLE")"
+        run_summary completed
       fi
       release_lock
       cleanup_mort
@@ -5826,16 +5868,22 @@ cmd_mort() {
       cleanup_mort
       return 1
     fi
+    if [ "$mort_current_task" != "$TASK_ID" ]; then
+      mort_current_task=$TASK_ID
+      mort_retry_count=0
+    fi
     if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
       warn "the Git worktree is dirty before $TASK_ID; a later automatic commit may include retained changes"
     fi
     reset_automatic_commit_result "$mort_commit"
 
     task_position "$plan_file" "$TASK_ID" || die "cannot determine task position"
+    mort_attempt=$((mort_retry_count + 1))
+    mort_attempt_total=$((mort_max_retries + 1))
     build_mort_task_prompt "$mort_agent" "$plan_file" "$mort_plan" "$TASK_ID" "$TASK_TITLE" session
     MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
     if [ "$mort_mode" = autonomous ]; then
-      run_lifecycle "Task $TASK_ORDINAL/$TASK_TOTAL: $TASK_ID - $TASK_TITLE"
+      run_lifecycle "Mort attempt $mort_attempt/$mort_attempt_total for task $TASK_ORDINAL/$TASK_TOTAL: $TASK_ID - $TASK_TITLE"
       run_lifecycle "Mort session started: $mort_agent (model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display)"
     else
       say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID..."
@@ -5849,8 +5897,7 @@ cmd_mort() {
       agent_status=130
     fi
     if [ "$mort_mode" = autonomous ]; then
-      add_session_to_run_totals
-      run_lifecycle "Mort session finished: status $SESSION_STATUS, elapsed ${SESSION_ELAPSED_SECONDS}s, input $(session_value_or_unavailable SESSION_INPUT_TOKENS), cached $(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS), output $(session_value_or_unavailable SESSION_OUTPUT_TOKENS), context remaining $(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
+      session_finished Mort
     fi
     parse_mort_task_result "$MORT_TASK_OUTPUT_FILE"
     mort_knowledge_valid=0
@@ -5892,14 +5939,7 @@ cmd_mort() {
       esac
     fi
     if [ "$mort_mode" = autonomous ]; then
-      REPORT_SESSION_STARTED_AT=$(session_value_or_unavailable SESSION_STARTED_AT)
-      REPORT_SESSION_FINISHED_AT=$(session_value_or_unavailable SESSION_FINISHED_AT)
-      REPORT_SESSION_ELAPSED_SECONDS=$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)
-      REPORT_SESSION_STATUS=$(session_value_or_unavailable SESSION_STATUS)
-      REPORT_SESSION_INPUT_TOKENS=$(session_value_or_unavailable SESSION_INPUT_TOKENS)
-      REPORT_SESSION_CACHED_INPUT_TOKENS=$(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS)
-      REPORT_SESSION_OUTPUT_TOKENS=$(session_value_or_unavailable SESSION_OUTPUT_TOKENS)
-      REPORT_SESSION_CONTEXT_REMAINING=$(session_value_or_unavailable SESSION_CONTEXT_REMAINING)
+      set_report_session_from_current
     else
       REPORT_SESSION_STARTED_AT=unavailable
       REPORT_SESSION_FINISHED_AT=unavailable
@@ -5931,6 +5971,14 @@ cmd_mort() {
       say "Report: $LAST_REPORT"
     fi
 
+    if [ "$result_outcome" = retry ] && [ "$mort_mode" = autonomous ] && [ "$agent_status" -ne 130 ]; then
+      mort_retry_count=$((mort_retry_count + 1))
+      if [ "$mort_retry_count" -le "$mort_max_retries" ]; then
+        run_lifecycle "Next: retry Mort for $TASK_ID ($((mort_retry_count + 1))/$((mort_max_retries + 1)))"
+        continue
+      fi
+      run_lifecycle "Mort retry limit exhausted for $TASK_ID at attempt $mort_retry_count/$((mort_max_retries + 1))."
+    fi
     if [ "$result_outcome" != done ]; then
       release_lock
       cleanup_mort
@@ -5938,9 +5986,7 @@ cmd_mort() {
     fi
     if [ "$(plan_status "$plan_file")" = completed ]; then
       if [ "$mort_mode" = autonomous ]; then
-        RUN_FINISHED_EPOCH=$(date +%s)
-        RUN_FINISHED_AT=$(date -u -r "$RUN_FINISHED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
-        run_lifecycle "Run summary: completed in $((RUN_FINISHED_EPOCH - RUN_STARTED_EPOCH))s; sessions: $RUN_SESSION_COUNT; input tokens: $(run_total_value "$RUN_INPUT_TOKENS" "$RUN_INPUT_AVAILABLE"); cached input tokens: $(run_total_value "$RUN_CACHED_INPUT_TOKENS" "$RUN_CACHED_AVAILABLE"); output tokens: $(run_total_value "$RUN_OUTPUT_TOKENS" "$RUN_OUTPUT_AVAILABLE")"
+        run_summary completed
       fi
       release_lock
       cleanup_mort
@@ -6152,7 +6198,7 @@ julien_escalate() {
   run_lifecycle "Julien escalation: $JULIEN_ESCALATION_REASON"
   run_lifecycle "Next: run 'lemurs maurice $JULIEN_PLAN' to decide: $JULIEN_USER_DECISION"
   run_lifecycle "Review: $JULIEN_ESCALATION_REPORT"
-  julien_run_summary escalated
+  run_summary escalated
   return 1
 }
 
@@ -6165,7 +6211,7 @@ julien_run_mort_turn() {
   run_lifecycle "Mort session started: $JULIEN_MORT_AGENT (model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY)"
   run_mort_agent "$JULIEN_MORT_AGENT" autonomous "$MORT_TASK_OUTPUT_FILE" "$JULIEN_MORT_MODEL" "$JULIEN_MORT_LAUNCH_EFFORT" "$JULIEN_MORT_WRITABLE_ROOTS"
   julien_mort_status=$?
-  julien_session_finished Mort
+  session_finished Mort
 
   parse_mort_task_result "$MORT_TASK_OUTPUT_FILE"
   julien_mort_knowledge_valid=0
@@ -6193,7 +6239,7 @@ julien_run_mort_turn() {
       retry) automatic_commit_not_attempted retry ;;
     esac
   fi
-  julien_set_report_session_from_current
+  set_report_session_from_current
   write_run_report "$JULIEN_PLAN_DIR/runs" "$JULIEN_PLAN" "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "$JULIEN_MORT_AGENT" autonomous "$JULIEN_MORT_MODEL_DISPLAY" "$JULIEN_MORT_EFFORT_DISPLAY" "$JULIEN_MORT_OUTCOME" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$JULIEN_MORT_DETAILS" "$MORT_PARSED_LEARNINGS"
   validate_mort_report "$LAST_REPORT" "$JULIEN_PLAN" || die "new Mort report failed validation"
   if [ "$julien_mort_knowledge_valid" -eq 1 ]; then
@@ -6267,7 +6313,7 @@ This is an autonomous recovery turn. Diagnose the evidenced blocker and edit onl
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   julien_maurice_status=$?
-  julien_session_finished Maurice
+  session_finished Maurice
   julien_recovery_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RECOVERY:' 2>/dev/null || true)
   julien_recovery_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   julien_recovery_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
@@ -6350,7 +6396,7 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
   run_lifecycle "Julien session started: $JULIEN_JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
   julien_review_status=$?
-  julien_session_finished Julien
+  session_finished Julien
   JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   JULIEN_REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   JULIEN_REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
@@ -6488,7 +6534,7 @@ LEMURS_DETAILS: blocking evidence gap or unresolved decision, or none"
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   retrospective_agent_status=$?
-  julien_session_finished Maurice
+  session_finished Maurice
   retrospective_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RETROSPECTIVE:' 2>/dev/null || true)
   retrospective_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   retrospective_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
@@ -6607,7 +6653,7 @@ julien_completion_escalate() {
   run_lifecycle "Completion-loop escalation: $escalation_reason"
   run_lifecycle "Next: $escalation_decision"
   run_lifecycle "Review: $JULIEN_COMPLETION_ESCALATION_REPORT"
-  julien_run_summary escalated
+  run_summary escalated
 }
 
 write_followup_origin_file() {
@@ -6837,7 +6883,7 @@ julien_initial_escalate() {
   run_lifecycle "Initial planning escalation: $initial_reason"
   run_lifecycle "Next: run 'lemurs maurice $JULIEN_PLAN' to decide: $initial_decision"
   run_lifecycle "Review: $JULIEN_INITIAL_ESCALATION_REPORT"
-  julien_run_summary escalated
+  run_summary escalated
   return 1
 }
 
@@ -6917,7 +6963,7 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   initial_maurice_status=$?
-  julien_session_finished Maurice
+  session_finished Maurice
   initial_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PLANNING:' 2>/dev/null || true)
   initial_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   initial_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
@@ -7066,7 +7112,7 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
   run_lifecycle "Julien session started: $JULIEN_JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
   initial_review_status=$?
-  julien_session_finished Julien
+  session_finished Julien
   JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   JULIEN_REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   JULIEN_REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
@@ -7289,7 +7335,7 @@ LEMURS_DETAILS: blocking decision or coverage details, or none"
   run_lifecycle "Maurice session started: $JULIEN_MAURICE_AGENT (model: $JULIEN_MAURICE_MODEL_DISPLAY, reasoning effort: $JULIEN_MAURICE_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_MAURICE_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_MAURICE_MODEL" "$JULIEN_MAURICE_LAUNCH_EFFORT" auto
   followup_maurice_status=$?
-  julien_session_finished Maurice
+  session_finished Maurice
   followup_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FOLLOWUP:' 2>/dev/null || true)
   followup_summary=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   followup_details=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
@@ -7408,7 +7454,7 @@ LEMURS_USER_DECISION: exact decision required from the user, or none"
   run_lifecycle "Julien session started: $JULIEN_JULIEN_AGENT (model: $JULIEN_JULIEN_MODEL_DISPLAY, reasoning effort: $JULIEN_JULIEN_EFFORT_DISPLAY)"
   run_autonomous_role_agent "$JULIEN_JULIEN_AGENT" "$ROLE_OUTPUT_FILE" "$JULIEN_JULIEN_MODEL" "$JULIEN_JULIEN_LAUNCH_EFFORT" read
   followup_review_status=$?
-  julien_session_finished Julien
+  session_finished Julien
   JULIEN_REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   JULIEN_REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   JULIEN_REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
@@ -7564,7 +7610,7 @@ cmd_julien() {
   julien_maurice_effort_option=""
   julien_julien_model_option=""
   julien_julien_effort_option=""
-  JULIEN_MAX_RETRIES=3
+  JULIEN_MAX_RETRIES=$MAX_RETRIES_DEFAULT
   JULIEN_MAX_BLOCKER_CYCLES=10
   JULIEN_REVIEW_ROUNDS=1
   JULIEN_RETRO=0
@@ -7842,7 +7888,7 @@ cmd_julien() {
     if ! select_task "$JULIEN_PLAN_FILE"; then
       [ "$(plan_status "$JULIEN_PLAN_FILE")" = completed ] || die "active plan contains no unfinished task"
       if [ "$JULIEN_RETRO" -eq 0 ]; then
-        julien_run_summary completed
+        run_summary completed
         release_lock
         cleanup_mort
         say "Plan completed: $JULIEN_PLAN"
@@ -7868,7 +7914,7 @@ cmd_julien() {
       fi
       if [ "$JULIEN_RETRO_VERDICT" = achieved ]; then
         run_lifecycle "Achieved closure: $JULIEN_ROOT_PLAN"
-        julien_run_summary achieved
+        run_summary achieved
         release_lock
         cleanup_mort
         say "Goal achieved: $JULIEN_ROOT_PLAN"
