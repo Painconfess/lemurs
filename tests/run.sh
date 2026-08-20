@@ -1093,6 +1093,7 @@ mock_provider_done_count() {
 send_interactive_confirmations() {
   confirmation_count=$1
   confirmation_baseline=$2
+  confirmation_answer=${3:-}
   confirmation_number=1
   while [ "$confirmation_number" -le "$confirmation_count" ]; do
     confirmation_target=$((confirmation_baseline + confirmation_number))
@@ -1104,7 +1105,7 @@ send_interactive_confirmations() {
       confirmation_waited=$((confirmation_waited + 1))
     done
     sleep 0.1
-    printf 'done\n'
+    printf '%s\n' "$confirmation_answer"
     confirmation_number=$((confirmation_number + 1))
   done
 }
@@ -3829,38 +3830,70 @@ test_interactive_confirmation() {
   init_repo || return 1
   activate_plan hands-on 2 || return 1
   : >"$MOCK_LOG"
-  if ! interactive_output=$(
-    (
-      while [ "$(grep -c '^DONE=codex$' "$MOCK_LOG" 2>/dev/null || true)" -lt 1 ]; do sleep 0.05; done
-      sleep 0.1
-      printf 'done\n'
-      while [ "$(grep -c '^DONE=codex$' "$MOCK_LOG" 2>/dev/null || true)" -lt 2 ]; do sleep 0.05; done
-      sleep 0.1
-      printf 'done\n'
-    ) |
-      env HOME="$TEST_HOME" MOCK_REJECT_PIPE_STDOUT=1 "$LEMURS" mort hands-on --interactive --no-commit 2>&1
-  ); then
+  confirmation_baseline=$(mock_provider_done_count)
+  if ! interactive_output=$(send_interactive_confirmations 2 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" MOCK_REJECT_PIPE_STDOUT=1 "$LEMURS" mort hands-on --interactive --no-commit 2>&1); then
     fail "interactive Mort failed: $interactive_output"
     return 1
   fi
   assert_contains "$TEST_REPO/.lemurs/plans/hands-on/plan.md" "status: completed" || return 1
+  assert_equals "$(printf '%s\n' "$interactive_output" | grep -Fc 'Confirm task outcome (done/blocked/pending) [done]:')" 2 || return 1
   assert_contains "$MOCK_LOG" "VISIBLE=Work only on hands-on T001" || return 1
   assert_contains "$MOCK_LOG" "VISIBLE=Work only on hands-on T002" || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
   grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md
   grep -Fq -- 'Input tokens: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || fail "interactive telemetry did not remain unavailable" || return 1
+
+  activate_plan interactive-blocked || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  if blocked_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort interactive-blocked --interactive --no-commit 2>&1); then
+    fail "interactive Mort ignored the reported blocked default"
+    return 1
+  fi
+  assert_output_contains "$blocked_output" 'Confirm task outcome (done/blocked/pending) [blocked]:' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/interactive-blocked/plan.md" "### T001 [blocked]" || return 1
+
+  activate_plan interactive-retry || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  if retry_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" mort interactive-retry --interactive --no-commit 2>&1); then
+    fail "interactive Mort ignored the reported retry default"
+    return 1
+  fi
+  assert_output_contains "$retry_output" 'Confirm task outcome (done/blocked/pending) [pending]:' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/interactive-retry/plan.md" "### T001 [pending]" || return 1
+
+  activate_plan interactive-override || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  override_output=$(send_interactive_confirmations 1 "$confirmation_baseline" done |
+    env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort interactive-override --interactive --no-commit 2>&1) || return 1
+  assert_output_contains "$override_output" 'Confirm task outcome (done/blocked/pending) [blocked]:' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/interactive-override/plan.md" "### T001 [done]" || return 1
+
   activate_plan interactive-four-field || return 1
-  if env HOME="$TEST_HOME" MOCK_OMIT_LEARNINGS=1 \
-    "$LEMURS" mort interactive-four-field --interactive --no-commit </dev/null >/dev/null 2>&1; then
+  if malformed_output=$(env HOME="$TEST_HOME" MOCK_OMIT_LEARNINGS=1 \
+    "$LEMURS" mort interactive-four-field --interactive --no-commit </dev/null 2>&1); then
     fail "interactive Mort accepted a four-field result"
     return 1
   fi
+  assert_output_not_contains "$malformed_output" "Confirm task outcome" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/interactive-four-field/plan.md" "status: active" || return 1
   four_field_report=$(find "$TEST_REPO/.lemurs/plans/interactive-four-field/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$four_field_report" "## Retry Details" || return 1
   assert_contains "$four_field_report" "malformed or missing outcome data" || return 1
-  if printf 'done\n' | env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive --verbose --no-commit >/dev/null 2>&1; then
+
+  activate_plan interactive-invalid-outcome || return 1
+  if invalid_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=invalid \
+    "$LEMURS" mort interactive-invalid-outcome --interactive --no-commit </dev/null 2>&1); then
+    fail "interactive Mort accepted an invalid outcome"
+    return 1
+  fi
+  assert_output_not_contains "$invalid_output" "Confirm task outcome" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/interactive-invalid-outcome/plan.md" "### T001 [pending]" || return 1
+
+  if env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive --verbose --no-commit </dev/null >/dev/null 2>&1; then
     fail "interactive Mort accepted --verbose"
     return 1
   fi

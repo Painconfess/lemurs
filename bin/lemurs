@@ -5850,20 +5850,23 @@ cmd_mort() {
     elif [ "$MORT_STRUCTURED_RESULT" -ne 1 ]; then
       result_outcome=retry
       result_details="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS"
+    elif [ "$MORT_PARSED_OUTCOME" != done ] && [ "$MORT_PARSED_OUTCOME" != blocked ] &&
+         [ "$MORT_PARSED_OUTCOME" != retry ]; then
+      result_details="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS"
     elif [ "$mort_mode" = interactive ]; then
-      printf 'Confirm task outcome (done/blocked/pending) [pending]: '
+      interactive_default=$MORT_PARSED_OUTCOME
+      [ "$interactive_default" != retry ] || interactive_default=pending
+      printf 'Confirm task outcome (done/blocked/pending) [%s]: ' "$interactive_default"
       IFS= read -r interactive_outcome || interactive_outcome=""
+      [ -n "$interactive_outcome" ] || interactive_outcome=$interactive_default
       case "$interactive_outcome" in
         done) result_outcome=done ;;
         blocked) result_outcome=blocked ;;
-        ""|pending|retry) result_outcome=retry; result_details="The task was left pending. $MORT_PARSED_DETAILS" ;;
+        pending|retry) result_outcome=retry; result_details="The task was left pending. $MORT_PARSED_DETAILS" ;;
         *) result_outcome=retry; result_details="Unrecognized confirmation; the task was left pending. $MORT_PARSED_DETAILS" ;;
       esac
     else
-      case "$MORT_PARSED_OUTCOME" in
-        done|blocked|retry) result_outcome=$MORT_PARSED_OUTCOME ;;
-        *) result_outcome=retry; result_details="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS" ;;
-      esac
+      result_outcome=$MORT_PARSED_OUTCOME
     fi
     rm -f "$MORT_TASK_OUTPUT_FILE"
     MORT_TASK_OUTPUT_FILE=""
