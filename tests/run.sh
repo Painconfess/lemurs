@@ -820,6 +820,10 @@ LEMURS_LEARNINGS: ${MOCK_LEARNINGS:-none}"
     printf '{"type":"turn.completed","status":"success","result":"%s","input_tokens":1234,"cached_input_tokens":200,"output_tokens":56}\n' "$escaped_contract"
   else
     printf '%s' "$contract"
+    if [ -n "${MOCK_REPLACEMENT_OUTCOME:-}" ]; then
+      printf '\rLEMURS_OUTCOME: %s\rLEMURS_SUMMARY: corrected selected task\rLEMURS_VERIFICATION: corrected verification passed\rLEMURS_DETAILS: none\rLEMURS_LEARNINGS: none' "$MOCK_REPLACEMENT_OUTCOME"
+      printf '\033]9;LEMURS_OUTCOME: %s LEMURS_SUMMARY: corrected selected task...\007' "$MOCK_REPLACEMENT_OUTCOME"
+    fi
   fi
 fi
 printf 'DONE=%s\n' "$provider" >>"$MOCK_LOG"
@@ -3864,6 +3868,16 @@ test_interactive_confirmation() {
   fi
   assert_output_contains "$retry_output" 'Confirm task outcome (done/blocked/pending) [pending]:' || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/interactive-retry/plan.md" "### T001 [pending]" || return 1
+
+  activate_plan interactive-corrected || return 1
+  confirmation_baseline=$(mock_provider_done_count)
+  corrected_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
+    env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_REPLACEMENT_OUTCOME=done \
+    "$LEMURS" mort interactive-corrected --interactive --no-commit 2>&1) || return 1
+  assert_output_contains "$corrected_output" 'Confirm task outcome (done/blocked/pending) [done]:' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/interactive-corrected/plan.md" "### T001 [done]" || return 1
+  corrected_report=$(find "$TEST_REPO/.lemurs/plans/interactive-corrected/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$corrected_report" "corrected selected task" || return 1
 
   activate_plan interactive-override || return 1
   confirmation_baseline=$(mock_provider_done_count)

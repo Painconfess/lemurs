@@ -5228,13 +5228,27 @@ parse_result_field() {
   result_file=$1
   result_prefix=$2
   awk -v prefix="$result_prefix" '
-    index($0, prefix) > 0 {
-      value = substr($0, index($0, prefix) + length(prefix))
-      sub(/^[[:space:]]*/, "", value)
-      sub(/\r$/, "", value)
-      found = 1
+    {
+      line = $0
+      gsub(/\033\][^\007]*\007/, "", line)
+      while ((position = index(line, prefix)) > 0) {
+        line = substr(line, position + length(prefix))
+        value = line
+        gsub(/\033\[[0-9;]*m/, "", value)
+        if (match(value, /[[:space:]]+LEMURS_[A-Z_]+:[[:space:]]*/)) {
+          value = substr(value, 1, RSTART - 1)
+        }
+        sub(/[\r\007].*$/, "", value)
+        sub(/\033.*/, "", value)
+        sub(/^[[:space:]]*/, "", value)
+        sub(/[[:space:]]*$/, "", value)
+        if (value != "") {
+          result = value
+          found = 1
+        }
+      }
     }
-    END { if (found) print value; else exit 1 }
+    END { if (found) print result; else exit 1 }
   ' "$result_file"
 }
 
