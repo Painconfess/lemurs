@@ -768,7 +768,11 @@ fi
 
 if [ -n "${MOCK_PROGRESS:-}" ]; then
   if [ "$structured_output" = 1 ]; then
-    printf '{"type":"assistant","message":"%s"}\n' "$MOCK_PROGRESS"
+    if [ "$provider" = claude ]; then
+      printf '{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"%s"}]}}\n' "$MOCK_PROGRESS"
+    else
+      printf '{"type":"assistant","message":"%s"}\n' "$MOCK_PROGRESS"
+    fi
   else
     printf '%s\n' "$MOCK_PROGRESS"
   fi
@@ -776,7 +780,11 @@ fi
 mock_pause mort
 if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
   if [ "$structured_output" = 1 ]; then
-    printf '{"type":"assistant","message":"%s"}\n' "$MOCK_FINISH_PROGRESS"
+    if [ "$provider" = claude ]; then
+      printf '{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"%s"}]}}\n' "$MOCK_FINISH_PROGRESS"
+    else
+      printf '{"type":"assistant","message":"%s"}\n' "$MOCK_FINISH_PROGRESS"
+    fi
   else
     printf '%s\n' "$MOCK_FINISH_PROGRESS"
   fi
@@ -3041,6 +3049,8 @@ test_jsonl_decoder_provider_fixtures() {
 {"type":"turn.completed","status":"success","usage":{"input_tokens":12,"cached_input_tokens":3,"output_tokens":4},"item":{"status":"completed"}}
 {"item":{"status":"completed","error":{"message":"nested item error must not win"}},"type":"turn.failed","status":"failed","error":{"message":"provider failed"}}
 {"type":"assistant","message":"Claude narration with tab\tand quote \"ok\""}
+{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"Claude nested narration"}]}}
+{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"bash -n bin/lemurs"}}]}}
 {"type":"result","subtype":"success","result":"Claude final","total_cost_usd":0,"usage":{"input_tokens":5,"cache_creation_input_tokens":6,"cache_read_input_tokens":7,"output_tokens":8,"context_window":20}}
 not json
 {"type":"item.completed","item":{"type":"agent_message","text":"unterminated"}
@@ -3060,10 +3070,12 @@ EOF
   assert_contains "$decoded" "usage	12	3	4" || return 1
   assert_contains "$decoded" "final	provider failed" || return 1
   assert_contains "$decoded" 'narration	Claude narration with tab\tand quote "ok"' || return 1
+  assert_contains "$decoded" "narration	Claude nested narration" || return 1
+  assert_contains "$decoded" "tool	bash -n bin/lemurs" || return 1
   assert_contains "$decoded" "final	Claude final" || return 1
   assert_contains "$decoded" "usage	5		8	6	7	20" || return 1
-  assert_contains "$decoded" "malformed	line 15" || return 1
-  assert_contains "$decoded" "malformed	line 16" || return 1
+  assert_contains "$decoded" "malformed	line 17" || return 1
+  assert_contains "$decoded" "malformed	line 18" || return 1
   assert_not_contains "$decoded" "hidden thought" || return 1
   assert_not_contains "$decoded" "raw json should not leak" || return 1
   assert_not_contains "$decoded" "usage	999" || return 1
@@ -4180,6 +4192,7 @@ EOF
   assert_equals "$first_live_count" 2 || return 1
   assert_equals "$first_final_count" 2 || return 1
 
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   second_ready="$TEST_REPO/ready-second"
   env HOME="$TEST_HOME" MOCK_PROGRESS=second-live-progress MOCK_FINISH_PROGRESS=second-final-progress \
     MOCK_READY_FILE="$second_ready" MOCK_RELEASE_FILE="$second_release" \
