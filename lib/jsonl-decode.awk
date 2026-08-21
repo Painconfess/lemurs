@@ -280,6 +280,7 @@ function has_role_contract(value) {
   subtype = json_top_string($0, "subtype")
   event = json_top_string($0, "event")
   item = json_top_object($0, "item")
+  message = json_top_object($0, "message")
   item_type = json_get_string(item, "type")
   item_status = json_get_string(item, "status")
   item_error = json_after_object(item, "error")
@@ -291,12 +292,19 @@ function has_role_contract(value) {
   if (text == "") text = json_top_string($0, "content")
   if (text == "") text = json_top_string($0, "result")
   if (text == "") text = json_top_string($0, "final_response")
+  if (text == "" && message != "") text = item_text_value(message)
   if (text == "" && error != "") text = json_get_string(error, "message")
   if (text == "" && error != "") text = json_get_string(error, "text")
 
   if (type == "assistant" || type == "assistant_message" || type == "agent_message" || type == "message") {
     if (!has_role_contract(text)) emit_text("narration", text)
     emit_text("final", text)
+    message_content = json_after_array(message, "content")
+    if (json_get_string(message_content, "type") == "tool_use") {
+      tool_text = json_get_string(message_content, "command")
+      if (tool_text == "") tool_text = json_get_string(message_content, "name")
+      emit_text("tool", tool_text)
+    }
   }
   if (type == "item.completed" && (item_type == "agent_message" || item_type == "assistant_message" || item_type == "message")) {
     item_text = item_text_value(item)
