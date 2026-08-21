@@ -47,7 +47,7 @@ lemurs julien --new email-registration \
 
 `init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. It creates empty mode-`600` `.lemurs/instructions.md` and `.lemurs/knowledge.md` files when absent and never replaces either existing file. Providers are required configuration rather than `init` or command options: `mort_agent`, `maurice_agent`, and `julien_agent` each accept `codex` or `claude`. Init retains existing project values, copies available global values into the project, and finishes successfully while reporting any missing roles as `unconfigured`; it never detects a provider or borrows another role's value.
 
-Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Codex Mort and autonomous Maurice recovery sessions receive outbound network access within the workspace-write sandbox. Mort can receive additional project-local writable directories with `lemurs config set mort-writable-roots '/absolute/one,/absolute/two'`; Lemurs passes each directory through the provider's native `--add-dir` option. The default is `none`, filesystem roots and relative paths are rejected, and the setting cannot be global. Maurice identifies missing roots during planning, explains them, and prints the command without applying it. Interactive Maurice retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, each role lets its selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
+Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before advancing. Autonomous Mort retries retry outcomes, malformed results, and provider failures three times after the initial attempt by default; use `--max-retries N` to change the per-task limit, including zero. Status 130, blocked outcomes, and interactive Mort stop immediately, and interactive Mort rejects `--max-retries`. Codex Mort and autonomous Maurice recovery sessions receive outbound network access within the workspace-write sandbox. Mort can receive additional project-local writable directories with `lemurs config set mort-writable-roots '/absolute/one,/absolute/two'`; Lemurs passes each directory through the provider's native `--add-dir` option. The default is `none`, filesystem roots and relative paths are rejected, and the setting cannot be global. Maurice identifies missing roots during planning, explains them, and prints the command without applying it. Interactive Maurice retains the provider's normal network policy, while Julien review is launched read-only where the provider supports enforcement. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, each role lets its selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
 Use `.lemurs/instructions.md` for human-owned private policy, authorization, preferences, and guardrails that should reach Maurice, Mort, Julien, and retrospectives without being checked in:
 
@@ -260,31 +260,34 @@ retained report paths, and a final run summary:
 
 ```text
 Plan: email-registration
-Task 1/3: T001 - Add the registration service operation
+Mort attempt 1/4 for task 1/3: T001 - Add the registration service operation
 Mort session started: codex (model: provider default, reasoning effort: model default)
-Mort session finished: status success, elapsed 5s, input 12345, cached 2000, output 856, context remaining unavailable
+Mort session finished: status success, elapsed 5s, input 12 345, cached 2 000, output 856
 Automatic commit: created 0123456789abcdef0123456789abcdef01234567 - Add the registration service operation
 Mort outcome: done
 Report: .lemurs/plans/email-registration/runs/20260719T223005Z-T001.md
-Run summary: completed in 5s; sessions: 1; input tokens: 12345; cached input tokens: 2000; output tokens: 856
+Run summary: completed in 5s; sessions: 1; input tokens: 12 345; cached input tokens: 2 000; output tokens: 856
 ```
 
 Pass `--verbose` to autonomous Mort or Julien to add decoded provider narration
 and readable tool progress to the same lifecycle output. Verbose output never
 prints provider JSON events, hidden reasoning, or thinking content. Interactive
-Mort is unchanged and rejects `--verbose` because the interactive provider
-terminal is already live.
+Mort rejects `--verbose` because the interactive provider terminal is already
+live, and rejects the autonomous-only `--max-retries` option.
 
-Julien adds collaboration counters at role boundaries. Mort attempts are shown
-as `current/(max-retries + 1)`, blocker cycles as `current/max`, Maurice recovery
-starts with `proposal` and then uses `response current/review-rounds`, and
-Julien reviews are shown as `current/(review-rounds + 1)`.
+Autonomous Mort and Julien show Mort attempts as
+`current/(max-retries + 1)`. Julien also adds collaboration counters at role
+boundaries: blocker cycles use `current/max`, Maurice recovery starts with
+`proposal` and then uses `response current/review-rounds`, and Julien reviews
+use `current/(review-rounds + 1)`.
 
 Every fresh autonomous provider session records exact start and finish
 timestamps, elapsed seconds, provider status, final response, total input tokens,
 cached-input subset, output tokens, and current context remaining when the
-provider exposes trustworthy fields. Unsupported, malformed, or older fields are
-rendered as `unavailable`. Lemurs never infers context remaining from a model
+provider exposes trustworthy fields. Lifecycle numbers use ASCII space grouping,
+and lifecycle output omits context remaining when it is unavailable. Retained
+reports keep raw numeric values and record unsupported, malformed, or older fields
+as `unavailable`. Lemurs never infers context remaining from a model
 window by subtracting cumulative processed input. A task that was already
 blocked before Mort would launch a provider records `not run` in its retained
 report instead. Successful run totals aggregate token categories only when every

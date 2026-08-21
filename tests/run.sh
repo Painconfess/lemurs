@@ -746,6 +746,8 @@ case "$selected_task" in
 esac
 if [ -n "$selected_task" ]; then
   mock_outcome=$(sequence_value "MOCK_OUTCOME_SEQUENCE_$selected_task" "$mock_outcome")
+  mock_malformed=$(sequence_value "MOCK_MALFORMED_SEQUENCE_$selected_task" "$mock_malformed")
+  mock_exit=$(sequence_value "MOCK_EXIT_SEQUENCE_$selected_task" "$mock_exit")
 fi
 
 if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
@@ -817,7 +819,14 @@ LEMURS_LEARNINGS: ${MOCK_LEARNINGS:-none}"
   fi
   if [ "$structured_output" = 1 ]; then
     escaped_contract=$(printf '%s' "$contract" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s%s", (NR == 1 ? "" : "\\n"), $0 }')
-    printf '{"type":"turn.completed","status":"success","result":"%s","input_tokens":1234,"cached_input_tokens":200,"output_tokens":56}\n' "$escaped_contract"
+    mock_input_tokens=${MOCK_INPUT_TOKENS:-1234}
+    mock_cached_input_tokens=${MOCK_CACHED_INPUT_TOKENS:-200}
+    mock_output_tokens=${MOCK_OUTPUT_TOKENS:-56}
+    if [ -n "${MOCK_CONTEXT_WINDOW:-}" ]; then
+      printf '{"type":"turn.completed","status":"success","result":"%s","input_tokens":%s,"cached_input_tokens":%s,"output_tokens":%s,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"context_window":%s}\n' "$escaped_contract" "$mock_input_tokens" "$mock_cached_input_tokens" "$mock_output_tokens" "$MOCK_CONTEXT_WINDOW"
+    else
+      printf '{"type":"turn.completed","status":"success","result":"%s","input_tokens":%s,"cached_input_tokens":%s,"output_tokens":%s}\n' "$escaped_contract" "$mock_input_tokens" "$mock_cached_input_tokens" "$mock_output_tokens"
+    fi
   else
     printf '%s' "$contract"
     if [ -n "${MOCK_REPLACEMENT_OUTCOME:-}" ]; then
@@ -1495,6 +1504,8 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "selected provider and model" || return 1
   assert_output_not_contains "$mort_help" "lemurs mort --follow" || return 1
   assert_output_contains "$mort_help" "--one-task" || return 1
+  assert_output_contains "$mort_help" "--max-retries N" || return 1
+  assert_output_contains "$mort_help" "default 3, autonomous only" || return 1
   assert_output_contains "$mort_help" "--no-commit" || return 1
   assert_output_not_contains "$mort_help" "--commit" || return 1
   assert_output_contains "$mort_help" "creating a task-title" || return 1
@@ -1729,7 +1740,7 @@ test_repository_knowledge_valid_and_invalid_outcomes() {
   activate_plan knowledge-retry || return 1
   if retry_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_KNOWLEDGE_ACTION=append \
     MOCK_KNOWLEDGE_CONTENT='- Retry fact (`tests/run.sh`).' \
-    "$LEMURS" mort knowledge-retry --autonomous --no-commit 2>&1); then
+    "$LEMURS" mort knowledge-retry --autonomous --max-retries 0 --no-commit 2>&1); then
     fail "knowledge retry fixture unexpectedly completed"
     return 1
   fi
@@ -1750,7 +1761,7 @@ test_repository_knowledge_valid_and_invalid_outcomes() {
   activate_plan knowledge-malformed || return 1
   if env HOME="$TEST_HOME" MOCK_MALFORMED=1 MOCK_KNOWLEDGE_ACTION=append \
     MOCK_KNOWLEDGE_CONTENT='- Must be discarded (`bad`).' \
-    "$LEMURS" mort knowledge-malformed --autonomous --no-commit >/dev/null 2>&1; then
+    "$LEMURS" mort knowledge-malformed --autonomous --max-retries 0 --no-commit >/dev/null 2>&1; then
     fail "malformed knowledge fixture unexpectedly completed"
     return 1
   fi
@@ -3097,7 +3108,7 @@ test_codex_nested_autonomous_session_normalization() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   activate_plan codex-nested-retry || return 1
-  if retry_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=retry MOCK_DETAILS='nested retry' "$LEMURS" mort codex-nested-retry --autonomous --verbose --no-commit 2>&1); then
+  if retry_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=retry MOCK_DETAILS='nested retry' "$LEMURS" mort codex-nested-retry --autonomous --verbose --max-retries 0 --no-commit 2>&1); then
     fail "nested Codex retry outcome completed the plan"
     return 1
   fi
@@ -3157,11 +3168,12 @@ test_mort_order_reports_and_completion() {
   assert_output_contains "$mort_output" "Mort outcome: done" || return 1
   assert_output_contains "$mort_output" "Plan completed: ordered" || return 1
   assert_output_contains "$mort_output" "Plan: ordered" || return 1
-  assert_output_contains "$mort_output" "Task 1/2: T001 - Implement the first objective" || return 1
-  assert_output_contains "$mort_output" "Task 2/2: T002 - Implement the second objective" || return 1
+  assert_output_contains "$mort_output" "Mort attempt 1/4 for task 1/2: T001 - Implement the first objective" || return 1
+  assert_output_contains "$mort_output" "Mort attempt 1/4 for task 2/2: T002 - Implement the second objective" || return 1
   assert_output_contains "$mort_output" "Mort session finished: status success, elapsed" || return 1
   assert_output_contains "$mort_output" "Run summary: completed in" || return 1
-  assert_output_contains "$mort_output" "sessions: 2; input tokens: 2468; cached input tokens: 400; output tokens: 112" || return 1
+  assert_output_contains "$mort_output" "sessions: 2; input tokens: 2 468; cached input tokens: 400; output tokens: 112" || return 1
+  assert_output_not_contains "$mort_output" "context remaining unavailable" || return 1
   grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous input tokens were not retained exactly" || return 1
   grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous cached tokens were not retained exactly" || return 1
   grep -Fq -- 'Output tokens: `56`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous output tokens were not retained exactly" || return 1
@@ -3190,6 +3202,31 @@ test_mort_order_reports_and_completion() {
   fi
 }
 
+test_lifecycle_telemetry_readability() {
+  new_repo "lifecycle-telemetry"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  activate_plan telemetry-unavailable 2 || return 1
+  unavailable_output=$(env HOME="$TEST_HOME" MOCK_INPUT_TOKENS=12345 \
+    MOCK_CACHED_INPUT_TOKENS=2000 MOCK_OUTPUT_TOKENS=10000 \
+    "$LEMURS" mort telemetry-unavailable --no-commit) || return 1
+  assert_output_contains "$unavailable_output" "input 12 345, cached 2 000, output 10 000" || return 1
+  assert_output_contains "$unavailable_output" "sessions: 2; input tokens: 24 690; cached input tokens: 4 000; output tokens: 20 000" || return 1
+  assert_output_not_contains "$unavailable_output" "context remaining unavailable" || return 1
+  grep -Fq -- 'Input tokens: `12345`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports grouped raw input telemetry" || return 1
+  grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports omitted unavailable context" || return 1
+
+  activate_plan telemetry-available || return 1
+  available_output=$(env HOME="$TEST_HOME" MOCK_INPUT_TOKENS=12345 \
+    MOCK_CACHED_INPUT_TOKENS=2000 MOCK_OUTPUT_TOKENS=10000 MOCK_CONTEXT_WINDOW=24690 \
+    "$LEMURS" julien telemetry-available --no-commit) || return 1
+  assert_output_contains "$available_output" "input 12 345, cached 2 000, output 10 000, context remaining 12 345" || return 1
+  available_report=$(find "$TEST_REPO/.lemurs/plans/telemetry-available/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$available_report" 'Input tokens: `12345`' || return 1
+  assert_contains "$available_report" 'Context remaining: `12345`' || return 1
+}
+
 test_mort_repository_learnings_contract_and_reports() {
   new_repo "mort-repository-learnings"
   cd "$TEST_REPO" || return 1
@@ -3209,7 +3246,7 @@ test_mort_repository_learnings_contract_and_reports() {
   activate_plan learning-retry || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
     MOCK_LEARNINGS='The source executable is bin/lemurs; do not exercise an installed control-plane build.' \
-    "$LEMURS" mort learning-retry --autonomous --no-commit >/dev/null 2>&1; then
+    "$LEMURS" mort learning-retry --autonomous --max-retries 0 --no-commit >/dev/null 2>&1; then
     fail "repository-learning retry fixture unexpectedly completed"
     return 1
   fi
@@ -3230,7 +3267,7 @@ test_mort_repository_learnings_contract_and_reports() {
 
   activate_plan learning-omitted || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_OMIT_LEARNINGS=1 \
-    "$LEMURS" mort learning-omitted --autonomous --no-commit >/dev/null 2>&1; then
+    "$LEMURS" mort learning-omitted --autonomous --max-retries 0 --no-commit >/dev/null 2>&1; then
     fail "four-field Mort result was accepted"
     return 1
   fi
@@ -3364,7 +3401,7 @@ test_mort_commit_nonattempts_and_failures() {
   assert_contains "$blocked_report" 'Reason: `blocked`' || return 1
 
   activate_plan commit-retry || return 1
-  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" mort commit-retry >/dev/null 2>&1; then
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" mort commit-retry --max-retries 0 >/dev/null 2>&1; then
     fail "commit-enabled retry task succeeded"
     return 1
   fi
@@ -3372,6 +3409,19 @@ test_mort_commit_nonattempts_and_failures() {
   assert_contains "$retry_report" 'Result: `not attempted`' || return 1
   assert_contains "$retry_report" 'Reason: `retry`' || return 1
   assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+
+  activate_plan commit-retry-success || return 1
+  retry_state="$TEST_HOME/mort-retry-state"
+  retry_file="$TEST_REPO/retry-implementation.txt"
+  retry_before=$(git rev-list --count HEAD)
+  retry_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" \
+    MOCK_OUTCOME_SEQUENCE_T001=retry,done MOCK_IMPLEMENT_FILE="$retry_file" \
+    "$LEMURS" mort commit-retry-success --max-retries 1) || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((retry_before + 1))" || return 1
+  assert_equals "$(printf '%s\n' "$retry_output" | grep -Fc -- 'Automatic commit: created')" 1 || return 1
+  retry_reports="$TEST_REPO/.lemurs/plans/commit-retry-success/runs"
+  grep -Fl -- 'Reason: `retry`' "$retry_reports"/*.md >/dev/null || fail "Mort retry report did not record a non-attempt" || return 1
+  grep -Fl -- 'Result: `created`' "$retry_reports"/*.md >/dev/null || fail "eventual Mort success did not record its commit" || return 1
 
   activate_plan commit-interactive || return 1
   confirmation_baseline=$(mock_provider_done_count)
@@ -3786,7 +3836,7 @@ test_mort_stops_on_later_blocker_and_retry() {
 
   activate_plan later-retry 3 || return 1
   : >"$MOCK_LOG"
-  if env HOME="$TEST_HOME" MOCK_OUTCOME_T002=retry "$LEMURS" mort later-retry --no-commit >/dev/null 2>&1; then
+  if env HOME="$TEST_HOME" MOCK_OUTCOME_T002=retry "$LEMURS" mort later-retry --max-retries 0 --no-commit >/dev/null 2>&1; then
     fail "Mort succeeded after a later task requested retry"
     return 1
   fi
@@ -3800,12 +3850,102 @@ test_mort_stops_on_later_blocker_and_retry() {
   assert_equals "$retry_reports" 2
 }
 
+test_mort_autonomous_retries_and_limits() {
+  new_repo "mort-autonomous-retries"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  activate_plan retry-flow 2 || return 1
+  retry_state="$TEST_REPO/retry-flow-state"
+  : >"$MOCK_LOG"
+  retry_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" \
+    MOCK_OUTCOME_SEQUENCE_T001=retry,done MOCK_OUTCOME_T002=done \
+    "$LEMURS" mort retry-flow --max-retries 1 --no-commit) || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/retry-flow/plan.md" 'status: completed' || return 1
+  assert_output_contains "$retry_output" "Mort attempt 1/2 for task 1/2: T001" || return 1
+  assert_output_contains "$retry_output" "Next: retry Mort for T001 (2/2)" || return 1
+  assert_output_contains "$retry_output" "Mort attempt 2/2 for task 1/2: T001" || return 1
+  assert_output_contains "$retry_output" "Mort attempt 1/2 for task 2/2: T002" || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 3 || return 1
+  assert_equals "$(find "$TEST_REPO/.lemurs/plans/retry-flow/runs" -type f -name '*.md' | wc -l | tr -d ' ')" 3 || return 1
+
+  activate_plan retry-one-task 2 || return 1
+  one_task_state="$TEST_REPO/retry-one-task-state"
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$one_task_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    "$LEMURS" mort retry-one-task --one-task --no-commit >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/retry-one-task/plan.md" '### T001 [done]' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/retry-one-task/plan.md" '### T002 [pending]' || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 2 || return 1
+
+  activate_plan retry-default-limit || return 1
+  : >"$MOCK_LOG"
+  if default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
+    "$LEMURS" mort retry-default-limit --no-commit 2>&1); then
+    fail "Mort succeeded after exhausting its default retry limit"
+    return 1
+  fi
+  assert_output_contains "$default_output" "Mort attempt 4/4 for task 1/1: T001" || return 1
+  assert_output_contains "$default_output" "Mort retry limit exhausted for T001 at attempt 4/4." || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/retry-default-limit/plan.md" '### T001 [pending]' || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 4 || return 1
+  assert_equals "$(find "$TEST_REPO/.lemurs/plans/retry-default-limit/runs" -type f -name '*.md' | wc -l | tr -d ' ')" 4 || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "exhausted Mort retained the repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/retry-default-limit" ] || fail "exhausted Mort retained its plan lock" || return 1
+
+  activate_plan retry-zero || return 1
+  : >"$MOCK_LOG"
+  if zero_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
+    "$LEMURS" mort retry-zero --max-retries 0 --no-commit 2>&1); then
+    fail "Mort exceeded a zero retry limit"
+    return 1
+  fi
+  assert_output_contains "$zero_output" "Mort attempt 1/1 for task 1/1: T001" || return 1
+  assert_output_contains "$zero_output" "Mort retry limit exhausted for T001 at attempt 1/1." || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 1 || return 1
+
+  activate_plan retry-malformed || return 1
+  malformed_state="$TEST_REPO/retry-malformed-state"
+  : >"$MOCK_LOG"
+  malformed_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$malformed_state" \
+    MOCK_MALFORMED_SEQUENCE_T001=1,0 "$LEMURS" mort retry-malformed \
+    --max-retries 1 --no-commit) || return 1
+  assert_output_contains "$malformed_output" "Next: retry Mort for T001 (2/2)" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/retry-malformed/plan.md" 'status: completed' || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 2 || return 1
+
+  activate_plan retry-provider-failure || return 1
+  provider_state="$TEST_REPO/retry-provider-state"
+  : >"$MOCK_LOG"
+  provider_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$provider_state" \
+    MOCK_EXIT_SEQUENCE_T001=17,0 "$LEMURS" mort retry-provider-failure \
+    --max-retries 1 --no-commit) || return 1
+  grep -Fq -- 'The coding agent exited with status 17.' "$TEST_REPO/.lemurs/plans/retry-provider-failure/runs/"*.md || fail "provider failure report omitted its status" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/retry-provider-failure/plan.md" 'status: completed' || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 2 || return 1
+
+  activate_plan retry-interrupted || return 1
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" MOCK_EXIT=130 \
+    "$LEMURS" mort retry-interrupted --no-commit >/dev/null 2>&1; then
+    fail "interrupted Mort succeeded"
+    return 1
+  fi
+  assert_contains "$TEST_REPO/.lemurs/plans/retry-interrupted/plan.md" '### T001 [pending]' || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 1 || return 1
+
+  if HOME="$TEST_HOME" "$LEMURS" mort retry-interrupted --max-retries -1 --no-commit >/dev/null 2>&1; then
+    fail "Mort accepted a negative retry limit"
+    return 1
+  fi
+}
+
 test_retry_malformed_and_interruption() {
   new_repo "retry"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   write_active_plan retryable 2026-07-17T10:00:00Z
-  if env HOME="$TEST_HOME" MOCK_MALFORMED=1 "$LEMURS" mort retryable --no-commit >/dev/null 2>&1; then
+  if env HOME="$TEST_HOME" MOCK_MALFORMED=1 "$LEMURS" mort retryable --max-retries 0 --no-commit >/dev/null 2>&1; then
     fail "malformed agent result succeeded"
     return 1
   fi
@@ -3911,6 +4051,15 @@ test_interactive_confirmation() {
     fail "interactive Mort accepted --verbose"
     return 1
   fi
+
+  : >"$MOCK_LOG"
+  if retry_limit_output=$(env HOME="$TEST_HOME" "$LEMURS" mort hands-on --interactive \
+    --max-retries 0 --no-commit </dev/null 2>&1); then
+    fail "interactive Mort accepted --max-retries"
+    return 1
+  fi
+  assert_output_contains "$retry_limit_output" "--max-retries is only supported for autonomous Mort execution" || return 1
+  assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
 }
 
 test_removed_execution_options_and_follow_validation() {
@@ -4427,7 +4576,7 @@ test_julien_direct_completion_retries_and_limits() {
   assert_output_contains "$direct_output" "Mort attempt 1/4 for task 1/2: T001" || return 1
   assert_output_contains "$direct_output" "Mort attempt 1/4 for task 2/2: T002" || return 1
   assert_output_contains "$direct_output" "Run summary: completed in" || return 1
-  assert_output_contains "$direct_output" "sessions: 2; input tokens: 2468; cached input tokens: 400; output tokens: 112" || return 1
+  assert_output_contains "$direct_output" "sessions: 2; input tokens: 2 468; cached input tokens: 400; output tokens: 112" || return 1
   assert_output_contains "$direct_output" "Plan completed: julien-direct" || return 1
 
   activate_plan julien-retry || return 1
@@ -5171,7 +5320,7 @@ test_retrospective_repository_friction_inventory_and_guidance() {
 
   activate_plan friction-selected || return 1
   if env HOME="$TEST_HOME" MOCK_MALFORMED=1 \
-    "$LEMURS" mort friction-selected --autonomous --no-commit >/dev/null 2>&1; then
+    "$LEMURS" mort friction-selected --autonomous --max-retries 0 --no-commit >/dev/null 2>&1; then
     fail "malformed provider result unexpectedly completed the friction fixture"
     return 1
   fi
@@ -6449,6 +6598,7 @@ run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_dec
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
+run_test "lifecycle telemetry groups numbers and omits only unavailable context" test_lifecycle_telemetry_readability
 run_test "Mort repository learnings are required and persist across direct and Julien outcomes" test_mort_repository_learnings_contract_and_reports
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "Mort commits successful tasks by default and --no-commit opts out" test_mort_default_commits_and_opt_out
@@ -6461,6 +6611,7 @@ run_test "Julien recovery preserves and enforces approved task complexity" test_
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
 run_test "blockers stop execution and Maurice recovers" test_blocker_and_maurice_recovery
 run_test "later blockers and retries stop whole-plan execution" test_mort_stops_on_later_blocker_and_retry
+run_test "autonomous Mort retries pending attempts and enforces per-task limits" test_mort_autonomous_retries_and_limits
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation
 run_test "removed execution options are unknown and standalone follow validates arguments" test_removed_execution_options_and_follow_validation
