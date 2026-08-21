@@ -3654,6 +3654,8 @@ run_structured_claude() {
     provider_args+=(--permission-mode plan)
   elif [ "$selected_access" = auto ]; then
     provider_args+=(--permission-mode auto)
+  elif [ "$selected_access" = write ]; then
+    provider_args+=(--permission-mode acceptEdits)
   fi
   if [ "$selected_model" != default ]; then
     provider_args+=(--model "$selected_model")
