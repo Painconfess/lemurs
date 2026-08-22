@@ -2608,9 +2608,12 @@ EOF
 }
 
 validate_retrospective_report() {
-  retrospective_file=$1
-  retrospective_plan=$2
-  retrospective_created=$3
+  local retrospective_file=$1
+  local retrospective_plan=$2
+  local retrospective_created=$3
+  local retrospective_schema retrospective_file_plan retrospective_status retrospective_file_created
+  local retrospective_updated retrospective_verdict retrospective_confidence
+  local retrospective_body_verdict retrospective_body_confidence
   retrospective_schema=$(frontmatter_value "$retrospective_file" lemurs 2>/dev/null || true)
   retrospective_file_plan=$(frontmatter_value "$retrospective_file" plan 2>/dev/null || true)
   retrospective_status=$(frontmatter_value "$retrospective_file" status 2>/dev/null || true)

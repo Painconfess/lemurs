@@ -5760,6 +5760,26 @@ test_maurice_followup_source_and_origin_protection() {
   fi
   cmp -s "$origin_before" "$valid_child/history/origin.md" || fail "immutable origin was not restored" || return 1
   assert_contains "$valid_child/revision.md" 'status: draft' || return 1
+
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_ORIGIN_CANDIDATE_ACTION=source \
+    MOCK_FOLLOWUP_SOURCE="$evidence_archive" "$LEMURS" maurice evidence-root --follow-up \
+    >/dev/null || return 1
+  retrospective_child="$TEST_REPO/.lemurs/plans/evidence-root-followup-6"
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort evidence-root-followup-6 \
+    --autonomous --no-commit >/dev/null || return 1
+  cp "$TEST_REPO/$evidence_archive" "$TEST_HOME/evidence-source-before" || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 "$LEMURS" maurice evidence-root-followup-6 --retro \
+    >/dev/null || return 1
+  child_archive=$(find "$retrospective_child/retrospectives" -type f -name '*.md' | sed -n '1p')
+  assert_file "$child_archive" || return 1
+  assert_contains "$child_archive" 'plan: evidence-root-followup-6' || return 1
+  cmp -s "$TEST_HOME/evidence-source-before" "$TEST_REPO/$evidence_archive" ||
+    fail "follow-up retrospective changed or removed its parent source" || return 1
+  plans_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans) || return 1
+  assert_output_contains "$plans_output" 'evidence-root-followup-6 [completed]' || return 1
+  assert_output_not_contains "$plans_output" 'evidence-root-followup-6 [unsupported]' || return 1
 }
 
 test_followup_lineage_requires_current_retrospective_contract() {
