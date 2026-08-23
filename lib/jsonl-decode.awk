@@ -271,6 +271,18 @@ function has_role_contract(value) {
 }
 
 {
+  aggregated_output = index($0, "\"aggregated_output\"")
+  if (aggregated_output > 0) {
+    command_event = substr($0, 1, aggregated_output - 1)
+    if (command_event ~ /^[[:space:]]*\{[[:space:]]*"type"[[:space:]]*:[[:space:]]*"item\.(started|completed)"[[:space:]]*,[[:space:]]*"item"[[:space:]]*:[[:space:]]*\{/ &&
+        command_event ~ /"type"[[:space:]]*:[[:space:]]*"command_execution"/) {
+      command_text = json_get_string(command_event, "command")
+      if (command_text != "") {
+        emit_text("tool", command_text)
+        next
+      }
+    }
+  }
   if ($0 !~ /^[[:space:]]*\{/ || !json_balanced($0)) {
     printf "malformed\tline %d\n", NR
     fflush()
