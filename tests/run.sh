@@ -3080,6 +3080,103 @@ EOF
   assert_not_contains "$decoded" "usage	77" || return 1
   assert_not_contains "$decoded" "status	completed" || return 1
   assert_not_contains "$decoded" "nested item error must not win" || return 1
+
+  large_fixture="$TEST_TMP/jsonl-large-command.jsonl"
+  large_decoded="$TEST_TMP/jsonl-large-command.out"
+  awk 'BEGIN {
+    block = ""
+    for (block_index = 0; block_index < 4096; block_index++) block = block "x"
+    printf "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"printf large\",\"aggregated_output\":\""
+    for (block_index = 0; block_index < 1024; block_index++) printf "%s", block
+    print "\",\"exit_code\":0,\"status\":\"completed\"}}"
+  }' >"$large_fixture" || return 1
+  decoder_started=$(date +%s)
+  awk -f "$decoder" "$large_fixture" >"$large_decoded" || return 1
+  decoder_elapsed=$(($(date +%s) - decoder_started))
+  assert_contains "$large_decoded" "tool	printf large" || return 1
+  [ "$(wc -c <"$large_decoded" | tr -d ' ')" -lt 1024 ] || fail "large command output leaked into decoded events" || return 1
+  [ "$decoder_elapsed" -le 15 ] || fail "large command event took ${decoder_elapsed}s to decode" || return 1
+}
+
+test_mort_retry_prompt_handoffs() {
+  new_repo "standalone retry handoff"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  printf '%s\n' original >invocation-user.txt
+  git add invocation-user.txt && git commit -qm "Add user fixture" || return 1
+  activate_plan standalone-retry-handoff || return 1
+  printf '%s\n' user-change >>invocation-user.txt
+  printf '%s\n' user-scratch >invocation-scratch.txt
+  retained_file="$TEST_REPO/retained-retry.txt"
+  retry_state="$TEST_HOME/retry-state"
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    MOCK_IMPLEMENT_FILE="$retained_file" MOCK_SUMMARY='created retained-retry.txt' \
+    "$LEMURS" mort standalone-retry-handoff --max-retries 1 --no-commit >/dev/null || return 1
+  assert_equals "$(grep -Fc -- '--- Previous Mort report ---' "$MOCK_LOG")" 1 || return 1
+  assert_contains "$MOCK_LOG" '--- Invocation-start worktree status (pre-existing work) ---' || return 1
+  assert_contains "$MOCK_LOG" ' M invocation-user.txt' || return 1
+  assert_contains "$MOCK_LOG" '?? invocation-scratch.txt' || return 1
+  assert_contains "$MOCK_LOG" '--- Retained retry worktree status (new since invocation start) ---' || return 1
+  assert_contains "$MOCK_LOG" '?? retained-retry.txt' || return 1
+  assert_contains "$MOCK_LOG" 'created retained-retry.txt' || return 1
+  assert_contains "$MOCK_LOG" 'Do not return retry while a command you started is still running.' || return 1
+
+  new_repo "julien retry handoff"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  printf '%s\n' original >invocation-user.txt
+  git add invocation-user.txt && git commit -qm "Add user fixture" || return 1
+  activate_plan julien-retry-handoff || return 1
+  printf '%s\n' user-change >>invocation-user.txt
+  printf '%s\n' user-scratch >invocation-scratch.txt
+  retained_file="$TEST_REPO/retained-retry.txt"
+  retry_state="$TEST_HOME/retry-state"
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    MOCK_IMPLEMENT_FILE="$retained_file" MOCK_SUMMARY='created retained-retry.txt' \
+    "$LEMURS" julien julien-retry-handoff --max-retries 1 --no-commit >/dev/null || return 1
+  assert_equals "$(grep -Fc -- '--- Previous Mort report ---' "$MOCK_LOG")" 1 || return 1
+  assert_contains "$MOCK_LOG" '--- Invocation-start worktree status (pre-existing work) ---' || return 1
+  assert_contains "$MOCK_LOG" ' M invocation-user.txt' || return 1
+  assert_contains "$MOCK_LOG" '?? invocation-scratch.txt' || return 1
+  assert_contains "$MOCK_LOG" '--- Retained retry worktree status (new since invocation start) ---' || return 1
+  assert_contains "$MOCK_LOG" '?? retained-retry.txt' || return 1
+  assert_contains "$MOCK_LOG" 'created retained-retry.txt' || return 1
+}
+
+test_autonomous_provider_idle_sleep_prevention() {
+  new_repo "autonomous idle sleep"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  platform_bin="$TEST_HOME/platform-bin"
+  caffeinate_log="$TEST_HOME/caffeinate.log"
+  mkdir -p "$platform_bin"
+  cat >"$platform_bin/uname" <<'MOCK_UNAME'
+#!/usr/bin/env bash
+printf '%s\n' "${MOCK_UNAME_PLATFORM:-Linux}"
+MOCK_UNAME
+  cat >"$platform_bin/caffeinate" <<'MOCK_CAFFEINATE'
+#!/usr/bin/env bash
+printf 'CAFFEINATE=%s\n' "$*" >>"${CAFFEINATE_LOG:?}"
+[ "${1:-}" = -i ] || exit 91
+shift
+exec "$@"
+MOCK_CAFFEINATE
+  chmod +x "$platform_bin/uname" "$platform_bin/caffeinate"
+
+  activate_plan macos-idle-sleep || return 1
+  env HOME="$TEST_HOME" PATH="$platform_bin:$PATH" MOCK_UNAME_PLATFORM=Darwin \
+    CAFFEINATE_LOG="$caffeinate_log" "$LEMURS" mort macos-idle-sleep --autonomous --no-commit >/dev/null || return 1
+  assert_contains "$caffeinate_log" 'CAFFEINATE=-i codex exec --json' || return 1
+
+  activate_plan linux-direct-launch || return 1
+  caffeinate_count=$(wc -l <"$caffeinate_log" | tr -d ' ')
+  env HOME="$TEST_HOME" PATH="$platform_bin:$PATH" MOCK_UNAME_PLATFORM=Linux \
+    CAFFEINATE_LOG="$caffeinate_log" "$LEMURS" mort linux-direct-launch --autonomous --no-commit >/dev/null || return 1
+  assert_equals "$(wc -l <"$caffeinate_log" | tr -d ' ')" "$caffeinate_count"
 }
 
 test_codex_nested_autonomous_session_normalization() {
@@ -6627,6 +6724,7 @@ run_test "autonomous recovery preserves the current contract and hands decisions
 run_test "Claude Maurice uses Auto permissions and hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
+run_test "autonomous providers prevent macOS idle sleep and launch directly elsewhere" test_autonomous_provider_idle_sleep_prevention
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "lifecycle telemetry groups numbers and omits only unavailable context" test_lifecycle_telemetry_readability
@@ -6643,6 +6741,7 @@ run_test "plan listing orders, filters, and validates arguments" test_list_plans
 run_test "blockers stop execution and Maurice recovers" test_blocker_and_maurice_recovery
 run_test "later blockers and retries stop whole-plan execution" test_mort_stops_on_later_blocker_and_retry
 run_test "autonomous Mort retries pending attempts and enforces per-task limits" test_mort_autonomous_retries_and_limits
+run_test "standalone and Julien retries hand off reports and worktree state" test_mort_retry_prompt_handoffs
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation
 run_test "removed execution options are unknown and standalone follow validates arguments" test_removed_execution_options_and_follow_validation

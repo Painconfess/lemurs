@@ -25,6 +25,7 @@ FOLLOW_CAPTURE_OPEN=0
 MORT_OUTPUT_FILE=""
 RUN_EVENT_FILE=""
 MORT_TASK_OUTPUT_FILE=""
+MORT_INVOCATION_WORKTREE_STATUS=""
 MORT_PARSED_OUTCOME=""
 MORT_PARSED_SUMMARY=""
 MORT_PARSED_VERIFICATION=""
@@ -2460,9 +2461,16 @@ build_mort_task_prompt() {
   local task_id=$4
   local task_title=$5
   local session_kind=$6
+  local previous_report=${7:-}
+  local current_worktree_status
+  local retained_retry_status
+  local invocation_worktree_display
+  local retained_retry_display
   local task_text
   task_text=$(task_section "$plan_file" "$task_id")
   build_base_prompt mort "$selected_agent"
+  current_worktree_status=$(git -C "$ROOT" status --short 2>/dev/null || true)
+  invocation_worktree_display=${MORT_INVOCATION_WORKTREE_STATUS:-clean}
   PROMPT="$PROMPT
 
 --- Active plan ---
@@ -2471,7 +2479,27 @@ $(sed -n '1,$p' "$plan_file")
 --- Selected task ---
 $task_text
 
+--- Invocation-start worktree status (pre-existing work) ---
+$invocation_worktree_display"
+  if [ -f "$previous_report" ]; then
+    retained_retry_status=$(printf '%s\n' "$current_worktree_status" |
+      LC_ALL=C grep -Fvx -f <(printf '%s\n' "$MORT_INVOCATION_WORKTREE_STATUS") || true)
+    retained_retry_display=${retained_retry_status:-none}
+    PROMPT="$PROMPT
+
+--- Retained retry worktree status (new since invocation start) ---
+$retained_retry_display
+
+--- Previous Mort report ---
+$(sed -n '1,$p' "$previous_report")
+
+Continue from the previous report and retained retry work. Changes that report says the prior attempt made are retained task work, even when uncommitted or also represented in the invocation-start status. Preserve invocation-start changes and genuinely unrelated work."
+  fi
+  PROMPT="$PROMPT
+
 Execute exactly this one task in a fresh $session_kind, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs. Preserve unrelated dirty-worktree changes.
+
+Do not return retry while a command you started is still running. Elapsed silence alone is not evidence that a command stalled; keep waiting unless the process exits or applicable repository guidance provides a concrete stall test and it is met.
 
 End your final response with exactly these five single-line fields:
 LEMURS_OUTCOME: done|blocked|retry
@@ -3552,11 +3580,12 @@ This is a completed-plan retrospective meeting. Inspect the required activation 
 normalize_autonomous_session() {
   selected_agent=$1
   raw_stdout=$2
-  normalized_output=$3
-  stderr_file=$4
-  start_epoch=$5
-  finish_epoch=$6
-  cli_status=$7
+  decoded_file=$3
+  normalized_output=$4
+  stderr_file=$5
+  start_epoch=$6
+  finish_epoch=$7
+  cli_status=$8
   SESSION_STARTED_AT=$(date -u -r "$start_epoch" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
   SESSION_FINISHED_AT=$(date -u -r "$finish_epoch" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
   SESSION_ELAPSED_SECONDS=$((finish_epoch - start_epoch))
@@ -3567,8 +3596,6 @@ normalize_autonomous_session() {
   SESSION_OUTPUT_TOKENS=unavailable
   SESSION_CONTEXT_REMAINING=unavailable
 
-  decoded_file="$raw_stdout.decoded.$$"
-  awk -f "$(jsonl_decoder)" "$raw_stdout" >"$decoded_file" || true
   while IFS='	' read -r record_kind record_value record_extra1 record_extra2 record_extra3 record_extra4 record_extra5; do
     case "$record_kind" in
       narration|tool)
@@ -3605,7 +3632,6 @@ normalize_autonomous_session() {
         ;;
     esac
   done <"$decoded_file"
-  rm -f "$decoded_file"
   if [ -z "$SESSION_FINAL_RESPONSE" ] && [ "$cli_status" -eq 0 ]; then
     SESSION_FINAL_RESPONSE=$(sed -n '1,$p' "$raw_stdout")
   fi
@@ -3614,6 +3640,14 @@ normalize_autonomous_session() {
   fi
   if [ -s "$stderr_file" ]; then
     sed -n '1,$p' "$stderr_file" >&2
+  fi
+}
+
+run_autonomous_provider() {
+  if [ "$(uname -s 2>/dev/null)" = Darwin ] && command -v caffeinate >/dev/null 2>&1; then
+    caffeinate -i "$@"
+  else
+    "$@"
   fi
 }
 
@@ -3642,7 +3676,7 @@ run_structured_codex() {
       done
     fi
   fi
-  codex "${provider_args[@]}" "$PROMPT"
+  run_autonomous_provider codex "${provider_args[@]}" "$PROMPT"
 }
 
 run_structured_claude() {
@@ -3672,7 +3706,7 @@ run_structured_claude() {
       provider_args+=(--add-dir "$writable_root")
     done
   fi
-  claude "${provider_args[@]}" -p "$PROMPT"
+  run_autonomous_provider claude "${provider_args[@]}" -p "$PROMPT"
 }
 
 run_autonomous_role_agent() {
@@ -3702,6 +3736,7 @@ run_autonomous_role_agent_unprotected() {
   local selected_command
   local structured_runner
   local raw_output="$output_file.raw.$$"
+  local decoded_output="$output_file.decoded.$$"
   local session_start
   local session_finish
   local command_status
@@ -3724,7 +3759,7 @@ run_autonomous_role_agent_unprotected() {
   fi
   session_start=$(date +%s)
   set -o pipefail
-  "$structured_runner" "$selected_model" "$selected_reasoning_effort" "$selected_access" "$selected_writable_roots" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
+  "$structured_runner" "$selected_model" "$selected_reasoning_effort" "$selected_access" "$selected_writable_roots" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | tee "$decoded_output" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
     case "$decoded_kind" in
       narration|tool)
         [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
@@ -3734,8 +3769,8 @@ run_autonomous_role_agent_unprotected() {
   command_status=$?
   set +o pipefail
   session_finish=$(date +%s)
-  normalize_autonomous_session "$selected_agent" "$raw_output" "$output_file" "$SESSION_STDERR_FILE" "$session_start" "$session_finish" "$command_status"
-  rm -f "$raw_output" "$SESSION_STDERR_FILE"
+  normalize_autonomous_session "$selected_agent" "$raw_output" "$decoded_output" "$output_file" "$SESSION_STDERR_FILE" "$session_start" "$session_finish" "$command_status"
+  rm -f "$raw_output" "$decoded_output" "$SESSION_STDERR_FILE"
   SESSION_STDERR_FILE=""
   return "$command_status"
 }
@@ -5795,6 +5830,7 @@ cmd_mort() {
   [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
   validate_current_plan_contract "$plan_dir" "$mort_plan" ||
     die "unsupported Lemurs contract: $mort_plan"
+  MORT_INVOCATION_WORKTREE_STATUS=$(git -C "$ROOT" status --short 2>/dev/null || true)
   if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
   fi
@@ -5841,6 +5877,7 @@ cmd_mort() {
   fi
   mort_current_task=""
   mort_retry_count=0
+  mort_previous_report=""
 
   while :; do
     if ! select_task "$plan_file"; then
@@ -5876,6 +5913,7 @@ cmd_mort() {
     if [ "$mort_current_task" != "$TASK_ID" ]; then
       mort_current_task=$TASK_ID
       mort_retry_count=0
+      mort_previous_report=""
     fi
     if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
       warn "the Git worktree is dirty before $TASK_ID; a later automatic commit may include retained changes"
@@ -5885,7 +5923,7 @@ cmd_mort() {
     task_position "$plan_file" "$TASK_ID" || die "cannot determine task position"
     mort_attempt=$((mort_retry_count + 1))
     mort_attempt_total=$((mort_max_retries + 1))
-    build_mort_task_prompt "$mort_agent" "$plan_file" "$mort_plan" "$TASK_ID" "$TASK_TITLE" session
+    build_mort_task_prompt "$mort_agent" "$plan_file" "$mort_plan" "$TASK_ID" "$TASK_TITLE" session "$mort_previous_report"
     MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
     if [ "$mort_mode" = autonomous ]; then
       run_lifecycle "Mort attempt $mort_attempt/$mort_attempt_total for task $TASK_ORDINAL/$TASK_TOTAL: $TASK_ID - $TASK_TITLE"
@@ -5957,6 +5995,7 @@ cmd_mort() {
     fi
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$result_details" "$MORT_PARSED_LEARNINGS"
     validate_mort_report "$LAST_REPORT" "$mort_plan" || die "new Mort report failed validation"
+    mort_previous_report=$LAST_REPORT
     if [ "$mort_knowledge_valid" -eq 1 ]; then
       retain_repository_knowledge_candidate "$LAST_REPORT"
     else
@@ -6210,7 +6249,7 @@ julien_escalate() {
 julien_run_mort_turn() {
   reset_automatic_commit_result "$JULIEN_COMMIT"
   build_mort_task_prompt "$JULIEN_MORT_AGENT" "$JULIEN_PLAN_FILE" "$JULIEN_PLAN" \
-    "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "autonomous session"
+    "$JULIEN_TASK_ID" "$JULIEN_TASK_TITLE" "autonomous session" "$JULIEN_BLOCKER_REPORT"
   MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-mort.XXXXXX") || die "cannot create Mort task output capture"
   run_lifecycle "Mort attempt $JULIEN_MORT_ATTEMPT/$JULIEN_MORT_ATTEMPT_TOTAL for task $TASK_ORDINAL/$TASK_TOTAL: $JULIEN_TASK_ID - $JULIEN_TASK_TITLE"
   run_lifecycle "Mort session started: $JULIEN_MORT_AGENT (model: $JULIEN_MORT_MODEL_DISPLAY, reasoning effort: $JULIEN_MORT_EFFORT_DISPLAY)"
@@ -7807,6 +7846,7 @@ cmd_julien() {
   JULIEN_REVISION_FILE="$JULIEN_PLAN_DIR/revision.md"
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$JULIEN_PLAN"
+  MORT_INVOCATION_WORKTREE_STATUS=$(git -C "$ROOT" status --short 2>/dev/null || true)
   if [ "$JULIEN_COMMIT" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
   fi
@@ -7956,6 +7996,7 @@ cmd_julien() {
       JULIEN_BLOCKER_CYCLES=0
       JULIEN_PREVIOUS_BLOCKER_DETAILS=""
       JULIEN_REVIEW_HISTORY=""
+      JULIEN_BLOCKER_REPORT=""
     fi
 
     if [ "$TASK_STATUS" = pending ]; then
