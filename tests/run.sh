@@ -5335,6 +5335,26 @@ test_lock_rejects_concurrent_change() {
   configured=$(HOME="$TEST_HOME" "$LEMURS" config get mort-agent)
   assert_equals "$configured" codex || return 1
 
+  activate_plan stale-locks || return 1
+  stale_ready="$TEST_TMP/stale-ready"
+  stale_release="$TEST_TMP/stale-release"
+  env HOME="$TEST_HOME" MOCK_READY_FILE="$stale_ready" MOCK_RELEASE_FILE="$stale_release" \
+    MOCK_WAIT_ROLE=mort "$LEMURS" mort stale-locks --no-commit >/dev/null 2>&1 &
+  stale_pid=$!
+  wait_for_file "$stale_ready" || return 1
+  kill -KILL "$stale_pid" || return 1
+  if wait "$stale_pid" 2>/dev/null; then
+    fail "SIGKILLed Mort exited successfully"
+    return 1
+  fi
+  : >"$stale_release"
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$stale_pid" || return 1
+  assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/stale-locks/pid")" "$stale_pid" || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort stale-locks --no-commit >/dev/null 2>&1 || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/stale-locks/plan.md" "status: completed" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Mort retained a reclaimed repository lock" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.locks/plans/stale-locks" ] || fail "Mort retained a reclaimed plan lock" || return 1
+
   activate_plan loop-locked 2 || return 1
   loop_ready="$TEST_REPO/loop-ready"
   loop_release="$TEST_REPO/loop-release"

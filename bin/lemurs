@@ -1064,7 +1064,31 @@ acquire_lock() {
 try_acquire_lock() {
   requested_lock=$1
   if ! mkdir "$requested_lock" 2>/dev/null; then
-    return 1
+    requested_pid_file="$requested_lock/pid"
+    requested_owner=""
+    [ -f "$requested_pid_file" ] && [ ! -L "$requested_pid_file" ] && [ -O "$requested_pid_file" ] || return 1
+    IFS= read -r requested_owner <"$requested_pid_file" || return 1
+    case "$requested_owner" in ""|*[!0-9]*) return 1 ;; esac
+    kill -0 "$requested_owner" 2>/dev/null && return 1
+
+    requested_claim="$requested_lock.reclaim.$requested_owner"
+    ln "$requested_pid_file" "$requested_claim" 2>/dev/null || return 1
+    requested_current_owner=""
+    IFS= read -r requested_current_owner <"$requested_pid_file" 2>/dev/null || true
+    if [ "$requested_current_owner" != "$requested_owner" ] || kill -0 "$requested_owner" 2>/dev/null; then
+      rm -f "$requested_claim" 2>/dev/null || true
+      return 1
+    fi
+    if ! rm -f "$requested_pid_file" 2>/dev/null; then
+      rm -f "$requested_claim" 2>/dev/null || true
+      return 1
+    fi
+    if ! rmdir "$requested_lock" 2>/dev/null; then
+      mv "$requested_claim" "$requested_pid_file" 2>/dev/null || true
+      return 1
+    fi
+    rm -f "$requested_claim" 2>/dev/null || return 1
+    mkdir "$requested_lock" 2>/dev/null || return 1
   fi
   if ! printf '%s\n' "$$" >"$requested_lock/pid" 2>/dev/null; then
     rmdir "$requested_lock" 2>/dev/null || true
