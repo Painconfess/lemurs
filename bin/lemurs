@@ -62,6 +62,8 @@ RETROSPECTIVE_CONTROL_AFTER=""
 RETROSPECTIVE_PLAN_FILE=""
 RETROSPECTIVE_REPORT_FILE=""
 RETROSPECTIVE_KEEP_REPORT=0
+RETROSPECTIVE_INVENTORY=""
+PLAN_VALIDATION_DIR=""
 RETROSPECTIVE_PLAN_CHANGED=0
 RETROSPECTIVE_REPORT_REMOVED=0
 RETROSPECTIVE_TRACKED_CHANGED=0
@@ -1051,7 +1053,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_julien_protection; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1340,21 +1342,26 @@ valid_plan_name() {
 }
 
 frontmatter_value() {
-  awk -v wanted="$2" '
-    NR == 1 && $0 != "---" { exit 1 }
-    NR > 1 && $0 == "---" { exit }
-    NR > 1 {
-      prefix = wanted ":"
-      if (index($0, prefix) == 1) {
-        value = substr($0, length(prefix) + 1)
-        sub(/^[[:space:]]+/, "", value)
-        print value
-        found = 1
-        exit
-      }
-    }
-    END { if (!found) exit 1 }
-  ' "$1"
+  local frontmatter_file=$1
+  local wanted=$2
+  local line value
+  {
+    IFS= read -r line && [ "$line" = "---" ] || return 1
+    while IFS= read -r line; do
+      [ "$line" != "---" ] || return 1
+      case "$line" in
+        "$wanted:"*)
+          value=${line#"$wanted:"}
+          while case "$value" in [[:space:]]*) true ;; *) false ;; esac; do
+            value=${value#?}
+          done
+          printf '%s\n' "$value"
+          return 0
+          ;;
+      esac
+    done
+  } <"$frontmatter_file"
+  return 1
 }
 
 utc_iso() {
@@ -1544,29 +1551,26 @@ plan_status() {
 }
 
 valid_utc_timestamp() {
-  printf '%s\n' "$1" | awk '
-    function leap(year) {
-      return (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0))
-    }
-    function valid_days(year, month, day, maximum) {
-      maximum = 31
-      if (month == 4 || month == 6 || month == 9 || month == 11) maximum = 30
-      if (month == 2) maximum = leap(year) ? 29 : 28
-      return day >= 1 && day <= maximum
-    }
-    length($0) == 20 &&
-    $0 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ {
-      year = substr($0, 1, 4) + 0
-      month = substr($0, 6, 2) + 0
-      day = substr($0, 9, 2) + 0
-      hour = substr($0, 12, 2) + 0
-      minute = substr($0, 15, 2) + 0
-      second = substr($0, 18, 2) + 0
-      if (month >= 1 && month <= 12 && valid_days(year, month, day) &&
-          hour <= 23 && minute <= 59 && second <= 59) exit 0
-    }
-    { exit 1 }
-  '
+  local timestamp=$1
+  local year month day hour minute second maximum
+  [[ "$timestamp" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z$ ]] || return 1
+  year=$((10#${BASH_REMATCH[1]}))
+  month=$((10#${BASH_REMATCH[2]}))
+  day=$((10#${BASH_REMATCH[3]}))
+  hour=$((10#${BASH_REMATCH[4]}))
+  minute=$((10#${BASH_REMATCH[5]}))
+  second=$((10#${BASH_REMATCH[6]}))
+  [ "$month" -ge 1 ] && [ "$month" -le 12 ] &&
+    [ "$hour" -le 23 ] && [ "$minute" -le 59 ] && [ "$second" -le 59 ] || return 1
+  maximum=31
+  case "$month" in 4|6|9|11) maximum=30 ;; esac
+  if [ "$month" -eq 2 ]; then
+    maximum=28
+    if [ $((year % 400)) -eq 0 ] || { [ $((year % 4)) -eq 0 ] && [ $((year % 100)) -ne 0 ]; }; then
+      maximum=29
+    fi
+  fi
+  [ "$day" -ge 1 ] && [ "$day" -le "$maximum" ]
 }
 
 validate_plan_frontmatter_contract() {
@@ -1605,6 +1609,10 @@ validate_plan_frontmatter_contract() {
   }
   [ "$(frontmatter_value "$contract_file" name 2>/dev/null || true)" = "$contract_name" ] || {
     printf '%s\n' "plan validation: frontmatter name does not match directory" >&2
+    return 1
+  }
+  validate_task_complexity_value "$(frontmatter_value "$contract_file" task_complexity 2>/dev/null || true)" || {
+    printf '%s\n' "plan validation: task_complexity must be low, normal, or high" >&2
     return 1
   }
 }
@@ -1830,7 +1838,6 @@ validate_active_plan() {
   candidate=$1
   expected_name=$2
   validate_plan_frontmatter_contract "$candidate" "$expected_name" || return 1
-  validate_task_complexity_metadata "$candidate" "plan validation" || return 1
   candidate_created=$(frontmatter_value "$candidate" created 2>/dev/null || true)
   valid_utc_timestamp "$candidate_created" || {
     printf '%s\n' "plan validation: created timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format" >&2
@@ -1849,6 +1856,8 @@ validate_active_plan() {
     function finish_task() {
       if (!in_task) return
       if (!task_change) problem(task_id " is missing Change")
+      if (!task_approach) problem(task_id " is missing Approach")
+      else if (!task_approach_item) problem(task_id " Approach needs at least one non-empty nested item")
       if (!task_done) problem(task_id " is missing Done when")
       if (!task_verify) problem(task_id " is missing Verify")
     }
@@ -1900,9 +1909,21 @@ validate_active_plan() {
       if (plan_status == "completed" && task_state != "done") problem("completed plan contains unfinished task " task_id)
       task_count++
       in_task = 1
-      task_change = task_done = task_verify = 0
+      task_change = task_approach = task_approach_item = in_approach = task_done = task_verify = 0
       next
     }
+    in_task && /^-[[:space:]]*Approach:[[:space:]]*$/ {
+      task_approach = 1
+      in_approach = 1
+      next
+    }
+    in_task && in_approach && /^[[:space:]]*$/ { next }
+    in_task && in_approach &&
+      $0 ~ /^[[:space:]][[:space:]][[:space:]]*-[[:space:]]+[^[:space:]]/ {
+      task_approach_item = 1
+      next
+    }
+    in_task && in_approach { in_approach = 0 }
     in_task && $0 ~ /^-[[:space:]]*Change:[[:space:]]+./ { task_change = 1 }
     in_task && $0 ~ /^-[[:space:]]*Done when:[[:space:]]+./ { task_done = 1 }
     in_task && $0 ~ /^-[[:space:]]*Verify:[[:space:]]+./ { task_verify = 1 }
@@ -1921,15 +1942,13 @@ validate_active_plan() {
       if (plan_status == "active" && open_questions) problem("active plans may not contain Open Questions")
       exit invalid ? 1 : 0
     }
-  ' "$candidate" || return 1
-  validate_schema2_approaches "$candidate" "plan validation"
+  ' "$candidate"
 }
 
 validate_draft_identity() {
   draft_file=$1
   draft_name=$2
   validate_plan_frontmatter_contract "$draft_file" "$draft_name" || return 1
-  validate_task_complexity_metadata "$draft_file" "lemurs: warning" || return 1
   draft_schema=$(frontmatter_value "$draft_file" lemurs 2>/dev/null || true)
   draft_file_name=$(frontmatter_value "$draft_file" name 2>/dev/null || true)
   draft_status=$(frontmatter_value "$draft_file" status 2>/dev/null || true)
@@ -2039,7 +2058,7 @@ new_revision_history() {
   cp "$history_plan_dir/plan.md" "$HISTORY_REVISION_DIR/before.md" || die "cannot save pre-revision plan snapshot"
   {
     printf '# Plan revision %s\n\n' "$HISTORY_REVISION_ID"
-    printf -- '- Plan: `%s`\n' "$(basename -- "$history_plan_dir")"
+    printf -- '- Plan: `%s`\n' "${history_plan_dir##*/}"
     printf -- '- Source: `%s`\n' "$history_source"
     printf -- '- Started: `%s`\n' "$(utc_iso)"
     [ -z "$history_task" ] || printf -- '- Task: `%s`\n' "$history_task"
@@ -2929,12 +2948,13 @@ retrospective_evidence_inventory() {
 
 retrospective_report_inventory_rows() {
   inventory_omitted=0
+  prepare_plan_validation_markers
   for inventory_plan_dir in "$ROOT/.lemurs/plans/"*; do
     [ -d "$inventory_plan_dir" ] || continue
-    inventory_path_plan=$(basename -- "$inventory_plan_dir")
+    inventory_path_plan=${inventory_plan_dir##*/}
     inventory_plan_file="$inventory_plan_dir/plan.md"
     [ -f "$inventory_plan_file" ] || continue
-    if ! validate_current_plan_contract "$inventory_plan_dir" "$inventory_path_plan" >/dev/null 2>&1; then
+    if [ ! -f "$PLAN_VALIDATION_DIR/$inventory_path_plan" ]; then
       inventory_omitted=$((inventory_omitted + 1))
       continue
     fi
@@ -2942,7 +2962,10 @@ retrospective_report_inventory_rows() {
     [ -n "$inventory_reports" ] || continue
     while IFS= read -r inventory_report; do
       [ -f "$inventory_report" ] || continue
-      validate_mort_report "$inventory_report" "$inventory_path_plan" || return 1
+      validate_mort_report "$inventory_report" "$inventory_path_plan" || {
+        cleanup_plan_validation_markers
+        return 1
+      }
       inventory_relative=${inventory_report#"$ROOT/"}
       inventory_tail=${inventory_relative#".lemurs/plans/"}
       inventory_rest=${inventory_tail#*/}
@@ -2956,32 +2979,19 @@ retrospective_report_inventory_rows() {
         runs/*) ;;
         *) continue ;;
       esac
-      inventory_plan=$(sed -n 's/^- Plan: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
-      inventory_task=$(sed -n 's/^- Task: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
-      inventory_outcome=$(awk '
-        $0 == "## Outcome" { capture = 1; next }
-        capture && /^## / { exit }
-        capture && $0 !~ /^[[:space:]]*$/ { print; exit }
-      ' "$inventory_report")
-      inventory_provider_status=$(sed -n 's/^- Provider status: `\([^`]*\)`.*/\1/p' "$inventory_report" | sed -n '1p')
+      inventory_plan=$MORT_REPORT_PLAN
+      inventory_task=$MORT_REPORT_TASK
+      inventory_outcome=$MORT_REPORT_OUTCOME
+      inventory_provider_status=$MORT_REPORT_PROVIDER_STATUS
       inventory_contract_retry=no
       if [ "$inventory_outcome" = retry ] && [ "$inventory_provider_status" = success ] &&
          grep -Fq 'coding agent returned malformed or missing outcome data' "$inventory_report"; then
         inventory_contract_retry=yes
       fi
-      inventory_learnings=$(awk '
-        $0 == "## Repository Learnings" { capture = 1; next }
-        capture && /^## / { exit }
-        capture && $0 !~ /^[[:space:]]*$/ {
-          if (text != "") text = text " "
-          text = text $0
-        }
-        END { if (text != "") print text }
-      ' "$inventory_report")
+      inventory_learnings=$MORT_REPORT_LEARNINGS
       case "$inventory_learnings" in
         "None reported"|none|None|NONE) inventory_learnings="" ;;
       esac
-      inventory_learnings=$(printf '%s' "$inventory_learnings" | tr '	' ' ')
       printf 'ROW\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$inventory_plan" "$inventory_execution" "$inventory_task" "$inventory_outcome" \
         "$inventory_contract_retry" "$inventory_learnings" "$inventory_relative"
@@ -2989,6 +2999,7 @@ retrospective_report_inventory_rows() {
 $inventory_reports
 EOF
   done
+  cleanup_plan_validation_markers
   printf 'OMITTED\t%s\n' "$inventory_omitted"
 }
 
@@ -3084,6 +3095,11 @@ retrospective_friction_inventory() {
   '
 }
 
+prepare_retrospective_inventory() {
+  [ -n "$RETROSPECTIVE_INVENTORY" ] ||
+    RETROSPECTIVE_INVENTORY=$(retrospective_friction_inventory)
+}
+
 archive_retrospective() {
   retrospective_plan_dir=$1
   retrospective_source=$2
@@ -3134,7 +3150,7 @@ resolve_followup_source_file() {
   fi
   for source_execution_dir in "$ROOT/.lemurs/plans/$source_parent/executions/"*; do
     [ -d "$source_execution_dir" ] && [ ! -L "$source_execution_dir" ] || continue
-    source_execution_name=$(basename -- "$source_execution_dir")
+    source_execution_name=${source_execution_dir##*/}
     case "$source_execution_name" in
       ""|0|0*|*[!0-9]*) continue ;;
     esac
@@ -3503,8 +3519,10 @@ cmd_maurice_retrospective() {
   retrospective_plan_file="$retrospective_plan_dir/plan.md"
   retrospective_file="$retrospective_plan_dir/retrospective.md"
   [ -f "$retrospective_plan_file" ] || die "plan not found: $retrospective_plan"
-  retrospective_inventory=$(retrospective_friction_inventory) ||
+  prepare_retrospective_inventory ||
     die "unsupported Mort report contract in a current plan"
+  retrospective_inventory=$RETROSPECTIVE_INVENTORY
+  RETROSPECTIVE_INVENTORY=""
   retrospective_evidence=$(retrospective_evidence_inventory "$retrospective_plan_dir")
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$retrospective_plan"
@@ -3964,16 +3982,50 @@ run_mort_agent() {
   run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write "$selected_writable_roots"
 }
 
+cleanup_plan_validation_markers() {
+  [ -z "$PLAN_VALIDATION_DIR" ] || rm -rf "$PLAN_VALIDATION_DIR"
+  PLAN_VALIDATION_DIR=""
+}
+
+prepare_plan_validation_markers() {
+  validation_statuses=${1:-}
+  cleanup_plan_validation_markers
+  PLAN_VALIDATION_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-plan-validation.XXXXXX") ||
+    die "cannot create plan validation directory"
+  validation_jobs=0
+  for validation_dir in "$ROOT/.lemurs/plans/"*; do
+    [ -d "$validation_dir" ] || continue
+    validation_file="$validation_dir/plan.md"
+    [ -f "$validation_file" ] || continue
+    validation_name=${validation_dir##*/}
+    if [ -n "$validation_statuses" ]; then
+      validation_status=$(plan_status "$validation_file")
+      case "$validation_statuses" in
+        *"|$validation_status|"*) ;;
+        *) continue ;;
+      esac
+    fi
+    (validate_current_plan_contract "$validation_dir" "$validation_name" &&
+      : >"$PLAN_VALIDATION_DIR/$validation_name") >/dev/null 2>&1 &
+    validation_jobs=$((validation_jobs + 1))
+    # ponytail: cap process pressure at eight; make this CPU-aware only if profiling justifies it.
+    if [ "$validation_jobs" -eq 8 ]; then
+      wait
+      validation_jobs=0
+    fi
+  done
+  wait
+}
+
 latest_plan() {
   command_kind=$1
-  latest_name=""
-  latest_updated=""
+  latest_candidates=""
+  latest_separator=$(printf '\t')
   for latest_dir in "$ROOT/.lemurs/plans/"*; do
     [ -d "$latest_dir" ] || continue
     latest_file="$latest_dir/plan.md"
     [ -f "$latest_file" ] || continue
-    latest_candidate_name=$(basename -- "$latest_dir")
-    validate_current_plan_contract "$latest_dir" "$latest_candidate_name" >/dev/null 2>&1 || continue
+    latest_candidate_name=${latest_dir##*/}
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
       mort|julien) [ "$latest_status" = active ] || continue ;;
@@ -3985,23 +4037,25 @@ latest_plan() {
       delete-plan) ;;
     esac
     latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
-    if [ -z "$latest_name" ] || [[ "$latest_candidate" > "$latest_updated" ]] || { [ "$latest_candidate" = "$latest_updated" ] && [[ "$latest_candidate_name" > "$latest_name" ]]; }; then
-      latest_name=$latest_candidate_name
-      latest_updated=$latest_candidate
-    fi
+    latest_candidates="${latest_candidates}${latest_candidate}${latest_separator}${latest_candidate_name}
+"
   done
-  if [ -z "$latest_name" ]; then
-    case "$command_kind" in
-      maurice) die "no draft or active plans found" ;;
-      maurice-followup) die "no completed plans found" ;;
-      maurice-retrospective) die "no completed plans found" ;;
-      mort|julien) die "no active plans found" ;;
-      julien-retro) die "no active or completed plans found" ;;
-      restart-plan) die "no active or completed plans found" ;;
-      delete-plan) die "no supported plans found" ;;
-    esac
-  fi
-  printf '%s\n' "$latest_name"
+  while IFS="$latest_separator" read -r latest_candidate latest_candidate_name; do
+    [ -n "$latest_candidate_name" ] || continue
+    latest_dir="$ROOT/.lemurs/plans/$latest_candidate_name"
+    validate_current_plan_contract "$latest_dir" "$latest_candidate_name" >/dev/null 2>&1 || continue
+    printf '%s\n' "$latest_candidate_name"
+    return 0
+  done <<<"$(printf '%s' "$latest_candidates" | LC_ALL=C sort -t "$latest_separator" -k1,1r -k2,2r)"
+  case "$command_kind" in
+    maurice) die "no draft or active plans found" ;;
+    maurice-followup) die "no completed plans found" ;;
+    maurice-retrospective) die "no completed plans found" ;;
+    mort|julien) die "no active plans found" ;;
+    julien-retro) die "no active or completed plans found" ;;
+    restart-plan) die "no active or completed plans found" ;;
+    delete-plan) die "no supported plans found" ;;
+  esac
 }
 
 choose_plan_interactively() {
@@ -4017,13 +4071,14 @@ choose_plan_interactively() {
     restart-plan) say "Active and completed plans:" ;;
     delete-plan) say "Plans:" ;;
   esac
+  prepare_plan_validation_markers
   for choice_dir in "$ROOT/.lemurs/plans/"*; do
     [ -d "$choice_dir" ] || continue
     choice_file="$choice_dir/plan.md"
     [ -f "$choice_file" ] || continue
-    choice_name=$(basename -- "$choice_dir")
+    choice_name=${choice_dir##*/}
     choice_supported=1
-    validate_current_plan_contract "$choice_dir" "$choice_name" >/dev/null 2>&1 || choice_supported=0
+    [ -f "$PLAN_VALIDATION_DIR/$choice_name" ] || choice_supported=0
     if [ "$command_kind" != delete-plan ] && [ "$choice_supported" -ne 1 ]; then
       continue
     fi
@@ -4049,6 +4104,7 @@ choose_plan_interactively() {
       say "  $choice_name [$choice_status]"
     fi
   done
+  cleanup_plan_validation_markers
   if [ "$command_kind" = maurice ]; then
     say "  new PLAN - create a new draft"
   fi
@@ -4459,6 +4515,12 @@ cmd_list_plans() {
     esac
   done
 
+  if [ "$list_filtering" -eq 1 ]; then
+    prepare_plan_validation_markers "$list_statuses"
+  else
+    prepare_plan_validation_markers
+  fi
+
   list_count=0
   list_match_count=0
   list_supported_rows=""
@@ -4469,21 +4531,21 @@ cmd_list_plans() {
     list_file="$list_dir/plan.md"
     [ -f "$list_file" ] || continue
     list_count=$((list_count + 1))
-    list_name=$(basename -- "$list_dir")
-    if ! validate_current_plan_contract "$list_dir" "$list_name" >/dev/null 2>&1; then
-      if [ "$list_filtering" -eq 0 ]; then
-        list_match_count=$((list_match_count + 1))
-        list_unsupported_rows="${list_unsupported_rows}${list_name}
-"
-      fi
-      continue
-    fi
+    list_name=${list_dir##*/}
     list_status=$(plan_status "$list_file")
     if [ "$list_filtering" -eq 1 ]; then
       case "$list_statuses" in
         *"|$list_status|"*) ;;
         *) continue ;;
       esac
+    fi
+    if [ ! -f "$PLAN_VALIDATION_DIR/$list_name" ]; then
+      if [ "$list_filtering" -eq 0 ]; then
+        list_match_count=$((list_match_count + 1))
+        list_unsupported_rows="${list_unsupported_rows}${list_name}
+"
+      fi
+      continue
     fi
 
     list_match_count=$((list_match_count + 1))
@@ -4501,6 +4563,7 @@ cmd_list_plans() {
     list_supported_rows="${list_supported_rows}${list_sort_group}${list_separator}${list_time}${list_separator}${list_name}${list_separator}${list_status}
 "
   done
+  cleanup_plan_validation_markers
 
   if [ "$list_count" -eq 0 ]; then
     say "No plans found."
@@ -4860,7 +4923,7 @@ cmd_maurice() {
   if [ "$maurice_new" -eq 0 ]; then
     require_current_plan_contract "$maurice_plan"
     if [ "$maurice_retrospective" -eq 1 ]; then
-      retrospective_friction_inventory >/dev/null ||
+      prepare_retrospective_inventory ||
         die "unsupported Mort report contract in a current plan"
     fi
     maurice_preflight_dir="$ROOT/.lemurs/plans/$maurice_plan"
@@ -5431,7 +5494,10 @@ validate_mort_report() {
     }
     section == "## Implementation Summary" && $0 !~ /^[[:space:]]*$/ { summary_lines++ }
     section == "## Verification" && $0 !~ /^[[:space:]]*$/ { verification_lines++ }
-    section == "## Repository Learnings" && $0 !~ /^[[:space:]]*$/ { learning_lines++ }
+    section == "## Repository Learnings" && $0 !~ /^[[:space:]]*$/ {
+      learning_lines++
+      learning_text = learning_text (learning_text == "" ? "" : " ") $0
+    }
     section == "## Retry Details" && $0 !~ /^[[:space:]]*$/ { retry_detail_lines++ }
     section == "## Blocked Details" && $0 !~ /^[[:space:]]*$/ { blocked_detail_lines++ }
     END {
@@ -5452,15 +5518,24 @@ validate_mort_report() {
       } else {
         valid = 0
       }
-      if (valid) print plan "|" task "|" outcome "|" provider_status
+      gsub(/\t/, " ", learning_text)
+      if (valid) print plan "|" task "|" outcome "|" provider_status "\t" learning_text
       else exit 1
     }
   ' "$mort_report") || {
     warn "unsupported Mort report contract: ${mort_report#"$ROOT"/}"
     return 1
   }
-  mort_report_plan=${mort_report_values%%|*}
-  if [ -n "$mort_expected_plan" ] && [ "$mort_report_plan" != "$mort_expected_plan" ]; then
+  mort_report_separator=$(printf '\t')
+  mort_report_core=${mort_report_values%%"$mort_report_separator"*}
+  MORT_REPORT_LEARNINGS=${mort_report_values#*"$mort_report_separator"}
+  MORT_REPORT_PLAN=${mort_report_core%%|*}
+  mort_report_rest=${mort_report_core#*|}
+  MORT_REPORT_TASK=${mort_report_rest%%|*}
+  mort_report_rest=${mort_report_rest#*|}
+  MORT_REPORT_OUTCOME=${mort_report_rest%%|*}
+  MORT_REPORT_PROVIDER_STATUS=${mort_report_rest#*|}
+  if [ -n "$mort_expected_plan" ] && [ "$MORT_REPORT_PLAN" != "$mort_expected_plan" ]; then
     warn "Mort report plan does not match its containing plan: ${mort_report#"$ROOT"/}"
     return 1
   fi
