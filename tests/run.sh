@@ -3096,6 +3096,28 @@ EOF
   assert_contains "$large_decoded" "tool	printf large" || return 1
   [ "$(wc -c <"$large_decoded" | tr -d ' ')" -lt 1024 ] || fail "large command output leaked into decoded events" || return 1
   [ "$decoder_elapsed" -le 15 ] || fail "large command event took ${decoder_elapsed}s to decode" || return 1
+
+  large_fixture="$TEST_TMP/jsonl-large-claude-image.jsonl"
+  large_decoded="$TEST_TMP/jsonl-large-claude-image.out"
+  awk 'BEGIN {
+    block = ""
+    for (block_index = 0; block_index < 1024; block_index++) block = block "x"
+    printf "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_image\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\""
+    for (block_index = 0; block_index < 320; block_index++) printf "%s", block
+    print "\"}}]}]}}"
+    print "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"LEMURS_OUTCOME: done\\nLEMURS_SUMMARY: image transcript decoded\\nLEMURS_VERIFICATION: focused fixture passed\\nLEMURS_DETAILS: none\\nLEMURS_LEARNINGS: none\",\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":6,\"cache_read_input_tokens\":7,\"output_tokens\":8,\"context_window\":20}}"
+  }' >"$large_fixture" || return 1
+  decoder_started=$(date +%s)
+  awk -f "$decoder" "$large_fixture" >"$large_decoded" || return 1
+  decoder_elapsed=$(($(date +%s) - decoder_started))
+  assert_contains "$large_decoded" "LEMURS_OUTCOME: done" || return 1
+  assert_contains "$large_decoded" "LEMURS_SUMMARY: image transcript decoded" || return 1
+  assert_contains "$large_decoded" "LEMURS_VERIFICATION: focused fixture passed" || return 1
+  assert_contains "$large_decoded" "LEMURS_DETAILS: none" || return 1
+  assert_contains "$large_decoded" "LEMURS_LEARNINGS: none" || return 1
+  assert_contains "$large_decoded" "usage	5		8	6	7	20" || return 1
+  assert_equals "$(wc -l <"$large_decoded" | tr -d ' ')" 2 || return 1
+  [ "$decoder_elapsed" -le 15 ] || fail "large Claude image event took ${decoder_elapsed}s to skip" || return 1
 }
 
 test_mort_retry_prompt_handoffs() {

@@ -271,6 +271,7 @@ function has_role_contract(value) {
 }
 
 {
+  if ($0 ~ /^[[:space:]]*\{[[:space:]]*"type"[[:space:]]*:[[:space:]]*"user"[[:space:]]*,/) next
   aggregated_output = index($0, "\"aggregated_output\"")
   if (aggregated_output > 0) {
     command_event = substr($0, 1, aggregated_output - 1)
