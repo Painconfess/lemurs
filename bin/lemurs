@@ -331,9 +331,10 @@ Accepted values and defaults:
   before provider launch and are excluded from the chooser and --latest.
   By default, Mort executes every remaining task in order, opening a fresh
   provider session, retaining a separate report, and creating a task-title
-  commit for each successful task. The default requires a clean worktree at
-  invocation start. Automatic commits are best effort: Git failures leave the
-  task done and retain changes for a possible later combined commit.
+  commit for each successful task with staged changes.
+  The default requires a clean worktree at invocation start. Automatic commits
+  are best effort: Git failures leave the task done and retain changes for a
+  possible later combined commit.
   Commit-enabled reports record every result. With --no-commit, Mort preserves
   a dirty worktree and does not create commits or add automatic-commit report
   metadata.
@@ -444,7 +445,8 @@ Accepted values and defaults:
   best-effort task-title commits after done. Git failures leave the task done,
   retain the index and worktree, and do not alter retries, recovery, progression,
   cleanup, or final status. Retry, blocked, Maurice, and review turns are not
-  committed; a later successful task commit may include their retained edits.
+  committed; unchanged tasks create no commit, and a later successful task
+  commit may include retained edits.
   Commit-enabled Mort reports record every result, while lifecycle output and
   followers show attempted commit results. With --no-commit, Julien preserves a
   dirty worktree and omits automatic-commit report metadata.
@@ -5690,7 +5692,6 @@ automatic_commit_failed() {
 automatic_commit_task() {
   commit_task=$1
   commit_title=$2
-  AUTOMATIC_COMMIT_TITLE=$commit_title
   AUTOMATIC_COMMIT_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-git.XXXXXX") || die "cannot create automatic commit output capture"
   if ! git -C "$ROOT" add -A >"$AUTOMATIC_COMMIT_OUTPUT_FILE" 2>&1; then
     commit_diagnostic=$(sed 's/\r$//' "$AUTOMATIC_COMMIT_OUTPUT_FILE")
@@ -5700,7 +5701,25 @@ automatic_commit_task() {
     automatic_commit_failed "$commit_task" staging "$commit_diagnostic"
     return 1
   fi
-  if ! git -C "$ROOT" commit --allow-empty -m "$commit_title" >"$AUTOMATIC_COMMIT_OUTPUT_FILE" 2>&1; then
+  if git -C "$ROOT" diff --cached --quiet --exit-code >"$AUTOMATIC_COMMIT_OUTPUT_FILE" 2>&1; then
+    rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
+    AUTOMATIC_COMMIT_OUTPUT_FILE=""
+    automatic_commit_not_attempted "no changes"
+    run_lifecycle "Automatic commit: not attempted; no changes"
+    return 0
+  else
+    commit_inspection_status=$?
+  fi
+  if [ "$commit_inspection_status" -ne 1 ]; then
+    commit_diagnostic=$(sed 's/\r$//' "$AUTOMATIC_COMMIT_OUTPUT_FILE")
+    [ -n "$commit_diagnostic" ] || commit_diagnostic="git diff --cached --quiet --exit-code exited nonzero without diagnostic output."
+    rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
+    AUTOMATIC_COMMIT_OUTPUT_FILE=""
+    automatic_commit_failed "$commit_task" inspection "$commit_diagnostic"
+    return 1
+  fi
+  AUTOMATIC_COMMIT_TITLE=$commit_title
+  if ! git -C "$ROOT" commit -m "$commit_title" >"$AUTOMATIC_COMMIT_OUTPUT_FILE" 2>&1; then
     commit_diagnostic=$(sed 's/\r$//' "$AUTOMATIC_COMMIT_OUTPUT_FILE")
     [ -n "$commit_diagnostic" ] || commit_diagnostic="git commit exited nonzero without diagnostic output."
     rm -f "$AUTOMATIC_COMMIT_OUTPUT_FILE"
