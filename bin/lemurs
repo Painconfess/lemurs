@@ -332,9 +332,11 @@ Accepted values and defaults:
   By default, Mort executes every remaining task in order, opening a fresh
   provider session, retaining a separate report, and creating a task-title
   commit for each successful task with staged changes.
-  The default requires a clean worktree at invocation start. Automatic commits
-  are best effort: Git failures leave the task done and retain changes for a
-  possible later combined commit.
+  The default normally requires a clean worktree at invocation start. When the
+  same task's latest commit-enabled report ended in retry or blocked, Mort
+  resumes its retained dirty work and includes it in that task's commit.
+  Automatic commits are best effort: Git failures leave the task done and
+  retain changes for a possible later combined commit.
   Commit-enabled reports record every result. With --no-commit, Mort preserves
   a dirty worktree and does not create commits or add automatic-commit report
   metadata.
@@ -5746,6 +5748,21 @@ automatic_commit_task() {
   run_lifecycle "Automatic commit: created $AUTOMATIC_COMMIT_HASH - $AUTOMATIC_COMMIT_TITLE"
 }
 
+report_allows_automatic_commit_resume() {
+  resume_report=$1
+  resume_plan=$2
+  resume_task=$3
+  validate_mort_report "$resume_report" "$resume_plan" || return 1
+  [ "$MORT_REPORT_TASK" = "$resume_task" ] || return 1
+  case "$MORT_REPORT_OUTCOME" in retry|blocked) ;; *) return 1 ;; esac
+  awk -v reason="$MORT_REPORT_OUTCOME" '
+    /^## / { section = $0 }
+    section == "## Automatic Commit" && $0 == "- Result: `not attempted`" { results++ }
+    section == "## Automatic Commit" && $0 == "- Reason: `" reason "`" { reasons++ }
+    END { exit !(results == 1 && reasons == 1) }
+  ' "$resume_report"
+}
+
 follow_owner_active() {
   expected_owner=$1
   current_owner=""
@@ -5949,10 +5966,17 @@ cmd_mort() {
   validate_current_plan_contract "$plan_dir" "$mort_plan" ||
     die "unsupported Lemurs contract: $mort_plan"
   MORT_INVOCATION_WORKTREE_STATUS=$(git -C "$ROOT" status --short 2>/dev/null || true)
-  if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-    die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
-  fi
   select_task "$plan_file" || die "active plan contains no unfinished task"
+  mort_resume_report=""
+  if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    if [ "$TASK_STATUS" != blocked ] && latest_task_report "$plan_dir/runs" "$TASK_ID" &&
+       report_allows_automatic_commit_resume "$LATEST_TASK_REPORT" "$mort_plan" "$TASK_ID"; then
+      mort_resume_report=$LATEST_TASK_REPORT
+      warn "the Git worktree contains retained work for $TASK_ID; Mort will resume it and include it in the task's automatic commit"
+    else
+      die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
+    fi
+  fi
   if [ "$TASK_STATUS" = blocked ]; then
     reset_automatic_commit_result "$mort_commit"
     [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted blocked
@@ -5996,6 +6020,10 @@ cmd_mort() {
   mort_current_task=""
   mort_retry_count=0
   mort_previous_report=""
+  if [ -n "$mort_resume_report" ]; then
+    mort_current_task=$TASK_ID
+    mort_previous_report=$mort_resume_report
+  fi
 
   while :; do
     if ! select_task "$plan_file"; then
