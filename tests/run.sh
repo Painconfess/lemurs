@@ -3534,6 +3534,51 @@ test_mort_default_commits_and_opt_out() {
   assert_not_contains "$dirty_opt_out_report" '## Automatic Commit'
 }
 
+test_mort_resumes_retained_commit_work() {
+  new_repo "mort retained retry"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan retained-retry 2 || return 1
+  mkdir -p "$TEST_REPO/implementation"
+  retry_state="$TEST_HOME/retained-retry-state"
+  if env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" "$LEMURS" mort retained-retry --max-retries 0 >/dev/null 2>&1; then
+    fail "retained retry fixture unexpectedly succeeded"
+    return 1
+  fi
+  [ -n "$(git status --porcelain)" ] || fail "retry did not retain dirty task work" || return 1
+  : >"$MOCK_LOG"
+  resume_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
+    MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" "$LEMURS" mort retained-retry 2>&1) || return 1
+  assert_output_contains "$resume_output" "Mort will resume it and include it in the task's automatic commit" || return 1
+  assert_contains "$MOCK_LOG" '--- Previous Mort report ---' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/retained-retry/plan.md" 'status: completed' || return 1
+  assert_equals "$(git log -1 --format=%s)" 'Implement the second objective' || return 1
+  assert_equals "$(git log -2 --format=%s | sed -n '2p')" 'Implement the first objective' || return 1
+  [ -z "$(git status --porcelain)" ] || fail "resumed retry left task work uncommitted" || return 1
+
+  new_repo "mort retained blocker"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan retained-blocker || return 1
+  blocked_file="$TEST_REPO/blocked-implementation.txt"
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_IMPLEMENT_FILE="$blocked_file" \
+    "$LEMURS" mort retained-blocker >/dev/null 2>&1; then
+    fail "retained blocker fixture unexpectedly succeeded"
+    return 1
+  fi
+  env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice retained-blocker >/dev/null || return 1
+  blocked_resume_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_IMPLEMENT_FILE="$blocked_file" \
+    "$LEMURS" mort retained-blocker 2>&1) || return 1
+  assert_output_contains "$blocked_resume_output" "Mort will resume it and include it in the task's automatic commit" || return 1
+  assert_equals "$(git log -1 --format=%s)" 'Implement the first objective' || return 1
+  git ls-files --error-unmatch blocked-implementation.txt >/dev/null 2>&1 ||
+    fail "resumed blocker work was not committed" || return 1
+  [ -z "$(git status --porcelain)" ] || fail "resumed blocker left task work uncommitted"
+}
+
 test_mort_commit_nonattempts_and_failures() {
   new_repo "mort-commit-nonattempts"
   cd "$TEST_REPO" || return 1
@@ -6816,6 +6861,7 @@ run_test "lifecycle telemetry groups numbers and omits only unavailable context"
 run_test "Mort repository learnings are required and persist across direct and Julien outcomes" test_mort_repository_learnings_contract_and_reports
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "Mort commits successful tasks by default and --no-commit opts out" test_mort_default_commits_and_opt_out
+run_test "Mort resumes retained commit-enabled retry and blocker work" test_mort_resumes_retained_commit_work
 run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
