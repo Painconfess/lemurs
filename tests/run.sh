@@ -754,8 +754,12 @@ if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
   printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
 fi
 if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
+  selected_plan=$(printf '%s\n' "$prompt" | awk '
+    /^--- Active plan ---$/ { active = 1; next }
+    active && /^name: / { print substr($0, 7); exit }
+  ')
   mkdir -p "$MOCK_IMPLEMENT_DIR"
-  printf '%s\n' implemented >"$MOCK_IMPLEMENT_DIR/$selected_task.txt"
+  printf 'implemented %s\n' "$selected_plan" >"$MOCK_IMPLEMENT_DIR/$selected_task.txt"
 fi
 
 codex_nested=0
@@ -909,14 +913,14 @@ fi
 git_operation=""
 for git_argument in "$@"; do
   case "$git_argument" in
-    add|commit) git_operation=$git_argument; break ;;
+    add|commit|diff) git_operation=$git_argument; break ;;
   esac
 done
 
 mock_git_phase=${MOCK_GIT_FAIL_PHASE:-}
 mock_git_should_fail=0
 case "$mock_git_phase:$git_operation" in
-  staging:add|commit:commit) mock_git_should_fail=1 ;;
+  staging:add|inspection:diff|commit:commit) mock_git_should_fail=1 ;;
 esac
 if [ "$mock_git_should_fail" -eq 1 ] && [ -n "${MOCK_GIT_FAIL_ONCE_FILE:-}" ]; then
   if [ -e "$MOCK_GIT_FAIL_ONCE_FILE" ]; then
@@ -3487,6 +3491,22 @@ test_mort_default_commits_and_opt_out() {
   assert_contains "$first_report" 'Title: `Implement the first objective`' || return 1
   assert_contains "$second_report" "Hash: \`$second_hash\`" || return 1
 
+  activate_plan commit-empty || return 1
+  empty_before=$(git rev-list --count HEAD) || return 1
+  empty_head=$(git rev-parse HEAD) || return 1
+  empty_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort commit-empty) || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$empty_before" || return 1
+  assert_output_contains "$empty_output" 'Automatic commit: not attempted; no changes' || return 1
+  empty_report=$(find "$TEST_REPO/.lemurs/plans/commit-empty/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$empty_report" 'Result: `not attempted`' || return 1
+  assert_contains "$empty_report" 'Reason: `no changes`' || return 1
+  assert_not_contains "$empty_report" '- Hash:' || return 1
+  assert_not_contains "$empty_report" '- Title:' || return 1
+  empty_checkpoint="$TEST_REPO/.lemurs/plans/commit-empty/history/completion.md"
+  assert_contains "$empty_checkpoint" "Git HEAD: \`$empty_head\`" || return 1
+  assert_contains "$empty_checkpoint" 'Completing report:' || return 1
+  assert_not_contains "$empty_checkpoint" '- Commit:' || return 1
+
   activate_plan blocked-commit || return 1
   commit_count=$(git rev-list --count HEAD) || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort blocked-commit >/dev/null 2>&1; then
@@ -3555,14 +3575,16 @@ test_mort_commit_nonattempts_and_failures() {
   activate_plan commit-interactive || return 1
   confirmation_baseline=$(mock_provider_done_count)
   interactive_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort commit-interactive --interactive) || return 1
+    env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/interactive-implementation.txt" \
+      "$LEMURS" mort commit-interactive --interactive) || return 1
   assert_output_contains "$interactive_output" "Automatic commit: created" || return 1
   interactive_report=$(find "$TEST_REPO/.lemurs/plans/commit-interactive/runs" -type f -name '*-T001*.md' | sed -n '1p')
   assert_contains "$interactive_report" 'Result: `created`' || return 1
 
   activate_plan commit-one-task 2 || return 1
   one_task_before=$(git rev-list --count HEAD) || return 1
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort commit-one-task --one-task >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_IMPLEMENT_FILE="$TEST_REPO/one-task-implementation.txt" \
+    "$LEMURS" mort commit-one-task --one-task >/dev/null || return 1
   assert_equals "$(git rev-list --count HEAD)" "$((one_task_before + 1))" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/commit-one-task/plan.md" 'status: active' || return 1
   one_task_report=$(find "$TEST_REPO/.lemurs/plans/commit-one-task/runs" -type f -name '*-T001*.md' | sed -n '1p')
@@ -3591,6 +3613,21 @@ test_mort_commit_nonattempts_and_failures() {
   assert_contains "$staging_report" 'Phase: `staging`' || return 1
   assert_contains "$staging_report" '    mock git staging stdout' || return 1
   assert_contains "$staging_report" '    mock git staging diagnostic' || return 1
+
+  new_repo "mort-inspection-failure"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan inspection-failure || return 1
+  inspection_output="$TEST_HOME/inspection.out"
+  env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/implementation.txt" MOCK_GIT_FAIL_PHASE=inspection \
+    "$LEMURS" mort inspection-failure >"$inspection_output" 2>&1 || return 1
+  assert_contains "$inspection_output" 'Automatic commit: failed during inspection; task remains done' || return 1
+  assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+  [ -n "$(git diff --cached --name-only)" ] || fail "inspection failure did not retain staged changes" || return 1
+  inspection_report=$(find "$TEST_REPO/.lemurs/plans/inspection-failure/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$inspection_report" 'Phase: `inspection`' || return 1
+  assert_contains "$inspection_report" '    mock git inspection diagnostic' || return 1
 
   new_repo "mort-combined-commit"
   cd "$TEST_REPO" || return 1
@@ -4772,9 +4809,14 @@ test_julien_commit_workflows() {
 
   activate_plan julien-empty || return 1
   empty_before=$(git rev-list --count HEAD)
-  env HOME="$TEST_HOME" "$LEMURS" julien julien-empty >/dev/null || return 1
-  assert_equals "$(git rev-list --count HEAD)" "$((empty_before + 1))" || return 1
-  assert_equals "$(git show --format= --name-only HEAD | sed -n '/./p' | wc -l | tr -d ' ')" 0 || return 1
+  empty_output=$(env HOME="$TEST_HOME" "$LEMURS" julien julien-empty) || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$empty_before" || return 1
+  assert_output_contains "$empty_output" 'Automatic commit: not attempted; no changes' || return 1
+  empty_report=$(find "$TEST_REPO/.lemurs/plans/julien-empty/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$empty_report" 'Result: `not attempted`' || return 1
+  assert_contains "$empty_report" 'Reason: `no changes`' || return 1
+  assert_not_contains "$empty_report" '- Hash:' || return 1
+  assert_not_contains "$empty_report" '- Title:' || return 1
 
   activate_plan julien-retry-commit || return 1
   retry_state="$TEST_HOME/julien-retry-state"
@@ -6172,7 +6214,8 @@ test_completion_commits_drift_and_current_retrospective() {
   init_repo || return 1
   prepare_commit_repo || return 1
   activate_plan committed-completion || return 1
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort committed-completion --autonomous >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_IMPLEMENT_FILE="$TEST_REPO/completed-implementation.txt" \
+    "$LEMURS" mort committed-completion --autonomous >/dev/null || return 1
   checkpoint="$TEST_REPO/.lemurs/plans/committed-completion/history/completion.md"
   assert_contains "$checkpoint" 'Worktree: `clean`' || return 1
   assert_contains "$checkpoint" '- Commit: `' || return 1
