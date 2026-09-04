@@ -5518,6 +5518,7 @@ test_retrospective_selection_options_and_prompt() {
   assert_contains "$MOCK_LOG" "Run only focused checks needed" || return 1
   assert_contains "$MOCK_LOG" "Never create, activate, or edit a follow-up plan" || return 1
   assert_contains "$MOCK_LOG" "ask the user explicitly to approve" || return 1
+  assert_contains "$MOCK_LOG" "keep it exact and standalone even when the user also asks you to apply the candidate" || return 1
 
   if HOME="$TEST_HOME" "$LEMURS" maurice active-plan --retro >/dev/null 2>&1; then
     fail "retrospective accepted an active plan"
