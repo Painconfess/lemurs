@@ -6218,20 +6218,6 @@ cmd_mort() {
     mort_launch_reasoning_effort=$mort_reasoning_effort
     mort_reasoning_effort_display=$mort_reasoning_effort
   fi
-  resolve_autonomous_role_runtime "$mort_julien_agent" "$mort_julien_model" "$mort_julien_effort"
-  mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT
-  mort_julien_model_display=$ROLE_MODEL_DISPLAY
-  mort_julien_effort_display=$ROLE_EFFORT_DISPLAY
-  if [ -n "$mort_maurice_agent" ]; then
-    resolve_autonomous_role_runtime "$mort_maurice_agent" "$mort_maurice_model" "$mort_maurice_effort"
-    mort_maurice_launch_effort=$ROLE_LAUNCH_EFFORT
-    mort_maurice_model_display=$ROLE_MODEL_DISPLAY
-    mort_maurice_effort_display=$ROLE_EFFORT_DISPLAY
-  else
-    mort_maurice_launch_effort=default
-    mort_maurice_model_display="not configured"
-    mort_maurice_effort_display="not configured"
-  fi
   plan_dir="$ROOT/.lemurs/plans/$mort_plan"
   plan_file="$plan_dir/plan.md"
   [ -f "$plan_file" ] || die "plan not found: $mort_plan"
@@ -6285,6 +6271,20 @@ cmd_mort() {
     say "Mort outcome: blocked"
     say "Report: $LAST_REPORT"
     return 1
+  fi
+  resolve_autonomous_role_runtime "$mort_julien_agent" "$mort_julien_model" "$mort_julien_effort"
+  mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT
+  mort_julien_model_display=$ROLE_MODEL_DISPLAY
+  mort_julien_effort_display=$ROLE_EFFORT_DISPLAY
+  if [ -n "$mort_maurice_agent" ]; then
+    resolve_autonomous_role_runtime "$mort_maurice_agent" "$mort_maurice_model" "$mort_maurice_effort"
+    mort_maurice_launch_effort=$ROLE_LAUNCH_EFFORT
+    mort_maurice_model_display=$ROLE_MODEL_DISPLAY
+    mort_maurice_effort_display=$ROLE_EFFORT_DISPLAY
+  else
+    mort_maurice_launch_effort=default
+    mort_maurice_model_display="not configured"
+    mort_maurice_effort_display="not configured"
   fi
   if [ "$mort_commit" -eq 0 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     warn "the Git worktree is dirty; Mort will preserve existing changes"

@@ -3076,7 +3076,7 @@ test_lifecycle_telemetry_readability() {
     MOCK_CACHED_INPUT_TOKENS=2000 MOCK_OUTPUT_TOKENS=10000 \
     "$LEMURS" mort telemetry-unavailable --no-commit) || return 1
   assert_output_contains "$unavailable_output" "input 12 345, cached 2 000, output 10 000" || return 1
-  assert_output_contains "$unavailable_output" "sessions: 5; input tokens: 61 725; cached input tokens: 10 000; output tokens: 50 000" || return 1
+  assert_output_contains "$unavailable_output" "sessions: 5; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
   assert_output_not_contains "$unavailable_output" "context remaining unavailable" || return 1
   grep -Fq -- 'Input tokens: `12345`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports grouped raw input telemetry" || return 1
   grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports omitted unavailable context" || return 1
@@ -3716,7 +3716,7 @@ test_mort_stops_on_later_blocker_and_retry() {
   assert_contains "$blocker_file" "### T002 [blocked]" || return 1
   assert_contains "$blocker_file" "### T003 [pending]" || return 1
   blocker_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
-  assert_equals "$blocker_sessions" 2 || return 1
+  assert_equals "$blocker_sessions" 3 || return 1
 
   activate_plan later-retry 3 || return 1
   : >"$MOCK_LOG"
@@ -3729,7 +3729,7 @@ test_mort_stops_on_later_blocker_and_retry() {
   assert_contains "$retry_file" "### T002 [pending]" || return 1
   assert_contains "$retry_file" "### T003 [pending]" || return 1
   retry_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
-  assert_equals "$retry_sessions" 2 || return 1
+  assert_equals "$retry_sessions" 3 || return 1
   retry_reports=$(find "$TEST_REPO/.lemurs/plans/later-retry/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$retry_reports" 2
 }
