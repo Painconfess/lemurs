@@ -220,9 +220,41 @@ def handoffs():
     assert "T002 [pending]" in planfile(client, "client").read_text()
     assert "Work only on client T002" not in LOG.read_text()
     unlocked(client, "client")
-    run(source, "mort", "api", "--no-commit", env={"MOCK_KNOWLEDGE_ACTION": "replace", "MOCK_KNOWLEDGE_CONTENT": "Disposable knowledge candidate"})
+    incoming = client / "setup-question.md"
+    incoming.write_text("Does the client need a seeded tenant before integration?\n")
+    incoming_id = run(client, "messages", "send", "backend", "api", "julien", "--from-plan", "client", "--subject", "Setup question", "--body-file", str(incoming)).strip()
+    provisional = source / "provisional.md"
+    provisional.write_text("Provisional finding: restarting should seed the tenant.\n")
+    process, release = waiting(source, "api", "mort", MOCK_STATE_DIR=str(BASE / "review-state"), MOCK_REVIEW_SEQUENCE="revise,approve", MOCK_MESSAGE_BIN=BINARY, MOCK_MESSAGE_CHECKPOINT="Execute exactly this one task in a fresh", MOCK_MESSAGE_PEER="client", MOCK_MESSAGE_PLAN="client", MOCK_MESSAGE_ROLE="mort", MOCK_MESSAGE_BODY=str(provisional), MOCK_KNOWLEDGE_ACTION="replace", MOCK_KNOWLEDGE_CONTENT="Disposable knowledge candidate")
+    try:
+        provisional_path, provisional_record = next((path, item) for path, item in records(source, "message") if item["from_role"] == "mort")
+        provisional_bytes = provisional_path.read_bytes()
+        assert not records(source, "reviewed")
+        assert provisional_path.stem in run(client, "messages", "inbox", "client", "mort")
+    finally:
+        finish(process, release, 0)
+    mort_messages = [(path, item) for path, item in records(source, "message") if item["from_role"] == "mort"]
+    assert len(mort_messages) == 2
+    assert all(not item["proof"] for _, item in mort_messages)
+    inbox = run(client, "messages", "inbox", "client", "mort")
+    assert all(path.stem in inbox for path, _ in mort_messages)
+    assert provisional_record["body"] in run(client, "messages", "show", provisional_path.stem)
+    assert provisional_path.read_bytes() == provisional_bytes
+    assert (planfile(client, "client").parent / "messages" / provisional_path.name).read_bytes() == provisional_bytes
     assert len(records(source, "reviewed")) == 1
-    original = records(source, "reviewed")[0][0].read_bytes()
+    reviewed_path, reviewed = records(source, "reviewed")[0]
+    original = reviewed_path.read_bytes()
+    evidence = {item["path"]: item["content"] for item in reviewed["evidence"]}
+    assert not any(path.startswith(".lemurs/messages/outbox/") for path in evidence), "unreviewed outbound messages leaked into the reviewed handoff"
+    source_plan = planfile(source, "api").parent
+    reports = list((source_plan / "runs").glob("*-T001*.md"))
+    assert len(reports) == 2
+    reviews = list((source_plan / "reviews").glob("*-T001-review*.md"))
+    assert len(reviews) == 2 and any("## Outcome\n\nrevise\n" in path.read_text() for path in reviews)
+    assert "## Outcome\n\napprove\n" in evidence[reviewed["proof"]["review"]]
+    retained = source_plan / "messages" / f"{incoming_id}.md"
+    for path in [source / reviewed["proof"]["snapshot"], source / "backend-setup.md", source / reviewed["proof"]["review"], retained] + reports:
+        assert evidence[str(path.relative_to(source))] == path.read_text()
     (source / "backend-setup.md").write_text("Mutable document now omits the pitfall.\n")
     (source / ".lemurs/knowledge.md").write_text("No setup knowledge here.\n")
     LOG.write_text("")
