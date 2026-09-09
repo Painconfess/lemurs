@@ -1477,7 +1477,8 @@ test_command_specific_help() {
   assert_output_not_contains "$mort_help" "--commit" || return 1
   assert_output_contains "$mort_help" "task-title commit only after Julien approves" || return 1
   assert_output_contains "$mort_help" "executes every remaining task in order" || return 1
-  assert_output_contains "$mort_help" "requires a clean worktree" || return 1
+  assert_output_contains "$mort_help" "accepts a dirty worktree" || return 1
+  assert_output_contains "$mort_help" "Existing changes may be included" || return 1
   assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
   assert_output_contains "$follow_help" "JSON events, hidden reasoning, and thinking content are never" || return 1
   assert_output_contains "$follow_help" "messages are written to stderr" || return 1
@@ -3966,19 +3967,25 @@ test_mort_default_commits_and_opt_out() {
   write_active_plan dirty-commit 2026-07-17T12:00:00Z
   printf '%s\n' unrelated >"$TEST_REPO/unrelated.txt"
   : >"$MOCK_LOG"
-  if dirty_default_output=$(HOME="$TEST_HOME" "$LEMURS" mort dirty-commit 2>&1); then
-    fail "default commits accepted a dirty worktree"
-    return 1
-  fi
-  assert_output_contains "$dirty_default_output" "commit or stash changes, or use --no-commit" || return 1
-  assert_not_contains "$MOCK_LOG" "PROVIDER="
-
   dirty_commit_count=$(git rev-list --count HEAD) || return 1
-  dirty_opt_out_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort dirty-commit --no-commit 2>&1) || return 1
+  dirty_default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort dirty-commit 2>&1) || return 1
+  assert_output_contains "$dirty_default_output" "the Git worktree is dirty before T001" || return 1
+  assert_contains "$MOCK_LOG" "PROVIDER=" || return 1
+  assert_equals "$(git rev-list --count HEAD)" "$((dirty_commit_count + 1))" || return 1
+  git ls-files --error-unmatch unrelated.txt >/dev/null 2>&1 ||
+    fail "the existing dirty-worktree change was not committed" || return 1
+  [ -z "$(git status --porcelain)" ] || fail "dirty default execution left changes uncommitted" || return 1
+
+  activate_plan dirty-no-commit || return 1
+  printf '%s\n' preserved >"$TEST_REPO/preserved.txt"
+  : >"$MOCK_LOG"
+  dirty_commit_count=$(git rev-list --count HEAD) || return 1
+  dirty_opt_out_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort dirty-no-commit --no-commit 2>&1) || return 1
   assert_output_contains "$dirty_opt_out_output" "the Git worktree is dirty; Mort will preserve existing changes" || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=" || return 1
   assert_equals "$(git rev-list --count HEAD)" "$dirty_commit_count" || return 1
-  dirty_opt_out_report=$(find "$TEST_REPO/.lemurs/plans/dirty-commit/runs" -type f -name '*-T001*.md' | sed -n '1p')
+  assert_contains "$TEST_REPO/preserved.txt" "preserved" || return 1
+  dirty_opt_out_report=$(find "$TEST_REPO/.lemurs/plans/dirty-no-commit/runs" -type f -name '*-T001*.md' | sed -n '1p')
   assert_not_contains "$dirty_opt_out_report" '## Automatic Commit'
 }
 
