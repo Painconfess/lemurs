@@ -80,6 +80,14 @@ for argument in "$@"; do
   esac
 done
 [ -n "$prompt" ] || prompt=$visible_prompt
+if [ "$provider" = codex ]; then
+  mock_sandbox=0
+  mock_auto_review=0
+  for argument in "$@"; do
+    case "$argument" in --sandbox) mock_sandbox=1 ;; --approve-for-me) mock_auto_review=1 ;; esac
+  done
+  [ "$mock_sandbox:$mock_auto_review" != 1:1 ] || { printf '%s\n' '--sandbox conflicts with --approve-for-me' >&2; exit 95; }
+fi
 if [ -n "${MOCK_EXPECT_ROOTS:-}" ]; then
   actual_roots=none
   previous_argument=""
@@ -94,12 +102,12 @@ if [ -n "${MOCK_EXPECT_ROOTS:-}" ]; then
   [[ "$prompt" == *'Configuration source:'* ]] || exit 94
   [[ "$prompt" == *'Launch permission mode:'* ]] || exit 94
   if [ "$provider" = codex ]; then
-    [[ " $* " == *' --sandbox workspace-write '* ]] || exit 95
     [[ " $* " == *' sandbox_workspace_write.network_access=true '* ]] || exit 95
     if [ "$structured_output" -eq 1 ]; then
       [[ " $* " == *' --approve-for-me '* ]] || exit 95
       [[ " $* " == *' approval_policy=on-request '* ]] || exit 95
     else
+      [[ " $* " == *' --sandbox workspace-write '* ]] || exit 95
       [[ " $* " != *' --approve-for-me '* ]] || exit 95
     fi
   elif [ "$structured_output" -eq 1 ] || [[ "$prompt" != *'--- Selected task ---'* ]]; then
@@ -1849,7 +1857,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --autonomous --model o3 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
-  assert_contains "$MOCK_LOG" "--sandbox workspace-write" || return 1
+  assert_contains "$MOCK_LOG" "--approve-for-me" || return 1
 
   write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
@@ -1966,7 +1974,7 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort julien-roots --autonomous --no-commit >/dev/null || return 1
   root_launches=$(grep -c -- "--add-dir $TEST_TMP/android state" "$MOCK_LOG")
   assert_equals "$root_launches" 3 || return 1
-  assert_contains "$MOCK_LOG" '--sandbox workspace-write' || return 1
+  assert_contains "$MOCK_LOG" '--approve-for-me' || return 1
 
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new permissions-guidance >/dev/null || return 1
@@ -3192,7 +3200,7 @@ test_quota_mort_waits() {
     assert_equals "$(grep -c '^QUOTA_SESSION=TASK:' "$MOCK_LOG")" 1 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=FINAL:' "$MOCK_LOG")" 1 || return 1
     if [ "$provider" = codex ]; then
-      quota_args="ARGS=exec --json --model mock-high-model -c model_reasoning_effort=high --sandbox workspace-write -c sandbox_workspace_write.network_access=true --approve-for-me -c approval_policy=on-request --add-dir $TEST_REPO/quota-writable"
+      quota_args="ARGS=exec --json --model mock-high-model -c model_reasoning_effort=high -c sandbox_workspace_write.network_access=true --approve-for-me -c approval_policy=on-request --add-dir $TEST_REPO/quota-writable"
     else
       quota_args="ARGS=--output-format stream-json --verbose --permission-mode auto --model mock-high-model --effort high --add-dir $TEST_REPO/quota-writable"
     fi
