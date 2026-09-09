@@ -101,6 +101,10 @@ if [ -n "${MOCK_EXPECT_ROOTS:-}" ]; then
   [[ "$prompt" == *"Project writable_roots: $MOCK_EXPECT_ROOTS"* ]] || exit 94
   [[ "$prompt" == *'Configuration source:'* ]] || exit 94
   [[ "$prompt" == *'Launch permission mode:'* ]] || exit 94
+  [[ "$prompt" == *'For every failed path probe, report the actual working directory, absolute path, command, and exact diagnostic.'* ]] || exit 94
+  [[ "$prompt" == *'A failed existence check alone does not establish denied access.'* ]] || exit 94
+  [[ "$prompt" == *'only for a denied write requiring an extra root outside the already-writable repository'* ]] || exit 94
+  [[ "$prompt" != *'replacement for missing directories'* ]] || exit 94
   if [ "$provider" = codex ]; then
     [[ " $* " == *' sandbox_workspace_write.network_access=true '* ]] || exit 95
     if [ "$structured_output" -eq 1 ]; then
@@ -1998,6 +2002,51 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   HOME="$TEST_HOME" "$LEMURS" config set writable-roots none >/dev/null || return 1
   export MOCK_EXPECT_ROOTS=none
   complete_plan shared-none || return 1
+}
+
+test_task_commit_ownership_and_path_probe_guidance() {
+  for provider in codex claude; do
+    new_repo "commit guidance $provider"
+    cd "$TEST_REPO" || return 1
+    guidance_root=$(pwd -P)
+    init_repo || return 1
+    for role in maurice mort julien; do
+      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
+    done
+    printf '%s\n' original >tracked.txt
+    git add tracked.txt || return 1
+    prepare_commit_repo || return 1
+    activate_plan commit-guidance || return 1
+    assert_contains "$MOCK_LOG" 'Task approaches must not instruct Mort to commit' || return 1
+    assert_contains "$MOCK_LOG" 'Task verification must inspect those changes before approval' || return 1
+    assert_contains "$MOCK_LOG" 'Never propose a grant merely because a directory is absent' || return 1
+
+    # Put the reported legacy wording in the task supplied to execution.
+    guidance_plan="$TEST_REPO/.lemurs/plans/commit-guidance/plan.md"
+    sed -e 's/  - Extend the existing component boundary, then connect the dependent behavior./  - Commit tracked.txt and docs\/T001.txt together in a single task commit./' \
+      -e 's/^- Verify: .*/- Verify: git log -1 --stat -- docs\/T001.txt/' \
+      "$guidance_plan" >"$guidance_plan.tmp" || return 1
+    mv "$guidance_plan.tmp" "$guidance_plan" || return 1
+    mkdir docs || return 1
+    cd docs || return 1
+    : >"$MOCK_LOG"
+    env HOME="$TEST_HOME" MOCK_EXPECT_ROOTS=none MOCK_OUTCOME=done \
+      MOCK_IMPLEMENT_FILE="$TEST_REPO/tracked.txt" MOCK_IMPLEMENT_DIR="$TEST_REPO/docs" \
+      "$LEMURS" mort commit-guidance --autonomous --one-task >/dev/null || return 1
+    assert_contains "$MOCK_LOG" 'Commit tracked.txt and docs/T001.txt together' || return 1
+    assert_contains "$MOCK_LOG" 'By default, Lemurs creates one commit per task with changes' || return 1
+    assert_contains "$MOCK_LOG" 'Do not block or request a user decision solely because the task instructs a commit.' || return 1
+    assert_contains "$MOCK_LOG" "Task review precedes Lemurs' automatic commit." || return 1
+    assert_contains "$MOCK_LOG" 'Defer commit-history checks until after Lemurs creates the commit' || return 1
+    assert_contains "$MOCK_LOG" 'With `--no-commit`, leave committing to the user instead.' || return 1
+    assert_contains "$MOCK_LOG" "Repository root: $guidance_root" || return 1
+    assert_contains "$MOCK_LOG" 'An absent output or cache directory that normal authorized tooling creates is not a blocker by itself.' || return 1
+    assert_equals "$(git rev-list --count HEAD)" 2 || return 1
+    assert_equals "$(git diff-tree --no-commit-id --name-only -r HEAD)" $'docs/T001.txt\ntracked.txt' || return 1
+    [ -z "$(git status --porcelain)" ] || fail 'automatic task commit left changes behind' || return 1
+    guidance_report=$(find "$TEST_REPO/.lemurs/plans/commit-guidance/runs" -name '*.md' | head -1)
+    assert_contains "$guidance_report" 'Reason: `awaiting Julien review`' || return 1
+  done
 }
 
 test_shared_permission_failures() {
@@ -6072,6 +6121,7 @@ run_test "repository knowledge spans direct and autonomous Maurice workflows" te
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort models reach every launch path without affecting Maurice" test_mort_model_launch_paths_and_maurice_isolation
 run_test "shared writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
+run_test "task commit ownership and path probe guidance reach planning execution and review" test_task_commit_ownership_and_path_probe_guidance
 run_test "shared permissions stop denied required checks without retries or bypass" test_shared_permission_failures
 run_test "Julien integrity protects implementation and control state while allowing verification artifacts" test_julien_review_integrity
 run_test "Julien supports checkout-local TMPDIR without ignoring source changes" test_julien_local_tmpdir_integrity
