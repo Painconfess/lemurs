@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -136,6 +137,27 @@ def messaging():
     active(client, "client")
     run(source, "config", "connect", "client", str(client))
     source_id = checkout(source)
+    # A contender must wait through the owner's empty/partial initialization window.
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("coordination", Path(BINARY).parent.parent / "lib/coordination.py")
+    coordination = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(coordination)
+    lock = source / ".lemurs/.messages.lock"
+    lock.mkdir()
+    owner = lock / "owner"
+    owner.write_text("")
+    def finish_initializing():
+        time.sleep(0.05)
+        owner.write_text(f"{os.getpid()} {'1' * 32}")
+        time.sleep(0.05)
+        owner.unlink()
+        lock.rmdir()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        initialized = executor.submit(finish_initializing)
+        with coordination.mailbox(source):
+            assert owner.read_text().startswith(str(os.getpid()) + " ")
+        initialized.result()
+    assert not lock.exists()
     run(source, "config", "connect", "client", str(client))
     assert checkout(source) == source_id
     assert "api [active]" in run(client, "list-plans", "--connected", "backend")
