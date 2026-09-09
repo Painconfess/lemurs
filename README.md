@@ -26,7 +26,7 @@ lemurs --version
 
 ### Upgrading to 2.0
 
-Lemurs 2.0 is a deliberate current-contract cutoff. Operational workflows accept only schema-2 plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
+Lemurs 2.0 is a deliberate current-contract cutoff. Operational workflows accept schema-2 plans and schema-3 coordinated plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
 
 Explicitly selecting an unsupported plan for Maurice, Mort, restart, or retrospective work fails before plan mutation or provider launch. `--latest` and operational choosers ignore unsupported plans. `list-plans` identifies them as `[unsupported]`, while an explicit `delete-plan PLAN` can still remove them.
 
@@ -317,7 +317,7 @@ Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable reposi
 TTY decoration is conservative. Capable UTF-8 terminals may receive restrained
 color and status symbols; `NO_COLOR`, redirected output, `TERM=dumb`, and
 non-UTF-8 locales use deterministic ASCII with no ANSI control sequences. The
-installation remains dependency-free beyond Bash and awk: `install.sh` installs
+ordinary schema-2 workflow still uses Bash and awk; project coordination additionally requires Python 3. `install.sh` installs
 the executable, built-in instructions, and bundled JSONL decoder under
 `share/lemurs/`.
 
@@ -396,3 +396,43 @@ and watches the exact dispatched run and shows failed-step logs on failure.
 Run relevant focused checks manually in Windows Git Bash after installation
 changes or Windows-specific work. Linux compatibility is best-effort; no
 multi-platform CI matrix is maintained.
+
+
+## Connected local projects
+
+Coordination supports initialized Git checkouts on the same machine and requires Python 3 (standard library only). Connect once from either project; the command explicitly records both directions, pins stable checkout identities, and rejects ambiguous aliases:
+
+```bash
+lemurs config connect backend /absolute/path/to/backend --as client
+lemurs config connections
+lemurs list-plans --connected backend
+```
+
+The reciprocal alias defaults to the current directory's basename. Use `--as` when it is unsuitable or ambiguous. Connections live under `.lemurs/connections/`, with the checkout identity in `.lemurs/project.json`; copying or moving these identity records to a different root is rejected. Connecting grants no new permissions. `lemurs config disconnect backend` removes the local edge, disabling delivery in both directions while preserving history. A partly configured pair is inactive until an explicit reconnect completes both directions. On non-POSIX systems, recover a stale mailbox lock only after confirming its recorded owner has exited.
+
+```bash
+lemurs messages send backend accounts maurice --from-plan registration \
+  --subject 'Account setup question' --body-file question.md --evidence client-check.md
+lemurs messages inbox registration maurice
+lemurs messages show MESSAGE-ID
+lemurs messages reply MESSAGE-ID --body-file answer.md --evidence local-check.md
+lemurs messages reply HANDOFF-MESSAGE-ID --correction \
+  --body-file correction.md --evidence reproduction.md
+```
+
+Address an exact peer, plan, and role (`maurice`, `mort`, `julien`, or `all`). Agent sessions supply their sender plan, role, and session identity; manual sends use `--from-plan`. Evidence paths are relative to the sender checkout, and `--evidence` can be repeated. `--body-file -` reads standard input. Messages are immutable Markdown records with IDs derived from the SHA256 of their canonical records under `.lemurs/messages/outbox/`. Publication uses a separate short mailbox lock and an atomic link; sending writes only to the sender repository and works while execution or planning locks are held. A message including embedded evidence may be at most 4 MiB; provide focused evidence files when a source is larger.
+
+Inbox copies addressed messages into `.lemurs/plans/PLAN/messages/` and labels them as attention for the selected role or retained evidence for other roles. Each new role session reads those copies and current peer outboxes. Maurice refreshes at planning checkpoints and before approval, so parallel conversations can exchange context. Idle recipients can read messages later. Copies survive in restart archives and retain the message body, original provenance, and source evidence even if a knowledge candidate is discarded or an upstream document changes. Messages remain fallible context; they cannot approve work, grant permissions, or expand a plan's scope. Julien's integrity check permits only valid immutable message additions and exact incoming copies; existing evidence and control state remain protected.
+
+For execution dependencies, ask Maurice to create an approved schema-3 plan or revise an existing plan to schema 3. Ordinary schema-2 plans remain supported; older binaries reject coordinated plans. The [schema-3 format](instructions/plan.md#project-coordination-schema-3) defines `## Handoffs`, task `Produces`, and task `Requires` entries such as:
+
+```markdown
+- Requires:
+  - backend/0123456789abcdef0123456789abcdef/accounts/account-api@1 reviewed
+```
+
+Use the exact checkout ID from `config connections`. `spec` requires an approved specification; `reviewed` requires a Julien-approved producing task in the current source execution. Lemurs publishes these readiness handoffs from approved snapshots and reviews; an ordinary message or proposal cannot satisfy a prerequisite. Handoffs carry the contract, prerequisites, pitfalls, environment and commands, verification limits, and frozen source-qualified evidence. Implementation handoffs include execution reports and the independent review. Julien checks whether the declared recipient can use the complete handoff, including setup pitfalls known only to the source project.
+
+Missing readiness exits with status **2**, keeps the affected task pending, retains work, releases locks, and consumes no retry. Independent earlier tasks may run in existing file order. Checks repeat at task/review boundaries and final completion. A source restart invalidates its old implementation readiness; dependency cycles, stale identities, missing sources, malformed evidence, and superseded revisions produce diagnostics. Users choose project launch order and when to resume Mort; Lemurs does not start another project's agents or infrastructure.
+
+Material corrections, including prerequisite changes with an unchanged API, supersede the handoff. Preserve old definitions and introduce a higher handoff revision through Maurice/Julien replanning; new consequential decisions require user approval. Completed tasks stay immutable. Add an approved corrective task when completed work needs a newer prerequisite; its later requirement for the same source handoff at the same or stronger readiness level governs final completion while the historical task and evidence remain available. Recipients verify applicability locally, and Maurice/Mort may retain verified durable local implications through their existing knowledge candidates. Reviewed implementation does not imply deployment or a running backend: those need explicit deliverables and verification.

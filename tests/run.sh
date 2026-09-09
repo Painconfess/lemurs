@@ -253,6 +253,11 @@ mutate_private_guidance() {
 
 mutate_private_guidance
 
+if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT:-never}"* ]]; then
+  "$MOCK_MESSAGE_BIN" messages send "$MOCK_MESSAGE_PEER" "$MOCK_MESSAGE_PLAN" "$MOCK_MESSAGE_ROLE" \
+    --subject 'Scoped review finding' --body-file "$MOCK_MESSAGE_BODY" || exit 96
+fi
+
 case "$prompt" in
   *"--- Julien "*" review ---"*)
     if [ -n "${MOCK_JULIEN_FILE:-}" ] &&
@@ -6042,6 +6047,17 @@ run_test() {
     printf '  FAIL\n'
   fi
 }
+
+test_coordination() {
+  python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
+}
+
+run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
+run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
+run_test "coordination corrections revisions and dependency cycles" test_coordination corrections
+run_test "coordination rechecks task review and final boundaries after restart" test_coordination boundaries
+run_test "coordination integrity permits messages and protects immutable evidence" test_coordination integrity
+run_test "coordination schema compatibility and missing essential context" test_coordination compatibility
 
 run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
 run_test "remote test runner rejects unsafe snapshots and publishes only with explicit consent" test_remote_runner_preflight_and_publication

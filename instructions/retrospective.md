@@ -30,3 +30,6 @@ Maintain these sections in order:
 Preserve `lemurs`, `plan`, and `created` frontmatter exactly. Lemurs owns timestamps. Keep status `draft` throughout evidence review and discussion. Ask the user explicitly to approve the complete report and only after that in-session approval set status to `completed`. Ensure the body verdict and confidence agree with frontmatter. If approval is not given, leave the resumable draft in place.
 
 Do not retain or reproduce provider transcripts, narration, tool streams, hidden reasoning, or a general invocation journal.
+
+
+When coordination context is supplied, use its message commands to refresh retained plan evidence or send relevant findings and evidence-backed corrections to connected projects, including explicit user requests. This is the narrow exception to the file-edit restrictions above. Preserve the completed execution verdict boundary; messages never authorize follow-up work, approve a plan, or grant permissions. Existing retained evidence is immutable and remains audited.
