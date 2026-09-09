@@ -66,7 +66,7 @@ for argument in "$@"; do
     continue
   fi
   case "$argument" in
-    --permission-mode) permission_mode_next=1; continue ;;
+    --permission-mode|--sandbox|--add-dir|--model|--effort) permission_mode_next=1; continue ;;
     -c|--append-system-prompt)
       hidden_prompt_next=1
       hidden_prompt_option=$argument
@@ -80,6 +80,35 @@ for argument in "$@"; do
   esac
 done
 [ -n "$prompt" ] || prompt=$visible_prompt
+if [ -n "${MOCK_EXPECT_ROOTS:-}" ]; then
+  actual_roots=none
+  previous_argument=""
+  for argument in "$@"; do
+    if [ "$previous_argument" = --add-dir ]; then
+      if [ "$actual_roots" = none ]; then actual_roots=$argument; else actual_roots="$actual_roots,$argument"; fi
+    fi
+    previous_argument=$argument
+  done
+  [ "$actual_roots" = "$MOCK_EXPECT_ROOTS" ] || { printf '%s\n' 'wrong writable root arguments' >&2; exit 93; }
+  [[ "$prompt" == *"Project writable_roots: $MOCK_EXPECT_ROOTS"* ]] || exit 94
+  [[ "$prompt" == *'Configuration source:'* ]] || exit 94
+  [[ "$prompt" == *'Launch permission mode:'* ]] || exit 94
+  if [ "$provider" = codex ]; then
+    [[ " $* " == *' --sandbox workspace-write '* ]] || exit 95
+    [[ " $* " == *' sandbox_workspace_write.network_access=true '* ]] || exit 95
+    if [ "$structured_output" -eq 1 ]; then
+      [[ " $* " == *' --approve-for-me '* ]] || exit 95
+      [[ " $* " == *' approval_policy=on-request '* ]] || exit 95
+    else
+      [[ " $* " != *' --approve-for-me '* ]] || exit 95
+    fi
+  elif [ "$structured_output" -eq 1 ] || [[ "$prompt" != *'--- Selected task ---'* ]]; then
+    [[ " $* " == *' --permission-mode auto '* ]] || exit 95
+  else
+    [[ " $* " != *' --permission-mode '* ]] || exit 95
+  fi
+  printf 'PERMISSIONS_CHECKED=%s\n' "$provider" >>"$MOCK_LOG"
+fi
 if [ "${MOCK_REJECT_PIPE_STDOUT:-0}" = 1 ] && [ "$structured_output" -eq 0 ] && [ -p /dev/fd/1 ]; then
   printf '%s\n' 'interactive provider stdout was piped' >&2
   exit 92
@@ -215,6 +244,25 @@ mutate_private_guidance() {
 }
 
 mutate_private_guidance
+
+case "$prompt" in
+  *"--- Julien "*" review ---"*)
+    if [ -n "${MOCK_JULIEN_FILE:-}" ] &&
+       { [ -z "${MOCK_JULIEN_KIND:-}" ] || [[ "$prompt" == *"Review kind: $MOCK_JULIEN_KIND"* ]]; }; then
+      case "${MOCK_JULIEN_ACTION:-append}" in
+        append)
+          [ ! -e "$MOCK_JULIEN_FILE" ] || chmod u+w "$MOCK_JULIEN_FILE"
+          printf '%s\n' julien-mutation >>"$MOCK_JULIEN_FILE"
+          ;;
+        stage) git add -- "$MOCK_JULIEN_FILE" ;;
+        commit) git -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm 'Unexpected Julien commit' ;;
+      esac
+    fi
+    if [ -n "${MOCK_JULIEN_ARTIFACT_DIR:-}" ]; then
+      printf '%s\n' verification-artifact >"$MOCK_JULIEN_ARTIFACT_DIR/check.txt"
+    fi
+    ;;
+esac
 mock_quota
 
 mutate_repository_knowledge() {
@@ -815,7 +863,11 @@ done
 mock_git_phase=${MOCK_GIT_FAIL_PHASE:-}
 mock_git_should_fail=0
 case "$mock_git_phase:$git_operation" in
-  staging:add|inspection:diff|commit:commit) mock_git_should_fail=1 ;;
+  staging:add|commit:commit) mock_git_should_fail=1 ;;
+  inspection:diff)
+    # Fail the commit's staged-change inspection, not Julien's integrity capture.
+    case "$*" in *'diff --cached --quiet --exit-code') mock_git_should_fail=1 ;; esac
+    ;;
 esac
 if [ "$mock_git_should_fail" -eq 1 ] && [ -n "${MOCK_GIT_FAIL_ONCE_FILE:-}" ]; then
   if [ -e "$MOCK_GIT_FAIL_ONCE_FILE" ]; then
@@ -1797,7 +1849,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --autonomous --model o3 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
-  assert_contains "$MOCK_LOG" "--sandbox read-only" || return 1
+  assert_contains "$MOCK_LOG" "--sandbox workspace-write" || return 1
 
   write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
@@ -1814,8 +1866,8 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --autonomous --model sonnet --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode acceptEdits --model sonnet -p" || return 1
-  assert_contains "$MOCK_LOG" "--permission-mode plan" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode auto --model sonnet -p" || return 1
+  assert_contains "$MOCK_LOG" "--permission-mode auto" || return 1
 
   write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -1823,7 +1875,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --interactive --model anthropic/claude-sonnet-4-5 --no-commit >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt" || return 1
-  assert_contains "$MOCK_LOG" "--permission-mode plan" || return 1
+  assert_contains "$MOCK_LOG" "--permission-mode auto" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `anthropic/claude-sonnet-4-5`' || return 1
 
@@ -1832,7 +1884,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new no-maurice-model >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   assert_not_contains "$MOCK_LOG" "--permission-mode" || return 1
-  assert_not_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true"
+  assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true"
 }
 
 test_mort_writable_roots_configuration_and_launch_paths() {
@@ -1841,13 +1893,38 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   init_repo || return 1
   writable_roots="$TEST_TMP/android state,$TEST_TMP/gradle cache,$TEST_TMP/android sdk"
   mkdir -p "$TEST_TMP/android state" "$TEST_TMP/gradle cache" "$TEST_TMP/android sdk" || return 1
+  export MOCK_EXPECT_ROOTS="$writable_roots"
 
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get mort-writable-roots)" none || return 1
+  # Reads never migrate existing projects; canonical values win even when none.
+  printf 'mort_writable_roots=%s\n' "$writable_roots" >>"$TEST_REPO/.lemurs/config"
+  config_before=$(cksum "$TEST_REPO/.lemurs/config")
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get writable-roots)" "$writable_roots" || return 1
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'project (legacy mort_writable_roots)' || return 1
+  assert_equals "$(cksum "$TEST_REPO/.lemurs/config")" "$config_before" || return 1
+  printf 'writable_roots=none\n' >>"$TEST_REPO/.lemurs/config"
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get mort_writable_roots)" none || return 1
+  for key in writable_roots writable-roots mort_writable_roots mort-writable-roots; do
+    if HOME="$TEST_HOME" "$LEMURS" config --global set "$key" "$writable_roots" >/dev/null 2>&1 ||
+       HOME="$TEST_HOME" "$LEMURS" config --global get "$key" >/dev/null 2>&1; then
+      fail "shared roots accepted globally: $key"; return 1
+    fi
+    HOME="$TEST_HOME" "$LEMURS" config set "$key" none >/dev/null || return 1
+    assert_not_contains "$TEST_REPO/.lemurs/config" 'mort_writable_roots=' || return 1
+    assert_contains "$TEST_REPO/.lemurs/config" 'writable_roots=none' || return 1
+    printf 'mort_writable_roots=%s\n' "$writable_roots" >>"$TEST_REPO/.lemurs/config"
+  done
+  HOME="$TEST_HOME" "$LEMURS" config set writable-roots none >/dev/null || return 1
+  mkdir -p "$TEST_HOME/.config/lemurs"
+  printf 'writable_roots=%s\nmort_writable_roots=%s\n' "$writable_roots" "$writable_roots" >"$TEST_HOME/.config/lemurs/config"
+  sed '/^writable_roots=/d' "$TEST_REPO/.lemurs/config" >"$TEST_HOME/without-roots"
+  cp "$TEST_HOME/without-roots" "$TEST_REPO/.lemurs/config"
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get writable-roots)" none || return 1
   if HOME="$TEST_HOME" "$LEMURS" config --global set mort-writable-roots "$writable_roots" >/dev/null 2>&1; then
     fail "project-only Mort writable roots were accepted globally"
     return 1
   fi
-  for invalid_roots in relative / '/tmp,,/var/tmp'; do
+  for invalid_roots in relative / '/tmp,,/var/tmp' ',/tmp' '/tmp,' '' $'/tmp\n/var/tmp' 'C:\'; do
     if HOME="$TEST_HOME" "$LEMURS" config set mort-writable-roots "$invalid_roots" >/dev/null 2>&1; then
       fail "invalid Mort writable roots were accepted: $invalid_roots"
       return 1
@@ -1856,7 +1933,7 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-writable-roots "$writable_roots" >/dev/null || return 1
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get mort_writable_roots)" "$writable_roots" || return 1
   display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
-  case "$display" in *"mort_writable_roots=$writable_roots (project)"*) ;; *) fail "Mort writable roots were not displayed"; return 1 ;; esac
+  case "$display" in *"writable_roots=$writable_roots (project)"*) ;; *) fail "Mort writable roots were not displayed"; return 1 ;; esac
 
   write_active_plan codex-autonomous-roots 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
@@ -1875,7 +1952,7 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   write_active_plan claude-autonomous-roots 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-roots --autonomous --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "--permission-mode acceptEdits --add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
+  assert_contains "$MOCK_LOG" "--permission-mode auto --add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
 
   write_active_plan claude-interactive-roots 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -1888,14 +1965,179 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort julien-roots --autonomous --no-commit >/dev/null || return 1
   root_launches=$(grep -c -- "--add-dir $TEST_TMP/android state" "$MOCK_LOG")
-  assert_equals "$root_launches" 1 || return 1
-  assert_contains "$MOCK_LOG" '--sandbox read-only' || return 1
+  assert_equals "$root_launches" 3 || return 1
+  assert_contains "$MOCK_LOG" '--sandbox workspace-write' || return 1
 
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new permissions-guidance >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "identify commands that require Mort to write outside the repository" || return 1
-  assert_contains "$MOCK_LOG" "lemurs config set mort-writable-roots '/absolute/one,/absolute/two'" || return 1
-  assert_not_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state" || return 1
+  assert_contains "$MOCK_LOG" "assess permissions for implementation and independent verification by Mort and Julien" || return 1
+  assert_contains "$MOCK_LOG" "lemurs config set writable-roots '/absolute/one,/absolute/two'" || return 1
+  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state" || return 1
+
+  for provider in codex claude; do
+    HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    complete_plan "shared-$provider" || return 1
+    env HOME="$TEST_HOME" "$LEMURS" maurice "shared-$provider" --retro >/dev/null || return 1
+    env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "shared-$provider" --follow-up >/dev/null || return 1
+  done
+  HOME="$TEST_HOME" "$LEMURS" config set writable-roots none >/dev/null || return 1
+  export MOCK_EXPECT_ROOTS=none
+  complete_plan shared-none || return 1
+}
+
+test_shared_permission_failures() {
+  for provider in codex claude; do
+    new_repo "permission-failures-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    for role in mort maurice julien; do
+      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
+    done
+    for denied_role in mort julien maurice; do
+      activate_plan "denied-$denied_role" || return 1
+      : >"$MOCK_LOG"
+      denied_details="osascript screenshot denied: automatic approval review rejected Apple Events (-1743); screenshot evidence missing; grant macOS Automation permission for the provider."
+      denied_args=()
+      case "$denied_role" in
+        mort) denied_args=(MOCK_OUTCOME=blocked MOCK_EXIT=1 "MOCK_DETAILS=$denied_details" 'MOCK_VERIFICATION=screenshot not run') ;;
+        julien) denied_args=(MOCK_REVIEW=escalate MOCK_REVIEW_EXIT=1 "MOCK_USER_DECISION=$denied_details" 'MOCK_REVIEW_EVIDENCE=screenshot not run') ;;
+        maurice) denied_args=(MOCK_REVIEW=replan MOCK_REPLAN_RESULT=escalate MOCK_REPLAN_EXIT=1 "MOCK_REPLAN_DETAILS=$denied_details") ;;
+      esac
+      if env HOME="$TEST_HOME" MOCK_EXPECT_ROOTS=none "${denied_args[@]}" "$LEMURS" mort "denied-$denied_role" --no-commit >/dev/null 2>&1; then
+        fail "denied $provider $denied_role verification succeeded"; return 1
+      fi
+      grep -RqF "$denied_details" "$TEST_REPO/.lemurs/plans/denied-$denied_role" || return 1
+      case "$denied_role" in
+        mort) assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" 1 || return 1 ;;
+        julien) assert_equals "$(grep -Fc 'Review kind: task' "$MOCK_LOG")" 1 || return 1 ;;
+        maurice) assert_equals "$(grep -Fc -- '--- Review-driven Maurice replan ---' "$MOCK_LOG")" 1 || return 1 ;;
+      esac
+      assert_not_contains "$MOCK_LOG" '--dangerously-bypass' || return 1
+      assert_not_contains "$MOCK_LOG" '--dangerously-skip' || return 1
+      assert_not_contains "$MOCK_LOG" 'approval_policy=never' || return 1
+    done
+  done
+}
+
+test_julien_local_tmpdir_integrity() {
+  new_repo 'Julien local TMPDIR'
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  mkdir 'local tmp'
+  printf '%s\n' pre-existing >'local tmp/source.txt'
+  activate_plan local-tmp || return 1
+  env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/local tmp" "$LEMURS" mort local-tmp --no-commit >/dev/null || return 1
+  activate_plan local-tmp-mutation || return 1
+  if tmp_output=$(env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/local tmp" MOCK_JULIEN_FILE="$TEST_REPO/local tmp/source.txt" \
+    "$LEMURS" mort local-tmp-mutation --no-commit 2>&1); then
+    fail 'Julien ignored source changes inside TMPDIR'; return 1
+  fi
+  assert_output_contains "$tmp_output" 'Julien changed protected repository or Lemurs control state' || return 1
+  assert_contains 'local tmp/source.txt' julien-mutation
+}
+
+test_julien_review_integrity() {
+  for provider in codex claude; do
+    for mutation in tracked untracked stage commit backend config knowledge plan evidence revision final quota; do
+      new_repo "integrity-$provider-$mutation"
+      cd "$TEST_REPO" || return 1
+      init_repo || return 1
+      prepare_commit_repo || return 1
+      HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+      activate_plan integrity || return 1
+      printf '%s\n' baseline >source.txt
+      git add source.txt && git commit -qm baseline || return 1
+      baseline_head=$(git rev-parse HEAD)
+      mutation_file="$TEST_REPO/source.txt"
+      mutation_action=append
+      mutation_kind=task
+      mutation_review=approve
+      mutation_quota=none
+      setup_quota_clock
+      case "$mutation" in
+        untracked|stage)
+          mutation_file="$TEST_REPO/new source.txt"
+          printf '%s\n' mort-work >"$mutation_file"
+          [ "$mutation" != stage ] || mutation_action=stage
+          ;;
+        commit) mutation_action=commit ;;
+        backend)
+          mutation_backend="$TEST_HOME/backend checkout"
+          mkdir -p "$mutation_backend"
+          git -C "$mutation_backend" init -q
+          mutation_file="$mutation_backend/backend.txt"
+          printf '%s\n' baseline >"$mutation_file"
+          HOME="$TEST_HOME" "$LEMURS" config set writable-roots "$mutation_backend" >/dev/null || return 1
+          ;;
+        config) mutation_file="$TEST_REPO/.lemurs/config" ;;
+        knowledge) mutation_file="$TEST_REPO/.lemurs/knowledge.md" ;;
+        plan) mutation_file="$TEST_REPO/.lemurs/plans/integrity/plan.md" ;;
+        evidence) mutation_file="$TEST_REPO/.lemurs/plans/integrity/history/retained.md"; printf '%s\n' retained >"$mutation_file" ;;
+        revision)
+          mutation_kind=revision; mutation_review=replan
+          mutation_file="$TEST_REPO/.lemurs/plans/integrity/revision.md"
+          ;;
+        final) mutation_kind=final ;;
+        quota) mutation_quota=known,none ;;
+      esac
+      : >"$MOCK_LOG"
+      if integrity_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+        MOCK_STATE_DIR="$TEST_HOME/state" MOCK_QUOTA_TASK="$mutation_quota" \
+        MOCK_JULIEN_FILE="$mutation_file" MOCK_JULIEN_ACTION="$mutation_action" MOCK_JULIEN_KIND="$mutation_kind" \
+        MOCK_REVIEW="$mutation_review" "$LEMURS" mort integrity --no-commit 2>&1); then
+        fail "Julien accepted $provider $mutation mutation"; return 1
+      fi
+      assert_output_contains "$integrity_output" 'Julien changed protected repository or Lemurs control state' || return 1
+      assert_equals "$(grep -Fc "Review kind: $mutation_kind" "$MOCK_LOG")" 1 || return 1
+      assert_not_contains "$QUOTA_SLEEP_LOG" 'SLEEP=' || return 1
+      assert_not_contains "$TEST_REPO/.lemurs/plans/integrity/plan.md" 'status: completed' || return 1
+      if [ "$mutation" != final ]; then
+        assert_contains "$TEST_REPO/.lemurs/plans/integrity/plan.md" '### T001 [review]' || return 1
+      fi
+      if [ "$mutation" = commit ]; then
+        assert_equals "$(git rev-list --count "$baseline_head..HEAD")" 1 || return 1
+      else
+        assert_equals "$(git rev-parse HEAD)" "$baseline_head" || return 1
+      fi
+      if [ "$mutation_action" = append ]; then
+        assert_contains "$mutation_file" julien-mutation || return 1
+      elif [ "$mutation_action" = stage ]; then
+        git diff --cached --name-only | grep -Fq 'new source.txt' || return 1
+      fi
+    done
+
+    new_repo "integrity-artifacts-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    printf '/target/\n/.m2repo/\n' >>.gitignore
+    mkdir target .m2repo
+    printf '%s\n' pre-existing >source.txt
+    git add source.txt .gitignore && git commit -qm baseline || return 1
+    printf '%s\n' mort-dirty >>source.txt
+    printf '%s\n' mort-untracked >new.txt
+    for artifact_dir in "$TEST_REPO/target" "$TEST_REPO/.m2repo" "$TEST_HOME"; do
+      activate_plan "artifact-$(basename "$artifact_dir" | tr -cd 'a-z')" || return 1
+      env HOME="$TEST_HOME" MOCK_EXPECT_ROOTS=none MOCK_JULIEN_ARTIFACT_DIR="$artifact_dir" \
+        "$LEMURS" mort "artifact-$(basename "$artifact_dir" | tr -cd 'a-z')" --no-commit >/dev/null || return 1
+      assert_contains "$artifact_dir/check.txt" verification-artifact || return 1
+      assert_contains source.txt mort-dirty || return 1
+      assert_equals "$(cat new.txt)" mort-untracked || return 1
+    done
+
+    activate_plan no-auto-commit || return 1
+    git add source.txt new.txt && git commit -qm 'Clean starting snapshot' || return 1
+    baseline_head=$(git rev-parse HEAD)
+    if env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/mort.txt" MOCK_JULIEN_FILE="$TEST_REPO/source.txt" \
+      "$LEMURS" mort no-auto-commit >/dev/null 2>&1; then
+      fail 'integrity failure allowed automatic commit'; return 1
+    fi
+    assert_equals "$(git rev-parse HEAD)" "$baseline_head" || return 1
+    assert_contains "$TEST_REPO/.lemurs/plans/no-auto-commit/plan.md" '### T001 [review]' || return 1
+  done
 }
 
 test_mort_model_default_and_validation() {
@@ -2018,7 +2260,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --autonomous --model sonnet --reasoning-effort high --no-commit >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode acceptEdits --model sonnet --effort high -p" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode auto --model sonnet --effort high -p" || return 1
 
   write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
   : >"$MOCK_LOG"
@@ -2950,9 +3192,9 @@ test_quota_mort_waits() {
     assert_equals "$(grep -c '^QUOTA_SESSION=TASK:' "$MOCK_LOG")" 1 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=FINAL:' "$MOCK_LOG")" 1 || return 1
     if [ "$provider" = codex ]; then
-      quota_args="ARGS=exec --json --model mock-high-model -c model_reasoning_effort=high --sandbox workspace-write -c sandbox_workspace_write.network_access=true --add-dir $TEST_REPO/quota-writable"
+      quota_args="ARGS=exec --json --model mock-high-model -c model_reasoning_effort=high --sandbox workspace-write -c sandbox_workspace_write.network_access=true --approve-for-me -c approval_policy=on-request --add-dir $TEST_REPO/quota-writable"
     else
-      quota_args="ARGS=--output-format stream-json --verbose --permission-mode acceptEdits --model mock-high-model --effort high --add-dir $TEST_REPO/quota-writable"
+      quota_args="ARGS=--output-format stream-json --verbose --permission-mode auto --model mock-high-model --effort high --add-dir $TEST_REPO/quota-writable"
     fi
     assert_equals "$(grep -Fc "$quota_args" "$MOCK_LOG")" 7 || return 1
     assert_contains "$MOCK_LOG" '--- Usage-limit continuation ---' || return 1
@@ -2977,6 +3219,9 @@ test_quota_reviews_and_replan() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   setup_quota_clock
+  mkdir -p "$TEST_HOME/shared cache"
+  HOME="$TEST_HOME" "$LEMURS" config set writable-roots "$TEST_HOME/shared cache" >/dev/null || return 1
+  export MOCK_EXPECT_ROOTS="$TEST_HOME/shared cache"
   for provider in codex claude; do
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
     if [ "$provider" = codex ]; then maurice_provider=claude; else maurice_provider=codex; fi
@@ -5592,7 +5837,7 @@ test_connected_revision_and_completion_history() {
 
   rm -f "$TEST_REPO/uncommitted-delivery.txt"
   activate_plan julien-history || return 1
-  state_dir="$TEST_REPO/julien-history-state"
+  state_dir="$TEST_HOME/julien-history-state"
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" MOCK_OUTCOME=done \
     MOCK_REVIEW_SEQUENCE=replan,approve MOCK_REPLAN_ACTION=add-task MOCK_REVISION_REVIEW=approve \
     "$LEMURS" mort julien-history --autonomous --no-commit >/dev/null || return 1
@@ -5604,7 +5849,7 @@ test_connected_revision_and_completion_history() {
   assert_contains "$julien_revision/record.md" 'Result: `applied`' || return 1
 
   activate_plan julien-escalation-history || return 1
-  escalation_state="$TEST_REPO/julien-escalation-state"
+  escalation_state="$TEST_HOME/julien-escalation-state"
   if env HOME="$TEST_HOME" MOCK_STATE_DIR="$escalation_state" MOCK_OUTCOME=done MOCK_REVIEW=replan \
     MOCK_REPLAN_RESULT=escalate MOCK_REPLAN_DETAILS='choose the required behavior' \
     "$LEMURS" mort julien-escalation-history --autonomous --no-commit >/dev/null 2>&1; then
@@ -5802,7 +6047,10 @@ run_test "repository knowledge rejects unsafe candidates and protects concurrent
 run_test "repository knowledge spans direct and autonomous Maurice workflows" test_repository_knowledge_maurice_workflows
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort models reach every launch path without affecting Maurice" test_mort_model_launch_paths_and_maurice_isolation
-run_test "Mort writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
+run_test "shared writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
+run_test "shared permissions stop denied required checks without retries or bypass" test_shared_permission_failures
+run_test "Julien integrity protects implementation and control state while allowing verification artifacts" test_julien_review_integrity
+run_test "Julien supports checkout-local TMPDIR without ignoring source changes" test_julien_local_tmpdir_integrity
 run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation
 run_test "Mort reasoning-effort configuration and precedence" test_mort_reasoning_effort_config_and_precedence
 run_test "Mort reasoning effort reaches every launch path and preserves defaults" test_mort_reasoning_effort_launch_paths_and_defaults

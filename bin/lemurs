@@ -18,6 +18,8 @@ CODEX_DEFAULT_REASONING_EFFORT=""
 ROLE_LAUNCH_EFFORT=""
 ROLE_MODEL_DISPLAY=""
 ROLE_EFFORT_DISPLAY=""
+ROLE_WRITABLE_ROOTS=none
+JULIEN_INTEGRITY_DIAGNOSTIC=""
 FOLLOW_TAIL_PID=""
 FOLLOW_RELAY_PID=""
 FOLLOW_TEMP_DIR=""
@@ -213,9 +215,10 @@ Accepted values and defaults:
     uses the selected model's advertised default with Codex and preserves the
     provider's configured effort with Claude. Explicit value availability and
     compatibility depend on the selected provider and model.
-  mort_writable_roots, mort-writable-roots
-    A project-only comma-separated list of absolute directories Mort may write
-    outside the repository, or none. The built-in default is none.
+  writable_roots, writable-roots
+    A project-only comma-separated list of absolute directories all roles may
+    write outside the repository, or none (default). mort_writable_roots and
+    mort-writable-roots remain aliases; setting either removes the legacy key.
   maurice_model, maurice-model; julien_model, julien-model
     Provider model names or default, with the same precedence and provider
     behavior as mort_model.
@@ -230,7 +233,7 @@ Examples:
   lemurs config set julien-agent claude
   lemurs config get mort-mode
   lemurs config set mort_model provider/model-name
-  lemurs config set mort-writable-roots '/path/one,/path/two'
+  lemurs config set writable-roots '/path/one,/path/two'
   lemurs config --global set mort-reasoning-effort medium
 EOF
 }
@@ -328,7 +331,7 @@ Accepted values and defaults:
   PLAN must satisfy the Lemurs 2.0 current contract. Unsupported plans fail
   before provider launch and are excluded from the chooser and --latest.
   By default, Mort executes every remaining task in order, opening fresh Mort
-  and read-only Julien sessions, retaining separate reports, and creating a
+  and independent Julien sessions, retaining separate reports, and creating a
   task-title commit only after Julien approves the task.
   The default normally requires a clean worktree at invocation start. When the
   same task's latest commit-enabled report ended in retry or blocked, Mort
@@ -1037,7 +1040,7 @@ normalize_key() {
     mort_mode|mort-mode) printf '%s\n' mort_mode ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
-    mort_writable_roots|mort-writable-roots) printf '%s\n' mort_writable_roots ;;
+    writable_roots|writable-roots|mort_writable_roots|mort-writable-roots) printf '%s\n' writable_roots ;;
     maurice_model|maurice-model) printf '%s\n' maurice_model ;;
     maurice_reasoning_effort|maurice-reasoning-effort) printf '%s\n' maurice_reasoning_effort ;;
     julien_model|julien-model) printf '%s\n' julien_model ;;
@@ -1066,7 +1069,7 @@ validate_setting() {
       case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
       die "$1 must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
       ;;
-    mort_writable_roots)
+    writable_roots)
       case "$2" in
         none) return 0 ;;
         ""|*$'\n'*|*$'\r'*|,*|*,|*,,*)
@@ -1074,8 +1077,8 @@ validate_setting() {
           ;;
       esac
       # ponytail: comma separation preserves the flat config; use structured config if comma-bearing paths matter.
-      split_mort_writable_roots "$2"
-      for writable_root in "${MORT_WRITABLE_ROOT_ITEMS[@]}"; do
+      split_writable_roots "$2"
+      for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
         case "$writable_root" in
           /*|[A-Za-z]:[\\/]*) ;;
           *) die "$1 entries must be absolute directories: $writable_root" ;;
@@ -1089,13 +1092,13 @@ validate_setting() {
   esac
 }
 
-split_mort_writable_roots() {
+split_writable_roots() {
   local roots=$1
   local old_ifs=$IFS
-  MORT_WRITABLE_ROOT_ITEMS=()
+  WRITABLE_ROOT_ITEMS=()
   [ "$roots" = none ] && return
   IFS=,
-  read -r -a MORT_WRITABLE_ROOT_ITEMS <<<"$roots"
+  read -r -a WRITABLE_ROOT_ITEMS <<<"$roots"
   IFS=$old_ifs
 }
 
@@ -1124,7 +1127,7 @@ config_write() {
   mkdir -p "$config_dir" || die "cannot create configuration directory: $config_dir"
   config_tmp="$config_file.tmp.$$"
   if [ -f "$config_file" ]; then
-    awk -F= -v key="$config_key" '$1 != key { print }' "$config_file" >"$config_tmp" || {
+    awk -F= -v key="$config_key" '$1 != key && !(key == "writable_roots" && $1 == "mort_writable_roots") { print }' "$config_file" >"$config_tmp" || {
       rm -f "$config_tmp"
       die "cannot update configuration"
     }
@@ -1149,7 +1152,13 @@ resolve_setting() {
     RESOLVED_SOURCE=project
     return
   fi
-  if [ "$setting_key" != mort_writable_roots ]; then
+  if [ "$setting_key" = writable_roots ] && [ -n "$ROOT" ] &&
+     project_value=$(config_read "$ROOT/.lemurs/config" mort_writable_roots 2>/dev/null); then
+    RESOLVED_VALUE=$project_value
+    RESOLVED_SOURCE='project (legacy mort_writable_roots)'
+    return
+  fi
+  if [ "$setting_key" != writable_roots ]; then
     global_file=$(global_config_path)
     if global_value=$(config_read "$global_file" "$setting_key" 2>/dev/null); then
       RESOLVED_VALUE=$global_value
@@ -1166,7 +1175,7 @@ resolve_setting() {
     mort_mode) RESOLVED_VALUE=autonomous ;;
     mort_model|maurice_model|julien_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
-    mort_writable_roots) RESOLVED_VALUE=none ;;
+    writable_roots) RESOLVED_VALUE=none ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -2317,6 +2326,35 @@ build_base_prompt() {
   append_repository_knowledge "$role"
 }
 
+append_launch_permissions() {
+  local launch_role=$1
+  local launch_agent=$2
+  local launch_kind=$3
+  local launch_mode
+  resolve_setting writable_roots ""
+  ROLE_WRITABLE_ROOTS=$RESOLVED_VALUE
+  validate_setting writable_roots "$ROLE_WRITABLE_ROOTS"
+  if [ "$launch_agent" = codex ]; then
+    launch_mode='workspace-write; network access enabled; provider-configured approval policy'
+    if [ "$launch_kind" = autonomous ]; then
+      launch_mode='workspace-write; network access enabled; --approve-for-me; approval_policy=on-request'
+    fi
+  elif [ "$launch_kind" = autonomous ] || [ "$launch_role" = Maurice ]; then
+    launch_mode='--permission-mode auto'
+  else
+    launch_mode='provider-configured permission mode'
+  fi
+  PROMPT="$PROMPT
+
+--- $launch_role tooling permissions ---
+Project writable_roots: $ROLE_WRITABLE_ROOTS
+Configuration source: $RESOLVED_SOURCE
+Launch permission mode: $launch_agent $launch_mode
+The workspace remains writable when writable_roots=none. Extra roots are passed through native --add-dir arguments. User, project, and managed provider rules still apply. Directory access does not grant command approval, macOS Automation/Accessibility access, or authority to change backend or database state. Preserve all applicable project restrictions.
+
+Before expensive implementation or independent verification, run cheap task-relevant probes for required paths, commands, local services, and device access. If a required operation is denied, do not repeatedly retry it, bypass review, or weaken permissions. Mort must return blocked; autonomous Maurice must return escalate in LEMURS_REPLAN; Julien must return escalate in LEMURS_REVIEW. Include the denied operation, exact provider diagnostic, missing verification evidence, and applicable remedy: a complete project-local lemurs config set writable-roots 'ROOT,...' replacement for missing directories, or the specific provider command rule or OS permission needing user action. Never claim an unperformed check passed. Interactive Maurice must surface the missing permission before plan approval and preserve its document-editing boundaries."
+}
+
 build_mort_task_prompt() {
   local selected_agent=$1
   local plan_file=$2
@@ -2402,7 +2440,10 @@ run_maurice_agent_unprotected() {
   local selected_agent=$1
   local selected_model=$2
   local selected_reasoning_effort=$3
+  local PROMPT=$PROMPT
+  local writable_root
   local -a provider_args
+  append_launch_permissions Maurice "$selected_agent" interactive
   if [ "$selected_agent" = codex ]; then
     command -v codex >/dev/null 2>&1 || die "Codex CLI is not installed"
     provider_args=(codex)
@@ -2412,7 +2453,7 @@ run_maurice_agent_unprotected() {
     if [ "$selected_reasoning_effort" != default ]; then
       provider_args+=(-c "model_reasoning_effort=$selected_reasoning_effort")
     fi
-    "${provider_args[@]}" -c "developer_instructions=$PROMPT"
+    provider_args+=(--sandbox workspace-write -c sandbox_workspace_write.network_access=true)
   else
     command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not installed"
     provider_args=(claude --permission-mode auto)
@@ -2422,6 +2463,14 @@ run_maurice_agent_unprotected() {
     if [ "$selected_reasoning_effort" != default ]; then
       provider_args+=(--effort "$selected_reasoning_effort")
     fi
+  fi
+  split_writable_roots "$ROLE_WRITABLE_ROOTS"
+  for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
+    provider_args+=(--add-dir "$writable_root")
+  done
+  if [ "$selected_agent" = codex ]; then
+    "${provider_args[@]}" -c "developer_instructions=$PROMPT"
+  else
     "${provider_args[@]}" --append-system-prompt "$PROMPT"
   fi
 }
@@ -2649,11 +2698,15 @@ validate_autonomous_retrospective() {
 }
 
 capture_tracked_worktree_state() {
-  tracked_output=$1
+  local tracked_output=$1
+  local tracked_root=${2:-$ROOT}
   {
-    git -C "$ROOT" status --porcelain=v1 --untracked-files=no 2>/dev/null || true
-    git -C "$ROOT" diff --no-ext-diff --binary 2>/dev/null || true
-    git -C "$ROOT" diff --no-ext-diff --cached --binary 2>/dev/null || true
+    git -C "$tracked_root" rev-parse --git-dir >/dev/null || return 1
+    git -C "$tracked_root" rev-parse --verify HEAD 2>/dev/null || printf '%s\n' unborn
+    git -C "$tracked_root" symbolic-ref -q HEAD || true
+    git -C "$tracked_root" status --porcelain=v1 --untracked-files=no || return 1
+    git -C "$tracked_root" diff --no-ext-diff --no-textconv --binary || return 1
+    git -C "$tracked_root" diff --no-ext-diff --no-textconv --cached --binary || return 1
   } >"$tracked_output"
 }
 
@@ -3508,7 +3561,7 @@ normalize_autonomous_session() {
         ;;
     esac
   done <"$decoded_file"
-  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ "$cli_status" -eq 0 ]; then
+  if [ -z "$SESSION_FINAL_RESPONSE" ]; then
     SESSION_FINAL_RESPONSE=$(sed -n '1,$p' "$raw_stdout")
   fi
   if [ -n "$SESSION_FINAL_RESPONSE" ]; then
@@ -3594,8 +3647,7 @@ write_quota_wait_history() {
 run_structured_codex() {
   local selected_model=$1
   local selected_reasoning_effort=$2
-  local selected_access=$3
-  local selected_writable_roots=${4:-none}
+  local selected_writable_roots=$ROLE_WRITABLE_ROOTS
   local writable_root
   local -a provider_args
   provider_args=(exec --json)
@@ -3605,56 +3657,109 @@ run_structured_codex() {
   if [ "$selected_reasoning_effort" != default ]; then
     provider_args+=(-c "model_reasoning_effort=$selected_reasoning_effort")
   fi
-  if [ "$selected_access" = read ]; then
-    provider_args+=(--sandbox read-only)
-  else
-    provider_args+=(--sandbox workspace-write -c sandbox_workspace_write.network_access=true)
-    if [ "$selected_writable_roots" != none ]; then
-      split_mort_writable_roots "$selected_writable_roots"
-      for writable_root in "${MORT_WRITABLE_ROOT_ITEMS[@]}"; do
-        provider_args+=(--add-dir "$writable_root")
-      done
-    fi
-  fi
+  provider_args+=(--sandbox workspace-write -c sandbox_workspace_write.network_access=true --approve-for-me -c approval_policy=on-request)
+  split_writable_roots "$selected_writable_roots"
+  for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
+    provider_args+=(--add-dir "$writable_root")
+  done
   run_autonomous_provider codex "${provider_args[@]}" "$PROMPT"
 }
 
 run_structured_claude() {
   local selected_model=$1
   local selected_reasoning_effort=$2
-  local selected_access=$3
-  local selected_writable_roots=${4:-none}
+  local selected_writable_roots=$ROLE_WRITABLE_ROOTS
   local writable_root
   local -a provider_args
   provider_args=(--output-format stream-json --verbose)
-  if [ "$selected_access" = read ]; then
-    provider_args+=(--permission-mode plan)
-  elif [ "$selected_access" = auto ]; then
-    provider_args+=(--permission-mode auto)
-  elif [ "$selected_access" = write ]; then
-    provider_args+=(--permission-mode acceptEdits)
-  fi
+  provider_args+=(--permission-mode auto)
   if [ "$selected_model" != default ]; then
     provider_args+=(--model "$selected_model")
   fi
   if [ "$selected_reasoning_effort" != default ]; then
     provider_args+=(--effort "$selected_reasoning_effort")
   fi
-  if [ "$selected_access" != read ] && [ "$selected_writable_roots" != none ]; then
-    split_mort_writable_roots "$selected_writable_roots"
-    for writable_root in "${MORT_WRITABLE_ROOT_ITEMS[@]}"; do
+  if [ "$selected_writable_roots" != none ]; then
+    split_writable_roots "$selected_writable_roots"
+    for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
       provider_args+=(--add-dir "$writable_root")
     done
   fi
   run_autonomous_provider claude "${provider_args[@]}" -p "$PROMPT"
 }
 
+capture_julien_state() (
+  # Subshell keeps capture helpers' scratch variables out of the active workflow.
+  snapshot_dir=$1
+  shift
+  mkdir -p "$snapshot_dir" || exit 1
+  snapshot_index=0
+  for snapshot_root in "$@"; do
+    snapshot_index=$((snapshot_index + 1))
+    printf '%s\n' "$snapshot_root" >>"$snapshot_dir/roots"
+    capture_tracked_worktree_state "$snapshot_dir/repository-$snapshot_index" "$snapshot_root" || exit 1
+    git -C "$snapshot_root" ls-files --others --exclude-standard -z >"$snapshot_dir/untracked" || exit 1
+    while IFS= read -r -d '' snapshot_file; do
+      # TMPDIR may be inside a checkout. Exclude only this session's own captures.
+      case "$snapshot_root/$snapshot_file" in "$review_snapshot/"*|"$review_output") continue ;; esac
+      printf '%q ' "$snapshot_file"
+      if [ -L "$snapshot_root/$snapshot_file" ]; then
+        readlink "$snapshot_root/$snapshot_file" || exit 1
+      else
+        private_instructions_mode "$snapshot_root/$snapshot_file" || exit 1
+        git -C "$snapshot_root" hash-object --no-filters -- "$snapshot_file" || exit 1
+      fi
+    done <"$snapshot_dir/untracked" >>"$snapshot_dir/repository-$snapshot_index" || exit 1
+    # Protect ignored persistent Lemurs state too, including retained evidence.
+    if [ -d "$snapshot_root/.lemurs" ]; then
+      find "$snapshot_root/.lemurs" \
+        \( -path "$review_snapshot" -o -path "$review_output" \
+        -o -path "$snapshot_root/.lemurs/.lock" -o -path "$snapshot_root/.lemurs/.locks" \
+        -o -path "$snapshot_root/.lemurs/.knowledge.lock" -o -path "$snapshot_root/.lemurs/.run-events.*" \) -prune \
+        -o -print0 >"$snapshot_dir/control-paths" || exit 1
+      while IFS= read -r -d '' snapshot_file; do
+        snapshot_mode=$(private_instructions_mode "$snapshot_file") || exit 1
+        if [ -L "$snapshot_file" ]; then
+          snapshot_content="link:$(readlink "$snapshot_file")" || exit 1
+        elif [ -f "$snapshot_file" ]; then
+          snapshot_content=$(git -C "$snapshot_root" hash-object --no-filters -- "$snapshot_file") || exit 1
+        elif [ -d "$snapshot_file" ]; then
+          snapshot_content=directory
+        else
+          exit 1
+        fi
+        printf '%q %s %q\n' "$snapshot_file" "$snapshot_mode" "$snapshot_content"
+      done <"$snapshot_dir/control-paths" >"$snapshot_dir/control-$snapshot_index" || exit 1
+      LC_ALL=C sort -o "$snapshot_dir/control-$snapshot_index" "$snapshot_dir/control-$snapshot_index" || exit 1
+    fi
+  done
+  rm -f "$snapshot_dir/untracked" "$snapshot_dir/control-paths"
+)
+
 run_autonomous_role_agent() {
   local quota_role=$1
   shift
   local private_agent_status
-  local original_prompt=$PROMPT
   local PROMPT=$PROMPT
+  local original_prompt
+  local review_snapshot=""
+  local review_output=""
+  local review_root review_git_root
+  local -a review_roots
+  append_launch_permissions "$quota_role" "$1" autonomous
+  original_prompt=$PROMPT
+  JULIEN_INTEGRITY_DIAGNOSTIC=""
+  if [ "$quota_role" = Julien ]; then
+    review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
+    review_roots=("$ROOT")
+    split_writable_roots "$ROLE_WRITABLE_ROOTS"
+    for review_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
+      review_root=$(CDPATH= cd -- "$review_root" 2>/dev/null && pwd -P) || continue
+      review_git_root=$(git -C "$review_root" rev-parse --show-toplevel 2>/dev/null) || continue
+      [ "$review_root" = "$review_git_root" ] && [ "$review_root" != "$ROOT" ] || continue
+      review_roots+=("$review_root")
+    done
+  fi
   SESSION_QUOTA_WAITS=""
   while :; do
     if [ "${mort_interrupted:-0}" -eq 1 ]; then
@@ -3664,8 +3769,32 @@ run_autonomous_role_agent() {
     SESSION_QUOTA_RESET=""
     SESSION_STARTED_AT=""
     protect_private_instructions || return 1
+    if [ "$quota_role" = Julien ]; then
+      review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-julien-integrity.XXXXXX") || return 1
+      review_snapshot=$(CDPATH= cd -- "$review_snapshot" && pwd -P) || return 1
+      if ! capture_julien_state "$review_snapshot/before" "${review_roots[@]}" 2>"$review_snapshot/diagnostic"; then
+        JULIEN_INTEGRITY_DIAGNOSTIC="Cannot capture Julien baseline; inspect $review_snapshot."
+        private_agent_status=1
+        break
+      fi
+    fi
     run_autonomous_role_agent_unprotected "$@"
     private_agent_status=$?
+    if [ "$quota_role" = Julien ]; then
+      if ! capture_julien_state "$review_snapshot/after" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
+         ! diff -ru "$review_snapshot/before" "$review_snapshot/after" >>"$review_snapshot/diagnostic"; then
+        JULIEN_INTEGRITY_DIAGNOSTIC="Julien changed protected repository or Lemurs control state, or its state could not be audited. Inspect $review_snapshot. Unexpected changes were retained; no automatic reset was performed."
+        cp "$2" "$review_snapshot/provider-output" 2>/dev/null || true
+        if private_instructions_changed; then
+          restore_changed_private_instructions || true
+        else
+          forget_private_instructions_snapshot
+        fi
+        private_agent_status=1
+        break
+      fi
+      rm -rf "$review_snapshot"
+    fi
     [ -z "$SESSION_STARTED_AT" ] || session_finished "$quota_role"
     if private_instructions_changed; then
       restore_changed_private_instructions || true
@@ -3697,8 +3826,6 @@ run_autonomous_role_agent_unprotected() {
   local output_file=$2
   local selected_model=$3
   local selected_reasoning_effort=$4
-  local selected_access=$5
-  local selected_writable_roots=${6:-none}
   local selected_command
   local structured_runner
   local raw_output="$output_file.raw.$$"
@@ -3725,7 +3852,7 @@ run_autonomous_role_agent_unprotected() {
   fi
   session_start=$(date +%s)
   set -o pipefail
-  "$structured_runner" "$selected_model" "$selected_reasoning_effort" "$selected_access" "$selected_writable_roots" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | tee "$decoded_output" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
+  "$structured_runner" "$selected_model" "$selected_reasoning_effort" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | tee "$decoded_output" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
     case "$decoded_kind" in
       narration|tool)
         [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
@@ -3827,8 +3954,8 @@ run_mort_agent() {
   local output_file=$3
   local selected_model=$4
   local selected_reasoning_effort=$5
-  local selected_writable_roots=${6:-none}
   local interactive_command
+  local PROMPT=$PROMPT
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
       printf '%s\n' "Codex CLI is not installed." | tee "$output_file"
@@ -3839,6 +3966,7 @@ run_mort_agent() {
     return 127
   fi
   if [ "$selected_mode" = interactive ]; then
+    append_launch_permissions Mort "$selected_agent" interactive
     command -v script >/dev/null 2>&1 || {
       printf '%s\n' "The script utility is required for interactive Mort result capture." >"$output_file"
       return 127
@@ -3860,7 +3988,7 @@ run_mort_agent() {
           esac
           set -- "$@" --add-dir "$writable_root"
         done
-        exec "$@" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+        exec "$@" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" --sandbox workspace-write -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
       fi
       set -- claude
       if [ "$LEMURS_INTERACTIVE_MODEL" != default ]; then
@@ -3885,7 +4013,7 @@ run_mort_agent() {
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
-          LEMURS_INTERACTIVE_WRITABLE_ROOTS="$selected_writable_roots" \
+          LEMURS_INTERACTIVE_WRITABLE_ROOTS="$ROLE_WRITABLE_ROOTS" \
           LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
           LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
           script -q -e "$output_file" /bin/sh -c "$interactive_command"
@@ -3895,7 +4023,7 @@ run_mort_agent() {
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
-          LEMURS_INTERACTIVE_WRITABLE_ROOTS="$selected_writable_roots" \
+          LEMURS_INTERACTIVE_WRITABLE_ROOTS="$ROLE_WRITABLE_ROOTS" \
           LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
           LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
           script -q -e -c "$interactive_command" "$output_file"
@@ -3903,7 +4031,7 @@ run_mort_agent() {
     esac
     return "$?"
   fi
-  run_autonomous_role_agent Mort "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write "$selected_writable_roots"
+  run_autonomous_role_agent Mort "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort"
 }
 
 cleanup_plan_validation_markers() {
@@ -4686,7 +4814,7 @@ cmd_config() {
     resolve_setting mort_reasoning_effort ""
     display_reasoning_effort=$RESOLVED_VALUE
     display_reasoning_effort_source=$RESOLVED_SOURCE
-    resolve_setting mort_writable_roots ""
+    resolve_setting writable_roots ""
     display_writable_roots=$RESOLVED_VALUE
     display_writable_roots_source=$RESOLVED_SOURCE
     resolve_setting maurice_model ""
@@ -4707,7 +4835,7 @@ cmd_config() {
     say "mort_mode=$display_mode ($display_mode_source)"
     say "mort_model=$display_model ($display_model_source)"
     say "mort_reasoning_effort=$display_reasoning_effort ($display_reasoning_effort_source)"
-    say "mort_writable_roots=$display_writable_roots ($display_writable_roots_source)"
+    say "writable_roots=$display_writable_roots ($display_writable_roots_source)"
     say "maurice_model=$display_maurice_model ($display_maurice_model_source)"
     say "maurice_reasoning_effort=$display_maurice_reasoning_effort ($display_maurice_reasoning_effort_source)"
     say "julien_model=$display_julien_model ($display_julien_model_source)"
@@ -4718,8 +4846,8 @@ cmd_config() {
     get)
       [ "$#" -eq 2 ] || die "usage: lemurs config [--global] get KEY"
       config_key=$(normalize_key "$2") || exit $?
-      if [ "$config_global" -eq 1 ] && [ "$config_key" = mort_writable_roots ]; then
-        die "mort_writable_roots is project-only"
+      if [ "$config_global" -eq 1 ] && [ "$config_key" = writable_roots ]; then
+        die "writable_roots is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
@@ -4738,8 +4866,8 @@ cmd_config() {
       config_key=$(normalize_key "$2") || exit $?
       config_value=$3
       validate_setting "$config_key" "$config_value"
-      if [ "$config_global" -eq 1 ] && [ "$config_key" = mort_writable_roots ]; then
-        die "mort_writable_roots is project-only"
+      if [ "$config_global" -eq 1 ] && [ "$config_key" = writable_roots ]; then
+        die "writable_roots is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
@@ -5755,7 +5883,7 @@ $(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
 --- Repository diff against HEAD ---
 $(git -C "$ROOT" diff --no-ext-diff HEAD 2>/dev/null || true)
 
-$review_instruction Review independently with strict read-only access. Do not modify any file. Keep feedback and evidence concise and concrete. Julien never edits plans or creates tasks directly.
+$review_instruction Review independently. Run task-relevant verification with the shared tooling access, preserving implementation and plan state. Keep feedback and evidence concise and concrete. Julien never edits plans or creates tasks directly.
 
 End with exactly these four single-line fields:
 LEMURS_REVIEW: approve|revise|replan|escalate
@@ -5765,15 +5893,23 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-review.XXXXXX") || die "cannot create Julien output capture"
   run_lifecycle "Julien $review_kind review $review_attempt/$review_attempt_total: $review_target"
   run_lifecycle "Julien session started: $mort_julien_agent (model: $mort_julien_model_display, reasoning effort: $mort_julien_effort_display)"
-  run_autonomous_role_agent Julien "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort" read
+  run_autonomous_role_agent Julien "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort"
   review_status=$?
+  if [ -n "$JULIEN_INTEGRITY_DIAGNOSTIC" ]; then
+    reset_automatic_commit_result "$mort_commit"
+    [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "Julien integrity failure"
+    write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" escalate \
+      "Julien review rejected; execution stopped before applying its result." "$JULIEN_INTEGRITY_DIAGNOSTIC" \
+      "Inspect the retained changes and diagnostics before resuming execution." "$review_source"
+    die "$JULIEN_INTEGRITY_DIAGNOSTIC Review: $LAST_REVIEW_REPORT"
+  fi
   REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   REVIEW_EVIDENCE=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_EVIDENCE:' 2>/dev/null || true)
   REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
-  if [ "$review_status" -ne 0 ] || [ -z "$REVIEW_FEEDBACK" ] ||
+  if [ "$review_status" -eq 130 ] || { [ "$review_status" -ne 0 ] && [ "$REVIEW_RESULT" != escalate ]; } || [ -z "$REVIEW_FEEDBACK" ] ||
      [ -z "$REVIEW_EVIDENCE" ] || [ -z "$REVIEW_USER_DECISION" ]; then
     REVIEW_RESULT=retry
     REVIEW_FEEDBACK="Julien's provider session failed or returned malformed review data."
@@ -5839,14 +5975,14 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-replan.XXXXXX") || die "cannot create Maurice output capture"
   run_lifecycle "Maurice replan started: ${replan_task:-goal}"
   run_lifecycle "Maurice session started: $mort_maurice_agent (model: $mort_maurice_model_display, reasoning effort: $mort_maurice_effort_display)"
-  run_autonomous_role_agent Maurice "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort" auto
+  run_autonomous_role_agent Maurice "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort"
   replan_status=$?
   REPLAN_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REPLAN:' 2>/dev/null || true)
   REPLAN_SUMMARY=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   REPLAN_DETAILS=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
-  if [ "$replan_status" -ne 0 ] || [ -z "$REPLAN_SUMMARY" ] || [ -z "$REPLAN_DETAILS" ]; then
+  if [ "$replan_status" -eq 130 ] || { [ "$replan_status" -ne 0 ] && [ "$REPLAN_RESULT" != escalate ]; } || [ -z "$REPLAN_SUMMARY" ] || [ -z "$REPLAN_DETAILS" ]; then
     REPLAN_RESULT=retry
   fi
   case "$REPLAN_RESULT" in proposed|escalate) ;; *) REPLAN_RESULT=retry ;; esac
@@ -6223,7 +6359,6 @@ cmd_mort() {
   mort_mode=""
   mort_model=""
   mort_reasoning_effort=""
-  mort_writable_roots=""
   mort_latest=0
   mort_verbose=0
   mort_one_task=0
@@ -6283,8 +6418,6 @@ cmd_mort() {
   mort_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$mort_reasoning_effort"
   mort_reasoning_effort=$RESOLVED_VALUE
-  resolve_setting mort_writable_roots ""
-  mort_writable_roots=$RESOLVED_VALUE
   resolve_setting julien_agent ""
   mort_julien_agent=$RESOLVED_VALUE
   require_role_agent julien_agent "$mort_julien_agent"
@@ -6301,7 +6434,6 @@ cmd_mort() {
   validate_setting mort_mode "$mort_mode"
   validate_setting mort_model "$mort_model"
   validate_setting mort_reasoning_effort "$mort_reasoning_effort"
-  validate_setting mort_writable_roots "$mort_writable_roots"
   validate_setting julien_model "$mort_julien_model"
   validate_setting julien_reasoning_effort "$mort_julien_effort"
   validate_setting maurice_model "$mort_maurice_model"
@@ -6592,7 +6724,7 @@ cmd_mort() {
     fi
     mort_interrupted=0
     trap 'mort_interrupted=1' HUP INT TERM
-    run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort" "$mort_writable_roots"
+    run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
     agent_status=$?
     trap 'signal_exit' HUP INT TERM
     if [ "$mort_interrupted" -eq 1 ]; then
@@ -6607,6 +6739,9 @@ cmd_mort() {
     result_details=$MORT_PARSED_DETAILS
     if [ "$agent_status" -ne 0 ]; then
       result_details="The coding agent exited with status $agent_status. $MORT_PARSED_DETAILS"
+      if [ "$agent_status" -ne 130 ] && [ "$MORT_STRUCTURED_RESULT" -eq 1 ] && [ "$MORT_PARSED_OUTCOME" = blocked ]; then
+        result_outcome=blocked
+      fi
     elif [ "$MORT_STRUCTURED_RESULT" -ne 1 ]; then
       result_outcome=retry
       result_details="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS"
