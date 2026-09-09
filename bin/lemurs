@@ -44,6 +44,10 @@ SESSION_CONTEXT_REMAINING="unavailable"
 SESSION_STARTED_AT=""
 SESSION_FINISHED_AT=""
 SESSION_ELAPSED_SECONDS="unavailable"
+SESSION_QUOTA_RESET=""
+SESSION_QUOTA_WAITS=""
+REPORT_QUOTA_WAITS=""
+QUOTA_WAIT_PID=""
 AUTOMATIC_COMMIT_ENABLED=0
 AUTOMATIC_COMMIT_RESULT=""
 AUTOMATIC_COMMIT_HASH=""
@@ -330,6 +334,10 @@ Accepted values and defaults:
   same task's latest commit-enabled report ended in retry or blocked, Mort
   resumes its retained dirty work and includes it in that task's commit.
   Review feedback may retry Mort or request a bounded Maurice plan revision.
+  Autonomous roles wait through temporary provider usage limits without spending
+  retries, even with --max-retries 0. They resume after the reset plus 60 seconds,
+  or after 15 minutes without a valid future reset. Keep Lemurs running; Ctrl-C
+  cancels the wait. Repeated limits keep waiting, including weekly limits.
   After every task is approved, Julien reviews the complete goal before Lemurs
   writes the completion checkpoint. Automatic commits are best effort: Git
   failures leave the task done and
@@ -523,6 +531,7 @@ cleanup_follow() {
 }
 
 cleanup_mort() {
+  stop_quota_wait
   if [ -n "$MORT_TASK_OUTPUT_FILE" ]; then
     rm -f "$MORT_TASK_OUTPUT_FILE"
   fi
@@ -1606,6 +1615,7 @@ session_finished() {
 }
 
 set_report_session_from_current() {
+  REPORT_QUOTA_WAITS=$SESSION_QUOTA_WAITS
   REPORT_SESSION_STARTED_AT=$(session_value_or_unavailable SESSION_STARTED_AT)
   REPORT_SESSION_FINISHED_AT=$(session_value_or_unavailable SESSION_FINISHED_AT)
   REPORT_SESSION_ELAPSED_SECONDS=$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)
@@ -3443,8 +3453,8 @@ normalize_autonomous_session() {
   start_epoch=$6
   finish_epoch=$7
   cli_status=$8
-  SESSION_STARTED_AT=$(date -u -r "$start_epoch" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
-  SESSION_FINISHED_AT=$(date -u -r "$finish_epoch" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  SESSION_STARTED_AT=$(epoch_iso "$start_epoch")
+  SESSION_FINISHED_AT=$(epoch_iso "$finish_epoch")
   SESSION_ELAPSED_SECONDS=$((finish_epoch - start_epoch))
   SESSION_STATUS=$cli_status
   SESSION_FINAL_RESPONSE=""
@@ -3452,8 +3462,10 @@ normalize_autonomous_session() {
   SESSION_CACHED_INPUT_TOKENS=unavailable
   SESSION_OUTPUT_TOKENS=unavailable
   SESSION_CONTEXT_REMAINING=unavailable
+  SESSION_QUOTA_RESET=""
 
-  while IFS='	' read -r record_kind record_value record_extra1 record_extra2 record_extra3 record_extra4 record_extra5; do
+  while IFS= read -r session_record; do
+    IFS='	' read -r record_kind record_value <<<"$session_record"
     case "$record_kind" in
       narration|tool)
         [ -n "$record_value" ] && printf '%b\n' "$record_value" >>"$normalized_output"
@@ -3464,7 +3476,14 @@ normalize_autonomous_session() {
       status)
         [ -n "$record_value" ] && SESSION_STATUS=$record_value
         ;;
+      quota)
+        SESSION_QUOTA_RESET=$record_value
+        SESSION_STATUS=usage_limit
+        ;;
       usage)
+        # Bash collapses empty tab fields; retain absent provider usage columns.
+        session_usage=${session_record#*$'\t'}
+        IFS='|' read -r record_value record_extra1 record_extra2 record_extra3 record_extra4 record_extra5 <<<"${session_usage//$'\t'/|}"
         if [ "$selected_agent" = claude ]; then
           if [ -n "$record_value" ] || [ -n "$record_extra3" ] || [ -n "$record_extra4" ]; then
             input_value=${record_value:-0}
@@ -3500,12 +3519,76 @@ normalize_autonomous_session() {
   fi
 }
 
-run_autonomous_provider() {
+run_autonomous_provider() (
   if [ "$(uname -s 2>/dev/null)" = Darwin ] && command -v caffeinate >/dev/null 2>&1; then
-    caffeinate -i "$@"
+    exec caffeinate -i "$@"
   else
-    "$@"
+    exec "$@"
   fi
+)
+
+stop_quota_wait_tree() {
+  local wait_pid=$1
+  local wait_child
+  for wait_child in $(ps -ax -o pid= -o ppid= | awk -v parent="$wait_pid" '$2 == parent { print $1 }'); do
+    stop_quota_wait_tree "$wait_child"
+  done
+  kill "$wait_pid" 2>/dev/null || true
+}
+
+stop_quota_wait() {
+  [ -n "$QUOTA_WAIT_PID" ] || return 0
+  stop_quota_wait_tree "$QUOTA_WAIT_PID"
+  wait "$QUOTA_WAIT_PID" 2>/dev/null || true
+  QUOTA_WAIT_PID=""
+}
+
+epoch_iso() {
+  date -u -d "@$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null ||
+    date -u -r "$1" '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+wait_for_provider_quota() {
+  local quota_role=$1
+  local quota_provider=$2
+  local quota_started=$(date +%s)
+  local quota_retry=$((quota_started + 900))
+  local quota_finished quota_status quota_traps
+  local quota_interrupted=0
+  if [ "$SESSION_QUOTA_RESET" != unavailable ] && [ "$SESSION_QUOTA_RESET" -gt "$quota_started" ]; then
+    quota_retry=$((SESSION_QUOTA_RESET + 60))
+  fi
+  SESSION_QUOTA_WAITS="$SESSION_QUOTA_WAITS
+
+- Interrupted session: $quota_role ($quota_provider)
+  - Session started: $SESSION_STARTED_AT; finished: $SESSION_FINISHED_AT
+  - Session status: $SESSION_STATUS; elapsed seconds: $SESSION_ELAPSED_SECONDS
+  - Tokens: input $SESSION_INPUT_TOKENS; cached $SESSION_CACHED_INPUT_TOKENS; output $SESSION_OUTPUT_TOKENS; context remaining $SESSION_CONTEXT_REMAINING
+  - Provider reset (Unix seconds): $SESSION_QUOTA_RESET
+  - Wait started: $(epoch_iso "$quota_started"); retry at: $(epoch_iso "$quota_retry")"
+  run_lifecycle "$quota_role ($quota_provider) usage limit; waiting until $(epoch_iso "$quota_retry") to resume."
+  quota_traps=$(trap -p HUP INT TERM)
+  trap 'quota_interrupted=1; stop_quota_wait' HUP INT TERM
+  run_autonomous_provider sleep "$((quota_retry - quota_started))" &
+  QUOTA_WAIT_PID=$!
+  wait "$QUOTA_WAIT_PID"
+  quota_status=$?
+  QUOTA_WAIT_PID=""
+  eval "$quota_traps"
+  quota_finished=$(date +%s)
+  SESSION_QUOTA_WAITS="$SESSION_QUOTA_WAITS
+  - Wait finished: $(epoch_iso "$quota_finished"); elapsed seconds: $((quota_finished - quota_started)); exit status: $quota_status"
+  if [ "$quota_interrupted" -eq 1 ]; then
+    # Re-enter the caller's existing cancellation path after stopping sleep/caffeinate.
+    kill -TERM "$$"
+    return 130
+  fi
+  [ "$quota_status" -eq 0 ] || return "$quota_status"
+  run_lifecycle "$quota_role ($quota_provider) resuming after usage limit."
+}
+
+write_quota_wait_history() {
+  [ -z "$1" ] || printf '\n## Quota waits\n%s\n' "$1"
 }
 
 run_structured_codex() {
@@ -3567,16 +3650,42 @@ run_structured_claude() {
 }
 
 run_autonomous_role_agent() {
+  local quota_role=$1
+  shift
   local private_agent_status
-  protect_private_instructions || return 1
-  run_autonomous_role_agent_unprotected "$@"
-  private_agent_status=$?
-  if private_instructions_changed; then
-    restore_changed_private_instructions || true
-    private_agent_status=1
-  else
+  local original_prompt=$PROMPT
+  local PROMPT=$PROMPT
+  SESSION_QUOTA_WAITS=""
+  while :; do
+    if [ "${mort_interrupted:-0}" -eq 1 ]; then
+      private_agent_status=130
+      break
+    fi
+    SESSION_QUOTA_RESET=""
+    SESSION_STARTED_AT=""
+    protect_private_instructions || return 1
+    run_autonomous_role_agent_unprotected "$@"
+    private_agent_status=$?
+    [ -z "$SESSION_STARTED_AT" ] || session_finished "$quota_role"
+    if private_instructions_changed; then
+      restore_changed_private_instructions || true
+      private_agent_status=1
+      break
+    fi
     forget_private_instructions_snapshot
-  fi
+    [ "$private_agent_status" -ne 130 ] && [ "${mort_interrupted:-0}" -eq 0 ] || break
+    [ -n "$SESSION_QUOTA_RESET" ] || break
+    wait_for_provider_quota "$quota_role" "$1"
+    private_agent_status=$?
+    [ "$private_agent_status" -eq 0 ] || break
+    PROMPT="$original_prompt
+
+--- Usage-limit continuation ---
+The previous $quota_role session stopped at a temporary $1 usage limit. Continue the same task or review with the same retry count. Partial implementation work and any revision candidate have been retained. Inspect the current files and diff before continuing; continue retained work without discarding it or assuming the original snapshots are current. Return a complete fresh result contract for this session.
+
+--- Refreshed worktree status ---
+$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)"
+  done
   if [ "$KNOWLEDGE_WRITABLE" -eq 0 ]; then
     cleanup_repository_knowledge
   fi
@@ -3794,7 +3903,7 @@ run_mort_agent() {
     esac
     return "$?"
   fi
-  run_autonomous_role_agent "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write "$selected_writable_roots"
+  run_autonomous_role_agent Mort "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort" write "$selected_writable_roots"
 }
 
 cleanup_plan_validation_markers() {
@@ -5411,6 +5520,9 @@ write_run_report() {
     if [ "$report_outcome" != done ]; then
       printf '\n## %s Details\n\n%s\n' "$(printf '%s' "$report_outcome" | awk '{ print toupper(substr($0,1,1)) substr($0,2) }')" "$report_details"
     fi
+    if [ "$report_started" != 'not run' ] && [ "$report_mode" = autonomous ]; then
+      write_quota_wait_history "$REPORT_QUOTA_WAITS"
+    fi
     if [ "$AUTOMATIC_COMMIT_ENABLED" -eq 1 ]; then
       printf '\n## Automatic Commit\n\n'
       printf -- '- Result: `%s`\n' "$AUTOMATIC_COMMIT_RESULT"
@@ -5551,6 +5663,7 @@ write_review_report() {
     printf '\n## Feedback\n\n%s\n' "$review_feedback"
     printf '\n## Evidence\n\n%s\n' "$review_evidence"
     printf '\n## User Decision\n\n%s\n' "$review_decision"
+    write_quota_wait_history "$SESSION_QUOTA_WAITS"
     if [ "$AUTOMATIC_COMMIT_ENABLED" -eq 1 ]; then
       printf '\n## Automatic Commit\n\n'
       printf -- '- Result: `%s`\n' "$AUTOMATIC_COMMIT_RESULT"
@@ -5652,9 +5765,8 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-review.XXXXXX") || die "cannot create Julien output capture"
   run_lifecycle "Julien $review_kind review $review_attempt/$review_attempt_total: $review_target"
   run_lifecycle "Julien session started: $mort_julien_agent (model: $mort_julien_model_display, reasoning effort: $mort_julien_effort_display)"
-  run_autonomous_role_agent "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort" read
+  run_autonomous_role_agent Julien "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort" read
   review_status=$?
-  session_finished Julien
   REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   REVIEW_EVIDENCE=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_EVIDENCE:' 2>/dev/null || true)
@@ -5727,9 +5839,8 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-replan.XXXXXX") || die "cannot create Maurice output capture"
   run_lifecycle "Maurice replan started: ${replan_task:-goal}"
   run_lifecycle "Maurice session started: $mort_maurice_agent (model: $mort_maurice_model_display, reasoning effort: $mort_maurice_effort_display)"
-  run_autonomous_role_agent "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort" auto
+  run_autonomous_role_agent Maurice "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort" auto
   replan_status=$?
-  session_finished Maurice
   REPLAN_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REPLAN:' 2>/dev/null || true)
   REPLAN_SUMMARY=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   REPLAN_DETAILS=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
@@ -5769,6 +5880,7 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
     printf -- '- Result: `%s`\n' "$REPLAN_RESULT"
     printf -- '- Summary: %s\n' "$REPLAN_SUMMARY"
     printf -- '- Details: %s\n' "$REPLAN_DETAILS"
+    write_quota_wait_history "$SESSION_QUOTA_WAITS"
   } >>"$MORT_REPLAN_HISTORY_DIR/record.md" || true
   if [ "$REPLAN_RESULT" = retry ]; then
     cp "$replan_backup" "$replan_candidate" 2>/dev/null || true
@@ -6485,9 +6597,6 @@ cmd_mort() {
     trap 'signal_exit' HUP INT TERM
     if [ "$mort_interrupted" -eq 1 ]; then
       agent_status=130
-    fi
-    if [ "$mort_mode" = autonomous ]; then
-      session_finished Mort
     fi
     parse_mort_task_result "$MORT_TASK_OUTPUT_FILE"
     mort_knowledge_valid=0

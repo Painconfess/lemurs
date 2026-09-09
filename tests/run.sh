@@ -126,6 +126,62 @@ sequence_value() {
   }'
 }
 
+mock_quota() {
+  [ "${MOCK_QUOTA_TEST:-0}" = 1 ] || return 0
+  quota_role=MORT
+  case "$prompt" in
+    *"--- Julien task review ---"*) quota_role=TASK ;;
+    *"--- Julien final goal review ---"*) quota_role=FINAL ;;
+    *"--- Julien plan revision review ---"*) quota_role=REVISION ;;
+    *"--- Review-driven Maurice replan ---"*) quota_role=MAURICE ;;
+  esac
+  quota_action=$(sequence_value "MOCK_QUOTA_$quota_role" none)
+  printf 'QUOTA_SESSION=%s:%s:%s\n' "$quota_role" "$quota_action" "$provider" >>"$MOCK_LOG"
+  [ "$quota_action" != none ] || return 0
+  if [ "$quota_action" = malformed ]; then
+    printf '%s\n' '{"type":"result","status":"success","result":"no result contract"}'
+    exit 0
+  fi
+  if [ "$quota_role" = MORT ] && [ -n "${MOCK_QUOTA_PARTIAL_FILE:-}" ]; then
+    printf '%s\n' retained-quota-work >>"$MOCK_QUOTA_PARTIAL_FILE"
+  fi
+  if [ "$quota_role" = MAURICE ] && [ "${MOCK_QUOTA_RETAIN_REVISION:-0}" = 1 ]; then
+    quota_revision=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
+    sed 's/Add the first cohesive behavior\./Add the first cohesive behavior with retained quota work./' "$quota_revision" >"$quota_revision.tmp"
+    mv "$quota_revision.tmp" "$quota_revision"
+  fi
+  # A complete old result must never satisfy the next physical session's contract.
+  printf '%s\n' '{"type":"assistant","message":"LEMURS_OUTCOME: done\\nLEMURS_SUMMARY: stale quota result\\nLEMURS_VERIFICATION: stale verification\\nLEMURS_DETAILS: none\\nLEMURS_LEARNINGS: none\\nLEMURS_REVIEW: approve\\nLEMURS_FEEDBACK: stale feedback\\nLEMURS_EVIDENCE: stale evidence\\nLEMURS_USER_DECISION: none\\nLEMURS_REPLAN: proposed"}'
+  quota_now=$(date +%s)
+  quota_reset=null
+  case "$quota_action" in
+    known|recovered|warning) quota_reset=$((quota_now + 120)) ;;
+    weekly) quota_reset=$((quota_now + 604800)) ;;
+    expired) quota_reset=$((quota_now - 1)) ;;
+    invalid) quota_reset='"tomorrow"' ;;
+  esac
+  if [ "$quota_action" = auth ]; then
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"authentication_error","message":"Sign in again"}}'
+    exit 1
+  fi
+  if [ "$provider" = claude ]; then
+    if [ "$quota_action" = warning ]; then
+      printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":%s}}\n' "$quota_reset"
+      return 0
+    fi
+    if [ "$quota_action" != assistant ]; then
+      printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%s}}\n' "$quota_reset"
+    fi
+    printf '%s\n' '{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"You have reached your usage limit"}]}}'
+    printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":2,"output_tokens":3}}'
+  else
+    printf '{"type":"error","message":"You have reached your usage limit","reset_at":%s}\n' "$quota_reset"
+    printf '{"type":"turn.failed","error":{"code":"usage_limit_reached","message":"Usage limit reached","resets_at":%s},"usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3}}\n' "$quota_reset"
+  fi
+  [ "$quota_action" != recovered ] || return 0
+  exit "${MOCK_QUOTA_EXIT:-1}"
+}
+
 mutate_private_guidance() {
   [ -n "${MOCK_PRIVATE_FILE:-}" ] || return 0
   private_mock_role=mort
@@ -137,7 +193,8 @@ mutate_private_guidance() {
   esac
   [ -z "${MOCK_PRIVATE_MUTATE_ROLE:-}" ] ||
     [ "$MOCK_PRIVATE_MUTATE_ROLE" = "$private_mock_role" ] || return 0
-  case "${MOCK_PRIVATE_ACTION:-append}" in
+  case "$(sequence_value MOCK_PRIVATE_ACTION_SEQUENCE "${MOCK_PRIVATE_ACTION:-append}")" in
+    none) ;;
     append) printf '%s\n' 'PROPOSED_PRIVATE_GUIDANCE' >>"$MOCK_PRIVATE_FILE" ;;
     replace) printf '%s\n' 'PROPOSED_PRIVATE_GUIDANCE' >"$MOCK_PRIVATE_FILE" ;;
     delete) rm -f "$MOCK_PRIVATE_FILE" ;;
@@ -158,6 +215,7 @@ mutate_private_guidance() {
 }
 
 mutate_private_guidance
+mock_quota
 
 mutate_repository_knowledge() {
   [ -n "${MOCK_KNOWLEDGE_ACTION:-}" ] || return 0
@@ -2784,6 +2842,325 @@ test_claude_starts_maurice_without_synthetic_prompt() {
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --append-system-prompt" || return 1
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Maurice received a synthetic visible prompt"
+}
+
+setup_quota_clock() {
+  quota_bin="$TEST_HOME/quota-bin"
+  mkdir -p "$quota_bin"
+  export QUOTA_CLOCK="$TEST_HOME/quota-clock" QUOTA_SLEEP_LOG="$TEST_HOME/quota-sleep.log"
+  export QUOTA_REAL_DATE=$(command -v date)
+  printf '%s\n' 1800000000 >"$QUOTA_CLOCK"
+  : >"$QUOTA_SLEEP_LOG"
+  cat >"$quota_bin/date" <<'EOF'
+#!/usr/bin/env bash
+if [ "$*" = +%s ]; then
+  cat "$QUOTA_CLOCK"
+else
+  exec "$QUOTA_REAL_DATE" "$@"
+fi
+EOF
+  cat >"$quota_bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+printf 'SLEEP=%s\nSLEEP_PID=%s\n' "$1" "$$" >>"$QUOTA_SLEEP_LOG"
+if [ -n "${QUOTA_SLEEP_READY:-}" ]; then
+  : >"$QUOTA_SLEEP_READY"
+  while [ ! -e "$QUOTA_SLEEP_RELEASE" ]; do /bin/sleep 0.05; done
+fi
+now=$(cat "$QUOTA_CLOCK")
+printf '%s\n' "$((now + $1))" >"$QUOTA_CLOCK"
+EOF
+  cat >"$quota_bin/uname" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${MOCK_UNAME_PLATFORM:-Linux}"
+EOF
+  cat >"$quota_bin/caffeinate" <<'EOF'
+#!/usr/bin/env bash
+printf 'CAFFEINATE=%s\nCAFFEINATE_PID=%s\n' "$*" "$$" >>"$QUOTA_SLEEP_LOG"
+shift
+"$@" &
+child=$!
+trap 'kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' TERM INT HUP
+wait "$child"
+EOF
+  chmod +x "$quota_bin/"*
+}
+
+test_quota_decoder_signals() {
+  quota_fixture="$TEST_TMP/quota.jsonl"
+  # Each row is an independent provider session; ~ separates its events.
+  while IFS='|' read -r expected events; do
+    printf '%s\n' "$events" | tr '~' '\n' >"$quota_fixture"
+    quota_decoded=$(awk -f "$PROJECT_DIR/lib/jsonl-decode.awk" "$quota_fixture" | awk -F '\t' '$1 == "quota" { print $2 }')
+    assert_equals "${quota_decoded:-none}" "$expected" || return 1
+  done <<'EOF'
+1800000120|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800000120}}~{"type":"assistant","error":"rate_limit"}~{"type":"result","subtype":"success","is_error":true}
+unavailable|{"type":"assistant","error":"rate_limit"}
+unavailable|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":"tomorrow"}}
+unavailable|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800000120.5}}
+unavailable|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800000120000}}
+unavailable|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1e999}}
+unavailable|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","extra":{"resetsAt":1800000120}}}
+1800000120|{"type":"error","code":"usage_limit_reached","reset_at":1800000120}~{"type":"turn.failed","error":{"code":"usage_limit_reached"}}
+1800000120|{"type":"turn.failed","error":{"code":"usage_limit_exceeded","resets_at":1800000120}}
+unavailable|{"type":"error","message":"You've hit your usage limit. Buy more credits or try again tomorrow."}
+unavailable|{"type":"turn.failed","error":{"message":"You have reached your usage limit"}}
+unavailable|{"type":"error","code":"rate_limit_exceeded"}
+unavailable|{"type":"turn.failed","message":"Usage limit reached"}
+unavailable|{"type":"error","codex_error_info":"UsageLimitExceeded"}
+none|{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1800000120}}
+none|{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1800000120}}
+none|{"type":"assistant","message":"You've hit your usage limit"}~{"type":"item.completed","item":{"type":"command_execution","error":{"code":"usage_limit_reached"}}}
+none|{"type":"error","message":"Tool output says: You've hit your usage limit"}
+none|{"type":"error","error":{"code":"insufficient_quota","message":"You have reached your usage limit. Billing required."}}
+none|{"type":"turn.failed","error":{"code":"context_length_exceeded","message":"context exhausted"}}
+none|{"type":"error","error":{"code":"authentication_error","message":"You have reached your usage limit"}}
+none|{"type":"error","error":{"code":"credits_required","message":"Credits required"}}
+none|{"type":"error","message":"connection failed"}
+none|{"type":"error","code":"usage_limit_reached"}~{"type":"turn.completed"}
+none|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}~{"type":"result","subtype":"success","is_error":false}
+none|{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}~{"type":"assistant","error":"billing_error"}~{"type":"result","is_error":true}
+none|{"type":"error","code":"usage_limit_reached"}~{"type":"turn.failed","error":{"code":"context_length_exceeded"}}
+none|{"type":"error","code":"usage_limit_reached"}~{"type":"broken"
+EOF
+}
+
+test_quota_mort_waits() {
+  new_repo quota-mort
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  setup_quota_clock
+  mkdir "$TEST_REPO/quota-writable"
+  HOME="$TEST_HOME" "$LEMURS" config set mort-writable-roots "$TEST_REPO/quota-writable" >/dev/null || return 1
+  for provider in codex claude; do
+    HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+    activate_plan "quota-$provider" || return 1
+    : >"$MOCK_LOG"
+    : >"$QUOTA_SLEEP_LOG"
+    quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+      MOCK_STATE_DIR="$TEST_HOME/state-$provider" MOCK_QUOTA_MORT=known,weekly,fallback,invalid,expired,assistant,none \
+      MOCK_QUOTA_PARTIAL_FILE="$TEST_REPO/partial-$provider.txt" \
+      MOCK_QUOTA_EXIT=0 \
+      "$LEMURS" mort "quota-$provider" --model mock-high-model --reasoning-effort high --max-retries 0 --no-commit) || return 1
+    assert_equals "$(sed -n 's/^SLEEP=//p' "$QUOTA_SLEEP_LOG" | tr '\n' ',')" '180,604860,900,900,900,900,' || return 1
+    assert_output_contains "$quota_output" "Mort ($provider) usage limit; waiting until" || return 1
+    assert_output_contains "$quota_output" "Mort ($provider) resuming after usage limit" || return 1
+    assert_output_contains "$quota_output" 'sessions: 9;' || return 1
+    assert_equals "$(grep -c 'Mort session finished:' <<<"$quota_output")" 7 || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 7 || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=TASK:' "$MOCK_LOG")" 1 || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=FINAL:' "$MOCK_LOG")" 1 || return 1
+    if [ "$provider" = codex ]; then
+      quota_args="ARGS=exec --json --model mock-high-model -c model_reasoning_effort=high --sandbox workspace-write -c sandbox_workspace_write.network_access=true --add-dir $TEST_REPO/quota-writable"
+    else
+      quota_args="ARGS=--output-format stream-json --verbose --permission-mode acceptEdits --model mock-high-model --effort high --add-dir $TEST_REPO/quota-writable"
+    fi
+    assert_equals "$(grep -Fc "$quota_args" "$MOCK_LOG")" 7 || return 1
+    assert_contains "$MOCK_LOG" '--- Usage-limit continuation ---' || return 1
+    assert_contains "$MOCK_LOG" '--- Refreshed worktree status ---' || return 1
+    assert_contains "$MOCK_LOG" "?? partial-$provider.txt" || return 1
+    assert_contains "$TEST_REPO/partial-$provider.txt" retained-quota-work || return 1
+    quota_report=$(find "$TEST_REPO/.lemurs/plans/quota-$provider/runs" -name '*.md' | head -1)
+    assert_contains "$quota_report" '## Quota waits' || return 1
+    assert_equals "$(grep -c 'Interrupted session:' "$quota_report")" 6 || return 1
+    assert_contains "$quota_report" 'elapsed seconds: 604860;' || return 1
+    assert_contains "$quota_report" '- Elapsed seconds: `0`' || return 1
+    assert_contains "$quota_report" '- Provider status: `success`' || return 1
+    assert_contains "$quota_report" 'Session status: usage_limit; elapsed seconds: 0' || return 1
+    assert_contains "$quota_report" 'cached 2; output 3;' || return 1
+    assert_not_contains "$quota_report" 'stale quota result' || return 1
+    assert_contains "$TEST_REPO/.lemurs/plans/quota-$provider/plan.md" 'status: completed' || return 1
+  done
+}
+
+test_quota_reviews_and_replan() {
+  new_repo quota-reviews
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  setup_quota_clock
+  for provider in codex claude; do
+    HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    if [ "$provider" = codex ]; then maurice_provider=claude; else maurice_provider=codex; fi
+    HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$maurice_provider" >/dev/null || return 1
+    activate_plan "review-quota-$provider" || return 1
+    : >"$MOCK_LOG"
+    quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+      MOCK_STATE_DIR="$TEST_HOME/review-state-$provider" MOCK_QUOTA_TASK=known,none MOCK_QUOTA_FINAL=fallback,none \
+      "$LEMURS" mort "review-quota-$provider" --max-retries 0 --no-commit) || return 1
+    assert_output_contains "$quota_output" 'sessions: 5;' || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
+    for review in "$TEST_REPO/.lemurs/plans/review-quota-$provider/reviews/"*.md; do
+      assert_contains "$review" '## Quota waits' || return 1
+      assert_not_contains "$review" 'stale feedback' || return 1
+    done
+    activate_plan "replan-quota-$provider" || return 1
+    : >"$MOCK_LOG"
+    quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+      MOCK_STATE_DIR="$TEST_HOME/replan-state-$provider" MOCK_REVIEW=replan MOCK_QUOTA_MAURICE=known,none \
+      MOCK_QUOTA_REVISION=weekly,none MOCK_QUOTA_RETAIN_REVISION=1 \
+      "$LEMURS" mort "replan-quota-$provider" --max-retries 1 --no-commit) || return 1
+    assert_output_contains "$quota_output" 'sessions: 7;' || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=MAURICE:' "$MOCK_LOG")" 2 || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=REVISION:' "$MOCK_LOG")" 2 || return 1
+    assert_contains "$TEST_REPO/.lemurs/plans/replan-quota-$provider/plan.md" 'retained quota work' || return 1
+    quota_record=$(find "$TEST_REPO/.lemurs/plans/replan-quota-$provider/history/revisions" -name record.md | head -1)
+    assert_contains "$quota_record" "Interrupted session: Maurice ($maurice_provider)" || return 1
+    assert_contains "$quota_record" '## Quota waits' || return 1
+  done
+}
+
+test_quota_failure_boundaries() {
+  new_repo quota-failures
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  setup_quota_clock
+  for role in MORT TASK FINAL MAURICE REVISION; do
+    quota_plan="quota-malformed-$(printf '%s' "$role" | tr A-Z a-z)"
+    activate_plan "$quota_plan" || return 1
+    : >"$MOCK_LOG"
+    : >"$QUOTA_SLEEP_LOG"
+    quota_review=approve
+    quota_retries=0
+    case "$role" in MAURICE|REVISION) quota_review=replan; quota_retries=1 ;; esac
+    if env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+      MOCK_STATE_DIR="$TEST_HOME/$quota_plan-state" "MOCK_QUOTA_$role=known,malformed" MOCK_REVIEW="$quota_review" \
+      "$LEMURS" mort "$quota_plan" --max-retries "$quota_retries" --no-commit >"$TEST_HOME/$quota_plan.out" 2>&1; then
+      fail "old $role output satisfied a new result contract"; return 1
+    fi
+    assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG")" 1 || return 1
+    assert_equals "$(grep -c "^QUOTA_SESSION=$role:" "$MOCK_LOG")" 2 || return 1
+    assert_not_contains "$TEST_REPO/.lemurs/plans/$quota_plan/plan.md" 'status: completed' || return 1
+  done
+  for retries in 0 1; do
+    activate_plan "quota-error-$retries" || return 1
+    : >"$MOCK_LOG"
+    quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+      MOCK_STATE_DIR="$TEST_HOME/error-$retries-state" MOCK_QUOTA_MORT=known,auth,none \
+      "$LEMURS" mort "quota-error-$retries" --max-retries "$retries" --no-commit)
+    quota_status=$?
+    assert_equals "$quota_status" "$((1 - retries))" || return 1
+    assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" "$((2 + retries))" || return 1
+    if [ "$retries" = 1 ]; then
+      assert_output_contains "$quota_output" 'Mort attempt 2/2' || return 1
+      assert_output_contains "$quota_output" 'sessions: 5;' || return 1
+    fi
+  done
+  for scenario in recovered warning; do
+    HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
+    activate_plan "quota-$scenario" || return 1
+    : >"$QUOTA_SLEEP_LOG"
+    env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+      MOCK_STATE_DIR="$TEST_HOME/$scenario-state" "MOCK_QUOTA_MORT=$scenario,none" \
+      "$LEMURS" mort "quota-$scenario" --max-retries 0 --no-commit >/dev/null || return 1
+    [ ! -s "$QUOTA_SLEEP_LOG" ] || fail "$scenario triggered a quota wait" || return 1
+  done
+  activate_plan quota-private || return 1
+  printf '%s\n' private-original >"$TEST_REPO/.lemurs/instructions.md"
+  : >"$QUOTA_SLEEP_LOG"
+  if env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+    MOCK_STATE_DIR="$TEST_HOME/private-state" MOCK_QUOTA_MORT=known,none \
+    MOCK_PRIVATE_FILE="$TEST_REPO/.lemurs/instructions.md" MOCK_PRIVATE_MUTATE_ROLE=mort \
+    MOCK_PRIVATE_ACTION_SEQUENCE=none,append \
+    "$LEMURS" mort quota-private --max-retries 0 --no-commit >/dev/null 2>&1; then
+    fail "quota relaunch allowed private guidance mutation"; return 1
+  fi
+  assert_equals "$(cat "$TEST_REPO/.lemurs/instructions.md")" private-original || return 1
+  assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG")" 1 || return 1
+}
+
+test_quota_wait_cancellation_and_follow() {
+  new_repo quota-cancellation
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  setup_quota_clock
+  quota_mort_pid=""
+  quota_follow_pid=""
+  quota_release="$TEST_HOME/quota-release"
+  quota_signal_cleanup() {
+    touch "$quota_release"
+    if [ -n "$quota_mort_pid" ]; then
+      kill -TERM "$quota_mort_pid" 2>/dev/null || true
+      wait "$quota_mort_pid" 2>/dev/null || true
+    fi
+    if [ -n "$quota_follow_pid" ]; then
+      kill -TERM "$quota_follow_pid" 2>/dev/null || true
+      wait "$quota_follow_pid" 2>/dev/null || true
+    fi
+  }
+  trap quota_signal_cleanup EXIT
+  HOME="$TEST_HOME" "$LEMURS" follow >"$TEST_HOME/quota-follow.out" 2>"$TEST_HOME/quota-follow.err" &
+  quota_follow_pid=$!
+  wait_for_contains "$TEST_HOME/quota-follow.err" 'waiting for autonomous runs' || return 1
+  for scenario in resume mort review; do
+    activate_plan "quota-signal-$scenario" || return 1
+    quota_ready="$TEST_HOME/quota-ready-$scenario"
+    quota_release="$TEST_HOME/quota-release-$scenario"
+    quota_role=MORT
+    [ "$scenario" != review ] || quota_role=TASK
+    : >"$QUOTA_SLEEP_LOG"
+    : >"$TEST_HOME/quota-follow.out"
+    env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 MOCK_UNAME_PLATFORM=Darwin \
+      MOCK_STATE_DIR="$TEST_HOME/signal-$scenario-state" "MOCK_QUOTA_$quota_role=weekly,none" \
+      QUOTA_SLEEP_READY="$quota_ready" QUOTA_SLEEP_RELEASE="$quota_release" \
+      "$LEMURS" mort "quota-signal-$scenario" --max-retries 0 --no-commit >"$TEST_HOME/signal-$scenario.out" 2>&1 &
+    quota_mort_pid=$!
+    wait_for_file "$quota_ready" || return 1
+    wait_for_contains "$TEST_HOME/quota-follow.out" 'usage limit; waiting until' || return 1
+    assert_file "$TEST_REPO/.lemurs/.lock/pid" || return 1
+    assert_file "$TEST_REPO/.lemurs/.locks/plans/quota-signal-$scenario/pid" || return 1
+    assert_file "$TEST_REPO/.lemurs/.run-events.autonomous.$quota_mort_pid" || return 1
+    assert_contains "$QUOTA_SLEEP_LOG" 'CAFFEINATE=-i sleep 604860' || return 1
+    if HOME="$TEST_HOME" "$LEMURS" mort "quota-signal-$scenario" --no-commit >"$TEST_HOME/contender.out" 2>&1; then
+      fail "another Mort acquired a waiting run's lock"; return 1
+    fi
+    assert_contains "$TEST_HOME/contender.out" 'state is locked' || return 1
+    if [ "$scenario" = resume ]; then
+      touch "$quota_release"
+      wait "$quota_mort_pid" || return 1
+      wait_for_contains "$TEST_HOME/quota-follow.out" 'resuming after usage limit' || return 1
+    else
+      kill -TERM "$quota_mort_pid"
+      wait "$quota_mort_pid"
+      quota_exit=$?
+      [ "$quota_exit" -ne 0 ] || fail "cancelled quota wait succeeded" || return 1
+      if [ "$scenario" = mort ]; then expected_state=pending; else expected_state=review; fi
+      assert_contains "$TEST_REPO/.lemurs/plans/quota-signal-$scenario/plan.md" "### T001 [$expected_state]" || return 1
+      assert_not_contains "$TEST_HOME/signal-$scenario.out" 'resuming after usage limit' || return 1
+    fi
+    quota_mort_pid=""
+    [ ! -d "$TEST_REPO/.lemurs/.lock" ] || fail "quota wait retained repository lock" || return 1
+    [ ! -d "$TEST_REPO/.lemurs/.locks/plans/quota-signal-$scenario" ] || fail "quota wait retained plan lock" || return 1
+    while IFS= read -r quota_child; do
+      if kill -0 "$quota_child" 2>/dev/null; then
+        ps -p "$quota_child" -o pid= -o ppid= -o stat= -o command= >&2
+        fail "quota wait left child $quota_child running"; return 1
+      fi
+    done < <(sed -n 's/^[A-Z_]*_PID=//p' "$QUOTA_SLEEP_LOG")
+    wait_for_contains "$TEST_HOME/quota-follow.err" 'autonomous run finished; waiting for the next run' || return 1
+  done
+  activate_plan quota-cancel-refresh || return 1
+  cat >"$quota_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [ -s "$QUOTA_SLEEP_LOG" ] && [ ! -e "$QUOTA_CANCELLED" ]; then
+  case "$*" in *'status --short --untracked-files=all'*)
+    touch "$QUOTA_CANCELLED"
+    kill -TERM "$(cat .lemurs/.lock/pid)"
+    ;;
+  esac
+fi
+exec "$REAL_GIT" "$@"
+EOF
+  chmod +x "$quota_bin/git"
+  : >"$QUOTA_SLEEP_LOG"
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+    MOCK_STATE_DIR="$TEST_HOME/cancel-refresh-state" MOCK_QUOTA_MORT=known,none \
+    QUOTA_CANCELLED="$TEST_HOME/refresh-cancelled" \
+    "$LEMURS" mort quota-cancel-refresh --max-retries 0 --no-commit >/dev/null 2>&1; then
+    fail "cancellation during continuation refresh succeeded"; return 1
+  fi
+  assert_file "$TEST_HOME/refresh-cancelled" || return 1
+  assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
 }
 
 test_jsonl_decoder_provider_fixtures() {
@@ -5443,6 +5820,11 @@ run_test "task headers are explicit and malformed headings remain drafts" test_t
 run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
 run_test "current-contract cutoff rejects old plans before mutation or provider launch" test_current_contract_rejections_before_execution
 run_test "Claude Maurice uses Auto permissions and hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
+run_test "provider quota decoder accepts only confirmed provider errors" test_quota_decoder_signals
+run_test "provider quota Mort waits preserve retries work and telemetry" test_quota_mort_waits
+run_test "provider quota reviews and replanning resume with mixed providers" test_quota_reviews_and_replan
+run_test "provider quota failures preserve result contracts and ordinary retry handling" test_quota_failure_boundaries
+run_test "provider quota waits retain followers locks and clean up on cancellation" test_quota_wait_cancellation_and_follow
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "autonomous providers prevent macOS idle sleep and launch directly elsewhere" test_autonomous_provider_idle_sleep_prevention

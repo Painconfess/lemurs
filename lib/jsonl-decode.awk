@@ -62,7 +62,8 @@ function json_get_number(line, key,    pattern,value) {
   return value
 }
 
-function json_top_string(line, key,    i,c,esc,in_string,depth,start,raw) {
+# unquoted is used only for provider metadata, never for assistant text.
+function json_top_string(line, key, unquoted,    i,c,esc,in_string,depth,start,raw) {
   depth = 0
   in_string = 0
   esc = 0
@@ -83,6 +84,12 @@ function json_top_string(line, key,    i,c,esc,in_string,depth,start,raw) {
         if (substr(line, i, 1) != ":") continue
         i++
         while (i <= length(line) && substr(line, i, 1) ~ /[[:space:]]/) i++
+        if (unquoted) {
+          raw = substr(line, i)
+          sub(/[[:space:],}].*$/, "", raw)
+          if (raw ~ /^(true|false|null|0|[1-9][0-9]*)$/) return raw
+          return ""
+        }
         if (substr(line, i, 1) != "\"") continue
         start = i + 1
         raw = ""
@@ -270,6 +277,24 @@ function has_role_contract(value) {
   return value ~ /(^|\\n|\n)LEMURS_OUTCOME:[[:space:]]*(done|blocked|retry)(\\n|\n|$)/
 }
 
+function quota_timestamp(info, key,    value) {
+  value = json_top_string(info, key, 1)
+  # Only numeric Unix seconds are trustworthy; do not guess human reset times.
+  if (value ~ /^[0-9]+$/ && length(value) <= 12 && value + 0 <= 253402300739)
+    return value
+  return ""
+}
+
+function codex_quota(info,    code,message) {
+  code = tolower(json_top_string(info, "code"))
+  if (code == "") code = tolower(json_top_string(info, "codex_error_info"))
+  if (code == "") code = tolower(json_top_string(info, "type"))
+  message = tolower(json_top_string(info, "message"))
+  if (code ~ /^(usage_limit_reached|usage_limit_exceeded|usagelimitexceeded|rate_limit_exceeded)$/) return 1
+  if (code != "" && code != "error" && code != "turn.failed") return 0
+  return message ~ /^(you.ve hit your usage limit|you have reached your usage limit|usage limit (reached|exceeded)|rate limit reached)/
+}
+
 {
   if ($0 ~ /^[[:space:]]*\{[[:space:]]*"type"[[:space:]]*:[[:space:]]*"user"[[:space:]]*,/) next
   aggregated_output = index($0, "\"aggregated_output\"")
@@ -285,6 +310,8 @@ function has_role_contract(value) {
     }
   }
   if ($0 !~ /^[[:space:]]*\{/ || !json_balanced($0)) {
+    quota_pending = 0
+    quota_reset = ""
     printf "malformed\tline %d\n", NR
     fflush()
     next
@@ -308,6 +335,35 @@ function has_role_contract(value) {
   if (text == "" && message != "") text = item_text_value(message)
   if (text == "" && error != "") text = json_get_string(error, "message")
   if (text == "" && error != "") text = json_get_string(error, "text")
+
+  if (type == "rate_limit_event") {
+    limit_info = json_top_object($0, "rate_limit_info")
+    if (json_top_string(limit_info, "status") == "rejected") {
+      quota_pending = 1
+      quota_reset = quota_timestamp(limit_info, "resetsAt")
+    }
+  }
+  if (type == "assistant" && json_top_string($0, "error") != "") {
+    quota_pending = (json_top_string($0, "error") == "rate_limit")
+    if (!quota_pending) quota_reset = ""
+  }
+  if (type == "error" || type == "turn.failed") {
+    provider_error = error
+    if (provider_error == "") provider_error = $0
+    quota_pending = codex_quota(provider_error)
+    if (quota_pending) {
+      reset = quota_timestamp(provider_error, "resets_at")
+      if (reset == "") reset = quota_timestamp(provider_error, "reset_at")
+      if (reset != "") quota_reset = reset
+    } else quota_reset = ""
+  }
+  if ((type == "turn.completed" && json_top_string($0, "status") != "failed") ||
+      ((type == "result" || type == "final") &&
+       (subtype == "success" || json_top_string($0, "status") == "success") &&
+       json_top_string($0, "is_error", 1) != "true")) {
+    quota_pending = 0
+    quota_reset = ""
+  }
 
   if (type == "assistant" || type == "assistant_message" || type == "agent_message" || type == "message") {
     if (!has_role_contract(text)) emit_text("narration", text)
@@ -371,4 +427,8 @@ function has_role_contract(value) {
     printf "usage\t%s\t%s\t%s\t%s\t%s\t%s\n", input, cached, output, creation, read, context
     fflush()
   }
+}
+
+END {
+  if (quota_pending) emit_text("quota", quota_reset == "" ? "unavailable" : quota_reset)
 }
