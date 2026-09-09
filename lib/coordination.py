@@ -483,7 +483,6 @@ def publish_handoffs(root, name, task=None, review=None):
                 paths.append(review)
                 paths += list(safe(root, f".lemurs/plans/{name}/runs").glob(f"*-{task}*.md"))
                 paths += list(safe(root, f".lemurs/plans/{name}/messages").glob("*.md"))
-                paths += [path for path, item in existing if item["from_plan"] == name and item["kind"] in ("message", "correction")]
             record = new_record(root, name, "julien" if task else "maurice", other, address[3], address[4], f"{ref}: {'reviewed implementation' if task else 'approved specification'}", handoff_body(ref, definition), paths, "reviewed" if task else "spec", proof=proof)
             publish_record(root, record)
     if task is None:
