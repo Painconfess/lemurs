@@ -3138,6 +3138,29 @@ test_quota_wait_cancellation_and_follow() {
     done < <(sed -n 's/^[A-Z_]*_PID=//p' "$QUOTA_SLEEP_LOG")
     wait_for_contains "$TEST_HOME/quota-follow.err" 'autonomous run finished; waiting for the next run' || return 1
   done
+  activate_plan quota-cancel-refresh || return 1
+  cat >"$quota_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [ -s "$QUOTA_SLEEP_LOG" ] && [ ! -e "$QUOTA_CANCELLED" ]; then
+  case "$*" in *'status --short --untracked-files=all'*)
+    touch "$QUOTA_CANCELLED"
+    kill -TERM "$(cat .lemurs/.lock/pid)"
+    ;;
+  esac
+fi
+exec "$REAL_GIT" "$@"
+EOF
+  chmod +x "$quota_bin/git"
+  : >"$QUOTA_SLEEP_LOG"
+  : >"$MOCK_LOG"
+  if env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
+    MOCK_STATE_DIR="$TEST_HOME/cancel-refresh-state" MOCK_QUOTA_MORT=known,none \
+    QUOTA_CANCELLED="$TEST_HOME/refresh-cancelled" \
+    "$LEMURS" mort quota-cancel-refresh --max-retries 0 --no-commit >/dev/null 2>&1; then
+    fail "cancellation during continuation refresh succeeded"; return 1
+  fi
+  assert_file "$TEST_HOME/refresh-cancelled" || return 1
+  assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
 }
 
 test_jsonl_decoder_provider_fixtures() {

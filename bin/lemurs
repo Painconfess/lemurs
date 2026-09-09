@@ -3657,6 +3657,10 @@ run_autonomous_role_agent() {
   local PROMPT=$PROMPT
   SESSION_QUOTA_WAITS=""
   while :; do
+    if [ "${mort_interrupted:-0}" -eq 1 ]; then
+      private_agent_status=130
+      break
+    fi
     SESSION_QUOTA_RESET=""
     SESSION_STARTED_AT=""
     protect_private_instructions || return 1
