@@ -138,7 +138,7 @@ def mailbox(root):
                     continue
                 except PermissionError:
                     pass
-            except (FileNotFoundError, Invalid):
+            except (FileNotFoundError, Invalid, ValueError):
                 pass  # The winning process may still be writing its owner file.
             time.sleep(0.02)
     else:
