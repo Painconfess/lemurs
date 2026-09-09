@@ -3657,7 +3657,8 @@ run_structured_codex() {
   if [ "$selected_reasoning_effort" != default ]; then
     provider_args+=(-c "model_reasoning_effort=$selected_reasoning_effort")
   fi
-  provider_args+=(--sandbox workspace-write -c sandbox_workspace_write.network_access=true --approve-for-me -c approval_policy=on-request)
+  # --approve-for-me selects workspace-write and conflicts with --sandbox.
+  provider_args+=(-c sandbox_workspace_write.network_access=true --approve-for-me -c approval_policy=on-request)
   split_writable_roots "$selected_writable_roots"
   for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
     provider_args+=(--add-dir "$writable_root")
