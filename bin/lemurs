@@ -3700,6 +3700,8 @@ capture_julien_state() (
     capture_tracked_worktree_state "$snapshot_dir/repository-$snapshot_index" "$snapshot_root" || exit 1
     git -C "$snapshot_root" ls-files --others --exclude-standard -z >"$snapshot_dir/untracked" || exit 1
     while IFS= read -r -d '' snapshot_file; do
+      # TMPDIR may be inside a checkout. Exclude only this session's own captures.
+      case "$snapshot_root/$snapshot_file" in "$review_snapshot/"*|"$review_output") continue ;; esac
       printf '%q ' "$snapshot_file"
       if [ -L "$snapshot_root/$snapshot_file" ]; then
         readlink "$snapshot_root/$snapshot_file" || exit 1
@@ -3711,7 +3713,8 @@ capture_julien_state() (
     # Protect ignored persistent Lemurs state too, including retained evidence.
     if [ -d "$snapshot_root/.lemurs" ]; then
       find "$snapshot_root/.lemurs" \
-        \( -path "$snapshot_root/.lemurs/.lock" -o -path "$snapshot_root/.lemurs/.locks" \
+        \( -path "$review_snapshot" -o -path "$review_output" \
+        -o -path "$snapshot_root/.lemurs/.lock" -o -path "$snapshot_root/.lemurs/.locks" \
         -o -path "$snapshot_root/.lemurs/.knowledge.lock" -o -path "$snapshot_root/.lemurs/.run-events.*" \) -prune \
         -o -print0 >"$snapshot_dir/control-paths" || exit 1
       while IFS= read -r -d '' snapshot_file; do
@@ -3740,12 +3743,14 @@ run_autonomous_role_agent() {
   local PROMPT=$PROMPT
   local original_prompt
   local review_snapshot=""
+  local review_output=""
   local review_root review_git_root
   local -a review_roots
   append_launch_permissions "$quota_role" "$1" autonomous
   original_prompt=$PROMPT
   JULIEN_INTEGRITY_DIAGNOSTIC=""
   if [ "$quota_role" = Julien ]; then
+    review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
     review_roots=("$ROOT")
     split_writable_roots "$ROLE_WRITABLE_ROOTS"
     for review_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
@@ -3766,6 +3771,7 @@ run_autonomous_role_agent() {
     protect_private_instructions || return 1
     if [ "$quota_role" = Julien ]; then
       review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-julien-integrity.XXXXXX") || return 1
+      review_snapshot=$(CDPATH= cd -- "$review_snapshot" && pwd -P) || return 1
       if ! capture_julien_state "$review_snapshot/before" "${review_roots[@]}" 2>"$review_snapshot/diagnostic"; then
         JULIEN_INTEGRITY_DIAGNOSTIC="Cannot capture Julien baseline; inspect $review_snapshot."
         private_agent_status=1

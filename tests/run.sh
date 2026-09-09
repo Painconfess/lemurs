@@ -66,7 +66,7 @@ for argument in "$@"; do
     continue
   fi
   case "$argument" in
-    --permission-mode) permission_mode_next=1; continue ;;
+    --permission-mode|--sandbox|--add-dir|--model|--effort) permission_mode_next=1; continue ;;
     -c|--append-system-prompt)
       hidden_prompt_next=1
       hidden_prompt_option=$argument
@@ -2019,6 +2019,23 @@ test_shared_permission_failures() {
       assert_not_contains "$MOCK_LOG" 'approval_policy=never' || return 1
     done
   done
+}
+
+test_julien_local_tmpdir_integrity() {
+  new_repo 'Julien local TMPDIR'
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  mkdir 'local tmp'
+  printf '%s\n' pre-existing >'local tmp/source.txt'
+  activate_plan local-tmp || return 1
+  env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/local tmp" "$LEMURS" mort local-tmp --no-commit >/dev/null || return 1
+  activate_plan local-tmp-mutation || return 1
+  if tmp_output=$(env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/local tmp" MOCK_JULIEN_FILE="$TEST_REPO/local tmp/source.txt" \
+    "$LEMURS" mort local-tmp-mutation --no-commit 2>&1); then
+    fail 'Julien ignored source changes inside TMPDIR'; return 1
+  fi
+  assert_output_contains "$tmp_output" 'Julien changed protected repository or Lemurs control state' || return 1
+  assert_contains 'local tmp/source.txt' julien-mutation
 }
 
 test_julien_review_integrity() {
@@ -5820,7 +5837,7 @@ test_connected_revision_and_completion_history() {
 
   rm -f "$TEST_REPO/uncommitted-delivery.txt"
   activate_plan julien-history || return 1
-  state_dir="$TEST_REPO/julien-history-state"
+  state_dir="$TEST_HOME/julien-history-state"
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$state_dir" MOCK_OUTCOME=done \
     MOCK_REVIEW_SEQUENCE=replan,approve MOCK_REPLAN_ACTION=add-task MOCK_REVISION_REVIEW=approve \
     "$LEMURS" mort julien-history --autonomous --no-commit >/dev/null || return 1
@@ -5832,7 +5849,7 @@ test_connected_revision_and_completion_history() {
   assert_contains "$julien_revision/record.md" 'Result: `applied`' || return 1
 
   activate_plan julien-escalation-history || return 1
-  escalation_state="$TEST_REPO/julien-escalation-state"
+  escalation_state="$TEST_HOME/julien-escalation-state"
   if env HOME="$TEST_HOME" MOCK_STATE_DIR="$escalation_state" MOCK_OUTCOME=done MOCK_REVIEW=replan \
     MOCK_REPLAN_RESULT=escalate MOCK_REPLAN_DETAILS='choose the required behavior' \
     "$LEMURS" mort julien-escalation-history --autonomous --no-commit >/dev/null 2>&1; then
@@ -6033,6 +6050,7 @@ run_test "Mort models reach every launch path without affecting Maurice" test_mo
 run_test "shared writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
 run_test "shared permissions stop denied required checks without retries or bypass" test_shared_permission_failures
 run_test "Julien integrity protects implementation and control state while allowing verification artifacts" test_julien_review_integrity
+run_test "Julien supports checkout-local TMPDIR without ignoring source changes" test_julien_local_tmpdir_integrity
 run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation
 run_test "Mort reasoning-effort configuration and precedence" test_mort_reasoning_effort_config_and_precedence
 run_test "Mort reasoning effort reaches every launch path and preserves defaults" test_mort_reasoning_effort_launch_paths_and_defaults
