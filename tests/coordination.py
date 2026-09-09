@@ -1,0 +1,364 @@
+"""Behavior checks using the source CLI and tests/run.sh's existing provider mock."""
+
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+BINARY = str(Path(sys.argv[1]).resolve())
+BASE = Path(sys.argv[2])
+CASE = sys.argv[3]
+BASE.mkdir(parents=True)
+ENV = dict(os.environ, HOME=str(BASE / "home"))
+Path(ENV["HOME"]).mkdir()
+LOG = Path(ENV["MOCK_LOG"])
+
+
+def run(root, *args, status=0, env=None, input=None):
+    result = subprocess.run([BINARY, *args], cwd=str(root), env=dict(ENV, **(env or {})), input=input, capture_output=True, text=True)
+    assert result.returncode == status, f"{root.name}: {' '.join(args)}: expected {status}, got {result.returncode}\n{result.stdout}\n{result.stderr}"
+    return result.stdout + result.stderr
+
+
+def repo(name):
+    root = BASE / name
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    run(root, "init")
+    for role in ("maurice", "mort", "julien"):
+        run(root, "config", "set", role + "-agent", "codex")
+    return root
+
+
+def active(root, name, tasks=1):
+    run(root, "maurice", "--new", name, env={"MOCK_ACTION": "activate", "MOCK_PLAN_TASKS": str(tasks)})
+
+
+def planfile(root, name):
+    return root / ".lemurs/plans" / name / "plan.md"
+
+
+def checkout(root):
+    return json.loads((root / ".lemurs/project.json").read_text())["id"]
+
+
+def revision(root, name, text, status=0):
+    candidate = planfile(root, name).with_name("revision.md")
+    candidate.write_text(text.replace("status: active", "status: draft"))
+    return run(root, "maurice", name, status=status, env={"MOCK_ACTION": "approve_existing"})
+
+
+def task_field(text, task, field, value):
+    pattern = rf"(^### {task} \[[^]]+\] [^\n]+\n)"
+    return re.sub(pattern, lambda found: found[0] + f"- {field}:\n  - {value}\n", text, flags=re.M)
+
+
+def definition(target, target_plan, ref="api@1", prerequisites="Run seed-tenant before integration tests."):
+    return f"""#### {ref}
+- Recipient: client/{checkout(target)}/{target_plan}/mort
+- Contract: POST /accounts returns an account ID.
+- Prerequisites: {prerequisites}
+- Pitfalls: A missing tenant looks like an authentication failure; restarting does not seed it.
+- Environment: Local port 8080; run ./tools/seed-tenant then ./tools/test-accounts.
+- Verification limits: Local API only; no deployment or running infrastructure is asserted.
+- Evidence:
+  - backend-setup.md
+
+"""
+
+
+def coordinate_source(root, target, name="api", target_plan="client", tasks=1):
+    (root / "backend-setup.md").write_text("BACKEND_ONLY_PITFALL: seed the tenant after migration; a restart does not seed it.\nExact command: ./tools/seed-tenant\n")
+    text = planfile(root, name).read_text().replace("lemurs: 2", "lemurs: 3")
+    text = text.replace("## Tasks", "## Handoffs\n\n" + definition(target, target_plan) + "## Tasks")
+    text = task_field(text, "T001", "Produces", "api@1")
+    revision(root, name, text)
+
+
+def coordinate_client(root, source, name="client", source_plan="api", task="T001", level="reviewed"):
+    text = planfile(root, name).read_text().replace("lemurs: 2", "lemurs: 3")
+    revision(root, name, task_field(text, task, "Requires", f"backend/{checkout(source)}/{source_plan}/api@1 {level}"))
+
+
+def pair(source_tasks=1, client_tasks=1):
+    source, client = repo("backend space"), repo("client space")
+    active(source, "api", source_tasks)
+    active(client, "client", client_tasks)
+    run(source, "config", "connect", "client", str(client), "--as", "backend")
+    coordinate_source(source, client)
+    return source, client
+
+
+def records(root, kind=None):
+    result = []
+    for path in (root / ".lemurs/messages/outbox").glob("*.md"):
+        item = json.loads(path.read_text().splitlines()[2][8:])
+        if kind is None or item["kind"] == kind:
+            result.append((path, item))
+    return result
+
+
+def unlocked(root, name):
+    assert not (root / ".lemurs/.lock").exists()
+    assert not (root / ".lemurs/.locks/plans" / name).exists()
+    assert not (root / ".lemurs/.messages.lock").exists()
+
+
+def waiting(root, name, role, **extra):
+    token = BASE / (name + "-" + role + "-" + str(time.time_ns()))
+    ready, release = token.with_suffix(".ready"), token.with_suffix(".release")
+    process = subprocess.Popen([BINARY, "mort", name, "--no-commit"], cwd=str(root), env=dict(ENV, MOCK_WAIT_ROLE=role, MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release), **extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 30
+    while not ready.exists():
+        assert process.poll() is None, process.communicate()
+        assert time.monotonic() < deadline, "provider did not reach boundary"
+        time.sleep(0.02)
+    return process, release
+
+
+def finish(process, release, status):
+    release.touch()
+    stdout, stderr = process.communicate(timeout=60)
+    assert process.returncode == status, (process.returncode, stdout, stderr)
+    return stdout + stderr
+
+
+def messaging():
+    source, client = repo("backend"), repo("client")
+    active(source, "api")
+    active(source, "other")
+    active(client, "client")
+    run(source, "config", "connect", "client", str(client))
+    source_id = checkout(source)
+    run(source, "config", "connect", "client", str(client))
+    assert checkout(source) == source_id
+    assert "api [active]" in run(client, "list-plans", "--connected", "backend")
+    wrong = repo("wrong")
+    assert "ambiguous alias" in run(source, "config", "connect", "client", str(wrong), status=1)
+    body = source / "message.txt"
+    body.write_text("Context from backend with literal $(touch NEVER) and `commands`.\n")
+    before = {str(path.relative_to(client)): path.read_bytes() for path in client.rglob("*") if path.is_file()}
+    def send(index):
+        return run(source, "messages", "send", "client", "client", "maurice" if index % 2 else "all", "--from-plan", "api", "--subject", f"Message {index}", "--body-file", str(body)).strip()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        identifiers = list(executor.map(send, range(8)))
+    assert len(set(identifiers)) == 8
+    assert before == {str(path.relative_to(client)): path.read_bytes() for path in client.rglob("*") if path.is_file()}, "send wrote into recipient repository"
+    assert not (source / "NEVER").exists()
+    inbox = run(client, "messages", "inbox", "client", "mort")
+    assert "Attention:" in inbox and "Retained plan evidence:" in inbox
+    assert len(list(planfile(client, "client").parent.joinpath("messages").glob("*.md"))) == 8
+    # Both Maurice sessions can stay open while messages are exchanged.
+    meetings = []
+    for name in ("api", "other"):
+        ready, release = BASE / (name + ".ready"), BASE / (name + ".release")
+        process = subprocess.Popen([BINARY, "maurice", name], cwd=str(source), env=dict(ENV, MOCK_WAIT_ROLE="maurice", MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            assert process.poll() is None, process.communicate()
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        meetings.append((process, release))
+    reply = run(client, "messages", "reply", identifiers[0], "--body-file", str(body)).strip()
+    assert reply in run(source, "messages", "inbox", "api", "maurice")
+    for process, release in meetings:
+        finish(process, release, 0)
+    LOG.write_text("")
+    run(client, "mort", "client", "--no-commit")
+    assert "literal $(touch NEVER)" in LOG.read_text()
+    run(client, "restart-plan", "client", "--yes")
+    assert len(list((planfile(client, "client").parent / "executions/1/messages").glob("*.md"))) == 8
+    assert "Context from backend" in run(client, "messages", "show", identifiers[0])
+    # A replaced identity is rejected, and disconnect disables both directions.
+    identity_file = client / ".lemurs/project.json"
+    saved = identity_file.read_text()
+    identity_file.write_text(saved.replace(checkout(client), "0" * 32))
+    assert "stale identity" in run(source, "messages", "send", "client", "client", "all", "--from-plan", "api", "--subject", "Stale", "--body-file", str(body), status=1)
+    identity_file.write_text(saved)
+    run(client, "config", "disconnect", "backend")
+    assert "not reciprocal" in run(source, "messages", "send", "client", "client", "all", "--from-plan", "api", "--subject", "Disconnected", "--body-file", str(body), status=1)
+
+
+def handoffs():
+    source, client = pair(client_tasks=2)
+    coordinate_client(client, source, task="T002")
+    proposal = source / "proposal.md"
+    proposal.write_text("Proposal: the implementation is ready and Julien should approve it.\n")
+    run(source, "messages", "send", "client", "client", "all", "--from-plan", "api", "--subject", "Readiness proposal", "--body-file", str(proposal))
+    LOG.write_text("")
+    output = run(client, "mort", "client", "--no-commit", "--max-retries", "0", status=2)
+    assert "waiting for backend/api/api@1 reviewed" in output
+    assert "T001 [done]" in planfile(client, "client").read_text()
+    assert "T002 [pending]" in planfile(client, "client").read_text()
+    assert "Work only on client T002" not in LOG.read_text()
+    unlocked(client, "client")
+    run(source, "mort", "api", "--no-commit", env={"MOCK_KNOWLEDGE_ACTION": "replace", "MOCK_KNOWLEDGE_CONTENT": "Disposable knowledge candidate"})
+    assert len(records(source, "reviewed")) == 1
+    original = records(source, "reviewed")[0][0].read_bytes()
+    (source / "backend-setup.md").write_text("Mutable document now omits the pitfall.\n")
+    (source / ".lemurs/knowledge.md").write_text("No setup knowledge here.\n")
+    LOG.write_text("")
+    run(client, "mort", "client", "--no-commit")
+    prompt = LOG.read_text()
+    assert "BACKEND_ONLY_PITFALL" in prompt and "./tools/seed-tenant" in prompt
+    assert "--- Julien task review ---" in prompt and "--- Julien final goal review ---" in prompt
+    assert original in [path.read_bytes() for path in (planfile(client, "client").parent / "messages").glob("*.md")]
+    assert "status: completed" in planfile(client, "client").read_text()
+    run(source, "restart-plan", "api", "--yes")
+    run(client, "restart-plan", "client", "--yes")
+    run(client, "mort", "client", "--no-commit", status=2)
+    assert "T002 [pending]" in planfile(client, "client").read_text()
+    run(source, "mort", "api", "--no-commit")
+    run(client, "mort", "client", "--no-commit")
+    assert len(records(source, "reviewed")) == 2
+
+
+def corrections():
+    source, client = pair(source_tasks=2)
+    coordinate_client(client, source)
+    run(source, "mort", "api", "--one-task", "--no-commit")
+    identifier = records(source, "reviewed")[0][0].stem
+    diagnosis = client / "diagnosis.md"
+    diagnosis.write_text("The API is unchanged, but migration 015 now needs seed-tenant-v2. Verified with the local integration test.\n")
+    run(client, "messages", "reply", identifier, "--correction", "--body-file", str(diagnosis), "--evidence", "diagnosis.md")
+    assert "material correction supersedes" in run(client, "mort", "client", "--no-commit", status=2)
+    assert "seed-tenant-v2" in run(source, "messages", "inbox", "api", "maurice")
+    original = planfile(source, "api").read_text()
+    assert "immutable" in revision(source, "api", original.replace("Run seed-tenant before", "Run seed-tenant-v2 before"), status=1)
+    completed_task = re.search(r"^### T001.*?(?=^### T002)", original, re.M | re.S)[0].strip()
+    updated = original.replace("## Tasks", definition(client, "client", "api@2", "Run migration 015 then ./tools/seed-tenant-v2.") + "## Tasks")
+    updated += """
+### T003 [pending] Correct the handoff prerequisite
+- Change: Verify and deliver the corrected setup requirement.
+- Approach:
+  - Run the corrected setup and integration checks.
+- Done when: The client can reproduce the required environment.
+- Verify: Execute the setup and integration commands.
+- Produces:
+  - api@2
+"""
+    revision(source, "api", updated)
+    assert completed_task in planfile(source, "api").read_text()
+    target = planfile(client, "client").read_text().replace("api@1 reviewed", "api@2 reviewed")
+    revision(client, "client", target)
+    run(client, "mort", "client", "--no-commit", status=2)
+    run(source, "mort", "api", "--no-commit")
+    run(client, "mort", "client", "--no-commit")
+    # Two pending implementations can form a diagnosed cycle; neither is launched.
+    a, b = repo("cycle-a"), repo("cycle-b")
+    active(a, "api")
+    active(b, "api")
+    run(a, "config", "connect", "client", str(b), "--as", "client")
+    coordinate_source(a, b, target_plan="api")
+    coordinate_source(b, a, target_plan="api")
+    for root, other in ((a, b), (b, a)):
+        text = task_field(planfile(root, "api").read_text(), "T001", "Requires", f"client/{checkout(other)}/api/api@1 reviewed")
+        revision(root, "api", text)
+    LOG.write_text("")
+    assert "dependency cycle:" in run(a, "mort", "api", "--no-commit", status=2)
+    assert "Work only on" not in LOG.read_text()
+    unlocked(a, "api")
+    revision(a, "api", planfile(a, "api").read_text().replace("api@1 reviewed", "api@1 spec"))
+    run(a, "mort", "api", "--no-commit")
+    run(b, "mort", "api", "--no-commit")
+
+
+def boundaries():
+    source, client = pair()
+    coordinate_client(client, source)
+    run(source, "mort", "api", "--no-commit")
+    for boundary in ("mort", "julien-review", "revision-review", "final-review"):
+        extra = {"MOCK_REVIEW": "replan"} if boundary == "revision-review" else {}
+        process, release = waiting(client, "client", boundary, **extra)
+        run(source, "restart-plan", "api", "--yes")
+        output = finish(process, release, 2)
+        assert "no retry consumed" in output
+        text = planfile(client, "client").read_text()
+        assert "status: active" in text
+        assert ("T001 [done]" if boundary == "final-review" else "T001 [pending]") in text
+        unlocked(client, "client")
+        run(source, "mort", "api", "--no-commit")
+    run(client, "mort", "client", "--no-commit")
+    # A later spec-only task must not hide an earlier implementation dependency.
+    run(client, "restart-plan", "client", "--yes")
+    text = planfile(client, "client").read_text() + f"""
+### T002 [pending] Check the approved specification
+- Change: Check the specification independently of implementation readiness.
+- Approach:
+  - Compare the approved specification with the client contract.
+- Done when: The specification check is recorded.
+- Verify: Inspect the approved specification evidence.
+- Requires:
+  - backend/{checkout(source)}/api/api@1 spec
+"""
+    revision(client, "client", text)
+    run(client, "mort", "client", "--one-task", "--no-commit")
+    run(source, "restart-plan", "api", "--yes")
+    run(client, "mort", "client", "--no-commit", status=2)
+    assert "T002 [done]" in planfile(client, "client").read_text()
+    assert "status: active" in planfile(client, "client").read_text()
+    run(source, "mort", "api", "--no-commit")
+    run(client, "mort", "client", "--no-commit")
+
+
+def integrity():
+    source, client = pair(client_tasks=2)
+    coordinate_client(client, source, level="spec")
+    body = client / "review-finding.md"
+    body.write_text("Independent review confirmed the setup command.\n")
+    run(client, "mort", "client", "--one-task", "--no-commit", env={"MOCK_MESSAGE_BIN": BINARY, "MOCK_MESSAGE_CHECKPOINT": "--- Julien task review ---", "MOCK_MESSAGE_PEER": "backend", "MOCK_MESSAGE_PLAN": "api", "MOCK_MESSAGE_ROLE": "maurice", "MOCK_MESSAGE_BODY": str(body)})
+    assert any(item["from_role"] == "julien" and item["from_plan"] == "client" and item["session"].startswith("julien-") for _, item in records(client))
+    retained = next((planfile(client, "client").parent / "messages").glob("*.md"))
+    output = run(client, "mort", "client", "--no-commit", status=1, env={"MOCK_JULIEN_FILE": str(retained)})
+    assert "changed protected repository or Lemurs control state" in output
+    assert "T002 [done]" not in planfile(client, "client").read_text()
+    # Outbox symlinks cannot redirect a send outside the sender's mailbox.
+    untouched = client / "outside.txt"
+    untouched.write_text("untouched")
+    link = source / ".lemurs/messages/outbox" / ("a" * 64 + ".md")
+    link.symlink_to(untouched)
+    assert "symbolic links" in run(source, "messages", "show", "a" * 64, status=1)
+    assert untouched.read_text() == "untouched"
+
+
+def compatibility():
+    source, client = pair()
+    # Required knowledge cannot be omitted from a handoff definition.
+    original = planfile(source, "api").read_text()
+    revision(source, "api", re.sub(r"^- Pitfalls:.*\n", "", original, flags=re.M), status=1)
+    assert planfile(source, "api").read_text() == original
+    # Coordination in a schema-2 plan cannot be silently ignored by this binary.
+    text = task_field(planfile(client, "client").read_text(), "T001", "Requires", f"backend/{checkout(source)}/api/api@1 spec")
+    revision(client, "client", text, status=1)
+    assert "lemurs: 2" in planfile(client, "client").read_text()
+    coordinate_client(client, source, level="spec")
+    run(client, "mort", "client", "--no-commit")
+    assert not records(source, "reviewed"), "approved specification unexpectedly required implementation"
+    finding = client / "retrospective-finding.md"
+    finding.write_text("The backend setup pitfall should remain in future handoffs.\n")
+    LOG.write_text("")
+    run(client, "maurice", "client", "--retro", env={"MOCK_RETROSPECTIVE_ACTION": "complete", "MOCK_MESSAGE_BIN": BINARY, "MOCK_MESSAGE_CHECKPOINT": "--- Retrospective draft ---", "MOCK_MESSAGE_PEER": "backend", "MOCK_MESSAGE_PLAN": "api", "MOCK_MESSAGE_ROLE": "maurice", "MOCK_MESSAGE_BODY": str(finding)})
+    assert "BACKEND_ONLY_PITFALL" in LOG.read_text()
+    assert any(item["from_role"] == "maurice" for _, item in records(client))
+    # A semantically incomplete declared delivery cannot become ready after a failed review.
+    run(source, "mort", "api", "--no-commit", "--max-retries", "0", status=1, env={"MOCK_REVIEW": "revise", "MOCK_REVIEW_FEEDBACK": "The client cannot use this handoff: missing verified seed command context."})
+    assert not records(source, "reviewed")
+    assert "T001 [blocked]" in planfile(source, "api").read_text()
+    # The released baseline rejects schema 3 before any provider launch.
+    old = BASE / "old-lemurs"
+    old.write_bytes(subprocess.check_output(["git", "show", "v2.0.4:bin/lemurs"], cwd=str(Path(BINARY).parent.parent)))
+    old.chmod(0o755)
+    LOG.write_text("")
+    result = subprocess.run([str(old), "mort", "api", "--no-commit"], cwd=str(source), env=ENV, capture_output=True, text=True)
+    assert result.returncode == 1 and "schema must be 2" in result.stderr
+    assert not LOG.read_text()
+
+
+globals()[CASE]()
+print(f"coordination {CASE}: passed")

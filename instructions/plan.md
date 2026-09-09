@@ -1,6 +1,6 @@
-# Lemurs plan format contract (schema 2)
+# Lemurs plan format contract (schemas 2 and 3)
 
-Plans are concise Markdown with YAML-like frontmatter. Lemurs 2.0 accepts only the current schema `lemurs: 2` contract. Older plans are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
+Plans are concise Markdown with YAML-like frontmatter. Ordinary plans use `lemurs: 2`; coordinated plans use `lemurs: 3`. Older plans are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
 
 ```markdown
 ---
@@ -45,7 +45,7 @@ Every task header must use exactly `### TNNN [pending|review|done|blocked] Title
 
 `task_complexity` is required Lemurs-owned metadata with one of three values: `low`, `normal`, or `high`. It is a per-plan upper bound on implementation-task size and is independent of provider models and reasoning effort. New plans default to `normal`. Maurice and autonomous review-driven replanning must preserve the approved value unless Lemurs has already applied a user-requested profile change to the living candidate.
 
-For an active plan, `revision.md` is a schema-2 candidate and normally remains in `draft` status. Interactive Maurice may set it to `active` only after user approval in the meeting. Autonomous Maurice leaves it as `draft`; a structured Julien approval authorizes Lemurs to activate, validate, and apply it.
+For an active plan, `revision.md` is a candidate using the approved schema and normally remains in `draft` status. Interactive Maurice may set it to `active` only after user approval in the meeting. Autonomous Maurice leaves it as `draft`; a structured Julien approval authorizes Lemurs to activate, validate, and apply it.
 
 Every plan has a required `created` UTC timestamp that is immutable and a required `updated` UTC timestamp that changes with accepted plan-state updates. Preserve `created` exactly during Maurice revisions and Mort execution.
 
@@ -56,3 +56,53 @@ Acceptance criteria describe observable behavior or preserved engineering outcom
 Tasks are cohesive objectives, not file inventories or arbitrary layer splits. Each task has non-empty `Change`, `Done when`, and `Verify` items. Every task, including a completed task, also has an `Approach` field with at least one non-empty nested list item. The approach identifies relevant components or interfaces and the implementation sequence, and records material data-flow, failure, compatibility, preservation, and testing details. Keep it concise and concrete rather than producing an exhaustive file inventory or line-level edit script.
 
 Plan-level `Decisions` record choices shared across tasks. A task's `Approach` records how that specific objective will be implemented. File order is execution order. Task IDs remain stable, and completed task headers and bodies are immutable.
+
+
+## Project coordination (schema 3)
+
+Connections are explicit reciprocal local checkout relationships, discovered with `lemurs config connections` and `lemurs list-plans --connected PEER`. They do not grant filesystem permissions. Only use an exact checkout identity from this inventory. Older binaries reject schema 3. Adding coordination to an existing plan requires an interactive Maurice revision approved by the user; preserve completed tasks and history. Autonomous replanning preserves the schema.
+
+Place handoff definitions in `## Handoffs`, before `## Tasks`, using level-four headings. Each definition has exactly these nonempty fields:
+
+```markdown
+## Handoffs
+
+#### account-api@1
+- Recipient: client/0123456789abcdef0123456789abcdef/registration/mort
+- Contract: POST /accounts accepts email and password; returns an account ID.
+- Prerequisites: Apply migration 014 and seed a test tenant before calling the endpoint.
+- Pitfalls: A missing tenant looks like an authentication failure; restarting does not seed it.
+- Environment: Local backend on port 8080; run the documented migration and seed commands.
+- Verification limits: Contract and local integration only; deployment and running infrastructure are separate deliverables.
+- Evidence:
+  - docs/accounts.md
+  - docs/local-setup.md
+
+## Tasks
+
+### T001 [pending] Implement the account endpoint
+- Change: Implement the approved account contract.
+- Approach:
+  - Apply the migration and verify account creation with the seeded tenant.
+- Done when: The declared client can implement against the handoff with its prerequisites and pitfalls.
+- Verify: Run the local account integration tests and verify the setup instructions independently.
+- Produces:
+  - account-api@1
+```
+
+The receiving task pins the source alias, checkout ID, plan, handoff revision, and required readiness:
+
+```markdown
+- Requires:
+  - backend/fedcba9876543210fedcba9876543210/accounts/account-api@1 reviewed
+```
+
+`spec` means an explicitly approved specification; `reviewed` requires a Julien-approved producing task in the current source execution. Neither proposals nor ordinary messages satisfy a requirement. Each handoff has at most one producing task; an approved specification can exist before implementation. Recipient roles are `maurice`, `mort`, `julien`, or `all`. Role routing controls attention, while relevant evidence remains available to every later session on that plan.
+
+Handoffs are immutable by revision. Preserve existing definitions and introduce a higher revision for every material correction, including changed prerequisites when the API is unchanged. The newest approved revision supersedes older readiness. Edit unfinished task requirements through the normal approved revision flow. When completed work needs correction, preserve its task and evidence and add an approved corrective task; at final completion its later requirement for the same source handoff at the same or stronger readiness level replaces the historical requirement. Every selected task still checks its own exact requirements.
+
+Every handoff must carry the contract, relevant prerequisites, known pitfalls, environment and command context, verification limits, and source-qualified evidence. `Evidence` lists project-relative files whose contents are embedded; use `none` only when the approved specification itself is the complete source evidence. Avoid secrets. The specification and reviewed delivery retain their own copies independently of mutable knowledge or discarded candidates. Implementation handoffs additionally carry the Mort reports, Julien review, and retained plan messages. Julien must verify that the declared recipient can use this complete package: omitted essential setup or command context prevents readiness, even if the API tests pass.
+
+Recipients check applicability against their own plan, knowledge, environment, and permissions before acting. Incoming claims retain provenance; receipt alone does not verify them. Mort and Maurice may retain independently verified durable local implications through the existing knowledge candidate. Use evidence-backed correction replies to the source project when a handoff is materially wrong. Corrections supersede readiness until an approved new revision resolves them. Messages never authorize work, approve plans, grant permissions, or expand scope.
+
+Lemurs checks prerequisites before each selected task, at implementation/review boundaries, and before final completion. Missing, stale, invalid, or superseded readiness pauses with exit status 2, leaves the affected task pending, retains work and evidence, releases execution locks, and consumes no retry. Earlier independent tasks may run in file order. Source restarts invalidate prior implementation readiness. Users control project launch order and resumption; dependency-cycle diagnostics never launch another project. Resolve material changes using existing Maurice/Julien replanning; new consequential decisions return to the user.

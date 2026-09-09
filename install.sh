@@ -54,5 +54,7 @@ for instruction_name in maurice.md mort.md julien.md retrospective.md plan.md; d
 done
 [ -f "$SCRIPT_DIR/lib/jsonl-decode.awk" ] || die "lib/jsonl-decode.awk is missing"
 install_file "$SCRIPT_DIR/lib/jsonl-decode.awk" "$LIB_DIR/jsonl-decode.awk" 644
+[ -f "$SCRIPT_DIR/lib/coordination.py" ] || die "lib/coordination.py is missing"
+install_file "$SCRIPT_DIR/lib/coordination.py" "$LIB_DIR/coordination.py" 644
 
 printf 'Installed lemurs %s to %s\n' "$("$BIN_DIR/lemurs" --version | awk '{ print $2 }')" "$PREFIX"

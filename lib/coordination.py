@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""Same-machine coordination. No provider calls, background service, or remote writes on send."""
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+
+
+class Invalid(Exception):
+    pass
+
+
+class Pending(Invalid):
+    pass
+
+
+NAME = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+IDENTITY = r"[0-9a-f]{32}"
+MESSAGE_ID = r"[0-9a-f]{64}"
+HANDOFF = NAME + r"@[1-9][0-9]*"
+ADDRESS = rf"({NAME})/({IDENTITY})/({NAME})/(maurice|mort|julien|all)"
+REQUIREMENT = rf"({NAME})/({IDENTITY})/({NAME})/({HANDOFF}) (spec|reviewed)"
+TASK = re.compile(r"^### (T[0-9]{3}) \[(pending|review|done|blocked)\] .+$", re.M)
+ROLES = ("maurice", "mort", "julien", "all")
+FIELDS = ("Recipient", "Contract", "Prerequisites", "Pitfalls", "Environment", "Verification limits", "Evidence")
+LIMIT = 4 * 1024 * 1024
+
+
+def require(condition, message):
+    if not condition:
+        raise Invalid(message)
+
+
+def match(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe(root, path):
+    """Reject traversal and symlinks, including ancestors of a not-yet-created file."""
+    path = Path(path)
+    if not path.is_absolute():
+        path = root / path
+    require(".." not in path.parts, f"unsafe path: {path}")
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        raise Invalid(f"path is outside project: {path}")
+    current = root
+    for part in parts:
+        current /= part
+        require(not current.is_symlink(), f"symbolic links are not coordination storage: {current}")
+    return path
+
+
+def read(root, path):
+    path = safe(root, path)
+    require(path.is_file(), f"missing source: {path}")
+    require(path.stat().st_size <= LIMIT, f"source exceeds {LIMIT} bytes: {path}")
+    return path.read_bytes()
+
+
+def atomic(root, path, data, immutable=False):
+    path = safe(root, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".publish-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o444 if immutable else 0o600)
+        if immutable:
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                require(read(root, path) == data, f"immutable record collision: {path}")
+        else:
+            os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+@contextlib.contextmanager
+def mailbox(root):
+    # A short mailbox lock is independent of repository and plan execution locks.
+    lock = safe(root, ".lemurs/.messages.lock")
+    owner = lock / "owner"
+    token = f"{os.getpid()} {uuid.uuid4().hex}"
+    for attempt in range(100):
+        try:
+            lock.mkdir()
+            owner.write_text(token, encoding="utf-8")
+            break
+        except FileExistsError:
+            if os.name != "posix":
+                time.sleep(0.02)  # Non-POSIX stale owners require explicit recovery.
+                continue
+            try:
+                previous = read(root, owner).decode("utf-8")
+                pid, nonce = previous.split()
+                require(pid.isdigit() and int(pid) > 0 and match(IDENTITY, nonce), f"invalid mailbox owner: {owner}")
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    claim = safe(root, f".lemurs/.messages-reclaim-{nonce}")
+                    try:
+                        os.link(owner, claim)
+                    except FileExistsError:
+                        continue
+                    try:
+                        if read(root, owner).decode("utf-8") == previous:
+                            owner.unlink()
+                            lock.rmdir()
+                    finally:
+                        claim.unlink()
+                    continue
+                except PermissionError:
+                    pass
+            except (FileNotFoundError, Invalid):
+                pass  # The winning process may still be writing its owner file.
+            time.sleep(0.02)
+    else:
+        raise Invalid(f"mailbox is locked: {lock}; inspect its owner before recovering it")
+    try:
+        yield
+    finally:
+        if owner.is_file() and owner.read_text(encoding="utf-8") == token:
+            owner.unlink()
+            lock.rmdir()
+
+
+def repository(path):
+    path = Path(path).resolve()
+    result = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    require(result.returncode == 0 and Path(result.stdout.strip()).resolve() == path, f"not a checkout root: {path}")
+    require(safe(path, ".lemurs").is_dir(), f"run lemurs init in {path}")
+    return path
+
+
+def identity(root, create=False):
+    path = safe(root, ".lemurs/project.json")
+    if create and not path.exists():
+        atomic(root, path, canonical({"id": uuid.uuid4().hex, "path": str(root)}).encode())
+    value = json.loads(read(root, path))
+    require(set(value) == {"id", "path"} and match(IDENTITY, value["id"]), f"invalid checkout identity: {path}")
+    require(value["path"] == str(root), f"stale checkout identity at {root}; copied or moved checkouts must be explicitly reconnected with a fresh identity")
+    return value["id"]
+
+
+def connections(root):
+    directory = safe(root, ".lemurs/connections")
+    result = {}
+    seen = set()
+    if directory.exists():
+        for path in sorted(directory.iterdir()):
+            if path.name.startswith(".publish-"):
+                continue  # Readers see only the final, atomically linked name.
+            require(path.suffix == ".json" and match(NAME, path.stem), f"invalid connection: {path}")
+            item = json.loads(read(root, path))
+            require(set(item) == {"id", "path"} and match(IDENTITY, item["id"]) and isinstance(item["path"], str), f"invalid connection: {path}")
+            require(item["id"] not in seen, f"ambiguous aliases for checkout {item['id']}")
+            seen.add(item["id"])
+            result[path.stem] = item
+    return result
+
+
+def peer(root, alias, expected=None):
+    items = connections(root)
+    require(alias in items, f"missing connection '{alias}' in {root}")
+    item = items[alias]
+    other = repository(item["path"])
+    require(identity(other) == item["id"] and (expected is None or expected == item["id"]), f"stale identity for connection {alias}")
+    own_id = identity(root)
+    reverse = [(name, value) for name, value in connections(other).items() if value["id"] == own_id]
+    require(len(reverse) == 1 and reverse[0][1]["path"] == str(root), f"connection {alias} is not reciprocal; reconnect explicitly")
+    return other
+
+
+def alias_for(root, checkout):
+    aliases = [name for name, value in connections(root).items() if value["id"] == checkout]
+    require(len(aliases) == 1, f"missing or ambiguous connection for checkout {checkout}")
+    return aliases[0]
+
+
+def connect(root, alias, path, own_alias):
+    require(match(NAME, alias) and match(NAME, own_alias), "connection aliases use lowercase letters, digits, and interior hyphens; use --as for the reciprocal alias")
+    other = repository(path)
+    require(other != root, "cannot connect a checkout to itself")
+    with contextlib.ExitStack() as stack:
+        for directory in sorted((root, other)):
+            stack.enter_context(mailbox(directory))
+        own, remote = identity(root, True), identity(other, True)
+        require(own != remote, "checkouts have mismatched or copied identities")
+        updates = [(root, alias, {"id": remote, "path": str(other)}), (other, own_alias, {"id": own, "path": str(root)})]
+        for directory, name, value in updates:
+            items = connections(directory)
+            require(name not in items or items[name] == value, f"ambiguous alias '{name}' in {directory}")
+            require(all(key == name or item["id"] != value["id"] for key, item in items.items()), f"checkout already has another alias in {directory}")
+        for directory, name, value in updates:
+            atomic(directory, f".lemurs/connections/{name}.json", canonical(value).encode())
+    print(f"Connected {alias} ({remote}) <-> {own_alias} ({own})")
+
+
+def fields(text):
+    result = {}
+    field = None
+    for line in text.splitlines():
+        item = re.fullmatch(r"- ([A-Za-z][A-Za-z ]*):\s*(.*)", line)
+        if item:
+            field = item[1]
+            require(field not in result, f"duplicate field: {field}")
+            result[field] = item[2]
+        elif field and line.startswith("  "):
+            content = line.strip()
+            result[field] += "\n" + (content[2:] if content.startswith("- ") else content)
+        elif line.strip():
+            field = None
+    return {key: value.strip() for key, value in result.items()}
+
+
+def lines(value):
+    return [line.strip() for line in value.splitlines() if line.strip()]
+
+
+def plan(root, name, path=None):
+    require(match(NAME, name), f"unsafe plan name: {name}")
+    path = path or root / f".lemurs/plans/{name}/plan.md"
+    text = read(root, path).decode("utf-8")
+    parts = text.split("---", 2)
+    require(len(parts) == 3 and parts[0] == "", f"invalid plan frontmatter: {path}")
+    metadata = {}
+    for line in parts[1].strip().splitlines():
+        key, separator, value = line.partition(":")
+        require(separator and key not in metadata, f"invalid plan metadata: {path}")
+        metadata[key] = value.strip()
+    require(metadata.get("name") == name and metadata.get("lemurs") in ("2", "3"), f"unsupported plan: {path}")
+    result = {"metadata": metadata, "handoffs": {}, "tasks": {}, "path": str(path)}
+    body = parts[2]
+    headings = list(TASK.finditer(body))
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
+        data = fields(body[heading.end():end])
+        result["tasks"][heading[1]] = {"state": heading[2], "requires": lines(data.get("Requires", "")), "produces": lines(data.get("Produces", ""))}
+        for key in ("Requires", "Produces"):
+            require(key not in data or data[key], f"{heading[1]} has empty {key}")
+    for key, internal in (("Requires", "requires"), ("Produces", "produces")):
+        require(len(re.findall(rf"^- {key}:", body, re.M)) == sum(bool(task[internal]) for task in result["tasks"].values()), f"{key} belongs only inside a task")
+    sections = re.findall(r"^## Handoffs\s*\n(.*?)(?=^## |\Z)", body, re.M | re.S)
+    require(len(sections) <= 1, "duplicate Handoffs section")
+    if sections:
+        definitions = list(re.finditer(r"^#### (.+)\s*$", sections[0], re.M))
+        require(definitions, "Handoffs requires at least one definition")
+        for index, heading in enumerate(definitions):
+            ref = heading[1].strip()
+            require(match(HANDOFF, ref) and ref not in result["handoffs"], f"invalid or duplicate handoff: {ref}")
+            end = definitions[index + 1].start() if index + 1 < len(definitions) else len(sections[0])
+            data = fields(sections[0][heading.end():end])
+            require(set(data) == set(FIELDS) and all(data.values()), f"{ref} requires nonempty {', '.join(FIELDS)}")
+            require(match(ADDRESS, data["Recipient"]), f"invalid recipient for {ref}; use alias/checkout-id/plan/role")
+            result["handoffs"][ref] = data
+    coordinated = sections or any(task["requires"] or task["produces"] for task in result["tasks"].values())
+    require(not coordinated or metadata["lemurs"] == "3", "coordination requires lemurs schema 3; approve a Maurice revision")
+    producers = set()
+    for task in result["tasks"].values():
+        for item in task["requires"]:
+            require(match(REQUIREMENT, item), f"invalid Requires: {item}; use alias/checkout-id/plan/handoff@revision spec|reviewed")
+        for item in task["produces"]:
+            require(item in result["handoffs"] and item not in producers, f"missing or duplicate Produces definition: {item}")
+            producers.add(item)
+    return result
+
+
+def contract(value):
+    return {"schema": value["metadata"]["lemurs"], "handoffs": value["handoffs"], "tasks": [(key, {field: task[field] for field in ("requires", "produces")}) for key, task in value["tasks"].items()]}
+
+
+def natural(path):
+    return [int(part) if part.isdigit() else part for part in re.split(r"([0-9]+)", str(path))]
+
+
+def approved(root, name, value):
+    directory = safe(root, f".lemurs/plans/{name}/history")
+    snapshots = [directory / "activation.md"] + sorted(directory.glob("revisions/*/applied.md"), key=natural)
+    snapshot = plan(root, name, snapshots[-1])
+    require(snapshot["metadata"]["status"] == "active" and contract(snapshot) == contract(value), f"unapproved coordination changes in {name}; use lemurs maurice {name}")
+    return snapshot
+
+
+def revision_safety(root, original, candidate, autonomous=False):
+    name = Path(original).parent.name
+    before, after = plan(root, name, Path(original)), plan(root, name, Path(candidate))
+    require(not autonomous or before["metadata"]["lemurs"] == after["metadata"]["lemurs"], "adding coordination requires interactive Maurice approval")
+    require(before["metadata"]["lemurs"] != "3" or after["metadata"]["lemurs"] == "3", "coordinated plans cannot downgrade schema")
+    for ref, data in before["handoffs"].items():
+        require(after["handoffs"].get(ref) == data, f"handoff {ref} is immutable; retain it and add a new revision for material corrections, including prerequisites")
+
+
+def evidence(root, name, paths):
+    result = []
+    for path in dict.fromkeys(str(path) for path in paths):
+        data = read(root, path)
+        path = safe(root, path)
+        try:
+            content, encoding = data.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            content, encoding = base64.b64encode(data).decode(), "base64"
+        result.append({"checkout": identity(root), "plan": name, "path": str(path.relative_to(root)), "sha256": digest(data), "encoding": encoding, "content": content})
+    return result
+
+
+def render(record):
+    output = f"# {record['subject']}\n\nFrom: {record['from_checkout']}/{record['from_plan']}/{record['from_role']}\nTo: {record['to_checkout']}/{record['to_plan']}/{record['to_role']}\nSession: {record['session']}\nSent: {record['sent']}\nKind: {record['kind']}\nReply: {record['reply_to']}\nSupersedes: {record['supersedes']}\n\n{record['body']}\n"
+    for item in record["evidence"]:
+        fence = "~" * (max([len(run) for run in re.findall(r"~+", item["content"])] + [2]) + 1)
+        output += f"\n## Source evidence: {item['checkout']}/{item['plan']}/{item['path']}\nSHA256: {item['sha256']} ({item['encoding']})\n\n{fence}\n{item['content']}\n{fence}\n"
+    return output
+
+
+def encoded(record):
+    return ("---\nlemurs_message: 1\nrecord: " + canonical(record) + "\n---\n\n" + render(record)).encode("utf-8")
+
+
+def message(root, path):
+    data = read(root, path)
+    header = data.split(b"\n", 4)
+    require(len(header) == 5 and header[:2] == [b"---", b"lemurs_message: 1"] and header[2].startswith(b"record: ") and header[3] == b"---", f"invalid message record: {path}")
+    item = json.loads(header[2][8:])
+    keys = {"from_checkout", "from_plan", "from_created", "from_role", "to_checkout", "to_plan", "to_created", "to_role", "session", "sent", "subject", "body", "kind", "reply_to", "supersedes", "evidence", "proof"}
+    require(isinstance(item, dict) and set(item) == keys, f"invalid message fields: {path}")
+    for key in keys - {"evidence", "proof"}:
+        require(isinstance(item[key], str) and item[key], f"invalid message {key}: {path}")
+    for key in ("from_checkout", "to_checkout"):
+        require(match(IDENTITY, item[key]), f"invalid message identity: {path}")
+    for key in ("from_plan", "to_plan"):
+        require(match(NAME, item[key]), f"invalid message plan: {path}")
+    require(item["from_role"] in ROLES + ("user",) and item["to_role"] in ROLES, f"invalid message role: {path}")
+    require(item["kind"] in ("message", "correction", "spec", "reviewed"), f"invalid message kind: {path}")
+    for key in ("reply_to", "supersedes"):
+        require(item[key] == "none" or match(MESSAGE_ID, item[key]), f"invalid message reference: {path}")
+    require(match(r"[A-Za-z0-9-]+", item["session"]) and "\n" not in item["subject"], f"invalid session or subject: {path}")
+    for key in ("sent", "from_created", "to_created"):
+        datetime.strptime(item[key], "%Y-%m-%dT%H:%M:%SZ")
+    require(isinstance(item["evidence"], list), f"invalid evidence: {path}")
+    for entry in item["evidence"]:
+        require(isinstance(entry, dict) and set(entry) == {"checkout", "plan", "path", "sha256", "encoding", "content"}, f"invalid evidence record: {path}")
+        require(all(isinstance(value, str) for value in entry.values()), f"invalid evidence values: {path}")
+        require(entry["checkout"] == item["from_checkout"] and entry["plan"] == item["from_plan"], f"mismatched evidence provenance: {path}")
+        require(entry["encoding"] in ("utf-8", "base64"), f"invalid evidence encoding: {path}")
+        content = entry["content"].encode() if entry["encoding"] == "utf-8" else base64.b64decode(entry["content"], validate=True)
+        require(digest(content) == entry["sha256"], f"corrupt evidence: {path}")
+    if item["kind"] == "correction":
+        require(item["evidence"] and item["supersedes"] != "none" and item["reply_to"] == item["supersedes"], "corrections require evidence and an exact superseded handoff")
+    else:
+        require(item["supersedes"] == "none", "only corrections may supersede a handoff")
+    require(isinstance(item["proof"], dict), f"invalid handoff proof: {path}")
+    require((item["kind"] in ("spec", "reviewed")) == bool(item["proof"]), f"invalid message authority: {path}")
+    require(Path(path).stem == digest(canonical(item).encode()) and encoded(item) == data, f"modified or invalid immutable message: {path}")
+    return item
+
+
+def publish_record(root, record):
+    data = encoded(record)
+    require(len(data) <= LIMIT, "message and embedded evidence exceed the mailbox size limit")
+    identifier = digest(canonical(record).encode())
+    atomic(root, f".lemurs/messages/outbox/{identifier}.md", data, True)
+    return identifier
+
+
+def new_record(root, source_plan, source_role, other, target_plan, target_role, subject, body, paths, kind="message", reply_to="none", supersedes="none", proof=None):
+    source, target = plan(root, source_plan), plan(other, target_plan)
+    return {"from_checkout": identity(root), "from_plan": source_plan, "from_created": source["metadata"]["created"], "from_role": source_role, "to_checkout": identity(other), "to_plan": target_plan, "to_created": target["metadata"]["created"], "to_role": target_role, "session": os.environ.get("LEMURS_MESSAGE_SESSION", "manual-" + uuid.uuid4().hex), "sent": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "subject": subject, "body": body, "kind": kind, "reply_to": reply_to, "supersedes": supersedes, "evidence": evidence(root, source_plan, paths), "proof": proof or {}}
+
+
+def outbox(root):
+    # ponytail: scan outboxes at boundaries; add an index only if message volume warrants it.
+    directory = safe(root, ".lemurs/messages/outbox")
+    if directory.exists():
+        for path in sorted(directory.iterdir()):
+            if path.name.startswith(".publish-"):
+                continue
+            require(path.suffix == ".md" and match(MESSAGE_ID, path.stem), f"invalid outbox entry: {path}")
+            item = message(root, path)
+            require(item["from_checkout"] == identity(root), f"mismatched outbox identity: {path}")
+            yield path, item
+
+
+def collect(root, name):
+    own = identity(root)
+    target = plan(root, name)
+    retained = safe(root, f".lemurs/plans/{name}/messages")
+    with mailbox(root):
+        retained.mkdir(parents=True, exist_ok=True)
+        for alias in connections(root):
+            try:
+                other = peer(root, alias)
+                for path, item in outbox(other):
+                    if (item["to_checkout"], item["to_plan"]) != (own, name):
+                        continue
+                    require(item["to_created"] == target["metadata"]["created"], f"stale recipient plan identity: {path}")
+                    atomic(root, retained / path.name, encoded(item), True)
+            except (Invalid, OSError, ValueError) as error:
+                print(f"lemurs: message source {alias}: {error}", file=sys.stderr)
+        result = []
+        for path in sorted(retained.iterdir()):
+            item = message(root, path)
+            require(item["to_checkout"] == own and item["to_plan"] == name and item["to_created"] == target["metadata"]["created"], f"mismatched retained recipient: {path}")
+            result.append((path, item))
+    return result
+
+
+def find_message(root, identifier):
+    require(match(MESSAGE_ID, identifier), "message ID must be an exact 64-character SHA256")
+    for pattern in (f".lemurs/messages/outbox/{identifier}.md", f".lemurs/plans/*/messages/{identifier}.md", f".lemurs/plans/*/executions/*/messages/{identifier}.md"):
+        for path in root.glob(pattern):
+            return path, message(root, path)
+    for alias in connections(root):
+        other = peer(root, alias)
+        path = safe(other, f".lemurs/messages/outbox/{identifier}.md")
+        if path.exists():
+            return path, message(other, path)
+    raise Invalid(f"message not found: {identifier}")
+
+
+def execution(root, name):
+    directory = safe(root, f".lemurs/plans/{name}")
+    archives = safe(root, directory / "executions")
+    generations = [int(path.name) for path in archives.iterdir() if path.name.isdigit()] if archives.exists() else []
+    return f"{max(generations + [0]) + 1}:{digest(read(root, directory / 'history/activation.md'))}"
+
+
+def latest_handoff(value, ref):
+    stem = ref.split("@")[0]
+    return max((key for key in value["handoffs"] if key.split("@")[0] == stem), key=lambda key: int(key.split("@")[1]), default=None)
+
+
+def handoff_body(ref, definition):
+    return f"Handoff: {ref}\n\n" + "\n\n".join(f"## {key}\n\n{definition[key]}" for key in FIELDS)
+
+
+def publish_handoffs(root, name, task=None, review=None):
+    value = plan(root, name)
+    if value["metadata"]["lemurs"] != "3":
+        return
+    snapshot = approved(root, name, value)
+    refs = value["tasks"][task]["produces"] if task else value["handoffs"]
+    with mailbox(root):
+        existing = list(outbox(root))
+        for ref in refs:
+            if latest_handoff(value, ref) != ref:
+                continue
+            definition = value["handoffs"][ref]
+            address = re.fullmatch(ADDRESS, definition["Recipient"])
+            other = peer(root, address[1], address[2])
+            proof = {"ref": ref, "definition": digest(canonical(definition).encode()), "execution": execution(root, name), "snapshot": str(Path(snapshot["path"]).relative_to(root)), "snapshot_hash": digest(read(root, snapshot["path"])), "task": task or "none", "review": str(Path(review).relative_to(root)) if review else "none", "review_hash": digest(read(root, review)) if review else "none"}
+            if any(item["from_plan"] == name and item["proof"] == proof for _, item in existing):
+                continue
+            paths = [snapshot["path"]] + [item for item in lines(definition["Evidence"]) if item != "none"]
+            if review:
+                review_text = read(root, review).decode()
+                require(value["tasks"][task]["state"] == "done" and outcome(review_text) == "approve", "implementation handoff needs a Julien-approved task")
+                paths.append(review)
+                paths += list(safe(root, f".lemurs/plans/{name}/runs").glob(f"*-{task}*.md"))
+                paths += list(safe(root, f".lemurs/plans/{name}/messages").glob("*.md"))
+                paths += [path for path, item in existing if item["from_plan"] == name and item["kind"] in ("message", "correction")]
+            record = new_record(root, name, "julien" if task else "maurice", other, address[3], address[4], f"{ref}: {'reviewed implementation' if task else 'approved specification'}", handoff_body(ref, definition), paths, "reviewed" if task else "spec", proof=proof)
+            publish_record(root, record)
+    if task is None:
+        for task_id, item in value["tasks"].items():
+            if item["state"] != "done" or not item["produces"]:
+                continue
+            reviews = []
+            for path in safe(root, f".lemurs/plans/{name}/reviews").glob("*.md"):
+                text = read(root, path).decode()
+                if f"- Plan: `{name}`" in text and f"- Target: `{task_id}`" in text:
+                    reviews.append(path)
+            if reviews:
+                review_path = sorted(reviews, key=natural)[-1]
+                if outcome(read(root, review_path).decode()) == "approve":
+                    publish_handoffs(root, name, task_id, str(review_path))
+
+
+def outcome(text):
+    found = re.findall(r"^## Outcome\s*\n\s*([^\n]+)", text, re.M)
+    return found[0].strip() if len(found) == 1 else None
+
+
+def supported(root, name):
+    binary = os.environ["LEMURS_COORD_BIN"]
+    result = subprocess.run(["bash", binary, "list-plans", "--status", "active", "--status", "completed"], cwd=str(root), capture_output=True, text=True)
+    require(result.returncode == 0 and any(line in (f"{name} [active]", f"{name} [completed]") for line in result.stdout.splitlines()), f"source plan is missing, unapproved, or invalid: {root}/{name}")
+
+
+def ready(root, name, requirement, trail=(), retain=True):
+    address = re.fullmatch(REQUIREMENT, requirement)
+    require(address, f"invalid requirement: {requirement}")
+    alias, checkout, source_name, ref, level = address.groups()
+    other = peer(root, alias, checkout)
+    key = (checkout, source_name, ref, level)
+    if key in trail:
+        chain = " -> ".join(f"{item[0]}/{item[1]}/{item[2]} {item[3]}" for item in trail + (key,))
+        raise Pending(f"dependency cycle: {chain}; approve a sufficient specification or revise the dependency/task order with Maurice")
+    supported(other, source_name)
+    source = plan(other, source_name)
+    approved(other, source_name, source)
+    require(ref in source["handoffs"], f"missing handoff {alias}/{source_name}/{ref}")
+    require(latest_handoff(source, ref) == ref, f"superseded handoff {alias}/{source_name}/{ref}; resolve the new revision with Maurice")
+    definition = source["handoffs"][ref]
+    recipient = re.fullmatch(ADDRESS, definition["Recipient"])
+    require(recipient[2] == identity(root) and recipient[3] == name and peer(other, recipient[1], recipient[2]) == root, f"handoff {ref} declares a different recipient")
+    records = list(outbox(other))
+    candidates = [(path, item) for path, item in records if item["from_plan"] == source_name and item["kind"] == level and item["proof"].get("ref") == ref and item["to_checkout"] == identity(root) and item["to_plan"] == name]
+    for path, item in reversed(candidates):
+        proof = item["proof"]
+        require(set(proof) == {"ref", "definition", "execution", "snapshot", "snapshot_hash", "task", "review", "review_hash"}, f"invalid readiness proof: {path}")
+        if proof["execution"] != execution(other, source_name):
+            continue
+        require(item["from_created"] == source["metadata"]["created"] and item["to_created"] == plan(root, name)["metadata"]["created"], f"stale handoff plan identity: {path}")
+        require(proof["definition"] == digest(canonical(definition).encode()) and item["body"] == handoff_body(ref, definition), f"invalid handoff context: {path}")
+        snapshot_path = safe(other, proof["snapshot"])
+        history = other / f".lemurs/plans/{source_name}/history"
+        require(snapshot_path == history / "activation.md" or (snapshot_path.name == "applied.md" and snapshot_path.parent.parent == history / "revisions"), f"specification is not an approved live snapshot: {path}")
+        require(digest(read(other, proof["snapshot"])) == proof["snapshot_hash"], f"invalid approved specification evidence: {path}")
+        source_snapshot = plan(other, source_name, safe(other, proof["snapshot"]))
+        require(source_snapshot["metadata"]["status"] == "active" and source_snapshot["handoffs"].get(ref) == definition, f"unapproved specification: {path}")
+        if level == "reviewed":
+            if proof["execution"] != execution(other, source_name):
+                continue
+            producer = source["tasks"].get(proof["task"], {})
+            require(ref in producer.get("produces", []), f"invalid producer for {ref}")
+            if producer.get("state") != "done":
+                continue
+            review_path = safe(other, proof["review"])
+            require(review_path.parent == other / f".lemurs/plans/{source_name}/reviews", f"review is not from the live execution: {path}")
+            review_text = read(other, review_path).decode()
+            require(digest(review_text.encode()) == proof["review_hash"] and outcome(review_text) == "approve" and f"- Plan: `{source_name}`" in review_text and f"- Target: `{proof['task']}`" in review_text, f"invalid Julien readiness evidence: {path}")
+            for prerequisite in producer["requires"]:
+                ready(other, source_name, prerequisite, trail + (key,), False)
+        corrections = records + list(outbox(root))
+        related_ids = {record_path.stem for record_path, record in records if record["from_plan"] == source_name and record["proof"].get("ref") == ref}
+        participants = {(identity(root), name), (checkout, source_name)}
+        require(not any(record["kind"] == "correction" and record["supersedes"] in related_ids and {(record["from_checkout"], record["from_plan"]), (record["to_checkout"], record["to_plan"])} == participants for _, record in corrections), f"material correction supersedes handoff {path.stem}; resolve prerequisites and contract with Maurice")
+        if retain:
+            with mailbox(root):
+                atomic(root, f".lemurs/plans/{name}/messages/{path.name}", encoded(item), True)
+        return
+    if level == "reviewed":
+        for task in source["tasks"].values():
+            if task["state"] != "done":
+                for prerequisite in task["requires"]:
+                    ready(other, source_name, prerequisite, trail + (key,), False)
+            if ref in task["produces"]:
+                break
+    raise Pending(f"waiting for {alias}/{source_name}/{ref} {level}; launch or resume that project explicitly (a restart invalidates prior implementation readiness)")
+
+
+def check(root, name, task):
+    value = plan(root, name)
+    if value["metadata"]["lemurs"] != "3":
+        return
+    approved(root, name, value)
+    requirements = value["tasks"][task]["requires"] if task != "all" else []
+    if task == "all":
+        # Corrective tasks can replace history's prerequisite, but cannot weaken readiness.
+        latest = {}
+        for item in value["tasks"].values():
+            for requirement in item["requires"]:
+                address = re.fullmatch(REQUIREMENT, requirement)
+                key = (address[2], address[3], address[4].split("@")[0])
+                if key not in latest or address[5] == "reviewed" or latest[key].endswith(" spec"):
+                    latest[key] = requirement
+        requirements = list(latest.values())
+    for requirement in requirements:
+        try:
+            ready(root, name, requirement)
+        except (Invalid, OSError, ValueError) as error:
+            raise Pending(f"{name}/{task}: {error}")
+
+
+def mailbox_snapshot(root, name):
+    result = {}
+    for directory in (safe(root, ".lemurs/messages/outbox"), safe(root, f".lemurs/plans/{name}/messages")):
+        directory.mkdir(parents=True, exist_ok=True)
+        result[str(directory.relative_to(root)) + "/"] = ["directory", stat.S_IMODE(directory.stat().st_mode)]
+        for path in sorted(directory.iterdir()):
+            message(root, path)
+            result[str(path.relative_to(root))] = [digest(read(root, path)), stat.S_IMODE(path.stat().st_mode)]
+    return result
+
+
+def audit(root, name, before_file):
+    before = json.loads(Path(before_file).read_text())
+    with mailbox(root):
+        after = mailbox_snapshot(root, name)
+        require(all(after.get(path) == value for path, value in before.items()), "protected mailbox evidence was modified or removed")
+        for path in after.keys() - before.keys():
+            item = message(root, path)
+            if path.startswith(".lemurs/messages/outbox/"):
+                require(item["from_checkout"] == identity(root) and item["kind"] in ("message", "correction"), "only immutable ordinary messages and evidence-backed corrections may be added during a role session")
+                source = plan(root, item["from_plan"])
+                require(source["metadata"]["created"] == item["from_created"], "invalid sender plan identity")
+                other = peer(root, alias_for(root, item["to_checkout"]), item["to_checkout"])
+                require(plan(other, item["to_plan"])["metadata"]["created"] == item["to_created"], "invalid recipient identity")
+            else:
+                require(item["to_checkout"] == identity(root) and item["to_plan"] == name, "invalid retained message recipient")
+                other = peer(root, alias_for(root, item["from_checkout"]), item["from_checkout"])
+                require(read(root, path) == read(other, f".lemurs/messages/outbox/{Path(path).name}"), "retained evidence is not an exact published message")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("action")
+    args, rest = parser.parse_known_args()
+    root = args.root.resolve()
+    action = args.action
+    if action == "validate":
+        plan(root, rest[1], Path(rest[0]))
+    elif action == "revision-safety":
+        revision_safety(root, rest[0], rest[1], len(rest) > 2 and rest[2] == "autonomous")
+    elif action == "connect":
+        options = argparse.ArgumentParser()
+        options.add_argument("alias")
+        options.add_argument("path")
+        options.add_argument("--as", dest="own_alias", default=root.name)
+        options = options.parse_args(rest)
+        connect(root, options.alias, options.path, options.own_alias)
+    elif action == "connections":
+        require(not rest, "connections accepts no arguments")
+        with mailbox(root):
+            print(f"This checkout: {identity(root, True)} {root}")
+        for alias, item in connections(root).items():
+            try:
+                peer(root, alias)
+                state = "connected"
+            except (Invalid, OSError, ValueError) as error:
+                state = str(error)
+            print(f"{alias} {item['id']} {item['path']} [{state}]")
+    elif action == "disconnect":
+        require(len(rest) == 1 and match(NAME, rest[0]), "usage: lemurs config disconnect PEER")
+        with mailbox(root):
+            require(rest[0] in connections(root), f"unknown connection: {rest[0]}")
+            safe(root, f".lemurs/connections/{rest[0]}.json").unlink()
+        print(f"Disconnected {rest[0]}; reciprocal delivery is disabled")
+    elif action == "plans":
+        require(len(rest) == 1, "usage: lemurs list-plans --connected PEER")
+        other = peer(root, rest[0])
+        result = subprocess.run(["bash", os.environ["LEMURS_COORD_BIN"], "list-plans"], cwd=str(other))
+        raise SystemExit(result.returncode)
+    elif action in ("send", "reply"):
+        options = argparse.ArgumentParser()
+        if action == "send":
+            options.add_argument("peer")
+            options.add_argument("plan")
+            options.add_argument("role", choices=ROLES)
+        else:
+            options.add_argument("message")
+            options.add_argument("--correction", action="store_true")
+        options.add_argument("--from-plan", default=os.environ.get("LEMURS_MESSAGE_PLAN"))
+        options.add_argument("--from-role", choices=ROLES[:-1] + ("user",), default=os.environ.get("LEMURS_MESSAGE_ROLE", "user"))
+        options.add_argument("--subject")
+        options.add_argument("--body-file", required=True)
+        options.add_argument("--evidence", action="append", default=[])
+        options = options.parse_args(rest)
+        reply_to = supersedes = "none"
+        kind = "message"
+        if action == "reply":
+            _, original = find_message(root, options.message)
+            inbound = original["to_checkout"] == identity(root)
+            require(inbound or original["from_checkout"] == identity(root), "cannot reply to another project's conversation")
+            options.peer = alias_for(root, original["from_checkout"] if inbound else original["to_checkout"])
+            options.plan = original["from_plan"] if inbound else original["to_plan"]
+            options.role = original["from_role"] if inbound else original["to_role"]
+            if options.role == "user":
+                options.role = "all"
+            options.from_plan = options.from_plan or (original["to_plan"] if inbound else original["from_plan"])
+            require(options.from_plan == (original["to_plan"] if inbound else original["from_plan"]), "reply sender must be the addressed plan")
+            options.subject = options.subject or "Re: " + original["subject"]
+            reply_to = options.message
+            if options.correction:
+                require(original["kind"] in ("spec", "reviewed") and options.evidence, "material corrections require an exact handoff and local evidence")
+                kind, supersedes = "correction", options.message
+        require(options.from_plan and options.subject and "\n" not in options.subject, "send requires a sender plan and a single-line subject")
+        for key, value in (("PLAN", options.from_plan), ("ROLE", options.from_role)):
+            require(not os.environ.get("LEMURS_MESSAGE_" + key) or os.environ["LEMURS_MESSAGE_" + key] == value, f"message sender {key.lower()} must match this session")
+        other = peer(root, options.peer)
+        body = sys.stdin.read(LIMIT) if options.body_file == "-" else Path(options.body_file).read_text(encoding="utf-8")
+        require(body.strip(), "message body is empty")
+        record = new_record(root, options.from_plan, options.from_role, other, options.plan, options.role, options.subject, body, options.evidence, kind, reply_to, supersedes)
+        with mailbox(root):
+            print(publish_record(root, record))
+    elif action in ("inbox", "context"):
+        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|all]")
+        name, role = rest[0], rest[1] if len(rest) > 1 else "all"
+        require(role in ROLES, "invalid recipient role")
+        for path, item in collect(root, name):
+            attention = role == "all" or item["to_role"] in (role, "all")
+            print(f"\n--- {'Attention' if attention else 'Retained plan evidence'}: {path.stem} ---\n{render(item)}")
+    elif action == "show":
+        require(len(rest) == 1, "usage: lemurs messages show MESSAGE-ID")
+        _, item = find_message(root, rest[0])
+        print(render(item))
+    elif action == "publish":
+        publish_handoffs(root, rest[0], rest[1] if len(rest) > 1 else None, rest[2] if len(rest) > 2 else None)
+    elif action == "check":
+        check(root, rest[0], rest[1])
+    elif action == "snapshot":
+        with mailbox(root):
+            print(canonical(mailbox_snapshot(root, rest[0])))
+    elif action == "audit":
+        audit(root, rest[0], rest[1])
+    else:
+        raise Invalid(f"unknown coordination command: {action}")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))
+    try:
+        main()
+    except (Invalid, OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        print(f"lemurs: coordination: {error}", file=sys.stderr)
+        sys.exit(2 if isinstance(error, Pending) else 1)
