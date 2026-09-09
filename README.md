@@ -271,6 +271,24 @@ live. `--max-retries` applies in both modes.
 Mort attempts and Julien reviews use `current/(max-retries + 1)`. The retry
 budget also bounds review-driven Maurice replanning and candidate-review cycles.
 
+Autonomous Mort, Julien, and review-driven Maurice automatically wait through
+temporary provider usage limits without spending retries, even with
+`--max-retries 0`. Lemurs waits until a reported reset plus 60 seconds, or 15
+minutes when the reset is missing, invalid, or expired. Repeated limits keep
+waiting, including weekly limits. The same role resumes with its model,
+permissions, retry count, and retained work; inspect-and-continue guidance includes
+refreshed worktree status. Each launch has a fresh result capture.
+
+Detection uses Claude's rejected
+[`rate_limit_event` and assistant `rate_limit` errors](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent),
+and explicit usage-limit codes or recognized messages in Codex's
+[`error` and `turn.failed` events](https://learn.chatgpt.com/docs/non-interactive-mode).
+Warnings, successful provider recovery, narration, and tool output do not trigger
+waits. Authentication, billing, context exhaustion, and other failures keep their
+normal handling. Locks and followers stay active, and macOS sleep prevention
+covers the wait. Ctrl-C cancels it and releases its child processes and locks.
+Keep Lemurs running; waits do not survive exiting Lemurs or rebooting.
+
 Every fresh autonomous provider session records exact start and finish
 timestamps, elapsed seconds, provider status, final response, total input tokens,
 cached-input subset, output tokens, and current context remaining when the
@@ -282,6 +300,9 @@ window by subtracting cumulative processed input. A task that was already
 blocked before Mort would launch a provider records `not run` in its retained
 report instead. Successful run totals aggregate token categories only when every
 started session provides that category; context remaining is not aggregated.
+Each physical session is counted once, and its elapsed time excludes quota waits.
+Retained reports include optional quota-wait history with interrupted-session
+telemetry and wait timing; their usual session fields describe the final launch.
 
 Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable repository-specific execution facts and corrected setup or verification paths discovered after avoidable detours. Generic advice and task-specific implementation details do not belong there; `none` is valid. All five Mort result fields are required in autonomous and interactive execution, so omitting `LEMURS_LEARNINGS` makes the attempt a retry. Every new run report contains `## Repository Learnings` for `done`, `retry`, and `blocked` outcomes. Reports missing this or any other required identity, outcome, telemetry, summary, or verification field are unsupported when consumed.
 
