@@ -2505,9 +2505,9 @@ Continue from the previous report or review and retained task work. Apply Julien
 
 Execute exactly this one task in a fresh $session_kind, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs except the supplied knowledge candidate and permitted message commands. Preserve unrelated dirty-worktree changes.
 
-Do not return retry while a command you started is still running. Elapsed silence alone is not evidence that a command stalled; keep waiting unless the process exits or applicable repository guidance provides a concrete stall test and it is met.
+Do not return retry while a command you started is still running. Elapsed silence alone is not evidence that a command stalled; keep waiting unless the process exits or applicable repository guidance provides a concrete stall test and it is met. Lemurs creates the retained run report after your session from the structured fields below; never edit a retained report. Put task-required verbatim or multi-line Implementation Summary content after LEMURS_SUMMARY and before LEMURS_VERIFICATION.
 
-End your final response with exactly these five single-line fields:
+End your final response with exactly these five fields. LEMURS_SUMMARY may continue on following Markdown lines; the other four fields must stay on one line:
 LEMURS_OUTCOME: done|blocked|retry
 LEMURS_SUMMARY: concise implementation summary
 LEMURS_VERIFICATION: commands run and results
@@ -2828,12 +2828,17 @@ capture_plan_control_state() {
       [ -z "$COORDINATION_PLAN" ] || [ "$control_dir" != "$ROOT/.lemurs/plans/$COORDINATION_PLAN/messages" ] || continue
       printf '%s\n' "$control_dir"
     done
-    find "$ROOT/.lemurs/plans" -type f -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_file; do
+    find "$ROOT/.lemurs/plans" ! -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_file; do
       [ "$control_file" != "$control_draft" ] || continue
       if [ -n "$COORDINATION_PLAN" ]; then
         case "$control_file" in "$ROOT/.lemurs/plans/$COORDINATION_PLAN/messages/"*) continue ;; esac
       fi
-      cksum "$control_file"
+      printf '%s ' "$(private_instructions_mode "$control_file")" || return 1
+      if [ -L "$control_file" ]; then
+        printf '%s -> %s\n' "$control_file" "$(readlink "$control_file")" || return 1
+      else
+        cksum "$control_file" || return 1
+      fi
     done
   } >"$control_output"
 }
@@ -5603,10 +5608,54 @@ parse_result_field() {
   ' "$result_file"
 }
 
+parse_result_block() {
+  result_file=$1
+  result_prefix=$2
+  LC_ALL=C tr '\r' '\n' <"$result_file" | awk -v prefix="$result_prefix" '
+    function clean(value) {
+      gsub(/\033\][^\007]*\007/, "", value)
+      gsub(/\033\[[0-9;]*m/, "", value)
+      sub(/[\r\007].*$/, "", value)
+      sub(/\033.*/, "", value)
+      return value
+    }
+    {
+      line = clean($0)
+      position = index(line, prefix)
+      if (position > 0) {
+        value = substr(line, position + length(prefix))
+        if (match(value, /[[:space:]]+LEMURS_[A-Z_]+:[[:space:]]*/)) {
+          value = substr(value, 1, RSTART - 1)
+          capture = 0
+        } else {
+          capture = 1
+        }
+        sub(/^[[:space:]]*/, "", value)
+        sub(/[[:space:]]*$/, "", value)
+        result = value
+        found = value != ""
+        next
+      }
+      if (capture) {
+        if (line ~ /^[[:space:]]*LEMURS_[A-Z_]+:[[:space:]]*/) {
+          capture = 0
+          next
+        }
+        result = result (result == "" ? "" : "\n") line
+        if (line ~ /[^[:space:]]/) found = 1
+      }
+    }
+    END {
+      sub(/\n[[:space:]\n]*$/, "", result)
+      if (found) print result; else exit 1
+    }
+  '
+}
+
 parse_mort_task_result() {
   local result_file=$1
   MORT_PARSED_OUTCOME=$(parse_result_field "$result_file" 'LEMURS_OUTCOME:' 2>/dev/null || true)
-  MORT_PARSED_SUMMARY=$(parse_result_field "$result_file" 'LEMURS_SUMMARY:' 2>/dev/null || true)
+  MORT_PARSED_SUMMARY=$(parse_result_block "$result_file" 'LEMURS_SUMMARY:' 2>/dev/null || true)
   MORT_PARSED_VERIFICATION=$(parse_result_field "$result_file" 'LEMURS_VERIFICATION:' 2>/dev/null || true)
   MORT_PARSED_DETAILS=$(parse_result_field "$result_file" 'LEMURS_DETAILS:' 2>/dev/null || true)
   MORT_PARSED_LEARNINGS=$(parse_result_field "$result_file" 'LEMURS_LEARNINGS:' 2>/dev/null || true)
@@ -5815,6 +5864,10 @@ write_run_report() {
     rm -f "$report_tmp"
     die "cannot write Mort run report"
   }
+  chmod 444 "$report_tmp" || {
+    rm -f "$report_tmp"
+    die "cannot protect Mort run report"
+  }
   mv -f "$report_tmp" "$report_file" || die "cannot retain Mort run report"
   LAST_REPORT=$report_file
 }
@@ -5876,6 +5929,13 @@ latest_task_review() {
 review_report_outcome() {
   awk '
     $0 == "## Outcome" { capture=1; next }
+    capture && $0 !~ /^[[:space:]]*$/ { print; exit }
+  ' "$1"
+}
+
+review_report_feedback() {
+  awk '
+    $0 == "## Feedback" { capture=1; next }
     capture && $0 !~ /^[[:space:]]*$/ { print; exit }
   ' "$1"
 }
@@ -5983,7 +6043,7 @@ run_julien_review() {
 $(task_section "$plan_file" "$TASK_ID")"
       review_evidence_block="--- Mort report ---
 $(sed -n '1,$p' "$review_source")"
-      review_instruction="Approve only if the selected task satisfies its Done when and Verify fields. Use revise for implementation corrections under the same task, replan only when unfinished plan work must change, and escalate only for a required user decision."
+      review_instruction="Approve only if the selected task satisfies its Done when and Verify fields. The Mort report embedded above is Lemurs' authoritative snapshot for this attempt; do not treat earlier run reports as stronger evidence. Use revise for implementation corrections under the same task, replan only when unfinished plan work must change, and escalate only for a required user decision."
       ;;
     revision)
       review_heading="Julien plan revision review"
@@ -6630,6 +6690,10 @@ cmd_mort() {
   [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
   validate_current_plan_contract "$plan_dir" "$mort_plan" ||
     die "unsupported Lemurs contract: $mort_plan"
+  for retained_run_report in "$plan_dir/runs/"*.md; do
+    [ -f "$retained_run_report" ] || continue
+    chmod 444 "$retained_run_report" || die "cannot protect retained Mort run report: $retained_run_report"
+  done
   publish_plan_handoffs "$mort_plan" || warn "handoff publication is pending; reconnect the declared recipient and resume this plan"
   MORT_INVOCATION_WORKTREE_STATUS=$(git -C "$ROOT" status --short 2>/dev/null || true)
   mort_resume_report=""
@@ -6805,13 +6869,22 @@ cmd_mort() {
       latest_task_report "$plan_dir/runs" "$TASK_ID" || die "review task has no retained Mort report: $TASK_ID"
       validate_mort_report "$LATEST_TASK_REPORT" "$mort_plan" || die "review task has an invalid Mort report: $TASK_ID"
       [ "$MORT_REPORT_OUTCOME" = done ] || die "review task's latest Mort report is not done: $TASK_ID"
-      review_prior=$mort_previous_report
-      if [ -z "$review_prior" ] && latest_task_review "$plan_dir/reviews" "$TASK_ID"; then
+      review_prior=""
+      if latest_task_review "$plan_dir/reviews" "$TASK_ID"; then
         review_prior=$LATEST_TASK_REVIEW
       fi
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
       run_julien_review task "$LATEST_TASK_REPORT" "" "$review_prior"
+      # ponytail: exact feedback catches stuck loops; add structured defect kinds if semantic matching is needed.
+      if [ "$REVIEW_RESULT" = revise ] && [ -f "$review_prior" ] &&
+         [ "$(review_report_outcome "$review_prior")" = revise ] &&
+         [ "$REVIEW_FEEDBACK" = "$(review_report_feedback "$review_prior")" ]; then
+        REVIEW_RESULT=escalate
+        REVIEW_EVIDENCE="$REVIEW_EVIDENCE Repeated identical revise feedback after one correction attempt."
+        REVIEW_USER_DECISION="Resolve the repeated review requirement before resuming Mort."
+        run_lifecycle "Repeated identical Julien revise feedback; escalating instead of retrying Mort."
+      fi
       reset_automatic_commit_result "$mort_commit"
       case "$REVIEW_RESULT" in
         approve)
@@ -6891,8 +6964,17 @@ cmd_mort() {
     fi
     mort_interrupted=0
     trap 'mort_interrupted=1' HUP INT TERM
+    mort_integrity_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-mort-integrity.XXXXXX") || die "cannot capture Mort control state"
+    capture_plan_control_state "$mort_integrity_snapshot/before" "" || die "cannot capture Mort control state"
     run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
     agent_status=$?
+    if ! capture_plan_control_state "$mort_integrity_snapshot/after" "" 2>"$mort_integrity_snapshot/diagnostic" ||
+       ! diff -u "$mort_integrity_snapshot/before" "$mort_integrity_snapshot/after" >>"$mort_integrity_snapshot/diagnostic"; then
+      cp "$MORT_TASK_OUTPUT_FILE" "$mort_integrity_snapshot/provider-output" 2>/dev/null || true
+      discard_repository_knowledge_candidate
+      die "Mort changed protected Lemurs control state, or its state could not be audited. Inspect $mort_integrity_snapshot. Unexpected changes were retained; no retry or review was started."
+    fi
+    rm -rf "$mort_integrity_snapshot"
     trap 'signal_exit' HUP INT TERM
     if [ "$mort_interrupted" -eq 1 ]; then
       agent_status=130
