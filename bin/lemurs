@@ -348,9 +348,9 @@ Accepted values and defaults:
   By default, Mort executes every remaining task in order, opening fresh Mort
   and independent Julien sessions, retaining separate reports, and creating a
   task-title commit only after Julien approves the task.
-  The default normally requires a clean worktree at invocation start. When the
-  same task's latest commit-enabled report ended in retry or blocked, Mort
-  resumes its retained dirty work and includes it in that task's commit.
+  Mort accepts a dirty worktree and supplies its invocation-start state to each
+  task. Existing changes may be included in the next successful automatic
+  commit. When retained task evidence exists, Mort also supplies it for resume.
   Review feedback may retry Mort or request a bounded Maurice plan revision.
   Autonomous roles wait through temporary provider usage limits without spending
   retries, even with --max-retries 0. They resume after the reset plus 60 seconds,
@@ -6724,8 +6724,6 @@ cmd_mort() {
     fi
     if [ "$mort_resume_allowed" -eq 1 ]; then
       warn "the Git worktree contains retained work for $TASK_ID; Mort will resume it and include it in the task's automatic commit"
-    else
-      die "automatic commits require a clean Git worktree; commit or stash changes, or use --no-commit"
     fi
   fi
   if [ "$mort_has_task" -eq 1 ] && [ "$TASK_STATUS" = blocked ]; then
