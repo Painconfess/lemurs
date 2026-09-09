@@ -742,6 +742,10 @@ if [ -n "${MOCK_PROGRESS:-}" ]; then
   fi
 fi
 mock_pause mort
+if [ -n "${MOCK_MORT_FILE:-}" ]; then
+  chmod 644 "$MOCK_MORT_FILE" 2>/dev/null || true
+  printf '%s\n' mort-mutation >>"$MOCK_MORT_FILE"
+fi
 if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
   if [ "$structured_output" = 1 ]; then
     if [ "$provider" = claude ]; then
@@ -3709,7 +3713,7 @@ test_mort_order_reports_and_completion() {
   assert_contains "$MOCK_LOG" "Do not assign or enforce a persona" || return 1
   assert_contains "$MOCK_LOG" 'Lemurs recognizes tasks only from headers in the exact form `### TNNN [pending|review|done|blocked] Title`' || return 1
   assert_file "$TEST_REPO/implementation.txt" || return 1
-  task_sessions=$(grep -Fc 'End your final response with exactly these five single-line fields:' "$MOCK_LOG")
+  task_sessions=$(grep -Fc 'End your final response with exactly these five fields.' "$MOCK_LOG")
   assert_equals "$task_sessions" 2 || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/ordered/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
@@ -3750,6 +3754,59 @@ test_mort_order_reports_and_completion() {
   fi
 }
 
+test_mort_report_integrity_multiline_summary_and_stuck_review() {
+  new_repo "Mort report integrity"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  activate_plan multiline-report || return 1
+  multiline_summary=$(printf '%s\n' 'Checklist:' '1. Connect the iPhone.' '2. Run the focused probe.')
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_SUMMARY="$multiline_summary" \
+    "$LEMURS" mort multiline-report --no-commit >/dev/null || return 1
+  multiline_report=$(find "$TEST_REPO/.lemurs/plans/multiline-report/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$multiline_report" 'Checklist:' || return 1
+  assert_contains "$multiline_report" '1. Connect the iPhone.' || return 1
+  assert_contains "$multiline_report" '2. Run the focused probe.' || return 1
+  [ ! -w "$multiline_report" ] || fail "new Mort report remained writable" || return 1
+  assert_contains "$MOCK_LOG" "Lemurs creates the retained run report after your session" || return 1
+  assert_contains "$MOCK_LOG" "Mort report embedded above is Lemurs' authoritative snapshot" || return 1
+
+  activate_plan mutated-report || return 1
+  if env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
+    "$LEMURS" mort mutated-report --max-retries 0 --no-commit >/dev/null 2>&1; then
+    fail "retry fixture unexpectedly completed"
+    return 1
+  fi
+  retained_report=$(find "$TEST_REPO/.lemurs/plans/mutated-report/runs" -type f -name '*.md' | sed -n '1p')
+  retained_count=$(find "$TEST_REPO/.lemurs/plans/mutated-report/runs" -type f -name '*.md' | wc -l | tr -d ' ')
+  if mutation_output=$(env HOME="$TEST_HOME" MOCK_MORT_FILE="$retained_report" \
+    "$LEMURS" mort mutated-report --no-commit 2>&1); then
+    fail "Mort retained a control-state mutation"
+    return 1
+  fi
+  assert_output_contains "$mutation_output" "Mort changed protected Lemurs control state" || return 1
+  assert_contains "$retained_report" mort-mutation || return 1
+  assert_equals "$(find "$TEST_REPO/.lemurs/plans/mutated-report/runs" -type f -name '*.md' | wc -l | tr -d ' ')" "$retained_count" || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/mutated-report/plan.md" '### T001 [pending]' || return 1
+
+  activate_plan repeated-review || return 1
+  : >"$MOCK_LOG"
+  if repeated_output=$(env HOME="$TEST_HOME" MOCK_REVIEW=revise \
+    "$LEMURS" mort repeated-review --no-commit 2>&1); then
+    fail "identical revise feedback exhausted every retry"
+    return 1
+  fi
+  repeated_dir="$TEST_REPO/.lemurs/plans/repeated-review"
+  assert_output_contains "$repeated_output" "Julien review outcome: revise" || return 1
+  assert_output_contains "$repeated_output" "Repeated identical Julien revise feedback; escalating instead of retrying Mort." || return 1
+  assert_equals "$(find "$repeated_dir/runs" -type f -name '*.md' | wc -l | tr -d ' ')" 2 || return 1
+  assert_equals "$(find "$repeated_dir/reviews" -type f -name '*.md' | wc -l | tr -d ' ')" 2 || return 1
+  assert_contains "$repeated_dir/plan.md" '### T001 [blocked]' || return 1
+  grep -Fl -- 'Repeated identical revise feedback after one correction attempt.' "$repeated_dir/reviews/"*.md >/dev/null ||
+    fail "stuck review escalation omitted its reason"
+}
+
 test_lifecycle_telemetry_readability() {
   new_repo "lifecycle-telemetry"
   cd "$TEST_REPO" || return 1
@@ -3788,7 +3845,7 @@ test_mort_repository_learnings_contract_and_reports() {
   done_report=$(find "$TEST_REPO/.lemurs/plans/learning-done/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$done_report" "## Repository Learnings" || return 1
   assert_contains "$done_report" "Run focused checks from the repository root with bash tests/run.sh." || return 1
-  assert_contains "$MOCK_LOG" "End your final response with exactly these five single-line fields:" || return 1
+  assert_contains "$MOCK_LOG" "End your final response with exactly these five fields." || return 1
   assert_contains "$MOCK_LOG" "LEMURS_LEARNINGS: concise durable repository-specific execution facts" || return 1
 
   activate_plan learning-retry || return 1
@@ -6152,6 +6209,7 @@ run_test "Codex nested autonomous sessions normalize transcript, contract, and u
 run_test "autonomous providers prevent macOS idle sleep and launch directly elsewhere" test_autonomous_provider_idle_sleep_prevention
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
+run_test "Mort reports are immutable multiline snapshots and identical reviews short-circuit" test_mort_report_integrity_multiline_summary_and_stuck_review
 run_test "lifecycle telemetry groups numbers and omits only unavailable context" test_lifecycle_telemetry_readability
 run_test "Mort repository learnings are required and persist across reviewed outcomes" test_mort_repository_learnings_contract_and_reports
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
