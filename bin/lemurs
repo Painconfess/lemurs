@@ -2444,12 +2444,15 @@ append_launch_permissions() {
   PROMPT="$PROMPT
 
 --- $launch_role tooling permissions ---
+Repository root: $ROOT
 Project writable_roots: $ROLE_WRITABLE_ROOTS
 Configuration source: $RESOLVED_SOURCE
 Launch permission mode: $launch_agent $launch_mode
 The workspace remains writable when writable_roots=none. Extra roots are passed through native --add-dir arguments. User, project, and managed provider rules still apply. Directory access does not grant command approval, macOS Automation/Accessibility access, or authority to change backend or database state. Preserve all applicable project restrictions.
 
-Before expensive implementation or independent verification, run cheap task-relevant probes for required paths, commands, local services, and device access. If a required operation is denied, do not repeatedly retry it, bypass review, or weaken permissions. Mort must return blocked; autonomous Maurice must return escalate in LEMURS_REPLAN; Julien must return escalate in LEMURS_REVIEW. Include the denied operation, exact provider diagnostic, missing verification evidence, and applicable remedy: a complete project-local lemurs config set writable-roots 'ROOT,...' replacement for missing directories, or the specific provider command rule or OS permission needing user action. Never claim an unperformed check passed. Interactive Maurice must surface the missing permission before plan approval and preserve its document-editing boundaries."
+Before expensive implementation or independent verification, run cheap task-relevant probes for required paths, commands, local services, and device access. For every failed path probe, report the actual working directory, absolute path, command, and exact diagnostic. Check the repository-root path before concluding a relative path is absent. A failed existence check alone does not establish denied access. An absent output or cache directory that normal authorized tooling creates is not a blocker by itself.
+
+If a required operation is denied, do not repeatedly retry it, bypass review, or weaken permissions. Mort must return blocked; autonomous Maurice must return escalate in LEMURS_REPLAN; Julien must return escalate in LEMURS_REVIEW. Include the denied operation, exact provider diagnostic, missing verification evidence, and applicable remedy. Propose a complete project-local lemurs config set writable-roots 'ROOT,...' replacement only for a denied write requiring an extra root outside the already-writable repository, preserving existing roots; never for a missing directory. Otherwise identify the specific provider command rule or OS permission needing user action. Never claim an unperformed check passed. Interactive Maurice must surface the missing permission before plan approval and preserve its document-editing boundaries."
 }
 
 build_mort_task_prompt() {
