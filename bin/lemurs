@@ -2823,12 +2823,13 @@ capture_autonomous_planning_worktree_state() {
 capture_plan_control_state() {
   control_output=$1
   control_draft=$2
+  control_root=${3:-$ROOT/.lemurs/plans}
   {
-    find "$ROOT/.lemurs/plans" -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_dir; do
+    find "$control_root" -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_dir; do
       [ -z "$COORDINATION_PLAN" ] || [ "$control_dir" != "$ROOT/.lemurs/plans/$COORDINATION_PLAN/messages" ] || continue
       printf '%s\n' "$control_dir"
     done
-    find "$ROOT/.lemurs/plans" ! -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_file; do
+    find "$control_root" ! -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_file; do
       [ "$control_file" != "$control_draft" ] || continue
       if [ -n "$COORDINATION_PLAN" ]; then
         case "$control_file" in "$ROOT/.lemurs/plans/$COORDINATION_PLAN/messages/"*) continue ;; esac
@@ -6965,10 +6966,10 @@ cmd_mort() {
     mort_interrupted=0
     trap 'mort_interrupted=1' HUP INT TERM
     mort_integrity_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-mort-integrity.XXXXXX") || die "cannot capture Mort control state"
-    capture_plan_control_state "$mort_integrity_snapshot/before" "" || die "cannot capture Mort control state"
+    capture_plan_control_state "$mort_integrity_snapshot/before" "" "$plan_dir" || die "cannot capture Mort control state"
     run_mort_agent "$mort_agent" "$mort_mode" "$MORT_TASK_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
     agent_status=$?
-    if ! capture_plan_control_state "$mort_integrity_snapshot/after" "" 2>"$mort_integrity_snapshot/diagnostic" ||
+    if ! capture_plan_control_state "$mort_integrity_snapshot/after" "" "$plan_dir" 2>"$mort_integrity_snapshot/diagnostic" ||
        ! diff -u "$mort_integrity_snapshot/before" "$mort_integrity_snapshot/after" >>"$mort_integrity_snapshot/diagnostic"; then
       cp "$MORT_TASK_OUTPUT_FILE" "$mort_integrity_snapshot/provider-output" 2>/dev/null || true
       discard_repository_knowledge_candidate
