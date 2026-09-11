@@ -169,6 +169,73 @@ def connections():
     assert not LOG.read_text(), "connecting invoked a provider"
 
 
+def plan_names():
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("coordination", Path(BINARY).parent.parent / "lib/coordination.py")
+    coordination = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(coordination)
+    validators = "\n".join(re.findall(r"^(?:validate_plan_name|valid_plan_name)\(\) \{.*?^\}", Path(BINARY).read_text(), re.M | re.S))
+    assert validators
+    locales = subprocess.check_output(["locale", "-a"], text=True).splitlines()
+    for locale in ("C", "en_US.UTF-8"):
+        if locale != "C" and locale not in locales:
+            print(f"Skipping unavailable locale: {locale}")
+            continue
+        for accepted, names in ((True, ("a", "Z", "0", "PRO-141-xp-system", "A--b", "a---9")),
+                                (False, ("", "-", "-a", "a-", "a b", "a\tb", "a\nb", "a\n", "../escape", "a/b", "a\\b", "é", "Ä", "中", "a_b"))):
+            for name in names:
+                assert bool(coordination.match(coordination.PLAN_NAME, name)) == accepted, name
+                for validator in ("valid_plan_name", "validate_plan_name"):
+                    result = subprocess.run(["bash", "-c", 'die() { exit 1; }\n' + validators + '\n' + validator + ' "$1"', "bash", name],
+                                            env=dict(ENV, LC_ALL=locale), capture_output=True, text=True)
+                    assert (result.returncode == 0) == accepted, (locale, validator, name, result.stderr)
+
+
+def uppercase():
+    source, client = repo("backend"), repo("client")
+    parent, recipient = "PRO-141-xp-system", "UI--141"
+    active(source, parent)
+    run(source, "mort", parent, "--no-commit")
+    active(client, recipient)
+    run(source, "config", "connect", str(client), "--as", "client")
+    parent_bytes = planfile(source, parent).read_bytes()
+    LOG.write_text("")
+    run(source, "maurice", "--latest", "--follow-up", env={"MOCK_ACTION": "save"})
+    child = parent + "-followup-1"
+    draft = planfile(source, child)
+    assert "lemurs: 2" in draft.read_text() and "status: draft" in draft.read_text()
+    assert "PROVIDER=codex" in LOG.read_text()
+    origin = draft.parent / "history/origin-candidate.md"
+    origin_bytes = origin.read_bytes()
+    run(source, "maurice", child, env={"MOCK_ACTION": "save"})
+    assert origin.read_bytes() == origin_bytes
+    assert not planfile(source, parent + "-followup-2").exists()
+    run(source, "maurice", child, env={"MOCK_ACTION": "activate"})
+    assert (draft.parent / "history/origin.md").read_bytes() == origin_bytes
+    assert not origin.exists()
+    coordinate_source(source, client, name=child, target_plan=recipient)
+    coordinate_client(client, source, name=recipient, source_plan=child)
+    body = source / "message.txt"
+    body.write_text("Uppercase plan context.\n")
+    identifier = run(source, "messages", "send", "client", recipient, "all", "--from-plan", child,
+                     "--subject", "Context", "--body-file", str(body)).strip()
+    assert identifier in run(client, "messages", "inbox", recipient, "mort")
+    reply = run(client, "messages", "reply", identifier, "--body-file", str(body)).strip()
+    assert reply in run(source, "messages", "inbox", child, "maurice")
+    assert f"waiting for backend/{child}/api@1 reviewed" in run(client, "mort", recipient, "--no-commit", status=2)
+    run(source, "mort", child, "--no-commit")
+    reviewed_path, reviewed = records(source, "reviewed")[0]
+    assert reviewed["from_plan"] == child and reviewed["to_plan"] == recipient
+    retained = reviewed_path.read_bytes()
+    run(client, "mort", recipient, "--no-commit")
+    assert "status: completed" in planfile(client, recipient).read_text()
+    assert (planfile(client, recipient).parent / "messages" / reviewed_path.name).read_bytes() == retained
+    run(source, "maurice", child, "--follow-up", env={"MOCK_ACTION": "save"})
+    ancestry = (planfile(source, parent + "-followup-2").parent / "history/origin-candidate.md").read_text()
+    assert f"root_plan: {parent}" in ancestry and f"parent_plan: {child}" in ancestry and "generation: 2" in ancestry
+    assert planfile(source, parent).read_bytes() == parent_bytes
+
+
 def messaging():
     source, client = repo("backend"), repo("client")
     active(source, "api")

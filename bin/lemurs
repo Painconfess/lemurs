@@ -301,7 +301,7 @@ Usage:
   lemurs maurice [PLAN|--latest] --retro [OPTIONS]
 
 Arguments:
-  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+  PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
 
 Options:
   --new PLAN                    Create a new draft plan.
@@ -351,7 +351,7 @@ Usage:
   lemurs mort --latest [OPTIONS]
 
 Arguments:
-  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+  PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
 
 Options:
   --verbose                 In autonomous mode, include provider narration and tools.
@@ -481,7 +481,7 @@ Usage:
   lemurs restart-plan --latest [--yes]
 
 Arguments:
-  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+  PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
 
 Options:
   --latest   Select the most recently updated active or completed plan.
@@ -512,7 +512,7 @@ Usage:
   lemurs delete-plan --latest [--yes]
 
 Arguments:
-  PLAN  A plan name made from lowercase letters, digits, and interior hyphens.
+  PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
 
 Options:
   --latest   Select the most recently updated current-contract plan.
@@ -1260,14 +1260,12 @@ removed_agent_option() {
 }
 
 validate_plan_name() {
-  case "$1" in
-    ""|*[!a-z0-9-]*|-*|*-) die "unsafe plan name '$1'; use lowercase letters, digits, and interior hyphens" ;;
-  esac
+  valid_plan_name "$1" || die "unsafe plan name '$1'; use ASCII letters (A-Z, a-z), digits, and interior hyphens"
 }
 
 valid_plan_name() {
   case "$1" in
-    ""|*[!a-z0-9-]*|-*|*-) return 1 ;;
+    ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*|-*|*-) return 1 ;;
     *) return 0 ;;
   esac
 }

@@ -6181,6 +6181,8 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names
+run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase
 run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs

@@ -28,11 +28,12 @@ class Pending(Invalid):
 
 
 NAME = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+PLAN_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 IDENTITY = r"[0-9a-f]{32}"
 MESSAGE_ID = r"[0-9a-f]{64}"
 HANDOFF = NAME + r"@[1-9][0-9]*"
-ADDRESS = rf"({NAME})/({IDENTITY})/({NAME})/(maurice|mort|julien|all)"
-REQUIREMENT = rf"({NAME})/({IDENTITY})/({NAME})/({HANDOFF}) (spec|reviewed)"
+ADDRESS = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/(maurice|mort|julien|all)"
+REQUIREMENT = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/({HANDOFF}) (spec|reviewed)"
 TASK = re.compile(r"^### (T[0-9]{3}) \[(pending|review|done|blocked)\] .+$", re.M)
 ROLES = ("maurice", "mort", "julien", "all")
 FIELDS = ("Recipient", "Contract", "Prerequisites", "Pitfalls", "Environment", "Verification limits", "Evidence")
@@ -245,7 +246,7 @@ def lines(value):
 
 
 def plan(root, name, path=None):
-    require(match(NAME, name), f"unsafe plan name: {name}")
+    require(match(PLAN_NAME, name), f"unsafe plan name: {name}")
     path = path or root / f".lemurs/plans/{name}/plan.md"
     text = read(root, path).decode("utf-8")
     parts = text.split("---", 2)
@@ -354,7 +355,7 @@ def message(root, path):
     for key in ("from_checkout", "to_checkout"):
         require(match(IDENTITY, item[key]), f"invalid message identity: {path}")
     for key in ("from_plan", "to_plan"):
-        require(match(NAME, item[key]), f"invalid message plan: {path}")
+        require(match(PLAN_NAME, item[key]), f"invalid message plan: {path}")
     require(item["from_role"] in ROLES + ("user",) and item["to_role"] in ROLES, f"invalid message role: {path}")
     require(item["kind"] in ("message", "correction", "spec", "reviewed"), f"invalid message kind: {path}")
     for key in ("reply_to", "supersedes"):
