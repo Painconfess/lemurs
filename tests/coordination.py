@@ -476,7 +476,7 @@ def integrity():
     assert any(item["from_role"] == "julien" and item["from_plan"] == "client" and item["session"].startswith("julien-") for _, item in records(client))
     retained = next((planfile(client, "client").parent / "messages").glob("*.md"))
     output = run(client, "mort", "client", "--no-commit", status=1, env={"MOCK_JULIEN_FILE": str(retained)})
-    assert "changed protected repository or Lemurs control state" in output
+    assert "Protected repository or Lemurs control state changed during Julien review" in output
     assert "T002 [done]" not in planfile(client, "client").read_text()
     # Outbox symlinks cannot redirect a send outside the sender's mailbox.
     untouched = client / "outside.txt"

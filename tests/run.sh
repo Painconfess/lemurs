@@ -271,6 +271,7 @@ case "$prompt" in
           [ ! -e "$MOCK_JULIEN_FILE" ] || chmod u+w "$MOCK_JULIEN_FILE"
           printf '%s\n' julien-mutation >>"$MOCK_JULIEN_FILE"
           ;;
+        mode) chmod 644 "$MOCK_JULIEN_FILE" ;;
         stage) git add -- "$MOCK_JULIEN_FILE" ;;
         commit) git -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm 'Unexpected Julien commit' ;;
       esac
@@ -2117,13 +2118,84 @@ test_julien_local_tmpdir_integrity() {
     "$LEMURS" mort local-tmp-mutation --no-commit 2>&1); then
     fail 'Julien ignored source changes inside TMPDIR'; return 1
   fi
-  assert_output_contains "$tmp_output" 'Julien changed protected repository or Lemurs control state' || return 1
+  assert_output_contains "$tmp_output" 'Protected repository or Lemurs control state changed during Julien review' || return 1
   assert_contains 'local tmp/source.txt' julien-mutation
+}
+
+test_julien_independent_planning() {
+  for provider in codex claude; do
+    for location in local backend; do
+      for activity in edit new finished running; do
+        new_repo "independent-$provider-$location-$activity"
+        cd "$TEST_REPO" || return 1
+        init_repo || return 1
+        HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+        activate_plan reviewed || return 1
+        planning_root="$TEST_REPO"
+        if [ "$location" = backend ]; then
+          planning_root="$TEST_HOME/backend checkout"
+          mkdir -p "$planning_root"
+          git -C "$planning_root" init -q
+          (cd "$planning_root" && init_repo) || return 1
+          HOME="$TEST_HOME" "$LEMURS" config set writable-roots "$planning_root" >/dev/null || return 1
+        fi
+        (cd "$planning_root" && env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new unrelated >/dev/null) || return 1
+        review_ready="$TEST_HOME/review-ready"
+        review_release="$TEST_HOME/review-release"
+        planning_ready="$TEST_HOME/planning-ready"
+        planning_release="$TEST_HOME/planning-release"
+        review_pid=""
+        planning_pid=""
+        independent_cleanup() {
+          : >"$review_release"
+          : >"$planning_release"
+          [ -z "$review_pid" ] || wait "$review_pid" 2>/dev/null || true
+          [ -z "$planning_pid" ] || wait "$planning_pid" 2>/dev/null || true
+        }
+        trap independent_cleanup EXIT
+        env HOME="$TEST_HOME" MOCK_WAIT_ROLE=julien-review MOCK_READY_FILE="$review_ready" MOCK_RELEASE_FILE="$review_release" \
+          "$LEMURS" mort reviewed --no-commit >"$TEST_HOME/review-output" 2>&1 &
+        review_pid=$!
+        wait_for_file "$review_ready" || return 1
+        case "$activity" in
+          edit) printf '\nIndependent draft edit\n' >>"$planning_root/.lemurs/plans/unrelated/plan.md" ;;
+          new)
+            mkdir "$planning_root/.lemurs/plans/new-draft"
+            cp "$planning_root/.lemurs/plans/unrelated/plan.md" "$planning_root/.lemurs/plans/new-draft/plan.md"
+            ;;
+          finished|running)
+            (cd "$planning_root" && exec env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_WAIT_ROLE=maurice \
+              MOCK_READY_FILE="$planning_ready" MOCK_RELEASE_FILE="$planning_release" \
+              "$LEMURS" maurice --new parallel >"$TEST_HOME/planning-output" 2>&1) &
+            planning_pid=$!
+            wait_for_file "$planning_ready" || return 1
+            if [ "$activity" = finished ]; then
+              : >"$planning_release"
+              wait "$planning_pid" || return 1
+              planning_pid=""
+            fi
+            ;;
+        esac
+        : >"$review_release"
+        wait "$review_pid" || { cat "$TEST_HOME/review-output"; return 1; }
+        review_pid=""
+        assert_contains "$TEST_REPO/.lemurs/plans/reviewed/plan.md" 'status: completed' || return 1
+        assert_contains "$MOCK_LOG" 'Tooling access does not establish a plan dependency' || return 1
+        if [ -n "$planning_pid" ]; then
+          kill -0 "$planning_pid" || return 1
+          : >"$planning_release"
+          wait "$planning_pid" || return 1
+          planning_pid=""
+        fi
+        trap - EXIT
+      done
+    done
+  done
 }
 
 test_julien_review_integrity() {
   for provider in codex claude; do
-    for mutation in tracked untracked stage commit backend config knowledge plan evidence revision final quota; do
+    for mutation in tracked untracked stage commit backend config knowledge knowledge-mode plan evidence revision final quota; do
       new_repo "integrity-$provider-$mutation"
       cd "$TEST_REPO" || return 1
       init_repo || return 1
@@ -2156,6 +2228,7 @@ test_julien_review_integrity() {
           ;;
         config) mutation_file="$TEST_REPO/.lemurs/config" ;;
         knowledge) mutation_file="$TEST_REPO/.lemurs/knowledge.md" ;;
+        knowledge-mode) mutation_file="$TEST_REPO/.lemurs/knowledge.md"; mutation_action=mode ;;
         plan) mutation_file="$TEST_REPO/.lemurs/plans/integrity/plan.md" ;;
         evidence) mutation_file="$TEST_REPO/.lemurs/plans/integrity/history/retained.md"; printf '%s\n' retained >"$mutation_file" ;;
         revision)
@@ -2172,7 +2245,7 @@ test_julien_review_integrity() {
         MOCK_REVIEW="$mutation_review" "$LEMURS" mort integrity --no-commit 2>&1); then
         fail "Julien accepted $provider $mutation mutation"; return 1
       fi
-      assert_output_contains "$integrity_output" 'Julien changed protected repository or Lemurs control state' || return 1
+      assert_output_contains "$integrity_output" 'Protected repository or Lemurs control state changed during Julien review' || return 1
       assert_equals "$(grep -Fc "Review kind: $mutation_kind" "$MOCK_LOG")" 1 || return 1
       assert_not_contains "$QUOTA_SLEEP_LOG" 'SLEEP=' || return 1
       assert_not_contains "$TEST_REPO/.lemurs/plans/integrity/plan.md" 'status: completed' || return 1
@@ -6206,6 +6279,7 @@ run_test "Mort models reach every launch path without affecting Maurice" test_mo
 run_test "shared writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
 run_test "task commit ownership and path probe guidance reach planning execution and review" test_task_commit_ownership_and_path_probe_guidance
 run_test "shared permissions stop denied required checks without retries or bypass" test_shared_permission_failures
+run_test "Julien accepts independent planning in current and granted repositories" test_julien_independent_planning
 run_test "Julien integrity protects implementation and control state while allowing verification artifacts" test_julien_review_integrity
 run_test "Julien supports checkout-local TMPDIR without ignoring source changes" test_julien_local_tmpdir_integrity
 run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation

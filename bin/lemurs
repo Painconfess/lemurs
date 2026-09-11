@@ -2482,7 +2482,7 @@ Repository root: $ROOT
 Project writable_roots: $ROLE_WRITABLE_ROOTS
 Configuration source: $RESOLVED_SOURCE
 Launch permission mode: $launch_agent $launch_mode
-The workspace remains writable when writable_roots=none. Extra roots are passed through native --add-dir arguments. User, project, and managed provider rules still apply. Directory access does not grant command approval, macOS Automation/Accessibility access, or authority to change backend or database state. Preserve all applicable project restrictions.
+The workspace remains writable when writable_roots=none. Extra roots are passed through native --add-dir arguments. User, project, and managed provider rules still apply. Directory access does not grant command approval, macOS Automation/Accessibility access, or authority to change backend or database state. Preserve all applicable project restrictions. Tooling access does not establish a plan dependency. Share cross-repository plan context through Lemurs coordination commands, messages, and supplied handoff evidence; do not open another repository's plan files. Lemurs internally validates referenced source plans for declared handoffs.
 
 Before expensive implementation or independent verification, run cheap task-relevant probes for required paths, commands, local services, and device access. For every failed path probe, report the actual working directory, absolute path, command, and exact diagnostic. Check the repository-root path before concluding a relative path is absent. A failed existence check alone does not establish denied access. An absent output or cache directory that normal authorized tooling creates is not a blocker by itself.
 
@@ -3846,7 +3846,8 @@ run_structured_claude() {
 capture_julien_state() (
   # Subshell keeps capture helpers' scratch variables out of the active workflow.
   snapshot_dir=$1
-  shift
+  snapshot_plan_dir=$2
+  shift 2
   mkdir -p "$snapshot_dir" || exit 1
   snapshot_index=0
   for snapshot_root in "$@"; do
@@ -3865,18 +3866,24 @@ capture_julien_state() (
         git -C "$snapshot_root" hash-object --no-filters -- "$snapshot_file" || exit 1
       fi
     done <"$snapshot_dir/untracked" >>"$snapshot_dir/repository-$snapshot_index" || exit 1
-    # Protect ignored persistent Lemurs state too, including retained evidence.
-    if [ -d "$snapshot_root/.lemurs" ]; then
+    # Protect this plan and shared review context, independent of tooling grants.
+    if [ "$snapshot_root" = "$ROOT" ] && [ -d "$snapshot_root/.lemurs" ]; then
       find "$snapshot_root/.lemurs" \
         \( -path "$review_snapshot" -o -path "$review_output" \
         -o -path "$ROOT/.lemurs/.messages.lock" \
         -o -path "${COORDINATION_PLAN:+$ROOT/.lemurs/messages/outbox}" \
         -o -path "$ROOT/.lemurs/plans/${COORDINATION_PLAN:-__none__}/messages" \
         -o -path "$snapshot_root/.lemurs/.lock" -o -path "$snapshot_root/.lemurs/.locks" \
-        -o -path "$snapshot_root/.lemurs/.knowledge.lock" -o -path "$snapshot_root/.lemurs/.run-events.*" \) -prune \
+        -o -path "$snapshot_root/.lemurs/.knowledge.lock" -o -path "$snapshot_root/.lemurs/.knowledge-candidate.*" \
+        -o -path "$snapshot_root/.lemurs/.run-events.*" \
+        -o \( -path "$ROOT/.lemurs/plans/*" ! -path "$snapshot_plan_dir" ! -path "$snapshot_plan_dir/*" \) \) -prune \
         -o -print0 >"$snapshot_dir/control-paths" || exit 1
       while IFS= read -r -d '' snapshot_file; do
         snapshot_mode=$(private_instructions_mode "$snapshot_file") || exit 1
+        # Knowledge sessions normally switch between read-only and owner-writable.
+        if [ "$snapshot_file" = "$ROOT/.lemurs/knowledge.md" ]; then
+          case "$snapshot_mode" in 400|600) snapshot_mode=600 ;; esac
+        fi
         if [ -L "$snapshot_file" ]; then
           snapshot_content="link:$(readlink "$snapshot_file")" || exit 1
         elif [ -f "$snapshot_file" ]; then
@@ -3896,7 +3903,8 @@ capture_julien_state() (
 
 run_autonomous_role_agent() {
   local quota_role=$1
-  shift
+  local review_plan_dir=$2
+  shift 2
   local private_agent_status
   local PROMPT=$PROMPT
   local original_prompt
@@ -3937,7 +3945,7 @@ run_autonomous_role_agent() {
           break
         fi
       fi
-      if ! capture_julien_state "$review_snapshot/before" "${review_roots[@]}" 2>"$review_snapshot/diagnostic"; then
+      if ! capture_julien_state "$review_snapshot/before" "$review_plan_dir" "${review_roots[@]}" 2>"$review_snapshot/diagnostic"; then
         JULIEN_INTEGRITY_DIAGNOSTIC="Cannot capture Julien baseline; inspect $review_snapshot."
         private_agent_status=1
         break
@@ -3947,9 +3955,9 @@ run_autonomous_role_agent() {
     private_agent_status=$?
     if [ "$quota_role" = Julien ]; then
       if { [ -n "$COORDINATION_PLAN" ] && ! coordination audit "$COORDINATION_PLAN" "$review_snapshot/mailbox.json" 2>>"$review_snapshot/diagnostic"; } ||
-         ! capture_julien_state "$review_snapshot/after" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
+         ! capture_julien_state "$review_snapshot/after" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
          ! diff -ru "$review_snapshot/before" "$review_snapshot/after" >>"$review_snapshot/diagnostic"; then
-        JULIEN_INTEGRITY_DIAGNOSTIC="Julien changed protected repository or Lemurs control state, or its state could not be audited. Inspect $review_snapshot. Unexpected changes were retained; no automatic reset was performed."
+        JULIEN_INTEGRITY_DIAGNOSTIC="Protected repository or Lemurs control state changed during Julien review, or its state could not be audited. Inspect $review_snapshot. Unexpected changes were retained; no automatic reset was performed."
         cp "$2" "$review_snapshot/provider-output" 2>/dev/null || true
         if private_instructions_changed; then
           restore_changed_private_instructions || true
@@ -4200,7 +4208,7 @@ run_mort_agent() {
     esac
     return "$?"
   fi
-  run_autonomous_role_agent Mort "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort"
+  run_autonomous_role_agent Mort "" "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort"
 }
 
 cleanup_plan_validation_markers() {
@@ -6136,7 +6144,7 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-review.XXXXXX") || die "cannot create Julien output capture"
   run_lifecycle "Julien $review_kind review $review_attempt/$review_attempt_total: $review_target"
   run_lifecycle "Julien session started: $mort_julien_agent (model: $mort_julien_model_display, reasoning effort: $mort_julien_effort_display)"
-  run_autonomous_role_agent Julien "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort"
+  run_autonomous_role_agent Julien "$plan_dir" "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort"
   review_status=$?
   if [ -n "$JULIEN_INTEGRITY_DIAGNOSTIC" ]; then
     reset_automatic_commit_result "$mort_commit"
@@ -6220,7 +6228,7 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-replan.XXXXXX") || die "cannot create Maurice output capture"
   run_lifecycle "Maurice replan started: ${replan_task:-goal}"
   run_lifecycle "Maurice session started: $mort_maurice_agent (model: $mort_maurice_model_display, reasoning effort: $mort_maurice_effort_display)"
-  run_autonomous_role_agent Maurice "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort"
+  run_autonomous_role_agent Maurice "" "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort"
   replan_status=$?
   REPLAN_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REPLAN:' 2>/dev/null || true)
   REPLAN_SUMMARY=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_SUMMARY:' 2>/dev/null || true)
