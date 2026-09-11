@@ -91,7 +91,7 @@ def pair(source_tasks=1, client_tasks=1):
     source, client = repo("backend space"), repo("client space")
     active(source, "api", source_tasks)
     active(client, "client", client_tasks)
-    run(source, "config", "connect", "client", str(client), "--as", "backend")
+    run(source, "config", "connect", str(client), "--as", "client", "--self-as", "backend")
     coordinate_source(source, client)
     return source, client
 
@@ -130,12 +130,51 @@ def finish(process, release, status):
     return stdout + stderr
 
 
+def connections():
+    local, target = repo("Client Space"), repo("backend space")
+    LOG.write_text("")
+    before = {root: {str(p.relative_to(root)): p.read_bytes()
+                     for p in (root / ".lemurs").rglob("*") if p.is_file()}
+              for root in (local, target)}
+    usage = "lemurs config connect PATH --as PEER [--self-as LOCAL-ALIAS]"
+    for args in ((), (str(target),), ("--as", "backend"),
+                 (str(target), "--as"), (str(target), "--as", "backend", "--self-as"),
+                 ("backend", str(target)), ("backend", str(target), "--as", "client"),
+                 (str(target), "--as", "backend", "--unknown"),
+                 (str(target), "--as", "backend", "--self", "client")):
+        assert usage in run(local, "config", "connect", *args, status=2)
+    for peer, own in (("Bad", "client"), ("backend", "bad alias"), ("-bad", "client"),
+                      ("backend", "bad-"), ("backend", "bad--alias"), ("", "client")):
+        assert "--self-as" in run(local, "config", "connect", str(target),
+                                  "--as=" + peer, "--self-as=" + own, status=1)
+    assert "--self-as" in run(local, "config", "connect", str(target), "--as", "backend", status=1)
+    for root in (local, target):
+        assert before[root] == {str(p.relative_to(root)): p.read_bytes()
+                                for p in (root / ".lemurs").rglob("*") if p.is_file()}
+        assert not (root / ".lemurs/project.json").exists()
+        assert not (root / ".lemurs/connections").exists()
+    run(local, "config", "connect", str(target), "--as", "backend", "--self-as", "client")
+    for root, other, alias in ((local, target, "backend"), (target, local, "client")):
+        assert json.loads((root / f".lemurs/connections/{alias}.json").read_text()) == {
+            "id": checkout(other), "path": str(other.resolve())}
+    identities = checkout(local), checkout(target)
+    run(local, "config", "connect", str(target), "--as", "backend", "--self-as", "client")
+    run(target, "config", "disconnect", "client")
+    run(local, "config", "connect", str(target), "--as", "backend", "--self-as", "client")
+    assert identities == (checkout(local), checkout(target))
+    assert (target / ".lemurs/connections/client.json").is_file()
+    default = repo("default-local")
+    run(default, "config", "connect", str(target), "--as", "backend")
+    assert json.loads((target / ".lemurs/connections/default-local.json").read_text())["id"] == checkout(default)
+    assert not LOG.read_text(), "connecting invoked a provider"
+
+
 def messaging():
     source, client = repo("backend"), repo("client")
     active(source, "api")
     active(source, "other")
     active(client, "client")
-    run(source, "config", "connect", "client", str(client))
+    run(source, "config", "connect", str(client), "--as", "client")
     source_id = checkout(source)
     # A contender must wait through the owner's empty/partial initialization window.
     sys.dont_write_bytecode = True
@@ -158,11 +197,11 @@ def messaging():
             assert owner.read_text().startswith(str(os.getpid()) + " ")
         initialized.result()
     assert not lock.exists()
-    run(source, "config", "connect", "client", str(client))
+    run(source, "config", "connect", str(client), "--as", "client")
     assert checkout(source) == source_id
     assert "api [active]" in run(client, "list-plans", "--connected", "backend")
     wrong = repo("wrong")
-    assert "ambiguous alias" in run(source, "config", "connect", "client", str(wrong), status=1)
+    assert "ambiguous alias" in run(source, "config", "connect", str(wrong), "--as", "client", status=1)
     body = source / "message.txt"
     body.write_text("Context from backend with literal $(touch NEVER) and `commands`.\n")
     before = {str(path.relative_to(client)): path.read_bytes() for path in client.rglob("*") if path.is_file()}
@@ -308,7 +347,7 @@ def corrections():
     a, b = repo("cycle-a"), repo("cycle-b")
     active(a, "api")
     active(b, "api")
-    run(a, "config", "connect", "client", str(b), "--as", "client")
+    run(a, "config", "connect", str(b), "--as", "client", "--self-as", "client")
     coordinate_source(a, b, target_plan="api")
     coordinate_source(b, a, target_plan="api")
     for root, other in ((a, b), (b, a)):
