@@ -1460,6 +1460,22 @@ test_command_specific_help() {
   assert_output_contains "$julien_help" "unknown command: julien" || return 1
   follow_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" follow --help) || return 1
   config_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" config --help) || return 1
+  mkdir -p "$help_dir/no-python"
+  printf '%s\n' '#!/bin/sh' 'echo "help invoked Python" >>"$MOCK_LOG"' 'exit 1' >"$help_dir/no-python/python3"
+  chmod +x "$help_dir/no-python/python3"
+  connect_help=$(env PATH="$help_dir/no-python:$PATH" HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" config connect --help) || return 1
+  connect_short_help=$(env PATH="$help_dir/no-python:$PATH" HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" config connect -h) || return 1
+  assert_equals "$connect_short_help" "$connect_help" || return 1
+  assert_output_contains "$connect_help" "lemurs config connect PATH --as PEER [--self-as LOCAL-ALIAS]" || return 1
+  assert_output_contains "$connect_help" "Names the target in this checkout." || return 1
+  assert_output_contains "$connect_help" "Names this checkout at the target." || return 1
+  assert_output_contains "$connect_help" "defaults to this checkout's directory basename" || return 1
+  assert_output_contains "$connect_help" "interior hyphens (no leading, trailing, or consecutive hyphens)" || return 1
+  assert_output_contains "$connect_help" "Run lemurs init in each checkout first. Python 3" || return 1
+  assert_output_contains "$connect_help" "This one command creates both connections." || return 1
+  assert_output_contains "$connect_help" "lemurs config connect /path/to/backend --as backend --self-as client" || return 1
+  assert_output_contains "$config_help" "--as PEER names the target in this checkout; --self-as LOCAL-ALIAS names" || return 1
+  assert_output_contains "$config_help" "this checkout at the target (default: this directory's basename)." || return 1
   effort_values="default, none, minimal, low, medium, high, xhigh, max, ultra"
   assert_output_contains "$init_help" "$effort_values" || return 1
   assert_output_contains "$mort_help" "$effort_values" || return 1
@@ -6165,6 +6181,7 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
 run_test "coordination corrections revisions and dependency cycles" test_coordination corrections

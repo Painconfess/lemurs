@@ -205,7 +205,7 @@ def alias_for(root, checkout):
 
 
 def connect(root, alias, path, own_alias):
-    require(match(NAME, alias) and match(NAME, own_alias), "connection aliases use lowercase letters, digits, and interior hyphens; use --as for the reciprocal alias")
+    require(match(NAME, alias) and match(NAME, own_alias), "connection aliases use lowercase letters, digits, and interior hyphens; use --self-as for the reciprocal alias")
     other = repository(path)
     require(other != root, "cannot connect a checkout to itself")
     with contextlib.ExitStack() as stack:
@@ -639,10 +639,14 @@ def main():
     elif action == "revision-safety":
         revision_safety(root, rest[0], rest[1], len(rest) > 2 and rest[2] == "autonomous")
     elif action == "connect":
-        options = argparse.ArgumentParser()
-        options.add_argument("alias")
+        options = argparse.ArgumentParser(
+            prog="lemurs config connect",
+            usage="%(prog)s PATH --as PEER [--self-as LOCAL-ALIAS]",
+            allow_abbrev=False,
+        )
         options.add_argument("path")
-        options.add_argument("--as", dest="own_alias", default=root.name)
+        options.add_argument("--as", dest="alias", required=True)
+        options.add_argument("--self-as", dest="own_alias", default=root.name)
         options = options.parse_args(rest)
         connect(root, options.alias, options.path, options.own_alias)
     elif action == "connections":

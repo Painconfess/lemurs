@@ -403,12 +403,12 @@ multi-platform CI matrix is maintained.
 Coordination supports initialized Git checkouts on the same machine and requires Python 3 (standard library only). Connect once from either project; the command explicitly records both directions, pins stable checkout identities, and rejects ambiguous aliases:
 
 ```bash
-lemurs config connect backend /absolute/path/to/backend --as client
+lemurs config connect /path/to/backend --as backend --self-as client
 lemurs config connections
 lemurs list-plans --connected backend
 ```
 
-The reciprocal alias defaults to the current directory's basename. Use `--as` when it is unsuitable or ambiguous. Connections live under `.lemurs/connections/`, with the checkout identity in `.lemurs/project.json`; copying or moving these identity records to a different root is rejected. Connecting grants no new permissions. `lemurs config disconnect backend` removes the local edge, disabling delivery in both directions while preserving history. A partly configured pair is inactive until an explicit reconnect completes both directions. On non-POSIX systems, recover a stale mailbox lock only after confirming its recorded owner has exited.
+`--as backend` names the target in this checkout. `--self-as client` names this checkout at the target. One command connects both directions. The local alias defaults to this checkout's directory basename; use `--self-as` when it is unsuitable or ambiguous. Aliases use lowercase letters, digits, and interior hyphens (no leading, trailing, or consecutive hyphens). Quote paths containing spaces. Run `lemurs config connect --help` for focused help. Connections live under `.lemurs/connections/`, with the checkout identity in `.lemurs/project.json`; copying or moving these identity records to a different root is rejected. Connecting grants no new permissions. `lemurs config disconnect backend` removes the local edge, disabling delivery in both directions while preserving history. A partly configured pair is inactive until an explicit reconnect completes both directions. On non-POSIX systems, recover a stale mailbox lock only after confirming its recorded owner has exited.
 
 ```bash
 lemurs messages send backend accounts maurice --from-plan registration \
