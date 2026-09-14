@@ -50,9 +50,9 @@ def checkout(root):
 
 
 def revision(root, name, text, status=0):
-    candidate = planfile(root, name).with_name("revision.md")
-    candidate.write_text(text.replace("status: active", "status: draft"))
-    return run(root, "maurice", name, status=status, env={"MOCK_ACTION": "approve_existing"})
+    proposed = root / "mock-candidate.md"
+    proposed.write_text(text)
+    return run(root, "maurice", name, status=status, env={"MOCK_ACTION": "approve_existing", "MOCK_COORDINATION_CANDIDATE": str(proposed)})
 
 
 def task_field(text, task, field, value):
@@ -76,14 +76,14 @@ def definition(target, target_plan, ref="api@1", prerequisites="Run seed-tenant 
 
 def coordinate_source(root, target, name="api", target_plan="client", tasks=1):
     (root / "backend-setup.md").write_text("BACKEND_ONLY_PITFALL: seed the tenant after migration; a restart does not seed it.\nExact command: ./tools/seed-tenant\n")
-    text = planfile(root, name).read_text().replace("lemurs: 2", "lemurs: 3")
+    text = planfile(root, name).read_text()
     text = text.replace("## Tasks", "## Handoffs\n\n" + definition(target, target_plan) + "## Tasks")
     text = task_field(text, "T001", "Produces", "api@1")
     revision(root, name, text)
 
 
 def coordinate_client(root, source, name="client", source_plan="api", task="T001", level="reviewed"):
-    text = planfile(root, name).read_text().replace("lemurs: 2", "lemurs: 3")
+    text = planfile(root, name).read_text()
     revision(root, name, task_field(text, task, "Requires", f"backend/{checkout(source)}/{source_plan}/api@1 {level}"))
 
 
@@ -203,7 +203,7 @@ def uppercase():
     run(source, "maurice", "--latest", "--follow-up", env={"MOCK_ACTION": "save"})
     child = parent + "-followup-1"
     draft = planfile(source, child)
-    assert "lemurs: 2" in draft.read_text() and "status: draft" in draft.read_text()
+    assert "lemurs: 3" in draft.read_text() and "status: draft" in draft.read_text()
     assert "PROVIDER=codex" in LOG.read_text()
     origin = draft.parent / "history/origin-candidate.md"
     origin_bytes = origin.read_bytes()
@@ -487,16 +487,134 @@ def integrity():
     assert untouched.read_text() == "untouched"
 
 
+def legacy(root, name):
+    # Explicit compatibility fixture: both authoritative plan and activation predate schema 3.
+    for path in (planfile(root, name), planfile(root, name).parent / "history/activation.md"):
+        path.chmod(0o644)
+        path.write_text(path.read_text().replace("lemurs: 3", "lemurs: 2"))
+
+
+def schema_defaults():
+    root = repo("standalone")
+    LOG.write_text("")
+    active(root, "plain", tasks=2)
+    assert "Translate explicit cross-project prerequisites into Requires entries" in LOG.read_text()
+    assert "retain the unresolved dependency under Open Questions" in LOG.read_text()
+    assert "task that performs and verifies deployment" in LOG.read_text()
+    assert "lemurs: 3" in planfile(root, "plain").read_text()
+    assert not (root / ".lemurs/project.json").exists()
+    LOG.write_text("")
+    run(root, "mort", "plain", "--no-commit")
+    assert LOG.read_text().count("Plan-level scheduling constraints remain binding") >= 2
+    assert "stop implementation or approval" in LOG.read_text()
+    run(root, "maurice", "plain", "--follow-up", env={"MOCK_ACTION": "activate"})
+    assert "lemurs: 3" in planfile(root, "plain-followup-1").read_text()
+    run(root, "mort", "plain-followup-1", "--no-commit")
+    assert not (root / ".lemurs/project.json").exists()
+    output = run(root, "maurice", "--new", "tamper", status=1, env={"MOCK_SCHEMA": "2"})
+    assert "Lemurs-owned" in output and "lemurs: 3" in planfile(root, "tamper").read_text()
+
+    # Remove Python from PATH while retaining the shell/provider tools.
+    no_python = BASE / "no-python"
+    no_python.mkdir()
+    for directory in ENV["PATH"].split(os.pathsep):
+        path = Path(directory)
+        if path.is_dir():
+            for executable in path.iterdir():
+                link = no_python / executable.name
+                if executable.name != "python3" and executable.is_file() and not link.exists():
+                    link.symlink_to(executable.resolve())
+    missing_env = {"PATH": str(no_python)}
+    output = run(root, "maurice", "--new", "missing-python", status=1, env=missing_env)
+    assert "requires Python 3" in output
+    assert not planfile(root, "missing-python").exists()
+    run(root, "maurice", "tamper", status=1, env=missing_env)
+    active(root, "legacy")
+    legacy(root, "legacy")
+    run(root, "maurice", "legacy", env=dict(missing_env, MOCK_ACTION="approve_existing"))
+    run(root, "mort", "legacy", "--no-commit", env=missing_env)
+    run(root, "restart-plan", "legacy", "--yes", env=missing_env)
+    assert "lemurs: 2" in planfile(root, "legacy").read_text()
+    assert "lemurs: 2" in (planfile(root, "legacy").parent / "executions/1/plan.md").read_text()
+    run(root, "mort", "legacy", "--no-commit", env=missing_env)
+
+    source, client = pair(source_tasks=2, client_tasks=2)
+    deployment = definition(client, "client", ref="deployment@1", prerequisites="Backend deployed and health check verified.")
+    deployment = deployment.replace("POST /accounts returns an account ID.", "Deploy the backend and verify the deployed health endpoint.").replace("Local API only; no deployment or running infrastructure is asserted.", "Deployed backend health endpoint verified.")
+    source_text = planfile(source, "api").read_text().replace("## Tasks", deployment + "## Tasks")
+    source_text = source_text.split("### T002", 1)[0] + """### T002 [pending] Deploy and verify the backend
+- Change: Deploy the reviewed backend implementation.
+- Approach:
+  - Deploy the backend and check the deployed health endpoint.
+- Done when: The deployed backend is healthy and available to the client.
+- Verify: Run the deployed health endpoint check.
+"""
+    revision(source, "api", task_field(source_text, "T002", "Produces", "deployment@1"))
+    legacy(client, "client")
+    run(client, "mort", "client", "--one-task", "--no-commit")
+    before = planfile(client, "client").read_text()
+    activation = (planfile(client, "client").parent / "history/activation.md").read_bytes()
+    revision(client, "client", before)
+    assert "lemurs: 2" in planfile(client, "client").read_text()
+    before = planfile(client, "client").read_text()
+    proposed = client / "dependency-candidate.md"
+    proposed.write_text(task_field(before, "T002", "Requires", f"backend/{checkout(source)}/api/deployment@1 reviewed"))
+    run(client, "maurice", "client", status=130, env={"MOCK_COORDINATION_CANDIDATE": str(proposed), "MOCK_EXIT": "130"})
+    candidate = planfile(client, "client").with_name("revision.md")
+    assert "lemurs: 3" in candidate.read_text() and "status: draft" in candidate.read_text()
+    assert planfile(client, "client").read_text() == before
+    run(client, "maurice", "client", env={"MOCK_ACTION": "approve_existing"})
+    assert "lemurs: 3" in planfile(client, "client").read_text()
+    assert (candidate.parent / "history/activation.md").read_bytes() == activation
+    assert before.split("### T001", 1)[1].split("### T002", 1)[0] == planfile(client, "client").read_text().split("### T001", 1)[1].split("### T002", 1)[0]
+    assert any("Lemurs-owned coordination upgrade" in path.read_text() for path in (candidate.parent / "history/revisions").glob("*/record.md"))
+    for provider in ("codex", "claude"):
+        run(client, "config", "set", "mort-agent", provider)
+        LOG.write_text("")
+        run(client, "mort", "client", "--no-commit", "--max-retries", "0", status=2)
+        assert not LOG.read_text()
+        unlocked(client, "client")
+    run(source, "mort", "api", "--one-task", "--no-commit")
+    assert records(source, "reviewed")  # Implementation readiness alone cannot release deployment.
+    notice = source / "deployment-notice.md"
+    notice.write_text("Deployment is ready (ordinary notification).")
+    run(source, "messages", "send", "client", "client", "all", "--from-plan", "api", "--subject", "Deployment", "--body-file", str(notice))
+    LOG.write_text("")
+    run(client, "mort", "client", "--no-commit", "--max-retries", "0", status=2)
+    assert not LOG.read_text()
+    unlocked(client, "client")
+    run(source, "mort", "api", "--no-commit")
+    run(client, "mort", "client", "--no-commit")
+
+    for schema in ("2", "3"):
+        name = "auto-" + schema
+        active(root, name)
+        if schema == "2":
+            legacy(root, name)
+        proposed = root / "auto-candidate.md"
+        proposed.write_text(task_field(planfile(root, name).read_text().replace("status: active", "status: draft"), "T001", "Requires", f"backend/{checkout(source)}/api/deployment@1 reviewed"))
+        output = run(root, "mort", name, "--no-commit", status=1, env={"MOCK_REVIEW": "replan", "MOCK_COORDINATION_CANDIDATE": str(proposed)})
+        assert "Maurice replan outcome: escalate" in output
+        assert any("interactive Maurice approval" in path.read_text() for path in (planfile(root, name).parent / "history/revisions").glob("*/record.md"))
+        assert "Requires" not in planfile(root, name).read_text()
+        run(root, "maurice", name, env={"MOCK_ACTION": "save"})
+        assert "lemurs: 3" in planfile(root, name).with_name("revision.md").read_text()
+
+
 def compatibility():
     source, client = pair()
     # Required knowledge cannot be omitted from a handoff definition.
     original = planfile(source, "api").read_text()
     revision(source, "api", re.sub(r"^- Pitfalls:.*\n", "", original, flags=re.M), status=1)
     assert planfile(source, "api").read_text() == original
-    # Coordination in a schema-2 plan cannot be silently ignored by this binary.
-    text = task_field(planfile(client, "client").read_text(), "T001", "Requires", f"backend/{checkout(source)}/api/api@1 spec")
-    revision(client, "client", text, status=1)
-    assert "lemurs: 2" in planfile(client, "client").read_text()
+    # Authoritative schema-2 coordination still fails before provider launch.
+    legacy(client, "client")
+    saved = planfile(client, "client").read_text()
+    planfile(client, "client").write_text(task_field(saved, "T001", "Requires", f"backend/{checkout(source)}/api/api@1 spec"))
+    LOG.write_text("")
+    run(client, "mort", "client", "--no-commit", status=1)
+    assert not LOG.read_text()
+    planfile(client, "client").write_text(saved)
     coordinate_client(client, source, level="spec")
     run(client, "mort", "client", "--no-commit")
     assert not records(source, "reviewed"), "approved specification unexpectedly required implementation"

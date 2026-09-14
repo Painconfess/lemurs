@@ -1086,6 +1086,7 @@ render_run_events() {
 }
 
 signal_exit() {
+  cleanup_meeting_schema
   cleanup_follow
   cleanup_mort
   cleanup_retrospective
@@ -1098,7 +1099,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1517,6 +1518,7 @@ maurice_recovery_report() {
 }
 
 create_draft() {
+  require_planning_python || die "cannot create schema-3 draft"
   plan_name=$1
   plan_task_complexity=$2
   plan_dir="$ROOT/.lemurs/plans/$plan_name"
@@ -1526,7 +1528,7 @@ create_draft() {
   plan_time=$(utc_iso)
   cat >"$plan_dir/plan.md" <<EOF
 ---
-lemurs: 2
+lemurs: 3
 name: $plan_name
 status: draft
 task_complexity: $plan_task_complexity
@@ -1566,6 +1568,43 @@ EOF
 
 plan_schema() {
   frontmatter_value "$1" lemurs 2>/dev/null || true
+}
+
+require_planning_python() {
+  command -v python3 >/dev/null 2>&1 || { warn "schema-3 planning requires Python 3"; return 1; }
+}
+
+has_coordination() {
+  grep -Eq '^(## Handoffs|- (Requires|Produces):)' "$1"
+}
+
+set_plan_schema() {
+  awk -v schema="$2" 'NR == 1 { front=1; print; next } front && /^---$/ { front=0 } front && /^lemurs:/ { print "lemurs: " schema; next } { print }' "$1" >"$1.schema.$$" &&
+    mv -f "$1.schema.$$" "$1"
+}
+
+cleanup_meeting_schema() {
+  [ "${MAURICE_SCHEMA_SESSION:-0}" = 1 ] || return 0
+  normalize_meeting_schema "$meeting_file" "$maurice_supplied_schema" || true
+  rewrite_metadata "$meeting_file" draft "$(utc_iso)" || true
+  MAURICE_SCHEMA_SESSION=0
+}
+
+normalize_meeting_schema() {
+  local candidate=$1 supplied_schema=$2
+  if [ "$(plan_schema "$candidate")" != "$supplied_schema" ]; then
+    set_plan_schema "$candidate" "$supplied_schema" || return 1
+    warn "schema is Lemurs-owned metadata; provider changes are not authorized"
+    return 1
+  fi
+  local effective_schema=${maurice_approved_schema:-$supplied_schema}
+  if has_coordination "$candidate"; then
+    effective_schema=3
+  fi
+  if [ "$effective_schema" != "$supplied_schema" ]; then
+    set_plan_schema "$candidate" "$effective_schema" || return 1
+    [ "$effective_schema" != 3 ] || require_planning_python || return 1
+  fi
 }
 
 validate_plan_schema() {
@@ -2139,6 +2178,10 @@ write_interactive_revision_record() {
   {
     printf '\n- Finished: `%s`\n' "$(utc_iso)"
     printf -- '- Outcome: `%s`\n' "$interactive_outcome"
+    if [ "$interactive_outcome" = applied ] &&
+       [ "$(plan_schema "$interactive_history_dir/before.md")" != "$(plan_schema "$interactive_history_dir/applied.md")" ]; then
+      printf -- '- Schema: 2 → 3 (Lemurs-owned coordination upgrade)\n'
+    fi
     if [ -f "$interactive_summary_file" ]; then
       printf '\n'
       sed -n '1,$p' "$interactive_summary_file"
@@ -2403,7 +2446,7 @@ coordination() {
 }
 
 validate_coordination() {
-  if [ "$(plan_schema "$1")" = 3 ] || grep -Eq '^(## Handoffs|- (Requires|Produces):)' "$1"; then
+  if [ "$(plan_schema "$1")" = 3 ] || has_coordination "$1"; then
     coordination validate "$1" "$2"
   fi
 }
@@ -5272,6 +5315,9 @@ cmd_maurice() {
     maurice_new=$CHOSEN_NEW
   fi
   validate_plan_name "$maurice_plan"
+  if [ "$maurice_new" -eq 1 ] || [ "$maurice_followup" -eq 1 ]; then
+    require_planning_python || die "cannot create schema-3 draft"
+  fi
   if [ "$maurice_new" -eq 0 ]; then
     require_current_plan_contract "$maurice_plan"
     if [ "$maurice_retrospective" -eq 1 ]; then
@@ -5405,6 +5451,7 @@ cmd_maurice() {
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
   validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "unsupported Lemurs contract: $maurice_plan"
+  maurice_approved_schema=$(plan_schema "$plan_dir/plan.md")
   maurice_approved_task_complexity=$(effective_task_complexity "$plan_dir/plan.md")
   maurice_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null) ||
     die "unsupported Lemurs contract: $maurice_plan"
@@ -5518,6 +5565,8 @@ This is an interactive, manually approved follow-up. The lineage records structu
       maurice_complexity_transition="This candidate raises the approved profile from $maurice_approved_task_complexity to $maurice_task_complexity. Broader future tasks are permitted within the new upper bound, but do not merge existing tasks merely because the profile is higher."
     fi
   fi
+  maurice_supplied_schema=$(plan_schema "$meeting_file")
+  [ "$maurice_supplied_schema" != 3 ] || require_planning_python || die "cannot launch schema-3 planning"
   build_base_prompt maurice "$maurice_agent"
   append_coordination_prompt "$maurice_plan" maurice
   PROMPT="$PROMPT
@@ -5538,10 +5587,15 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the current schema and all Lemurs-owned metadata. Add coordination only through an explicitly approved schema-3 plan or revision. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Lemurs upgrades schema-2 candidates when you declare coordination; never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. Include prerequisites in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   say "Starting the meeting with Maurice for $maurice_plan..."
+  MAURICE_SCHEMA_SESSION=1
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
+  if ! normalize_meeting_schema "$meeting_file" "$maurice_supplied_schema"; then
+    maurice_status=1
+  fi
+  MAURICE_SCHEMA_SESSION=0
   if [ "$meeting_kind" = revision ]; then
     save_interactive_revision_proposal "$meeting_file"
   fi
@@ -6352,7 +6406,13 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
   fi
   case "$REPLAN_RESULT" in proposed|escalate) ;; *) REPLAN_RESULT=retry ;; esac
   if [ "$REPLAN_RESULT" = proposed ]; then
-    if [ "$(plan_schema "$plan_file")" != "$(plan_schema "$replan_candidate")" ]; then
+    if [ "$(plan_schema "$plan_file")" != "$(plan_schema "$replan_candidate")" ] ||
+       { ! has_coordination "$plan_file" && has_coordination "$replan_candidate"; }; then
+      # Retain a resumable candidate, while leaving the approved plan untouched.
+      set_plan_schema "$replan_candidate" "$(plan_schema "$plan_file")" || die "cannot restore candidate schema"
+      if [ "$(plan_schema "$plan_file")" = 2 ] && has_coordination "$replan_candidate"; then
+        set_plan_schema "$replan_candidate" 3 || die "cannot normalize coordinated revision"
+      fi
       REPLAN_RESULT=escalate
       REPLAN_SUMMARY="Adding coordination requires interactive Maurice approval."
       REPLAN_DETAILS="Approve the coordinated plan with lemurs maurice $mort_plan."
