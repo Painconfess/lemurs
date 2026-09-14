@@ -409,6 +409,7 @@ EOF
       invalid) printf '%s\n' 'not a plan' >"$replan_file" ;;
       done) sed 's/\[review\]/[done]/' "$replan_file" >"$replan_file.tmp"; mv -f "$replan_file.tmp" "$replan_file" ;;
     esac
+    [ -z "${MOCK_COORDINATION_CANDIDATE:-}" ] || cp "$MOCK_COORDINATION_CANDIDATE" "$replan_file"
     printf 'LEMURS_REPLAN: %s\n' "$replan_result"
     printf 'LEMURS_SUMMARY: %s\n' "${MOCK_REPLAN_SUMMARY:-narrow in-scope plan revision}"
     printf 'LEMURS_DETAILS: %s\n' "${MOCK_REPLAN_DETAILS:-none}"
@@ -515,9 +516,10 @@ EOF
         plan_title=$(printf '%s\n' "$plan_name" | awk -F- '{ for (i=1;i<=NF;i++) printf "%s%s", (i==1?"":" "), (i==1?toupper(substr($i,1,1)) substr($i,2):$i); print "" }')
         plan_created=$(sed -n 's/^created:[[:space:]]*//p' "$plan_file" | sed -n '1p')
         plan_task_complexity_line=$(sed -n 's/^task_complexity:[[:space:]]*/task_complexity: /p' "$plan_file" | sed -n '1p')
+        supplied_schema=$(sed -n 's/^lemurs: //p' "$plan_file" | head -1)
         cat >"$plan_file" <<EOF
 ---
-lemurs: 2
+lemurs: $supplied_schema
 name: $plan_name
 status: active
 $plan_task_complexity_line
@@ -658,6 +660,11 @@ EOF
         ;;
       save) ;;
     esac
+    [ -z "${MOCK_COORDINATION_CANDIDATE:-}" ] || cp "$MOCK_COORDINATION_CANDIDATE" "$plan_file"
+    if [ -n "${MOCK_SCHEMA:-}" ]; then
+      sed "s/^lemurs: .*/lemurs: $MOCK_SCHEMA/" "$plan_file" >"$plan_file.tmp"
+      mv -f "$plan_file.tmp" "$plan_file"
+    fi
     if [ -n "$origin_candidate" ]; then
       case "${MOCK_ORIGIN_CANDIDATE_ACTION:-preserve}" in
         preserve) ;;
@@ -1063,7 +1070,7 @@ wait_for_file() {
   waited_file=$1
   waited_count=0
   while [ ! -e "$waited_file" ]; do
-    [ "$waited_count" -lt 200 ] || fail "timed out waiting for file: $waited_file" || return 1
+    [ "$waited_count" -lt "${2:-200}" ] || fail "timed out waiting for file: $waited_file" || return 1
     sleep 0.05
     waited_count=$((waited_count + 1))
   done
@@ -2223,7 +2230,8 @@ test_repository_knowledge_during_julien() {
         MOCK_STATE_DIR="$TEST_HOME/state" MOCK_REVIEW_SEQUENCE="$review_sequence" \
         "$LEMURS" mort reviewed --autonomous --no-commit >"$TEST_HOME/review-output" 2>&1 &
       review_pid=$!
-      wait_for_file "$review_ready" || return 1
+      # Schema-3 validation runs at each boundary before the review provider starts.
+      wait_for_file "$review_ready" 1200 || return 1
       snapshot=$(sed -n 's/^Repository knowledge file (read-only during this session): //p' "$MOCK_LOG" | tail -1)
       [ "$snapshot" != "$knowledge_file" ] || fail "Julien received live knowledge" || return 1
       assert_equals "$(cat "$snapshot")" original-fact || return 1
@@ -3210,14 +3218,14 @@ test_task_header_contract_and_activation_validation() {
   assert_contains "$TEST_REPO/.lemurs/plans/header-empty/plan.md" "### T001 [pending]" || return 1
 }
 
-test_schema2_approach_contract_and_execution_prompts() {
-  new_repo "schema 2 approach contract"
+test_schema3_approach_contract_and_execution_prompts() {
+  new_repo "schema 3 approach contract"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new structured-draft >/dev/null || return 1
   structured_draft="$TEST_REPO/.lemurs/plans/structured-draft/plan.md"
-  assert_contains "$structured_draft" "lemurs: 2" || return 1
+  assert_contains "$structured_draft" "lemurs: 3" || return 1
   assert_contains "$structured_draft" "- Approach:" || return 1
   assert_contains "$structured_draft" "  - Identify the relevant components or interfaces and the implementation sequence." || return 1
 
@@ -3225,17 +3233,17 @@ test_schema2_approach_contract_and_execution_prompts() {
     defect_plan="approach-$approach_defect"
     if env HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_APPROACH_DEFECT="$approach_defect" \
       "$LEMURS" maurice --new "$defect_plan" >/dev/null 2>&1; then
-      fail "schema-2 activation accepted a $approach_defect approach"
+      fail "schema-3 activation accepted a $approach_defect approach"
       return 1
     fi
     defect_file="$TEST_REPO/.lemurs/plans/$defect_plan/plan.md"
-    assert_contains "$defect_file" "lemurs: 2" || return 1
+    assert_contains "$defect_file" "lemurs: 3" || return 1
     assert_contains "$defect_file" "status: draft" || return 1
   done
 
   activate_plan approach-prompts 2 || return 1
   prompt_plan="$TEST_REPO/.lemurs/plans/approach-prompts/plan.md"
-  assert_contains "$prompt_plan" "lemurs: 2" || return 1
+  assert_contains "$prompt_plan" "lemurs: 3" || return 1
   assert_contains "$prompt_plan" "  - Extend the existing component boundary, then connect the dependent behavior." || return 1
   assert_contains "$prompt_plan" "  - Preserve compatibility and cover success and expected failure paths with focused tests." || return 1
 
@@ -6356,6 +6364,7 @@ run_test "coordination handoffs retain backend pitfalls and gate chained executi
 run_test "coordination corrections revisions and dependency cycles" test_coordination corrections
 run_test "coordination rechecks task review and final boundaries after restart" test_coordination boundaries
 run_test "coordination integrity permits messages and protects immutable evidence" test_coordination integrity
+run_test "coordination schema defaults upgrades and provider ownership" test_coordination schema_defaults
 run_test "coordination schema compatibility and missing essential context" test_coordination compatibility
 
 run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
@@ -6391,7 +6400,7 @@ run_test "private repository guidance is idempotent, ordered, shared by every ro
 run_test "interactive private repository guidance changes require post-session confirmation" test_interactive_private_instructions_confirmation
 run_test "autonomous roles always restore private repository guidance changes" test_autonomous_private_instructions_restoration
 run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
-run_test "schema-2 approaches validate and reach direct Mort and Julien prompts" test_schema2_approach_contract_and_execution_prompts
+run_test "schema-3 approaches validate and reach direct Mort and Julien prompts" test_schema3_approach_contract_and_execution_prompts
 run_test "current-contract cutoff rejects old plans before mutation or provider launch" test_current_contract_rejections_before_execution
 run_test "Claude Maurice uses Auto permissions and hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt
 run_test "provider quota decoder accepts only confirmed provider errors" test_quota_decoder_signals

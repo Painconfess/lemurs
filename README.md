@@ -26,7 +26,7 @@ lemurs --version
 
 ### Upgrading to 2.0
 
-Lemurs 2.0 is a deliberate current-contract cutoff. Operational workflows accept schema-2 plans and schema-3 coordinated plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
+Lemurs 2.0 is a deliberate current-contract cutoff. Operational workflows accept schema-3 plans and existing schema-2 plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
 
 Explicitly selecting an unsupported plan for Maurice, Mort, restart, or retrospective work fails before plan mutation or provider launch. `--latest` and operational choosers ignore unsupported plans. `list-plans` identifies them as `[unsupported]`, while an explicit `delete-plan PLAN` can still remove them.
 
@@ -70,7 +70,7 @@ lemurs maurice --latest --task-complexity high
 
 `low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Maurice, or Julien provider models and reasoning effort. Every task, including a completed task, requires at least one nested `Approach` item regardless of profile. Existing current plans preserve their required profile when the option is omitted.
 
-New Maurice drafts use plan schema 2. Maurice inspects relevant code, tests, configuration, instructions, documentation, and focused non-mutating checks before interrupting the user only for consequential uncertainty. Each task approach captures stable implementation intent, meaningful component or interface anchors, sequencing, compatibility and failure constraints, and testing—not line numbers or an exhaustive file list. Shared architecture belongs under `Decisions`; task-specific implementation belongs under `Approach`. Before one final approval request, Maurice walks through scope, decisions, task order, approaches, risks, and verification.
+New Maurice drafts, including follow-ups, use plan schema 3 and require Python 3. Standalone plans need no connections or coordination declarations. Lemurs owns the schema metadata; existing schema-2 plans retain their schema unless an approved interactive revision introduces coordination. Maurice inspects relevant code, tests, configuration, instructions, documentation, and focused non-mutating checks before interrupting the user only for consequential uncertainty. Each task approach captures stable implementation intent, meaningful component or interface anchors, sequencing, compatibility and failure constraints, and testing—not line numbers or an exhaustive file list. Shared architecture belongs under `Decisions`; task-specific implementation belongs under `Approach`. Before one final approval request, Maurice walks through scope, decisions, task order, approaches, risks, and verification.
 
 Under `## Tasks`, every task header uses exactly `### TNNN [pending|review|done|blocked] Title`, with three digits, a non-empty title, and file order matching execution order. Mort moves `pending` work to `review`; only Julien approval moves it to `done`. Level-three headings are reserved for tasks and are invalid everywhere else; use task fields, nested bullets, or lower-level headings for task details.
 
@@ -317,7 +317,7 @@ Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable reposi
 TTY decoration is conservative. Capable UTF-8 terminals may receive restrained
 color and status symbols; `NO_COLOR`, redirected output, `TERM=dumb`, and
 non-UTF-8 locales use deterministic ASCII with no ANSI control sequences. The
-ordinary schema-2 workflow still uses Bash and awk; project coordination additionally requires Python 3. `install.sh` installs
+ordinary schema-2 workflow still uses Bash and awk; schema-3 workflows and project coordination require Python 3. `install.sh` installs
 the executable, built-in instructions, and bundled JSONL decoder under
 `share/lemurs/`.
 
@@ -424,7 +424,7 @@ Address an exact peer, plan, and role (`maurice`, `mort`, `julien`, or `all`). A
 
 Inbox copies addressed messages into `.lemurs/plans/PLAN/messages/` and labels them as attention for the selected role or retained evidence for other roles. Each new role session reads those copies and current peer outboxes. Maurice refreshes at planning checkpoints and before approval, so parallel conversations can exchange context. Idle recipients can read messages later. Copies survive in restart archives and retain the message body, original provenance, and source evidence even if a knowledge candidate is discarded or an upstream document changes. Messages remain fallible context; they cannot approve work, grant permissions, or expand a plan's scope. Julien's integrity check permits only valid immutable message additions and exact incoming copies; existing evidence and control state remain protected.
 
-For execution dependencies, ask Maurice to create an approved schema-3 plan or revise an existing plan to schema 3. Ordinary schema-2 plans remain supported; older binaries reject coordinated plans. The [schema-3 format](instructions/plan.md#project-coordination-schema-3) defines `## Handoffs`, task `Produces`, and task `Requires` entries such as:
+For execution dependencies, ask Maurice to declare prerequisites in the plan or an approved revision. Lemurs upgrades an existing schema-2 candidate when it gains coordination declarations; the active plan stays unchanged until approval. Deployment prerequisites require reviewed readiness from the task that performs and verifies deployment; specifications and messages cannot release that gate. Ordinary schema-2 plans remain supported; older binaries reject coordinated plans. The [schema-3 format](instructions/plan.md#project-coordination-schema-3) defines `## Handoffs`, task `Produces`, and task `Requires` entries such as:
 
 ```markdown
 - Requires:

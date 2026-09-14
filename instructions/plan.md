@@ -1,10 +1,10 @@
 # Lemurs plan format contract (schemas 2 and 3)
 
-Plans are concise Markdown with YAML-like frontmatter. Ordinary plans use `lemurs: 2`; coordinated plans use `lemurs: 3`. Older plans are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
+Plans are concise Markdown with YAML-like frontmatter. New plans, including follow-ups, use `lemurs: 3`. Schema 2 remains supported for existing independent plans. Lemurs owns the schema number and normalizes schema-2 candidates with coordination to schema 3 during interactive planning. Applying that upgrade to an active plan requires approval of the complete revision. Older plans are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
 
 ```markdown
 ---
-lemurs: 2
+lemurs: 3
 name: email-registration
 status: active
 task_complexity: normal
@@ -63,6 +63,8 @@ Plan-level `Decisions` record choices shared across tasks. A task's `Approach` r
 ## Project coordination (schema 3)
 
 Connections are explicit reciprocal local checkout relationships, discovered with `lemurs config connections` and `lemurs list-plans --connected PEER`. They do not grant filesystem permissions. Only use an exact checkout identity from this inventory. Older binaries reject schema 3. Adding coordination to an existing plan requires an interactive Maurice revision approved by the user; preserve completed tasks and history. Autonomous replanning preserves the schema.
+
+Without dependencies, omit Handoffs, Produces, and Requires; schema 3 needs no connection or project identity. Schema-3 workflows require Python 3; independent schema-2 workflows remain Python-free.
 
 Place handoff definitions in `## Handoffs`, before `## Tasks`, using level-four headings. Each definition has exactly these nonempty fields:
 
