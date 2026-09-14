@@ -2193,6 +2193,100 @@ test_julien_independent_planning() {
   done
 }
 
+test_repository_knowledge_during_julien() {
+  for provider in codex claude; do
+    for scenario in task revision final direct snapshot snapshot-mode mixed mixed-before prefix malformed chain unsafe source-link journal-mode journal-link interrupted; do
+      new_repo "knowledge-review-$provider-$scenario"
+      cd "$TEST_REPO" || return 1
+      init_repo || return 1
+      HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+      activate_plan reviewed || return 1
+      env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT=original-fact \
+        "$LEMURS" maurice --new seed >/dev/null || return 1
+      knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
+      journal="$TEST_REPO/.lemurs/.knowledge-publications"
+      review_ready="$TEST_HOME/ready"
+      review_release="$TEST_HOME/release"
+      review_pid=""
+      knowledge_review_cleanup() {
+        : >"$review_release"
+        [ -z "$review_pid" ] || wait "$review_pid" 2>/dev/null || true
+      }
+      trap knowledge_review_cleanup EXIT
+      wait_role=julien-review
+      review_sequence=approve
+      case "$scenario" in
+        revision) wait_role=revision-review; review_sequence=replan,approve ;;
+        final) wait_role=final-review ;;
+      esac
+      env HOME="$TEST_HOME" MOCK_WAIT_ROLE="$wait_role" MOCK_READY_FILE="$review_ready" MOCK_RELEASE_FILE="$review_release" \
+        MOCK_STATE_DIR="$TEST_HOME/state" MOCK_REVIEW_SEQUENCE="$review_sequence" \
+        "$LEMURS" mort reviewed --autonomous --no-commit >"$TEST_HOME/review-output" 2>&1 &
+      review_pid=$!
+      wait_for_file "$review_ready" || return 1
+      snapshot=$(sed -n 's/^Repository knowledge file (read-only during this session): //p' "$MOCK_LOG" | tail -1)
+      [ "$snapshot" != "$knowledge_file" ] || fail "Julien received live knowledge" || return 1
+      assert_equals "$(cat "$snapshot")" original-fact || return 1
+      assert_equals "$(file_mode "$snapshot")" 400 || return 1
+      cp "$journal" "$TEST_HOME/journal-before" || return 1
+      if [ "$scenario" = mixed-before ]; then
+        chmod 600 "$knowledge_file"
+        printf 'unrecorded\n' >>"$knowledge_file"
+      fi
+      if [ "$scenario" = interrupted ]; then
+        mkdir "$TEST_HOME/interrupt-bin"
+        real_mv=$(command -v mv)
+        printf '#!/usr/bin/env bash\n%q "$@" || exit 1\ncase "$*" in *knowledge.md.replacement.*) kill -TERM "$PPID" ;; esac\n' "$real_mv" >"$TEST_HOME/interrupt-bin/mv"
+        chmod +x "$TEST_HOME/interrupt-bin/mv"
+        if env HOME="$TEST_HOME" PATH="$TEST_HOME/interrupt-bin:$PATH" MOCK_ACTION=save \
+          MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT=published-fact \
+          "$LEMURS" maurice --new publisher >"$TEST_HOME/publisher-output" 2>&1; then
+          fail "interrupted publication succeeded"; return 1
+        fi
+        find "$TEST_REPO/.lemurs" -name '.knowledge-publication-pending.*' | grep -q . || return 1
+      elif [ "$scenario" != direct ]; then
+        env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT=published-fact \
+          "$LEMURS" maurice --new publisher >"$TEST_HOME/publisher-output" 2>&1 || return 1
+        assert_equals "$(cat "$knowledge_file")" published-fact || return 1
+        assert_equals "$(cat "$snapshot")" original-fact || return 1
+      fi
+      case "$scenario" in
+        direct|mixed) chmod 600 "$knowledge_file"; printf 'unrecorded\n' >>"$knowledge_file" ;;
+        snapshot) chmod 600 "$snapshot"; printf 'tampered\n' >>"$snapshot"; chmod 400 "$snapshot" ;;
+        snapshot-mode) chmod 600 "$snapshot" ;;
+        prefix) sed '1s@/seed/@/publisher/@' "$journal" >"$TEST_HOME/tampered"; cat "$TEST_HOME/tampered" >"$journal" ;;
+        malformed) printf 'partial' >>"$journal" ;;
+        chain) cat "$TEST_HOME/journal-before" >>"$journal" ;;
+        unsafe)
+          hash=$(git hash-object "$knowledge_file")
+          printf '%s\t%s\t.lemurs/plans/../config\n' "$hash" "$hash" >>"$journal"
+          ;;
+        source-link) mv "$TEST_REPO/.lemurs/plans/publisher" "$TEST_HOME/publisher-target"; ln -s "$TEST_HOME/publisher-target" "$TEST_REPO/.lemurs/plans/publisher" ;;
+        journal-mode) chmod 644 "$journal" ;;
+        journal-link) mv "$journal" "$TEST_HOME/journal-target"; ln -s "$TEST_HOME/journal-target" "$journal" ;;
+      esac
+      : >"$review_release"
+      review_status=0
+      wait "$review_pid" || review_status=$?
+      review_pid=""
+      case "$scenario" in
+        task|revision|final)
+          [ "$review_status" -eq 0 ] || { cat "$TEST_HOME/review-output"; return 1; }
+          assert_contains "$TEST_REPO/.lemurs/plans/reviewed/plan.md" 'status: completed' || return 1
+          assert_equals "$(cat "$knowledge_file")" published-fact || return 1
+          ;;
+        *)
+          [ "$review_status" -ne 0 ] || fail "Julien accepted $scenario" || return 1
+          assert_contains "$TEST_HOME/review-output" 'Protected repository or Lemurs control state changed during Julien review' || return 1
+          ;;
+      esac
+      [ ! -e "$snapshot" ] || fail "knowledge snapshot was not cleaned up" || return 1
+      [ ! -d "$TEST_REPO/.lemurs/.knowledge.lock" ] || fail "publication lock was not released" || return 1
+      trap - EXIT
+    done
+  done
+}
+
 test_julien_review_integrity() {
   for provider in codex claude; do
     for mutation in tracked untracked stage commit backend config knowledge knowledge-mode plan evidence revision final quota; do
@@ -6273,6 +6367,7 @@ run_test "repository knowledge initializes safely and appears lazily in existing
 run_test "repository knowledge supports add correction removal and unchanged candidates" test_repository_knowledge_add_correct_remove_and_noop
 run_test "repository knowledge retains valid blocked and retry outcomes but rejects malformed sessions" test_repository_knowledge_valid_and_invalid_outcomes
 run_test "repository knowledge rejects unsafe candidates and protects concurrent winners" test_repository_knowledge_unsafe_candidates_and_conflicts
+run_test "repository knowledge publications during Julien task revision and final reviews" test_repository_knowledge_during_julien
 run_test "repository knowledge spans direct and autonomous Maurice workflows" test_repository_knowledge_maurice_workflows
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort models reach every launch path without affecting Maurice" test_mort_model_launch_paths_and_maurice_isolation
