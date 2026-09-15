@@ -318,6 +318,9 @@ Options:
 Accepted values and defaults:
   Maurice requires maurice_agent. It resolves project configuration, then
   global configuration, with no provider flag, detection, or role fallback.
+  Connected checkouts and candidates declaring coordination also require
+  julien_agent for prerequisite review after user approval. Rejected reviews
+  retain the draft and feedback; revisions preserve the active plan.
   MODEL  A provider model name or default.
   EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
   COMPLEXITY low, normal, high. New plans default to normal. Existing plans
@@ -2537,10 +2540,13 @@ review_activation_prerequisites() (
     warn "julien_agent is not configured; draft retained. Review: $LAST_REVIEW_REPORT"
     exit 1
   fi
+  require_role_agent julien_agent "$mort_julien_agent"
   resolve_setting julien_model ""
   mort_julien_model=$RESOLVED_VALUE
+  validate_setting julien_model "$mort_julien_model"
   resolve_setting julien_reasoning_effort ""
   mort_julien_effort=$RESOLVED_VALUE
+  validate_setting julien_reasoning_effort "$mort_julien_effort"
   resolve_autonomous_role_runtime "$mort_julien_agent" "$mort_julien_model" "$mort_julien_effort"
   mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT
   mort_julien_model_display=$ROLE_MODEL_DISPLAY

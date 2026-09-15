@@ -236,6 +236,13 @@ def activation():
     run(client, "maurice", "client", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(candidate), "MOCK_PREREQUISITE_EXIT": "17"})
     assert planfile(client, "client").read_bytes() == approved
     config = client / ".lemurs/config"
+    settings = config.read_text()
+    for key, value in (("julien_agent", "unsupported"), ("julien_model", ""), ("julien_reasoning_effort", "unsupported")):
+        config.write_text(re.sub(rf"^{key}=.*$", f"{key}={value}", settings, flags=re.M))
+        output = run(client, "maurice", "client", status=1, env={"MOCK_ACTION": "approve_existing"})
+        assert key in output and "Julien session started" not in output
+        assert planfile(client, "client").read_bytes() == approved
+    config.write_text(settings)
     config.write_text(re.sub(r"^julien_agent=.*\n", "", config.read_text(), flags=re.M))
     run(client, "maurice", "client", status=1, env={"MOCK_ACTION": "approve_existing"})
     assert planfile(client, "client").read_bytes() == approved
