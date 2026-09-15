@@ -4,6 +4,7 @@
 import argparse
 import base64
 import contextlib
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -506,21 +507,18 @@ def outcome(text):
     return found[0].strip() if len(found) == 1 else None
 
 
+@lru_cache(maxsize=None)  # One validation per source per short-lived coordinator invocation.
 def supported(root, name):
     binary = os.environ["LEMURS_COORD_BIN"]
     result = subprocess.run(["bash", binary, "list-plans", "--status", "active", "--status", "completed"], cwd=str(root), capture_output=True, text=True)
     require(result.returncode == 0 and any(line in (f"{name} [active]", f"{name} [completed]") for line in result.stdout.splitlines()), f"source plan is missing, unapproved, or invalid: {root}/{name}")
 
 
-def ready(root, name, requirement, trail=(), retain=True):
+def source_contract(root, name, requirement):
     address = re.fullmatch(REQUIREMENT, requirement)
     require(address, f"invalid requirement: {requirement}")
     alias, checkout, source_name, ref, level = address.groups()
     other = peer(root, alias, checkout)
-    key = (checkout, source_name, ref, level)
-    if key in trail:
-        chain = " -> ".join(f"{item[0]}/{item[1]}/{item[2]} {item[3]}" for item in trail + (key,))
-        raise Pending(f"dependency cycle: {chain}; approve a sufficient specification or revise the dependency/task order with Maurice")
     supported(other, source_name)
     source = plan(other, source_name)
     approved(other, source_name, source)
@@ -529,7 +527,76 @@ def ready(root, name, requirement, trail=(), retain=True):
     definition = source["handoffs"][ref]
     recipient = re.fullmatch(ADDRESS, definition["Recipient"])
     require(recipient[2] == identity(root) and recipient[3] == name and peer(other, recipient[1], recipient[2]) == root, f"handoff {ref} declares a different recipient")
+    if level == "reviewed":
+        require(any(ref in task["produces"] for task in source["tasks"].values()), f"missing producer for {requirement}; declare Produces on the delivering task")
     records = list(outbox(other))
+    corrections = records + list(outbox(root))
+    related_ids = {path.stem for path, item in records if item["from_plan"] == source_name and item["proof"].get("ref") == ref}
+    participants = {(identity(root), name), (checkout, source_name)}
+    require(not any(item["kind"] == "correction" and item["supersedes"] in related_ids and {(item["from_checkout"], item["from_plan"]), (item["to_checkout"], item["to_plan"])} == participants for _, item in corrections), f"material correction supersedes handoff {requirement}; resolve prerequisites and contract with Maurice")
+    return other, source, definition
+
+
+def selected_requirements(value, task):
+    requirements = value["tasks"][task]["requires"] if task != "all" else []
+    if task == "all":
+        # Corrective tasks can replace history's prerequisite, but cannot weaken readiness.
+        latest = {}
+        for item in value["tasks"].values():
+            for requirement in item["requires"]:
+                address = re.fullmatch(REQUIREMENT, requirement)
+                key = (address[2], address[3], address[4].split("@")[0])
+                if key not in latest or address[5] == "reviewed" or latest[key].endswith(" spec"):
+                    latest[key] = requirement
+        requirements = list(latest.values())
+    return requirements
+
+
+def prerequisite_context(root, name, path):
+    candidate = plan(root, name, Path(path))
+    peers = connections(root)
+    for alias in peers:
+        peer(root, alias)
+    for ref, definition in candidate["handoffs"].items():
+        if latest_handoff(candidate, ref) != ref:
+            continue
+        recipient = re.fullmatch(ADDRESS, definition["Recipient"])
+        other = peer(root, recipient[1], recipient[2])
+        plan(other, recipient[3])
+    sources = {}
+    requirements = selected_requirements(candidate, "all")
+    for task in candidate["tasks"].values():
+        if task["state"] != "done":
+            requirements.extend(task["requires"])
+    for requirement in dict.fromkeys(requirements):
+        other, source, _ = source_contract(root, name, requirement)
+        sources[requirement] = read(other, source["path"]).decode("utf-8")
+    messages = {path.stem: item for path, item in collect(root, name)} if peers else {}
+    return canonical({"connections": peers, "candidate": read(root, path).decode("utf-8"), "sources": sources, "messages": messages})
+
+
+def ready(root, name, requirement, trail=(), retain=True):
+    other, source, definition = source_contract(root, name, requirement)
+    alias, checkout, source_name, ref, level = re.fullmatch(REQUIREMENT, requirement).groups()
+    key = (checkout, source_name, ref, level)
+    if key in trail:
+        chain = " -> ".join(f"{item[0]}/{item[1]}/{item[2]} {item[3]}" for item in trail + (key,))
+        raise Invalid(f"dependency cycle: {chain}; revise the dependency/task order with Maurice")
+    records = list(outbox(other))
+    dependencies, pending = [], []
+    if level == "reviewed":
+        for task_id, task in source["tasks"].items():
+            require(task["state"] != "blocked", f"blocked producer work {alias}/{source_name}/{task_id} for {requirement}; resolve with Maurice")
+            if task["state"] != "done" or ref in task["produces"]:
+                for prerequisite in task["requires"]:
+                    try:
+                        dependencies.append(ready(other, source_name, prerequisite, trail + (key,), False))
+                    except Pending as error:
+                        pending.append(str(error))
+            if ref in task["produces"]:
+                break
+    if pending:
+        raise Pending(f"{requirement}: " + "; ".join(pending))
     candidates = [(path, item) for path, item in records if item["from_plan"] == source_name and item["kind"] == level and item["proof"].get("ref") == ref and item["to_checkout"] == identity(root) and item["to_plan"] == name]
     for path, item in reversed(candidates):
         proof = item["proof"]
@@ -555,24 +622,12 @@ def ready(root, name, requirement, trail=(), retain=True):
             require(review_path.parent == other / f".lemurs/plans/{source_name}/reviews", f"review is not from the live execution: {path}")
             review_text = read(other, review_path).decode()
             require(digest(review_text.encode()) == proof["review_hash"] and outcome(review_text) == "approve" and f"- Plan: `{source_name}`" in review_text and f"- Target: `{proof['task']}`" in review_text, f"invalid Julien readiness evidence: {path}")
-            for prerequisite in producer["requires"]:
-                ready(other, source_name, prerequisite, trail + (key,), False)
-        corrections = records + list(outbox(root))
-        related_ids = {record_path.stem for record_path, record in records if record["from_plan"] == source_name and record["proof"].get("ref") == ref}
-        participants = {(identity(root), name), (checkout, source_name)}
-        require(not any(record["kind"] == "correction" and record["supersedes"] in related_ids and {(record["from_checkout"], record["from_plan"]), (record["to_checkout"], record["to_plan"])} == participants for _, record in corrections), f"material correction supersedes handoff {path.stem}; resolve prerequisites and contract with Maurice")
         if retain:
             with mailbox(root):
                 atomic(root, f".lemurs/plans/{name}/messages/{path.name}", encoded(item), True)
-        return
-    if level == "reviewed":
-        for task in source["tasks"].values():
-            if task["state"] != "done":
-                for prerequisite in task["requires"]:
-                    ready(other, source_name, prerequisite, trail + (key,), False)
-            if ref in task["produces"]:
-                break
-    raise Pending(f"waiting for {alias}/{source_name}/{ref} {level}; launch or resume that project explicitly (a restart invalidates prior implementation readiness)")
+        snapshot = approved(other, source_name, source)
+        return [requirement, path.stem, digest(read(other, snapshot["path"])), dependencies]
+    raise Pending(f"waiting for {requirement}; launch or resume that project explicitly (a restart invalidates prior implementation readiness)")
 
 
 def check(root, name, task):
@@ -580,22 +635,18 @@ def check(root, name, task):
     if value["metadata"]["lemurs"] != "3":
         return
     approved(root, name, value)
-    requirements = value["tasks"][task]["requires"] if task != "all" else []
-    if task == "all":
-        # Corrective tasks can replace history's prerequisite, but cannot weaken readiness.
-        latest = {}
-        for item in value["tasks"].values():
-            for requirement in item["requires"]:
-                address = re.fullmatch(REQUIREMENT, requirement)
-                key = (address[2], address[3], address[4].split("@")[0])
-                if key not in latest or address[5] == "reviewed" or latest[key].endswith(" spec"):
-                    latest[key] = requirement
-        requirements = list(latest.values())
+    requirements = selected_requirements(value, task)
+    evidence, pending = [], []
     for requirement in requirements:
         try:
-            ready(root, name, requirement)
+            evidence.append(ready(root, name, requirement))
+        except Pending as error:
+            pending.append(str(error))
         except (Invalid, OSError, ValueError) as error:
-            raise Pending(f"{name}/{task}: {error}")
+            raise Invalid(f"{name}/{task}: {requirement}: {error}")
+    if pending:
+        raise Pending(f"{name}/{task}: " + "; ".join(pending))
+    return evidence
 
 
 def mailbox_snapshot(root, name):
@@ -727,8 +778,10 @@ def main():
         print(render(item))
     elif action == "publish":
         publish_handoffs(root, rest[0], rest[1] if len(rest) > 1 else None, rest[2] if len(rest) > 2 else None)
+    elif action == "prerequisites":
+        print(prerequisite_context(root, rest[0], rest[1]))
     elif action == "check":
-        check(root, rest[0], rest[1])
+        print(canonical(check(root, rest[0], rest[1])))
     elif action == "snapshot":
         with mailbox(root):
             print(canonical(mailbox_snapshot(root, rest[0])))
