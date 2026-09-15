@@ -392,7 +392,8 @@ Accepted values and defaults:
   Mort accepts a dirty worktree and supplies its invocation-start state to each
   task. Existing changes may be included in the next successful automatic
   commit. When retained task evidence exists, Mort also supplies it for resume.
-  Review feedback may retry Mort or request a bounded Maurice plan revision.
+  New autonomous blockers receive Julien review for guidance, bounded Maurice
+  revision, or escalation. Recovery shares --max-retries with other feedback.
   Valid unfinished handoffs wait by default, including --latest, polling every
   five seconds without a timeout or retry cost. Ctrl-C cancels and releases locks.
   Autonomous roles wait through temporary provider usage limits without spending
@@ -6260,6 +6261,7 @@ write_review_report() {
   review_evidence=$2
   review_decision=$3
   review_source=${4:-}
+  local review_previous=${5:-}
   mkdir -p "$review_plan_dir/reviews" || die "cannot create review directory"
   review_stamp=$(utc_stamp)
   review_file="$review_plan_dir/reviews/$review_stamp-$review_target-review.md"
@@ -6285,6 +6287,7 @@ write_review_report() {
     printf -- '- Output tokens: `%s`\n' "$(session_value_or_unavailable SESSION_OUTPUT_TOKENS)"
     printf -- '- Context remaining: `%s`\n' "$(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
     [ -z "$review_source" ] || printf -- '- Source: `%s`\n' "${review_source#"$ROOT"/}"
+    [ -z "$review_previous" ] || printf -- '- Previous review: `%s`\n' "${review_previous#"$ROOT"/}"
     printf '\n## Outcome\n\n%s\n' "$review_outcome"
     printf '\n## Feedback\n\n%s\n' "$review_feedback"
     printf '\n## Evidence\n\n%s\n' "$review_evidence"
@@ -6320,7 +6323,7 @@ write_review_report() {
 }
 
 run_julien_review() {
-  local review_before review_after review_contract_status
+  local review_before review_after review_contract_status review_outcomes
   while :; do
   review_kind=$1
   if [ "$review_kind" != prerequisites ]; then
@@ -6336,6 +6339,7 @@ run_julien_review() {
   review_task_block=""
   review_evidence_block=""
   review_candidate_block=""
+  review_outcomes='approve|revise|replan|escalate'
   case "$review_kind" in
     prerequisites)
       review_heading="Julien prerequisite review"
@@ -6356,8 +6360,8 @@ $review_before"
       review_instruction="The user has approved this complete candidate. Review every explicit cross-project scheduling constraint in Decisions, scope, task text, Open Questions, and current messages. Require Requires entries on every affected task with the correct connection identity, source plan, handoff revision, and readiness condition. Deployment gates must require reviewed readiness from the task that performs and verifies deployment; reject specification, implementation-only, notification, or prose-only substitutes. Validate the source contract and producer structurally, without requiring unfinished implementations to be ready. Reject unresolved source contracts and missing producers. Approve only the unchanged candidate with all explicit prerequisites represented. Return revise with exact affected tasks and required corrections; never edit the candidate."
       ;;
 
-    task)
-      review_heading="Julien task review"
+    task|blocker)
+      review_heading="Julien $review_kind review"
       review_target=$TASK_ID
       review_title=$TASK_TITLE
       review_task_block="--- Selected task ---
@@ -6365,6 +6369,10 @@ $(task_section "$plan_file" "$TASK_ID")"
       review_evidence_block="--- Mort report ---
 $(sed -n '1,$p' "$review_source")"
       review_instruction="Approve only if the selected task satisfies its Done when and Verify fields. The Mort report embedded above is Lemurs' authoritative snapshot for this attempt; do not treat earlier run reports as stronger evidence. Use revise for implementation corrections under the same task, replan only when unfinished plan work must change, and escalate only for a required user decision."
+      if [ "$review_kind" = blocker ]; then
+        review_outcomes='revise|replan|escalate'
+        review_instruction="Review Mort's blocker against the approved task, original report, current repository evidence, and prior recovery feedback. Return revise with concrete executable guidance only when Mort can continue under the unchanged task contract; replan for the narrowest safe in-scope Maurice revision; or escalate with the exact required user decision or action. Never approve a blocker or treat recovery as task completion. Never repeat a denied operation, bypass automatic review, expand permissions, resolve a new user preference, or weaken acceptance or verification. A required denied operation must escalate with its diagnostic, missing evidence, and specific remedy. The initial blocker review runs even with no retries remaining, but corrective work requires remaining retry budget."
+      fi
       ;;
     revision)
       review_heading="Julien plan revision review"
@@ -6376,7 +6384,7 @@ $(task_section "$plan_file" "$TASK_ID")"
 $(sed -n '1,$p' "$review_source")"
       review_candidate_block="--- Maurice revision candidate ---
 $(sed -n '1,$p' "$review_candidate")"
-      review_instruction="Approve only if the revision is the narrowest safe in-scope response. A current reviewed task may remain review only when its implementation is still valid; return it to pending when its contract changed. Use revise or replan for another Maurice pass."
+      review_instruction="Approve only if the revision is the narrowest safe in-scope response. A current reviewed task may remain review only when its implementation is still valid; return it to pending when its contract changed. A blocked task must return to pending, never review or done; recovery requires fresh Mort execution and normal task review. Use revise or replan for another Maurice pass."
       ;;
     final)
       review_heading="Julien final goal review"
@@ -6415,7 +6423,7 @@ $(git -C "$ROOT" diff --no-ext-diff HEAD 2>/dev/null || true)
 $review_instruction Review independently. Run task-relevant verification with the shared tooling access, preserving implementation and plan state. Keep feedback and evidence concise and concrete. Julien never edits plans or creates tasks directly.
 
 End with exactly these four single-line fields:
-LEMURS_REVIEW: approve|revise|replan|escalate
+LEMURS_REVIEW: $review_outcomes
 LEMURS_FEEDBACK: concise required action or approval reason
 LEMURS_EVIDENCE: concise repository and verification evidence
 LEMURS_USER_DECISION: exact decision required for escalation, or none"
@@ -6446,6 +6454,12 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
     REVIEW_USER_DECISION=none
   fi
   case "$REVIEW_RESULT" in approve|revise|replan|escalate) ;; *) REVIEW_RESULT=retry ;; esac
+  if [ "$review_kind" = blocker ] && [ "$REVIEW_RESULT" = approve ]; then
+    REVIEW_RESULT=retry
+    REVIEW_FEEDBACK="Blocker review cannot approve a task; return revise, replan, or escalate."
+    REVIEW_EVIDENCE="The blocker review contract was not satisfied."
+    REVIEW_USER_DECISION=none
+  fi
   if { [ "$REVIEW_RESULT" = escalate ] && [ "$REVIEW_USER_DECISION" = none ]; } ||
      { [ "$REVIEW_RESULT" != escalate ] && [ "$REVIEW_USER_DECISION" != none ]; }; then
     REVIEW_RESULT=retry
@@ -6453,7 +6467,13 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
     REVIEW_EVIDENCE="The structured review contract was not satisfied."
     REVIEW_USER_DECISION=none
   fi
-  if [ "$review_kind" = prerequisites ]; then
+  if [ "$review_status" -eq 130 ]; then
+    REVIEW_RESULT=escalate
+    REVIEW_FEEDBACK="Julien review was cancelled; retained work was preserved."
+    REVIEW_EVIDENCE="Provider status: 130."
+    REVIEW_USER_DECISION="Decide when to resume the cancelled review."
+  fi
+  if [ "$review_kind" = prerequisites ] && [ "$REVIEW_RESULT" != escalate ]; then
     review_after=$(coordination prerequisites "$mort_plan" "$review_candidate" 2>&1)
     review_contract_status=$?
     if [ "$review_contract_status" -ne 0 ] || [ "$review_before" != "$review_after" ]; then
@@ -6462,7 +6482,7 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
       REVIEW_EVIDENCE=$review_after
       REVIEW_USER_DECISION=none
     fi
-  else
+  elif [ "$REVIEW_RESULT" != escalate ]; then
     coordination_boundary "${TASK_ID:-all}" || exit 2
     if [ "$review_before" != "$COORDINATION_EVIDENCE" ]; then
       write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" revise \
@@ -6474,6 +6494,7 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
   REVIEW_COORDINATION_EVIDENCE=${COORDINATION_EVIDENCE:-}
   run_lifecycle "Julien review outcome: $REVIEW_RESULT"
   run_lifecycle "Julien feedback: $REVIEW_FEEDBACK"
+  [ "$REVIEW_RESULT" != escalate ] || run_lifecycle "User action required: $REVIEW_USER_DECISION"
   return 0
   done
 }
@@ -6515,7 +6536,7 @@ $(sed -n '1,$p' "$replan_trigger")
 --- Current revision candidate ---
 $(sed -n '1,$p' "$replan_candidate")
 
-Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed tasks byte-for-byte, stable IDs, schema, created metadata, task_complexity, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
+Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed tasks byte-for-byte, stable IDs, schema, created metadata, task_complexity, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. If it is blocked, return it to pending, never review or done. Never repeat denied operations or expand permissions; escalate required user decisions or actions. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
 
 Review feedback: $replan_feedback
 
@@ -6560,17 +6581,22 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
       REPLAN_DETAILS=none
     elif [ -n "$replan_task" ]; then
       replan_task_state=$(task_state "$replan_candidate" "$replan_task")
-      case "$replan_task_state" in review|pending) ;; *)
+      if { [ "$replan_task_state" != review ] && [ "$replan_task_state" != pending ]; } ||
+         { [ "$(task_state "$plan_file" "$replan_task")" = blocked ] && [ "$replan_task_state" != pending ]; }; then
         REPLAN_RESULT=retry
-        REPLAN_SUMMARY="Maurice must preserve the reviewed task in review or return it to pending."
+        REPLAN_SUMMARY="Maurice must return a blocked task to pending; a reviewed task may remain in review or return to pending."
         REPLAN_DETAILS=none
-        ;;
-      esac
+      fi
     elif [ -z "$(first_unfinished "$replan_candidate")" ]; then
       REPLAN_RESULT=retry
       REPLAN_SUMMARY="A final-review replan must add unfinished in-scope work."
       REPLAN_DETAILS=none
     fi
+  fi
+  if [ "$replan_status" -eq 130 ]; then
+    REPLAN_RESULT=escalate
+    REPLAN_SUMMARY="Maurice revision was cancelled; retained work was preserved."
+    REPLAN_DETAILS="Decide when to resume the cancelled revision."
   fi
   MORT_REPLAN_PROPOSALS=$((MORT_REPLAN_PROPOSALS + 1))
   cp "$replan_candidate" "$MORT_REPLAN_HISTORY_DIR/proposal-$MORT_REPLAN_PROPOSALS.md" 2>/dev/null || true
@@ -6582,7 +6608,7 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
     printf -- '- Details: %s\n' "$REPLAN_DETAILS"
     write_quota_wait_history "$SESSION_QUOTA_WAITS"
   } >>"$MORT_REPLAN_HISTORY_DIR/record.md" || true
-  if [ "$REPLAN_RESULT" = retry ]; then
+  if [ "$REPLAN_RESULT" = retry ] || [ "$replan_status" -eq 130 ]; then
     cp "$replan_backup" "$replan_candidate" 2>/dev/null || true
     rewrite_metadata "$replan_candidate" draft "$(utc_iso)" 2>/dev/null || true
     discard_repository_knowledge_candidate
@@ -6601,6 +6627,9 @@ apply_review_revision() {
   validate_revision_safety "$plan_file" "$apply_candidate" || return 1
   if [ -n "$apply_task" ]; then
     case "$(task_state "$apply_candidate" "$apply_task")" in review|pending) ;; *) return 1 ;; esac
+    if [ "$(task_state "$plan_file" "$apply_task")" = blocked ]; then
+      [ "$(task_state "$apply_candidate" "$apply_task")" = pending ] || return 1
+    fi
   fi
   apply_replacement="$plan_file.replacement.$$"
   cp "$apply_candidate" "$apply_replacement" || return 1
@@ -6701,16 +6730,18 @@ review_retry_exhausted() {
   [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "review retry limit exhausted"
   REVIEW_RESULT=escalate
   REVIEW_FEEDBACK="The review and feedback retry limit of $mort_max_retries was exhausted."
-  REVIEW_EVIDENCE="The retained reports show $((mort_max_retries + 1)) total attempts without an approvable result."
+  REVIEW_EVIDENCE="The retained reports show the shared Mort and review recovery budget was exhausted."
   REVIEW_USER_DECISION="Review the retained evidence with Maurice and decide how execution should continue."
   write_review_report "$plan_dir" "$mort_plan" "$exhausted_kind" "${TASK_ID:-goal}" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$exhausted_source"
   [ -z "${TASK_ID:-}" ] || update_task_state "$plan_file" "$TASK_ID" blocked || die "cannot block exhausted review task"
   run_lifecycle "Review retry limit exhausted: ${TASK_ID:-goal}"
+  run_lifecycle "Review: $LAST_REVIEW_REPORT"
 }
 
 mort_follow_replan() {
   replan_follow_source=$1
   replan_follow_feedback=$2
+  MORT_REPLAN_HISTORY_DIR=""
   while :; do
     if [ "$mort_retry_count" -ge "$mort_max_retries" ]; then
       review_retry_exhausted revision "$replan_follow_source"
@@ -6719,12 +6750,51 @@ mort_follow_replan() {
     mort_retry_count=$((mort_retry_count + 1))
     mort_run_replan_cycle "$replan_follow_source" "$replan_follow_feedback"
     replan_cycle_status=$?
+    run_lifecycle "Review: $LAST_REVIEW_REPORT"
+    [ "$REVIEW_RESULT" != escalate ] || run_lifecycle "User action required: $REVIEW_USER_DECISION"
     case "$replan_cycle_status" in
       0) return 0 ;;
       1) return 1 ;;
       2)
         replan_follow_source=$LAST_REVIEW_REPORT
         replan_follow_feedback=$REVIEW_FEEDBACK
+        ;;
+    esac
+  done
+}
+
+mort_review_blocker() {
+  local blocker_source=$1
+  local blocker_prior=${2:-}
+  while :; do
+    review_attempt=$((mort_retry_count + 1))
+    review_attempt_total=$((mort_max_retries + 1))
+    run_julien_review blocker "$blocker_source" "" "$blocker_prior"
+    reset_automatic_commit_result "$mort_commit"
+    [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "blocker review requires Mort recovery"
+    write_review_report "$plan_dir" "$mort_plan" blocker "$TASK_ID" "$TASK_TITLE" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$blocker_source" "$blocker_prior"
+    mort_previous_report=$LAST_REVIEW_REPORT
+    run_lifecycle "Review: $LAST_REVIEW_REPORT"
+    case "$REVIEW_RESULT" in
+      escalate) return 1 ;;
+      replan)
+        mort_follow_replan "$LAST_REVIEW_REPORT" "$REVIEW_FEEDBACK" || return 1
+        mort_previous_report=$LAST_REVIEW_REPORT
+        run_lifecycle "Blocker recovery approved: resume Mort for $TASK_ID"
+        return 0
+        ;;
+      revise|retry)
+        if [ "$mort_retry_count" -ge "$mort_max_retries" ]; then
+          review_retry_exhausted blocker "$LAST_REVIEW_REPORT"
+          return 1
+        fi
+        mort_retry_count=$((mort_retry_count + 1))
+        if [ "$REVIEW_RESULT" = revise ]; then
+          update_task_state "$plan_file" "$TASK_ID" pending || die "cannot return blocked task to Mort"
+          run_lifecycle "Blocker recovery guidance: resume Mort for $TASK_ID"
+          return 0
+        fi
+        blocker_prior=$LAST_REVIEW_REPORT
         ;;
     esac
   done
@@ -7079,9 +7149,10 @@ cmd_mort() {
       case "$(review_report_outcome "$LATEST_TASK_REVIEW")" in
         revise|replan|approve) mort_resume_report=$LATEST_TASK_REVIEW; mort_resume_allowed=1 ;;
       esac
-    elif [ "$mort_has_task" -eq 1 ] && [ "$TASK_STATUS" != blocked ] &&
-         latest_task_report "$plan_dir/runs" "$TASK_ID" &&
-         report_allows_automatic_commit_resume "$LATEST_TASK_REPORT" "$mort_plan" "$TASK_ID"; then
+    fi
+    if [ "$mort_resume_allowed" -eq 0 ] && [ "$mort_has_task" -eq 1 ] && [ "$TASK_STATUS" != blocked ] &&
+       latest_task_report "$plan_dir/runs" "$TASK_ID" &&
+       report_allows_automatic_commit_resume "$LATEST_TASK_REPORT" "$mort_plan" "$TASK_ID"; then
       mort_resume_report=$LATEST_TASK_REPORT
       mort_resume_allowed=1
     fi
@@ -7259,7 +7330,7 @@ cmd_mort() {
           update_task_state "$plan_file" "$TASK_ID" blocked || die "cannot block escalated task"
           ;;
       esac
-      write_review_report "$plan_dir" "$mort_plan" task "$TASK_ID" "$TASK_TITLE" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$LATEST_TASK_REPORT"
+      write_review_report "$plan_dir" "$mort_plan" task "$TASK_ID" "$TASK_TITLE" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$LATEST_TASK_REPORT" "$review_prior"
       mort_previous_report=$LAST_REVIEW_REPORT
       run_lifecycle "Review: $LAST_REVIEW_REPORT"
       case "$REVIEW_RESULT" in
@@ -7392,6 +7463,7 @@ cmd_mort() {
     fi
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$result_details" "$MORT_PARSED_LEARNINGS"
     validate_mort_report "$LAST_REPORT" "$mort_plan" || die "new Mort report failed validation"
+    mort_recovery_prior=$mort_previous_report
     mort_previous_report=$LAST_REPORT
     if [ "$mort_knowledge_valid" -eq 1 ]; then
       retain_repository_knowledge_candidate "$LAST_REPORT"
@@ -7412,6 +7484,12 @@ cmd_mort() {
       say "Report: $LAST_REPORT"
     fi
 
+    if [ "$result_outcome" = blocked ] && [ "$mort_mode" = autonomous ]; then
+      if mort_review_blocker "$LAST_REPORT" "$mort_recovery_prior"; then
+        continue
+      fi
+      run_summary escalated
+    fi
     if [ "$result_outcome" = retry ] && [ "$agent_status" -ne 130 ]; then
       mort_retry_count=$((mort_retry_count + 1))
       if [ "$mort_retry_count" -le "$mort_max_retries" ]; then
