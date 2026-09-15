@@ -227,7 +227,7 @@ mutate_private_guidance() {
   [ -n "${MOCK_PRIVATE_FILE:-}" ] || return 0
   private_mock_role=mort
   case "$prompt" in
-    *"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) private_mock_role=julien ;;
+    *"--- Julien prerequisite review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) private_mock_role=julien ;;
     *"--- Review-driven Maurice replan ---"*) private_mock_role=maurice-replan ;;
     *"--- Retrospective draft ---"*) private_mock_role=maurice-retrospective ;;
     *"--- Living plan ---"*) private_mock_role=maurice ;;
@@ -287,7 +287,7 @@ mutate_repository_knowledge() {
   [ -n "${MOCK_KNOWLEDGE_ACTION:-}" ] || return 0
   knowledge_mock_role=mort
   case "$prompt" in
-    *"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) knowledge_mock_role=julien ;;
+    *"--- Julien prerequisite review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) knowledge_mock_role=julien ;;
     *"--- Review-driven Maurice replan ---"*) knowledge_mock_role=maurice-replan ;;
     *"--- Retrospective draft ---"*) knowledge_mock_role=maurice-retrospective ;;
     *"--- Living plan ---"*) knowledge_mock_role=maurice ;;
@@ -340,6 +340,14 @@ enrich_unfinished_approaches() {
 }
 
 case "$prompt" in
+  *"--- Julien prerequisite review ---"*)
+    mock_pause prerequisites
+    printf 'LEMURS_REVIEW: %s\n' "${MOCK_PREREQUISITE_REVIEW:-approve}"
+    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_PREREQUISITE_FEEDBACK:-all explicit prerequisites have task Requires and correct readiness}"
+    printf 'LEMURS_EVIDENCE: candidate and supplied source contracts\n'
+    printf 'LEMURS_USER_DECISION: none\n'
+    exit "${MOCK_PREREQUISITE_EXIT:-0}"
+    ;;
   *"--- Julien task review ---"*)
     mock_pause julien-review
     mock_review=$(sequence_value MOCK_REVIEW_SEQUENCE "${MOCK_REVIEW:-approve}")
@@ -541,7 +549,7 @@ Deliver the tested outcome.
 - Excludes: unrelated features and automatic commits.
 
 ## Decisions
-- Reuse repository conventions to limit drift.
+- ${MOCK_PLAN_DECISION:-Reuse repository conventions to limit drift.}
 
 ## Tasks
 
@@ -6358,6 +6366,9 @@ test_coordination() {
 
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names
 run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase
+run_test "coordination activation prerequisite review" test_coordination activation
+run_test "coordination default waiting resumes reviewed deployment chains" test_coordination live_waiting
+run_test "coordination waiting survives restarts at every review boundary" test_coordination live_boundaries
 run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs

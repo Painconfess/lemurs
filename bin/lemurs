@@ -359,6 +359,7 @@ Options:
   --latest                  Select the most recently updated active plan.
   --one-task                Execute only the first unfinished task.
   --no-commit               Do not commit successful tasks.
+  --no-wait                 Exit 2 immediately when prerequisites are not ready.
   --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
   --model MODEL             Override the provider model for this run.
@@ -389,6 +390,8 @@ Accepted values and defaults:
   task. Existing changes may be included in the next successful automatic
   commit. When retained task evidence exists, Mort also supplies it for resume.
   Review feedback may retry Mort or request a bounded Maurice plan revision.
+  Valid unfinished handoffs wait by default, including --latest, polling every
+  five seconds without a timeout or retry cost. Ctrl-C cancels and releases locks.
   Autonomous roles wait through temporary provider usage limits without spending
   retries, even with --max-retries 0. They resume after the reset plus 60 seconds,
   or after 15 minutes without a valid future reset. Keep Lemurs running; Ctrl-C
@@ -2480,17 +2483,74 @@ publish_plan_handoffs() {
 }
 
 coordination_boundary() {
+  local boundary_task=$1 boundary_output boundary_status boundary_previous="" boundary_state=""
+  COORDINATION_EVIDENCE=""
   [ "$(plan_schema "$plan_file")" = 3 ] || return 0
-  if ! coordination check "$mort_plan" "$1"; then
-    if [ "$1" != all ] && [ "$(task_state "$plan_file" "$1")" = review ]; then
-      update_task_state "$plan_file" "$1" pending || die "cannot retain pending task"
+  while :; do
+    boundary_output=$(coordination check "$mort_plan" "$boundary_task" 2>&1)
+    boundary_status=$?
+    if [ "$boundary_status" -eq 0 ]; then
+      COORDINATION_EVIDENCE=$boundary_output
+      if [ -n "$boundary_previous" ]; then
+        run_lifecycle "Prerequisites ready; resuming $mort_plan/$boundary_task: $boundary_previous"
+        if [ "$boundary_state" = review ]; then
+          update_task_state "$plan_file" "$boundary_task" review || die "cannot resume retained review"
+        fi
+      fi
+      return 0
     fi
-    warn "prerequisites are not ready; task work is retained, no retry consumed; resume after resolving the source or an approved Maurice revision"
-    release_lock
-    cleanup_mort
-    return 2
-  fi
+    if [ "$boundary_task" != all ] && [ "$(task_state "$plan_file" "$boundary_task")" = review ]; then
+      boundary_state=review
+      update_task_state "$plan_file" "$boundary_task" pending || die "cannot retain pending task"
+    fi
+    if [ "$boundary_status" -ne 2 ] || [ "${mort_wait:-1}" -eq 0 ]; then
+      run_lifecycle "$boundary_output"
+      warn "prerequisites are not ready; task work is retained, no retry consumed; resolve the source or use an approved Maurice revision"
+      release_lock
+      cleanup_mort
+      return 2
+    fi
+    if [ "$boundary_output" != "$boundary_previous" ]; then
+      run_lifecycle "Prerequisite wait (no retry consumed): $boundary_output"
+      boundary_previous=$boundary_output
+    fi
+    sleep 5 &
+    QUOTA_WAIT_PID=$!
+    wait "$QUOTA_WAIT_PID"
+    QUOTA_WAIT_PID=""
+  done
 }
+
+# Run in isolation so the planning meeting keeps its knowledge candidate and settings.
+review_activation_prerequisites() (
+  trap 'cleanup_mort; cleanup_repository_knowledge' EXIT
+  KNOWLEDGE_BASELINE="" KNOWLEDGE_JOURNAL_BASELINE="" KNOWLEDGE_CANDIDATE_FILE="" KNOWLEDGE_LOCK_DIR=""
+  local mort_plan=$1 plan_file=$2 plan_dir=$3 mort_commit=0
+  local TASK_ID="" TASK_TITLE="" review_attempt=1 review_attempt_total=1
+  local mort_julien_agent mort_julien_model mort_julien_effort
+  local mort_julien_launch_effort=default mort_julien_model_display=default mort_julien_effort_display=default
+  resolve_setting julien_agent ""
+  mort_julien_agent=$RESOLVED_VALUE
+  if [ -z "$mort_julien_agent" ]; then
+    write_review_report "$plan_dir" "$mort_plan" prerequisites prerequisites "Plan prerequisites" unconfigured default default escalate \
+      "Configure julien_agent, then reopen Maurice and approve the retained draft." "Connected planning requires independent prerequisite review." none "$plan_file"
+    warn "julien_agent is not configured; draft retained. Review: $LAST_REVIEW_REPORT"
+    exit 1
+  fi
+  resolve_setting julien_model ""
+  mort_julien_model=$RESOLVED_VALUE
+  resolve_setting julien_reasoning_effort ""
+  mort_julien_effort=$RESOLVED_VALUE
+  resolve_autonomous_role_runtime "$mort_julien_agent" "$mort_julien_model" "$mort_julien_effort"
+  mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT
+  mort_julien_model_display=$ROLE_MODEL_DISPLAY
+  mort_julien_effort_display=$ROLE_EFFORT_DISPLAY
+  reset_run_totals
+  run_julien_review prerequisites "" "$plan_file"
+  write_review_report "$plan_dir" "$mort_plan" prerequisites prerequisites "Plan prerequisites" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$plan_file"
+  say "Prerequisite review: $LAST_REVIEW_REPORT"
+  [ "$REVIEW_RESULT" = approve ]
+)
 
 help_messages() {
   cat <<'EOF'
@@ -5553,6 +5613,14 @@ This is an interactive, manually approved follow-up. The lineage records structu
         die "unsupported Lemurs contract: Julien escalation for $maurice_plan"
     fi
   fi
+  for prerequisite_review in "$plan_dir/reviews/"*-prerequisites-review*.md; do
+    [ -f "$prerequisite_review" ] || continue
+    [ "$(review_report_outcome "$prerequisite_review")" = approve ] && continue
+    maurice_escalation_evidence="$maurice_escalation_evidence
+
+--- Rejected activation prerequisite review ---
+$(cat "$prerequisite_review")"
+  done
   validate_task_complexity_metadata "$meeting_file" "lemurs" || die "candidate has invalid task_complexity metadata"
   maurice_task_complexity=$(effective_task_complexity "$meeting_file")
   maurice_complexity_transition=""
@@ -5587,7 +5655,7 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Lemurs upgrades schema-2 candidates when you declare coordination; never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. Include prerequisites in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Lemurs upgrades schema-2 candidates when you declare coordination; never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
@@ -5759,6 +5827,19 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     finish_interactive_revision_history unsafe-active-candidate
     release_lock
     return 1
+  fi
+  if has_coordination "$meeting_file" ||
+     [ -n "$(find "$ROOT/.lemurs/connections" -mindepth 1 -maxdepth 1 -print 2>/dev/null)" ]; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot retain activation candidate"
+    if ! review_activation_prerequisites "$maurice_plan" "$meeting_file" "$plan_dir"; then
+      if [ -f "$meeting_file" ] && [ ! -L "$meeting_file" ]; then
+        rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
+      fi
+      [ "$meeting_kind" != revision ] || finish_interactive_revision_history prerequisites-rejected
+      warn "prerequisite review did not approve activation; draft and feedback retained for Maurice"
+      release_lock
+      return 1
+    fi
   fi
   rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot update plan metadata"
   if [ "$maurice_lineage_kind" = candidate ]; then
@@ -6233,7 +6314,13 @@ write_review_report() {
 }
 
 run_julien_review() {
-  coordination_boundary "${TASK_ID:-all}" || exit 2
+  local review_before review_after review_contract_status
+  while :; do
+  review_kind=$1
+  if [ "$review_kind" != prerequisites ]; then
+    coordination_boundary "${TASK_ID:-all}" || exit 2
+    review_before=$COORDINATION_EVIDENCE
+  fi
   review_kind=$1
   review_source=${2:-}
   review_candidate=${3:-}
@@ -6244,6 +6331,25 @@ run_julien_review() {
   review_evidence_block=""
   review_candidate_block=""
   case "$review_kind" in
+    prerequisites)
+      review_heading="Julien prerequisite review"
+      review_target=prerequisites
+      review_title="Plan prerequisites"
+      review_before=$(coordination prerequisites "$mort_plan" "$review_candidate" 2>&1)
+      review_contract_status=$?
+      if [ "$review_contract_status" -ne 0 ]; then
+        REVIEW_RESULT=revise
+        REVIEW_FEEDBACK="Repair the referenced source contracts with Maurice before activation."
+        REVIEW_EVIDENCE=$review_before
+        REVIEW_USER_DECISION=none
+        run_lifecycle "$REVIEW_EVIDENCE"
+        return 0
+      fi
+      review_candidate_block="--- Candidate and verified source contracts ---
+$review_before"
+      review_instruction="The user has approved this complete candidate. Review every explicit cross-project scheduling constraint in Decisions, scope, task text, Open Questions, and current messages. Require Requires entries on every affected task with the correct connection identity, source plan, handoff revision, and readiness condition. Deployment gates must require reviewed readiness from the task that performs and verifies deployment; reject specification, implementation-only, notification, or prose-only substitutes. Validate the source contract and producer structurally, without requiring unfinished implementations to be ready. Reject unresolved source contracts and missing producers. Approve only the unchanged candidate with all explicit prerequisites represented. Return revise with exact affected tasks and required corrections; never edit the candidate."
+      ;;
+
     task)
       review_heading="Julien task review"
       review_target=$TASK_ID
@@ -6341,9 +6447,29 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
     REVIEW_EVIDENCE="The structured review contract was not satisfied."
     REVIEW_USER_DECISION=none
   fi
-  coordination_boundary "${TASK_ID:-all}" || exit 2
+  if [ "$review_kind" = prerequisites ]; then
+    review_after=$(coordination prerequisites "$mort_plan" "$review_candidate" 2>&1)
+    review_contract_status=$?
+    if [ "$review_contract_status" -ne 0 ] || [ "$review_before" != "$review_after" ]; then
+      REVIEW_RESULT=revise
+      REVIEW_FEEDBACK="Candidate or source contracts changed during prerequisite review; reopen Maurice and review the current candidate."
+      REVIEW_EVIDENCE=$review_after
+      REVIEW_USER_DECISION=none
+    fi
+  else
+    coordination_boundary "${TASK_ID:-all}" || exit 2
+    if [ "$review_before" != "$COORDINATION_EVIDENCE" ]; then
+      write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" revise \
+        "Readiness evidence changed during Julien review; fresh review required, no retry consumed." "$REVIEW_EVIDENCE" none "$review_source"
+      run_lifecycle "Readiness evidence changed; discarding Julien result and repeating $review_kind review (no retry consumed)."
+      continue
+    fi
+  fi
+  REVIEW_COORDINATION_EVIDENCE=${COORDINATION_EVIDENCE:-}
   run_lifecycle "Julien review outcome: $REVIEW_RESULT"
   run_lifecycle "Julien feedback: $REVIEW_FEEDBACK"
+  return 0
+  done
 }
 
 run_maurice_replan() {
@@ -6479,7 +6605,7 @@ apply_review_revision() {
   fi
   rm -f "$apply_candidate"
   validate_active_plan "$plan_file" "$mort_plan" || return 1
-  [ -z "$apply_task" ] || coordination_boundary "$apply_task" || exit 2
+  coordination_boundary "${apply_task:-all}" || exit 2
   publish_plan_handoffs "$mort_plan"
 }
 
@@ -6526,8 +6652,13 @@ mort_run_replan_cycle() {
         REVIEW_USER_DECISION=none
         [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "invalid revision"
       elif [ -n "${TASK_ID:-}" ] && [ "$(task_state "$plan_file" "$TASK_ID")" = review ]; then
-        [ "$mort_commit" -eq 0 ] || automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true
-        update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
+        if [ "$REVIEW_COORDINATION_EVIDENCE" = "$COORDINATION_EVIDENCE" ]; then
+          [ "$mort_commit" -eq 0 ] || automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true
+          update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
+        else
+          run_lifecycle "Revision changed readiness evidence; retaining task for fresh Julien review (no retry consumed)."
+          [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "fresh review required"
+        fi
       elif [ "$mort_commit" -eq 1 ]; then
         automatic_commit_not_attempted "revision requires Mort rework"
       fi
@@ -6794,6 +6925,7 @@ cmd_mort() {
   mort_model=""
   mort_reasoning_effort=""
   mort_latest=0
+  mort_wait=1
   mort_verbose=0
   mort_one_task=0
   mort_commit=1
@@ -6803,6 +6935,7 @@ cmd_mort() {
       --verbose) mort_verbose=1; shift ;;
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
+      --no-wait) mort_wait=0; shift ;;
       --no-commit) mort_commit=0; shift ;;
       --agent|--agent=*) removed_agent_option ;;
       --model)
@@ -6909,6 +7042,16 @@ cmd_mort() {
     [ -f "$retained_run_report" ] || continue
     chmod 444 "$retained_run_report" || die "cannot protect retained Mort run report: $retained_run_report"
   done
+  if [ "$mort_mode" = autonomous ]; then
+    RUN_EVENT_FILE="$ROOT/.lemurs/.run-events.autonomous.$$"
+    : >"$RUN_EVENT_FILE" || die "cannot create autonomous run event stream"
+  fi
+  reset_run_totals
+  RUN_STARTED_EPOCH=$(date +%s)
+  RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  if [ "$mort_mode" = autonomous ]; then
+    run_lifecycle "Plan: $mort_plan"
+  fi
   publish_plan_handoffs "$mort_plan" || warn "handoff publication is pending; reconnect the declared recipient and resume this plan"
   MORT_INVOCATION_WORKTREE_STATUS=$(git -C "$ROOT" status --short 2>/dev/null || true)
   mort_resume_report=""
@@ -6984,16 +7127,6 @@ cmd_mort() {
       warn "could not resolve the Codex model-default reasoning effort; Codex configuration may apply"
     fi
   fi
-  if [ "$mort_mode" = autonomous ]; then
-    RUN_EVENT_FILE="$ROOT/.lemurs/.run-events.autonomous.$$"
-    : >"$RUN_EVENT_FILE" || die "cannot create autonomous run event stream"
-  fi
-  reset_run_totals
-  RUN_STARTED_EPOCH=$(date +%s)
-  RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
-  if [ "$mort_mode" = autonomous ]; then
-    run_lifecycle "Plan: $mort_plan"
-  fi
   mort_current_task=""
   mort_retry_count=0
   mort_previous_report=""
@@ -7021,6 +7154,11 @@ cmd_mort() {
       mort_previous_report=$LAST_REVIEW_REPORT
       case "$REVIEW_RESULT" in
         approve)
+          coordination_boundary all || return 2
+          if [ "$REVIEW_COORDINATION_EVIDENCE" != "$COORDINATION_EVIDENCE" ]; then
+            run_lifecycle "Readiness evidence changed before completion; fresh Julien review required (no retry consumed)."
+            continue
+          fi
           complete_plan_after_review "$plan_dir" "$mort_plan" "$LAST_REVIEW_REPORT" || die "cannot complete reviewed plan"
           run_summary completed
           release_lock
@@ -7327,6 +7465,8 @@ latest_julien_escalation() {
   LATEST_JULIEN_ESCALATION=""
   for escalation_candidate in "$escalation_plan_dir/reviews/"*.md; do
     [ -f "$escalation_candidate" ] || continue
+    # Prerequisite reviews are supplied separately to every Maurice meeting.
+    grep -Fq '# Julien prerequisites review' "$escalation_candidate" && continue
     if ! grep -Fq '# Julien escalation' "$escalation_candidate" 2>/dev/null &&
        [ "$(review_report_outcome "$escalation_candidate")" != escalate ]; then
       continue

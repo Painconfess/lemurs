@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -21,8 +22,10 @@ Path(ENV["HOME"]).mkdir()
 LOG = Path(ENV["MOCK_LOG"])
 
 
-def run(root, *args, status=0, env=None, input=None):
-    result = subprocess.run([BINARY, *args], cwd=str(root), env=dict(ENV, **(env or {})), input=input, capture_output=True, text=True)
+def run(root, *args, status=0, env=None, input=None, no_wait=True):
+    if args[0] == "mort" and status == 2 and no_wait:
+        args = (*args, "--no-wait")
+    result = subprocess.run([BINARY, *args], cwd=str(root), env=dict(ENV, **(env or {})), input=input, capture_output=True, text=True, timeout=60 if status == 2 else None)
     assert result.returncode == status, f"{root.name}: {' '.join(args)}: expected {status}, got {result.returncode}\n{result.stdout}\n{result.stderr}"
     return result.stdout + result.stderr
 
@@ -111,23 +114,259 @@ def unlocked(root, name):
     assert not (root / ".lemurs/.messages.lock").exists()
 
 
-def waiting(root, name, role, **extra):
+def waiting(root, name, role, no_wait=True, retries="0", commit=False, **extra):
     token = BASE / (name + "-" + role + "-" + str(time.time_ns()))
     ready, release = token.with_suffix(".ready"), token.with_suffix(".release")
-    process = subprocess.Popen([BINARY, "mort", name, "--no-commit"], cwd=str(root), env=dict(ENV, MOCK_WAIT_ROLE=role, MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release), **extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    deadline = time.monotonic() + 30
-    while not ready.exists():
-        assert process.poll() is None, process.communicate()
-        assert time.monotonic() < deadline, "provider did not reach boundary"
-        time.sleep(0.02)
+    process = subprocess.Popen([BINARY, "mort", name, *([] if commit else ["--no-commit"]), *(["--no-wait"] if no_wait else ["--max-retries", retries])], cwd=str(root), env=dict(ENV, MOCK_WAIT_ROLE=role, MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release), **extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 120
+    try:
+        while not ready.exists():
+            assert process.poll() is None, process.communicate()
+            assert time.monotonic() < deadline, "provider did not reach boundary"
+            time.sleep(0.02)
+    except BaseException:
+        release.touch()
+        process.terminate()
+        process.communicate(timeout=15)
+        raise
     return process, release
 
 
 def finish(process, release, status):
     release.touch()
-    stdout, stderr = process.communicate(timeout=60)
+    stdout, stderr = process.communicate(timeout=120)
     assert process.returncode == status, (process.returncode, stdout, stderr)
     return stdout + stderr
+
+
+def until(predicate, process=None):
+    deadline = time.monotonic() + 120
+    while not predicate():
+        if process:
+            assert process.poll() is None, process.communicate()
+        assert time.monotonic() < deadline, "checkpoint was not reached"
+        time.sleep(0.05)
+
+
+def start_mort(root, name, *args, **env):
+    output = BASE / f"{name}-{time.time_ns()}.output"
+    with output.open("w") as stream:
+        process = subprocess.Popen([BINARY, "mort", *args, "--max-retries", "0"], cwd=str(root),
+                                   env=dict(ENV, **env), stdout=stream, stderr=subprocess.STDOUT, text=True)
+    return process, output
+
+
+def deployment_pair():
+    source, client = pair(source_tasks=2)
+    text = planfile(source, "api").read_text().replace("## Tasks", definition(client, "client", "deployment@1") + "## Tasks")
+    text = text.replace("### T002 [pending] Implement the second objective", "### T002 [pending] Deploy and verify backend health")
+    text = task_field(text, "T002", "Produces", "deployment@1")
+    # The source contract explicitly promises deployment, including verification.
+    start = text.index("#### deployment@1")
+    text = text[:start] + text[start:].replace("POST /accounts returns an account ID.", "Deploy backend and verify its health endpoint.", 1).replace("Local API only; no deployment or running infrastructure is asserted.", "Deployed health endpoint verified.", 1)
+    revision(source, "api", text)
+    return source, client
+
+
+def activation():
+    source, client = deployment_pair()
+    rejection = "T001 must require the reviewed backend deployment before rebuilding the frontend."
+    LOG.write_text("")
+    run(client, "maurice", "--new", "incident", status=1, env={
+        "MOCK_ACTION": "activate", "MOCK_PLAN_DECISION": "Rebuild only after the backend is deployed and verified.",
+        "MOCK_PREREQUISITE_REVIEW": "revise", "MOCK_PREREQUISITE_FEEDBACK": rejection})
+    draft = planfile(client, "incident")
+    assert "lemurs: 3" in draft.read_text() and "status: draft" in draft.read_text()
+    assert "Requires" not in draft.read_text() and not (draft.parent / "history/activation.md").exists()
+    prompt = LOG.read_text()
+    assert "every affected task" in prompt and "implementation-only" in prompt and "without requiring unfinished implementations" in prompt
+    assert "Rebuild only after" in prompt and checkout(source) in prompt
+    LOG.write_text("")
+    run(client, "maurice", "incident", env={"MOCK_ACTION": "save"})
+    assert rejection in LOG.read_text()
+    original = planfile(client, "client").read_bytes()
+    candidate = client / "rejected-candidate.md"
+    candidate.write_text(original.decode().replace("## Decisions", "## Decisions\n- Rebuild only after backend deployment."))
+    run(client, "maurice", "client", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(candidate), "MOCK_PREREQUISITE_REVIEW": "revise", "MOCK_PREREQUISITE_FEEDBACK": rejection})
+    assert planfile(client, "client").read_bytes() == original
+    assert "status: draft" in planfile(client, "client").with_name("revision.md").read_text()
+    # Structurally invalid references are rejected even by an approving mock.
+    incident_text = draft.read_text()
+    for ref, diagnostic in (("missing@1", "missing handoff"), ("deployment@1", "different recipient")):
+        text = task_field(incident_text.replace("status: draft", "status: active"), "T001", "Requires", f"backend/{checkout(source)}/api/{ref} reviewed")
+        candidate.write_text(text)
+        output = run(client, "maurice", "incident", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(candidate)})
+        assert diagnostic in output
+    # Invalid outgoing recipients must fail before publishing an active plan.
+    source_before = planfile(source, "api").read_text()
+    invalid_recipient = definition(client, "client", "bad-recipient@1").replace(checkout(client), "0" * 32)
+    assert "stale identity" in revision(source, "api", source_before.replace("## Tasks", invalid_recipient + "## Tasks"), status=1)
+    assert planfile(source, "api").read_text() == source_before
+    # A definition without a reviewed producer cannot satisfy a reviewed gate.
+    text = planfile(source, "api").read_text().replace("## Tasks", definition(client, "client", "orphan@1") + "## Tasks")
+    revision(source, "api", text)
+    assert "missing producer" in revision(client, "client", task_field(original.decode(), "T001", "Requires", f"backend/{checkout(source)}/api/orphan@1 reviewed"), status=1)
+    # Model rejects an implementation-only substitute for an explicit deployment gate.
+    candidate.write_text(task_field(original.decode(), "T001", "Requires", f"backend/{checkout(source)}/api/api@1 reviewed").replace("## Decisions", "## Decisions\n- Wait for verified deployment before rebuilding."))
+    run(client, "maurice", "client", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(candidate), "MOCK_PREREQUISITE_REVIEW": "revise"})
+    assert planfile(client, "client").read_bytes() == original
+    # The correct unfinished deployment producer can activate.
+    text = task_field(original.decode(), "T001", "Requires", f"backend/{checkout(source)}/api/deployment@1 reviewed")
+    revision(client, "client", text)
+    assert not records(source, "reviewed")
+    approved = planfile(client, "client").read_bytes()
+    ready, release = BASE / "prerequisites.ready", BASE / "prerequisites.release"
+    process = subprocess.Popen([BINARY, "maurice", "client"], cwd=str(client), env=dict(ENV,
+        MOCK_ACTION="approve_existing", MOCK_WAIT_ROLE="prerequisites", MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release)),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        until(ready.exists, process)
+        notice = source / "new-constraint.md"
+        notice.write_text("Rebuild only after the deployed health endpoint is verified.")
+        run(source, "messages", "send", "client", "client", "maurice", "--from-plan", "api", "--subject", "Scheduling constraint", "--body-file", str(notice))
+        output = finish(process, release, 1)
+        assert "changed during prerequisite review" in output
+        assert planfile(client, "client").read_bytes() == approved
+    finally:
+        release.touch()
+        if process.poll() is None:
+            process.terminate()
+            process.communicate(timeout=10)
+    candidate.write_bytes(approved)
+    run(client, "maurice", "client", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(candidate), "MOCK_PREREQUISITE_EXIT": "17"})
+    assert planfile(client, "client").read_bytes() == approved
+    config = client / ".lemurs/config"
+    config.write_text(re.sub(r"^julien_agent=.*\n", "", config.read_text(), flags=re.M))
+    run(client, "maurice", "client", status=1, env={"MOCK_ACTION": "approve_existing"})
+    assert planfile(client, "client").read_bytes() == approved
+    assert any("Configure julien_agent" in path.read_text() for path in (planfile(client, "client").parent / "reviews").glob("*prerequisites*"))
+    run(client, "config", "set", "julien-agent", "claude")
+    LOG.write_text("")
+    run(client, "maurice", "client", env={"MOCK_ACTION": "approve_existing"})
+    assert "PROVIDER=claude" in LOG.read_text()
+    candidate_path = planfile(client, "client").with_name("revision.md")
+    run(client, "maurice", "client", status=1, env={"MOCK_ACTION": "approve_existing", "MOCK_JULIEN_FILE": str(candidate_path)})
+    assert planfile(client, "client").read_bytes() != b"" and "julien-mutation" not in planfile(client, "client").read_text()
+    assert "status: draft" in candidate_path.read_text()
+
+
+def live_waiting():
+    source, client = deployment_pair()
+    database = repo("database")
+    active(database, "schema")
+    run(database, "config", "connect", str(source), "--as", "client", "--self-as", "database")
+    coordinate_source(database, source, name="schema", target_plan="api")
+    revision(source, "api", task_field(planfile(source, "api").read_text(), "T002", "Requires", f"database/{checkout(database)}/schema/api@1 reviewed"))
+    text = task_field(planfile(client, "client").read_text(), "T001", "Requires", f"backend/{checkout(source)}/api/api@1 reviewed\n  - backend/{checkout(source)}/api/deployment@1 reviewed")
+    revision(client, "client", text)
+    LOG.write_text("")
+    process, output = start_mort(client, "client", "--latest", "--no-commit")
+    follower = None
+    try:
+        until(lambda: "Prerequisite wait" in output.read_text(), process)
+        assert not LOG.read_text()
+        unlocked(source, "api")
+        assert "locked" in run(client, "mort", "client", "--no-wait", "--no-commit", status=1)
+        follower = subprocess.Popen([BINARY, "follow"], cwd=str(client), env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(6)
+        assert output.read_text().count("Prerequisite wait") == 1
+        started = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=4) == 130 and time.monotonic() - started < 4
+        unlocked(client, "client")
+        follower.terminate()
+        stdout, stderr = follower.communicate(timeout=10)
+        assert "Prerequisite wait" in stdout + stderr and "deployment@1 reviewed" in stdout + stderr
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+        if follower and follower.poll() is None:
+            follower.terminate()
+            follower.communicate(timeout=10)
+    LOG.write_text("")
+    process, output = start_mort(client, "client", "client", "--no-commit")
+    ready, release = BASE / "deployment-review.ready", BASE / "deployment-review.release"
+    backend = None
+    try:
+        until(lambda: "Prerequisite wait" in output.read_text(), process)
+        backend, backend_output = start_mort(source, "api", "api", "--no-commit", MOCK_WAIT_ROLE="julien-review", MOCK_WAIT_TASK="T002", MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release))
+        until(lambda: "Prerequisite wait" in backend_output.read_text(), backend)
+        notice = source / "notice.md"
+        notice.write_text("Deployment is ready (ordinary notification).")
+        run(source, "messages", "send", "client", "client", "all", "--from-plan", "api", "--subject", "Deployment", "--body-file", str(notice))
+        time.sleep(6)
+        assert "Work only on client T001" not in LOG.read_text()
+        run(database, "mort", "schema", "--no-commit", "--max-retries", "0")
+        until(ready.exists, backend)
+        assert "Work only on client T001" not in LOG.read_text()
+        assert not any(item["proof"]["ref"] == "deployment@1" for _, item in records(source, "reviewed"))
+        release.touch()
+        assert backend.wait(timeout=120) == 0, backend_output.read_text()
+        assert process.wait(timeout=120) == 0, output.read_text()
+        assert "resuming client/T001" in output.read_text()
+        assert "status: completed" in planfile(client, "client").read_text()
+        unlocked(client, "client")
+        run(source, "restart-plan", "api", "--yes")
+        run(client, "restart-plan", "client", "--yes")
+        connection = client / ".lemurs/connections/backend.json"
+        original_connection = connection.read_text()
+        connection.write_text(original_connection.replace(checkout(source), "0" * 32))
+        assert "stale identity" in run(client, "mort", "client", "--no-commit", status=2, no_wait=False)
+        connection.write_text(original_connection)
+        run(source, "mort", "api", "--no-commit", status=1, env={"MOCK_OUTCOME": "blocked"})
+        assert "blocked producer work" in run(client, "mort", "client", "--no-commit", status=2, no_wait=False)
+        unlocked(client, "client")
+    finally:
+        release.touch()
+        for child in (backend, process):
+            if child and child.poll() is None:
+                child.terminate()
+                child.wait(timeout=10)
+
+
+def live_boundaries():
+    source, client = pair()
+    coordinate_client(client, source)
+    run(source, "mort", "api", "--no-commit")
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid")):
+        subprocess.run(["git", "-C", str(client), "config", key, value], check=True)
+    subprocess.run(["git", "-C", str(client), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(client), "commit", "--allow-empty", "-qm", "Baseline"], check=True)
+    for boundary in ("mort", "julien-review", "revision-review", "final-review"):
+        if "status: completed" in planfile(client, "client").read_text():
+            run(client, "restart-plan", "client", "--yes")
+        extra = {"MOCK_REVIEW": "replan"} if boundary == "revision-review" else {}
+        implementation = client / "implementation" / boundary
+        before = subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"])
+        LOG.write_text("")
+        process, release = waiting(client, "client", boundary, no_wait=False, retries="1" if boundary == "revision-review" else "0", commit=True, MOCK_IMPLEMENT_DIR=str(implementation), **extra)
+        try:
+            at_boundary = subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"])
+            run(source, "restart-plan", "api", "--yes")
+            release.touch()
+            events = client / f".lemurs/.run-events.autonomous.{process.pid}"
+            until(lambda: events.exists() and "Prerequisite wait" in events.read_text(), process)
+            text = planfile(client, "client").read_text()
+            assert ("T001 [done]" if boundary == "final-review" else "T001 [pending]") in text
+            assert "status: active" in text
+            assert subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"]) == at_boundary
+            if boundary != "final-review":
+                assert at_boundary == before
+            assert not (planfile(client, "client").parent / "history/completion.md").exists()
+            run(source, "mort", "api", "--no-commit")
+            output = finish(process, release, 0)
+            assert "resuming client/" in output
+            if boundary != "mort":
+                assert "Readiness evidence changed" in output
+            assert "status: completed" in planfile(client, "client").read_text()
+            unlocked(client, "client")
+            assert subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"]) != before
+        finally:
+            release.touch()
+            if process.poll() is None:
+                process.terminate()
+                process.communicate(timeout=10)
 
 
 def connections():
@@ -222,7 +461,7 @@ def uppercase():
     assert identifier in run(client, "messages", "inbox", recipient, "mort")
     reply = run(client, "messages", "reply", identifier, "--body-file", str(body)).strip()
     assert reply in run(source, "messages", "inbox", child, "maurice")
-    assert f"waiting for backend/{child}/api@1 reviewed" in run(client, "mort", recipient, "--no-commit", status=2)
+    assert f"waiting for backend/{checkout(source)}/{child}/api@1 reviewed" in run(client, "mort", recipient, "--no-commit", status=2)
     run(source, "mort", child, "--no-commit")
     reviewed_path, reviewed = records(source, "reviewed")[0]
     assert reviewed["from_plan"] == child and reviewed["to_plan"] == recipient
@@ -321,7 +560,7 @@ def handoffs():
     run(source, "messages", "send", "client", "client", "all", "--from-plan", "api", "--subject", "Readiness proposal", "--body-file", str(proposal))
     LOG.write_text("")
     output = run(client, "mort", "client", "--no-commit", "--max-retries", "0", status=2)
-    assert "waiting for backend/api/api@1 reviewed" in output
+    assert f"waiting for backend/{checkout(source)}/api/api@1 reviewed" in output
     assert "T001 [done]" in planfile(client, "client").read_text()
     assert "T002 [pending]" in planfile(client, "client").read_text()
     assert "Work only on client T002" not in LOG.read_text()
@@ -387,7 +626,7 @@ def corrections():
     diagnosis = client / "diagnosis.md"
     diagnosis.write_text("The API is unchanged, but migration 015 now needs seed-tenant-v2. Verified with the local integration test.\n")
     run(client, "messages", "reply", identifier, "--correction", "--body-file", str(diagnosis), "--evidence", "diagnosis.md")
-    assert "material correction supersedes" in run(client, "mort", "client", "--no-commit", status=2)
+    assert "material correction supersedes" in run(client, "mort", "client", "--no-commit", status=2, no_wait=False)
     assert "seed-tenant-v2" in run(source, "messages", "inbox", "api", "maurice")
     original = planfile(source, "api").read_text()
     assert "immutable" in revision(source, "api", original.replace("Run seed-tenant before", "Run seed-tenant-v2 before"), status=1)
@@ -421,7 +660,7 @@ def corrections():
         text = task_field(planfile(root, "api").read_text(), "T001", "Requires", f"client/{checkout(other)}/api/api@1 reviewed")
         revision(root, "api", text)
     LOG.write_text("")
-    assert "dependency cycle:" in run(a, "mort", "api", "--no-commit", status=2)
+    assert "dependency cycle:" in run(a, "mort", "api", "--no-commit", status=2, no_wait=False)
     assert "Work only on" not in LOG.read_text()
     unlocked(a, "api")
     revision(a, "api", planfile(a, "api").read_text().replace("api@1 reviewed", "api@1 spec"))
