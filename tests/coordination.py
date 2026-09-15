@@ -369,6 +369,40 @@ def live_boundaries():
                 process.communicate(timeout=10)
 
 
+def final_replan_order():
+    source, client = pair()
+    coordinate_client(client, source, level="spec")
+    candidate = client / "goal-revision.md"
+    text = planfile(client, "client").read_text().replace("status: active", "status: draft").replace("T001 [pending]", "T001 [done]")
+    for task, title in (("T002", "Prepare the independent client check"), ("T003", "Check the delivered backend")):
+        text += f"""
+### {task} [pending] {title}
+- Change: {title}.
+- Approach:
+  - Run the focused check and record its result.
+- Done when: The check passes.
+- Verify: Run the focused check.
+"""
+    candidate.write_text(task_field(text, "T003", "Requires", f"backend/{checkout(source)}/api/api@1 reviewed"))
+    output = BASE / "goal-replan.output"
+    with output.open("w") as stream:
+        process = subprocess.Popen([BINARY, "mort", "client", "--no-commit", "--max-retries", "1"], cwd=str(client),
+            env=dict(ENV, MOCK_COORDINATION_CANDIDATE=str(candidate), MOCK_FINAL_REVIEW_SEQUENCE="replan,approve", MOCK_STATE_DIR=str(BASE / "goal-review-state")),
+            stdout=stream, stderr=subprocess.STDOUT, text=True)
+    try:
+        until(lambda: "Prerequisite wait" in output.read_text(), process)
+        current = planfile(client, "client").read_text()
+        assert "T002 [done]" in current and "T003 [pending]" in current, output.read_text()
+        run(source, "mort", "api", "--no-commit")
+        assert process.wait(timeout=120) == 0, output.read_text()
+        assert "status: completed" in planfile(client, "client").read_text()
+        unlocked(client, "client")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=15)
+
+
 def connections():
     local, target = repo("Client Space"), repo("backend space")
     LOG.write_text("")

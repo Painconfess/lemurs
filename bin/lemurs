@@ -6605,7 +6605,7 @@ apply_review_revision() {
   fi
   rm -f "$apply_candidate"
   validate_active_plan "$plan_file" "$mort_plan" || return 1
-  coordination_boundary "${apply_task:-all}" || exit 2
+  [ -z "$apply_task" ] || coordination_boundary "$apply_task" || exit 2
   publish_plan_handoffs "$mort_plan"
 }
 

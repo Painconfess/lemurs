@@ -6368,6 +6368,7 @@ run_test "coordination unsafe names use the same ASCII contract across locales" 
 run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase
 run_test "coordination activation prerequisite review" test_coordination activation
 run_test "coordination default waiting resumes reviewed deployment chains" test_coordination live_waiting
+run_test "coordination final replans preserve independent task order" test_coordination final_replan_order
 run_test "coordination waiting survives restarts at every review boundary" test_coordination live_boundaries
 run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
