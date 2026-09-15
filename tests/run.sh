@@ -171,6 +171,7 @@ mock_quota() {
   [ "${MOCK_QUOTA_TEST:-0}" = 1 ] || return 0
   quota_role=MORT
   case "$prompt" in
+    *"--- Julien blocker review ---"*) quota_role=BLOCKER ;;
     *"--- Julien task review ---"*) quota_role=TASK ;;
     *"--- Julien final goal review ---"*) quota_role=FINAL ;;
     *"--- Julien plan revision review ---"*) quota_role=REVISION ;;
@@ -227,7 +228,7 @@ mutate_private_guidance() {
   [ -n "${MOCK_PRIVATE_FILE:-}" ] || return 0
   private_mock_role=mort
   case "$prompt" in
-    *"--- Julien prerequisite review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) private_mock_role=julien ;;
+    *"--- Julien prerequisite review ---"*|*"--- Julien blocker review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) private_mock_role=julien ;;
     *"--- Review-driven Maurice replan ---"*) private_mock_role=maurice-replan ;;
     *"--- Retrospective draft ---"*) private_mock_role=maurice-retrospective ;;
     *"--- Living plan ---"*) private_mock_role=maurice ;;
@@ -287,7 +288,7 @@ mutate_repository_knowledge() {
   [ -n "${MOCK_KNOWLEDGE_ACTION:-}" ] || return 0
   knowledge_mock_role=mort
   case "$prompt" in
-    *"--- Julien prerequisite review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) knowledge_mock_role=julien ;;
+    *"--- Julien prerequisite review ---"*|*"--- Julien blocker review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) knowledge_mock_role=julien ;;
     *"--- Review-driven Maurice replan ---"*) knowledge_mock_role=maurice-replan ;;
     *"--- Retrospective draft ---"*) knowledge_mock_role=maurice-retrospective ;;
     *"--- Living plan ---"*) knowledge_mock_role=maurice ;;
@@ -340,6 +341,23 @@ enrich_unfinished_approaches() {
 }
 
 case "$prompt" in
+  *"--- Julien blocker review ---"*)
+    mock_pause blocker-review
+    blocker_review=$(sequence_value MOCK_BLOCKER_REVIEW_SEQUENCE "${MOCK_BLOCKER_REVIEW:-escalate}")
+    if [ "$blocker_review" = malformed ]; then
+      printf '%s\n' 'malformed blocker review'
+      exit 0
+    fi
+    printf 'LEMURS_REVIEW: %s\n' "$blocker_review"
+    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_BLOCKER_FEEDBACK:-use the existing repository path and preserve the approved contract}"
+    printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_BLOCKER_EVIDENCE:-original Mort blocker and repository probes}"
+    if [ "$blocker_review" = escalate ]; then
+      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_BLOCKER_DECISION:-choose the required product behavior}"
+    else
+      printf 'LEMURS_USER_DECISION: none\n'
+    fi
+    exit "${MOCK_BLOCKER_EXIT:-0}"
+    ;;
   *"--- Julien prerequisite review ---"*)
     mock_pause prerequisites
     printf 'LEMURS_REVIEW: %s\n' "${MOCK_PREREQUISITE_REVIEW:-approve}"
@@ -397,8 +415,8 @@ case "$prompt" in
     replan_result=$(sequence_value MOCK_REPLAN_RESULT_SEQUENCE "${MOCK_REPLAN_RESULT:-proposed}")
     case "${MOCK_REPLAN_ACTION:-preserve}" in
       preserve) ;;
-      pending)
-        sed 's/\[review\]/[pending]/' "$replan_file" >"$replan_file.tmp"
+      pending|review|done)
+        sed -E "s/\[(review|blocked)\]/[$MOCK_REPLAN_ACTION]/" "$replan_file" >"$replan_file.tmp"
         mv -f "$replan_file.tmp" "$replan_file"
         ;;
       add-task)
@@ -415,7 +433,6 @@ EOF
         fi
         ;;
       invalid) printf '%s\n' 'not a plan' >"$replan_file" ;;
-      done) sed 's/\[review\]/[done]/' "$replan_file" >"$replan_file.tmp"; mv -f "$replan_file.tmp" "$replan_file" ;;
     esac
     [ -z "${MOCK_COORDINATION_CANDIDATE:-}" ] || cp "$MOCK_COORDINATION_CANDIDATE" "$replan_file"
     printf 'LEMURS_REPLAN: %s\n' "$replan_result"
@@ -4620,6 +4637,177 @@ tied-bravo [completed]' || return 1
   assert_output_contains "$help_output" "draft, active, completed"
 }
 
+test_autonomous_blocker_recovery() {
+  for provider in codex claude; do
+    for recovery in revise replan; do
+      new_repo "blocker-recovery-$provider-$recovery"
+      cd "$TEST_REPO" || return 1
+      init_repo || return 1
+      prepare_commit_repo || return 1
+      for role in mort julien maurice; do
+        HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
+      done
+      activate_plan recovery 2 || return 1
+      recovery_dir="$TEST_REPO/.lemurs/plans/recovery"
+      recovery_args=()
+      [ "$recovery" != replan ] || recovery_args=(--no-commit)
+      : >"$MOCK_LOG"
+      recovery_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/state" \
+        MOCK_OUTCOME_SEQUENCE_T001=blocked,done MOCK_BLOCKER_REVIEW="$recovery" MOCK_REPLAN_ACTION=pending \
+        MOCK_IMPLEMENT_FILE="$TEST_REPO/retained.txt" MOCK_DETAILS='original blocker evidence' \
+        "$LEMURS" mort recovery --one-task --max-retries 1 ${recovery_args[@]+"${recovery_args[@]}"} 2>&1) || { fail "$recovery_output"; return 1; }
+      assert_contains "$recovery_dir/plan.md" '### T001 [done]' || return 1
+      assert_contains "$recovery_dir/plan.md" '### T002 [pending]' || return 1
+      assert_contains "$recovery_dir/plan.md" 'status: active' || return 1
+      assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" 2 || return 1
+      assert_equals "$(grep -Fc 'Review kind: blocker' "$MOCK_LOG")" 1 || return 1
+      assert_equals "$(grep -Fc 'Review kind: task' "$MOCK_LOG")" 1 || return 1
+      assert_contains "$MOCK_LOG" '--- Previous Julien review ---' || return 1
+      assert_contains "$MOCK_LOG" 'original blocker evidence' || return 1
+      assert_contains "$TEST_REPO/retained.txt" implemented || return 1
+      assert_output_contains "$recovery_output" 'Mort attempt 2/2' || return 1
+      assert_output_contains "$recovery_output" 'Review:' || return 1
+      blocker_report=$(grep -Fl '# Julien blocker review' "$recovery_dir/reviews/"*.md)
+      blocker_run=$(grep -Fl '## Blocked Details' "$recovery_dir/runs/"*.md | head -1)
+      assert_contains "$blocker_report" "runs/$(basename "$blocker_run")" || return 1
+      assert_not_contains "$blocker_report" 'Result: `created`' || return 1
+      task_review=$(grep -Fl '# Julien task review' "$recovery_dir/reviews/"*.md)
+      assert_contains "$task_review" '- Previous review:' || return 1
+      if [ "$recovery" = replan ]; then
+        assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+        assert_not_contains "$blocker_report" '## Automatic Commit' || return 1
+        record=$(find "$recovery_dir/history/revisions" -name record.md)
+        assert_contains "$record" "../../../reviews/$(basename "$blocker_report")" || return 1
+        assert_contains "$record" 'Result: `applied`' || return 1
+        assert_output_contains "$recovery_output" 'Blocker recovery approved: resume Mort' || return 1
+        applied=$(find "$recovery_dir/history/revisions" -name applied.md)
+        assert_contains "$applied" '### T001 [pending]' || return 1
+      else
+        assert_equals "$(git rev-list --count HEAD)" 2 || return 1
+        [ -z "$(git status --porcelain)" ] || fail 'recovered task was not committed cleanly' || return 1
+        assert_output_contains "$recovery_output" 'Blocker recovery guidance: resume Mort' || return 1
+      fi
+    done
+  done
+}
+
+test_autonomous_blocker_budget() {
+  for provider in codex claude; do
+    new_repo "blocker-budget-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    for role in mort julien maurice; do
+      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
+    done
+    for scenario in malformed approve repeated shared replan replan-rejected replan-twice zero-revise zero-replan recovered; do
+      activate_plan "$scenario" 2 || return 1
+      budget_dir="$TEST_REPO/.lemurs/plans/$scenario"
+      budget=1
+      outcomes=blocked,done
+      reviews=revise
+      normal_review=approve
+      candidate_review=approve
+      expected_mort=1
+      expected_review=1
+      case "$scenario" in
+        malformed|approve) reviews=$scenario; expected_review=2 ;;
+        repeated) outcomes=blocked; expected_mort=2; expected_review=2 ;;
+        shared) outcomes=retry,blocked ; expected_mort=2 ;;
+        replan) reviews=replan; normal_review=revise; expected_mort=2 ;;
+        replan-rejected) reviews=replan; candidate_review=malformed ;;
+        replan-twice) budget=2; outcomes=blocked,blocked,done; reviews=replan; expected_mort=3; expected_review=2 ;;
+        zero-revise) budget=0 ;;
+        zero-replan) budget=0; reviews=replan ;;
+        recovered) budget=2; reviews=malformed,revise; expected_review=2; expected_mort=2 ;;
+      esac
+      : >"$MOCK_LOG"
+      budget_status=0
+      budget_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/$scenario" \
+        MOCK_OUTCOME_SEQUENCE_T001="$outcomes" MOCK_BLOCKER_REVIEW_SEQUENCE="$reviews" \
+        MOCK_REPLAN_ACTION=pending MOCK_REVIEW="$normal_review" MOCK_REVISION_REVIEW="$candidate_review" \
+        "$LEMURS" mort "$scenario" --one-task --max-retries "$budget" --no-commit 2>&1) || budget_status=$?
+      if [ "$scenario" = recovered ] || [ "$scenario" = replan-twice ]; then
+        assert_equals "$budget_status" 0 || { fail "$budget_output"; return 1; }
+        assert_contains "$budget_dir/plan.md" '### T001 [done]' || return 1
+        grep -Fq -- '- Previous review:' "$budget_dir/reviews/"*.md || return 1
+        if [ "$scenario" = replan-twice ]; then
+          assert_equals "$(find "$budget_dir/history/revisions" -name applied.md | wc -l | tr -d ' ')" 2 || return 1
+        fi
+      else
+        [ "$budget_status" -ne 0 ] || fail "unbounded blocker recovery: $scenario" || return 1
+        assert_contains "$budget_dir/plan.md" '### T001 [blocked]' || return 1
+        assert_output_contains "$budget_output" 'Review retry limit exhausted' || return 1
+      fi
+      assert_contains "$budget_dir/plan.md" '### T002 [pending]' || return 1
+      assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" "$expected_mort" || return 1
+      assert_equals "$(grep -Fc 'Review kind: blocker' "$MOCK_LOG")" "$expected_review" || return 1
+      if [ "$scenario" != replan ] && [ "$scenario" != replan-rejected ] && [ "$scenario" != replan-twice ]; then
+        assert_not_contains "$MOCK_LOG" '--- Review-driven Maurice replan ---' || return 1
+      fi
+      if [ "$scenario" = approve ]; then
+        assert_output_contains "$budget_output" 'Blocker review cannot approve a task' || return 1
+        assert_not_contains "$MOCK_LOG" 'Review kind: task' || return 1
+      fi
+    done
+  done
+}
+
+test_autonomous_blocker_stops() {
+  for provider in codex claude; do
+    new_repo "blocker-stops-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    for role in mort julien maurice; do
+      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
+    done
+    for scenario in decision permission review done preserve cancel-blocker cancel-maurice cancel-revision integrity; do
+      activate_plan "$scenario" 2 || return 1
+      stop_dir="$TEST_REPO/.lemurs/plans/$scenario"
+      stop_args=(MOCK_BLOCKER_REVIEW=replan MOCK_REPLAN_ACTION=pending)
+      case "$scenario" in
+        decision) stop_args=(MOCK_BLOCKER_REVIEW=escalate 'MOCK_BLOCKER_DECISION=Choose the required compatibility policy.') ;;
+        permission) stop_args=(MOCK_EXIT=1 MOCK_BLOCKER_EXIT=1 MOCK_BLOCKER_REVIEW=escalate
+          'MOCK_DETAILS=Automatic approval review rejected osascript (-1743); screenshot missing.'
+          'MOCK_BLOCKER_DECISION=Grant macOS Automation permission for the required screenshot.') ;;
+        review|done|preserve) stop_args+=(MOCK_REPLAN_ACTION="$scenario") ;;
+        cancel-blocker) stop_args=(MOCK_BLOCKER_REVIEW=revise MOCK_BLOCKER_EXIT=130) ;;
+        cancel-maurice) stop_args+=(MOCK_REPLAN_EXIT=130) ;;
+        cancel-revision) stop_args+=(MOCK_REVISION_REVIEW_EXIT=130) ;;
+        integrity) stop_args=(MOCK_BLOCKER_REVIEW=revise MOCK_JULIEN_KIND=blocker "MOCK_JULIEN_FILE=$TEST_REPO/retained.txt") ;;
+      esac
+      : >"$MOCK_LOG"
+      if stop_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "${stop_args[@]}" \
+        MOCK_IMPLEMENT_FILE="$TEST_REPO/retained.txt" \
+        "$LEMURS" mort "$scenario" --max-retries 1 --no-commit 2>&1); then
+        fail "blocker recovery ignored $scenario"; return 1
+      fi
+      assert_contains "$stop_dir/plan.md" '### T001 [blocked]' || return 1
+      assert_contains "$stop_dir/plan.md" '### T002 [pending]' || return 1
+      assert_contains "$TEST_REPO/retained.txt" implemented || return 1
+      assert_equals "$(git rev-list --count HEAD)" 1 || return 1
+      assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" 1 || return 1
+      assert_equals "$(grep -Fc 'Review kind: blocker' "$MOCK_LOG")" 1 || return 1
+      assert_not_contains "$MOCK_LOG" 'Review kind: task' || return 1
+      case "$scenario" in
+        decision) assert_output_contains "$stop_output" 'Choose the required compatibility policy.' || return 1 ;;
+        permission)
+          assert_output_contains "$stop_output" 'Grant macOS Automation permission' || return 1
+          assert_not_contains "$MOCK_LOG" '--- Review-driven Maurice replan ---' || return 1
+          assert_contains "$MOCK_LOG" 'Never repeat a denied operation' || return 1
+          ;;
+        review|done|preserve) assert_not_contains "$MOCK_LOG" 'Review kind: revision' || return 1 ;;
+        cancel-*) assert_output_contains "$stop_output" 'cancelled' || return 1 ;;
+        integrity)
+          assert_output_contains "$stop_output" 'Protected repository or Lemurs control state changed' || return 1
+          assert_contains "$TEST_REPO/retained.txt" julien-mutation || return 1
+          ;;
+      esac
+      [ ! -d "$TEST_REPO/.lemurs/.lock" ] || fail 'blocker stop retained the lock' || return 1
+    done
+  done
+}
+
 test_blocker_and_maurice_recovery() {
   new_repo "blocker"
   cd "$TEST_REPO" || return 1
@@ -4630,7 +4818,7 @@ test_blocker_and_maurice_recovery() {
   assert_contains "$plan_file" "### T001 [blocked]" || return 1
   assert_contains "$plan_file" "### T002 [pending]" || return 1
   task_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
-  assert_equals "$task_sessions" 1 || return 1
+  assert_equals "$task_sessions" 2 || return 1
   : >"$MOCK_LOG"
   if env HOME="$TEST_HOME" "$LEMURS" mort blocked-work --no-commit >/dev/null 2>&1; then
     fail "blocked Mort invocation succeeded"
@@ -4663,7 +4851,7 @@ test_mort_stops_on_later_blocker_and_retry() {
   assert_contains "$blocker_file" "### T002 [blocked]" || return 1
   assert_contains "$blocker_file" "### T003 [pending]" || return 1
   blocker_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
-  assert_equals "$blocker_sessions" 3 || return 1
+  assert_equals "$blocker_sessions" 4 || return 1
 
   activate_plan later-retry 3 || return 1
   : >"$MOCK_LOG"
@@ -4829,6 +5017,7 @@ test_interactive_confirmation() {
   fi
   assert_output_contains "$blocked_output" 'Confirm task outcome (done/blocked/pending) [blocked]:' || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/interactive-blocked/plan.md" "### T001 [blocked]" || return 1
+  assert_output_not_contains "$blocked_output" 'Julien blocker review' || return 1
 
   activate_plan interactive-retry || return 1
   confirmation_baseline=$(mock_provider_done_count)
@@ -5008,6 +5197,8 @@ EOF
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   second_ready="$TEST_REPO/ready-second"
   env HOME="$TEST_HOME" MOCK_PROGRESS=second-live-progress MOCK_FINISH_PROGRESS=second-final-progress \
+    MOCK_STATE_DIR="$TEST_HOME/follow-recovery" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
+    MOCK_BLOCKER_REVIEW=replan MOCK_REPLAN_ACTION=pending \
     MOCK_READY_FILE="$second_ready" MOCK_RELEASE_FILE="$second_release" \
     "$LEMURS" mort follow-second --autonomous --no-commit >"$TEST_REPO/second.out" 2>"$TEST_REPO/second.err" &
   active_mort_pid=$!
@@ -5017,6 +5208,9 @@ EOF
   wait "$active_mort_pid" || return 1
   active_mort_pid=""
   wait_for_contains "$follow_output" second-final-progress || return 1
+  wait_for_contains "$follow_output" 'Julien blocker review' || return 1
+  wait_for_contains "$follow_output" 'Maurice replan started' || return 1
+  wait_for_contains "$follow_output" 'Blocker recovery approved: resume Mort for T001' || return 1
 
   kill -TERM "$follow_pid" || return 1
   wait "$follow_pid"
@@ -6438,6 +6632,9 @@ run_test "Maurice task-complexity profiles validate and persist through the plan
 run_test "lowering task complexity narrows unfinished work and preserves completed tasks" test_task_complexity_lowering_preserves_completed_tasks
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
 run_test "blockers stop execution and Maurice recovers" test_blocker_and_maurice_recovery
+run_test "autonomous blocker recovery resumes guided and replanned work" test_autonomous_blocker_recovery
+run_test "autonomous blocker recovery shares bounded retries" test_autonomous_blocker_budget
+run_test "autonomous blocker recovery stops safely" test_autonomous_blocker_stops
 run_test "later blockers and retries stop whole-plan execution" test_mort_stops_on_later_blocker_and_retry
 run_test "autonomous Mort retries pending attempts and enforces per-task limits" test_mort_autonomous_retries_and_limits
 run_test "Mort retries hand off reports and worktree state" test_mort_retry_prompt_handoffs

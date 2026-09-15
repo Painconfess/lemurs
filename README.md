@@ -277,7 +277,8 @@ Mort rejects `--verbose` because the interactive provider terminal is already
 live. `--max-retries` applies in both modes.
 
 Mort attempts and Julien reviews use `current/(max-retries + 1)`. The retry
-budget also bounds review-driven Maurice replanning and candidate-review cycles.
+budget also bounds blocker-review retries, guided Mort recovery, and review-driven
+Maurice replanning and candidate-review cycles; recovery never resets it.
 
 Autonomous Mort, Julien, and review-driven Maurice automatically wait through
 temporary provider usage limits without spending retries, even with
@@ -352,9 +353,13 @@ Each pending task receives a fresh Mort session. An accepted `done` result store
 - `replan` starts fresh Maurice on the narrowest in-scope revision. Maurice may change unfinished work or add ordered tasks but cannot alter completed tasks. Fresh Julien reviews the candidate before Lemurs applies it.
 - `escalate` retains the evidence, blocks a task-level issue, and stops for a user decision through `lemurs maurice PLAN`.
 
+A new autonomous Mort `blocked` result also starts Julien review by default. Julien returns `revise` with concrete guidance under the existing task contract, `replan` for a narrow Maurice revision and independent Julien candidate review, or `escalate` with the exact user decision or action required. Blocker review rejects `approve` and cannot complete or commit a task. A recovery revision must return the blocked task to `pending`; fresh Mort must report `done` and pass normal Julien review before completion. Denied operations must escalate without repeating the denial or expanding permissions.
+
+Each blocker-review retry, guided Mort retry, or Maurice revision cycle consumes the same task retry budget. The initial blocker review runs even with `--max-retries 0`, but cannot launch corrective work. Malformed reviewer results consume bounded review retries; escalation, cancellation, integrity rejection, and exhausted recovery stop execution while retaining work and reports. Original Mort reports remain linked through blocker reviews and revision history. Recovery progress and report paths appear in lifecycle output and `lemurs follow`. Interactive Mort and tasks already blocked before invocation retain their existing Maurice recovery behavior.
+
 The `--max-retries` value bounds Mort retries and review/replanning feedback cycles; the default of five permits six total attempts. Interrupted `review` tasks resume with Julien rather than rerunning Mort. Retained uncommitted task work is allowed while review or requested rework is pending. `--one-task` stops after one task is approved, except that approval of the final task proceeds to the required goal review.
 
-After every task is done, Lemurs keeps the plan active and starts a fresh Julien review of the complete goal and acceptance criteria. Approval writes the completion checkpoint and marks the plan completed. A replan can add reviewed in-scope work before completion; escalation leaves the active plan and immutable review evidence resumable. Task and final-review reports live under `.lemurs/plans/PLAN/reviews/` and are included in lifecycle output, completion checkpoints, retrospectives, and restart archives.
+After every task is done, Lemurs keeps the plan active and starts a fresh Julien review of the complete goal and acceptance criteria. Approval writes the completion checkpoint and marks the plan completed. A replan can add reviewed in-scope work before completion; escalation leaves the active plan and immutable review evidence resumable. Task, blocker, revision, and final-review reports live under `.lemurs/plans/PLAN/reviews/` and are included in lifecycle output, completion checkpoints, retrospectives, and restart archives.
 
 Without a plan argument, Maurice, Mort, `restart-plan`, and `delete-plan` show an interactive plan chooser. `maurice --follow-up` limits that chooser to completed parents, while `restart-plan` includes active and completed plans. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
