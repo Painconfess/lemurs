@@ -380,6 +380,18 @@ provider. `TEST_FILTER` matches the displayed test name:
 TEST_FILTER="Mort model" bash tests/run.sh
 ```
 
+GitHub Actions runs four sequential shards in parallel. Locally,
+`TEST_SHARD_INDEX` is zero-based (default `0`) and `TEST_SHARD_COUNT` defaults
+to `1`, which runs every group. Groups are assigned round-robin in registration
+order before `TEST_FILTER` is applied, so filtering preserves shard ownership:
+
+```bash
+TEST_SHARD_INDEX=0 TEST_SHARD_COUNT=4 TEST_FILTER="Mort model" bash tests/run.sh
+```
+
+Shard settings must be decimal integers without leading zeros, within the shell
+integer range; the count must be positive and the index smaller than the count.
+
 Run the full suite for the current committed branch in GitHub Actions:
 
 ```bash

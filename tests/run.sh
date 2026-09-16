@@ -2,6 +2,21 @@
 
 set -u
 
+TEST_SHARD_INDEX=${TEST_SHARD_INDEX-0}
+TEST_SHARD_COUNT=${TEST_SHARD_COUNT-1}
+for shard_value in "$TEST_SHARD_INDEX" "$TEST_SHARD_COUNT"; do
+  if ! [[ "$shard_value" =~ ^(0|[1-9][0-9]*)$ ]] ||
+    [ "$((shard_value))" != "$shard_value" ]; then
+    printf '%s\n' 'TEST_SHARD_INDEX and TEST_SHARD_COUNT must be non-negative decimal integers without leading zeros, within the shell integer range' >&2
+    exit 1
+  fi
+done
+if [ "$TEST_SHARD_COUNT" -le 0 ] || [ "$TEST_SHARD_INDEX" -ge "$TEST_SHARD_COUNT" ]; then
+  printf '%s\n' 'Require TEST_SHARD_COUNT > 0 and 0 <= TEST_SHARD_INDEX < TEST_SHARD_COUNT' >&2
+  exit 1
+fi
+TEST_GROUP_COUNT=0
+
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
 LEMURS="$PROJECT_DIR/bin/lemurs"
 REMOTE_RUNNER="$PROJECT_DIR/tests/remote.sh"
@@ -6541,6 +6556,9 @@ test_review_loop_final_replan_and_escalation() {
 run_test() {
   test_name=$1
   shift
+  test_group_index=$TEST_GROUP_COUNT
+  TEST_GROUP_COUNT=$((TEST_GROUP_COUNT + 1))
+  [ "$((test_group_index % TEST_SHARD_COUNT))" -eq "$TEST_SHARD_INDEX" ] || return 0
   if [ -n "${TEST_FILTER:-}" ]; then
     case "$test_name" in *"$TEST_FILTER"*) ;; *) return ;; esac
   fi
@@ -6666,6 +6684,7 @@ run_test "review loop approves rework and completes only after final review" tes
 run_test "review loop applies bounded replans after candidate review" test_review_loop_replan_growth_and_candidate_review
 run_test "review loop escalates exhausts retries and resumes interrupted review" test_review_loop_escalation_retry_exhaustion_and_resume
 run_test "review loop final review adds in-scope tasks or leaves escalation resumable" test_review_loop_final_replan_and_escalation
+run_test "test runner sharding validates settings and preserves filtering and failures" python3 "$PROJECT_DIR/tests/runner.py" "$PROJECT_DIR/tests/run.sh"
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
