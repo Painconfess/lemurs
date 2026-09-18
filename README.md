@@ -192,7 +192,7 @@ lemurs config set mort_model claude-sonnet-4-5
 lemurs config --global set mort-model provider/model-name
 ```
 
-For a Mort run, model precedence is `lemurs mort --model MODEL`, project `mort_model`, global `mort_model`, then the provider default. `lemurs init --mort-model MODEL` initializes or updates the project setting using the same project/global/default resolution. Model names are passed through unchanged for Codex or Claude Code to validate, so changing `mort_agent` while retaining an incompatible model uses that provider's normal failure and Mort retry flow. Use `default` to restore provider-selected behavior; Lemurs then omits the provider's `--model` flag:
+For a Mort run, model precedence is `lemurs mort --model MODEL`, project `mort_model`, global `mort_model`, then the provider default. `lemurs init --mort-model MODEL` initializes or updates the project setting using the same project/global/default resolution. Model names are passed through unchanged for Codex or Claude Code to validate, so changing `mort_agent` while retaining an incompatible model uses that provider's normal failure handling (autonomous Mort retries; interactive Mort stops). Use `default` to restore provider-selected behavior; Lemurs then omits the provider's `--model` flag:
 
 ```bash
 lemurs config set mort-model default
@@ -249,6 +249,14 @@ lemurs config set julien-agent claude
 lemurs config set julien-model opus
 lemurs mort email-registration --no-commit
 ```
+
+## Interactive Mort results
+
+Interactive Codex and Claude keep their live terminals and existing approval behavior. Before each launch, Lemurs creates a private `.mort-result.XXXXXX` file in the selected plan directory and supplies its absolute path. Mort must replace its contents with exactly one complete contract before responding: `LEMURS_OUTCOME`, `LEMURS_SUMMARY`, `LEMURS_VERIFICATION`, `LEMURS_DETAILS`, and `LEMURS_LEARNINGS`, in that order. All values must be nonempty; the outcome must be `done`, `blocked`, or `retry`. Only the summary may span multiple Markdown lines. Corrections replace the file rather than append another result.
+
+Lemurs accepts only a regular, non-symlink result file after a successful provider exit. Terminal output is diagnostic evidence only, never a fallback result source. Missing, malformed, unsafe, or unreadable results and provider failures stop immediately, preserve work, leave the task pending, and skip confirmation, Julien, and automatic commits—even when retries remain. Handled cancellation exits 130. The failure report links a private diagnostic directory under the plan’s `runs/`, containing the terminal capture and safely captured result contents, and records the provider exit status and validation failure. Diagnostics survive temporary-file cleanup and are not automatically supplied to another model.
+
+For valid results, explicit Enter accepts the displayed outcome default; EOF stops with the task pending and retains diagnostics. Valid `retry` results confirmed as pending and Julien correction requests still use the existing retry budget. Each attempt gets a fresh result file, and all other protected plan files remain audited.
 
 ## Autonomous terminal output
 
@@ -313,7 +321,7 @@ Each physical session is counted once, and its elapsed time excludes quota waits
 Retained reports include optional quota-wait history with interrupted-session
 telemetry and wait timing; their usual session fields describe the final launch.
 
-Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable repository-specific execution facts and corrected setup or verification paths discovered after avoidable detours. Generic advice and task-specific implementation details do not belong there; `none` is valid. All five Mort result fields are required in autonomous and interactive execution, so omitting `LEMURS_LEARNINGS` makes the attempt a retry. Every new run report contains `## Repository Learnings` for `done`, `retry`, and `blocked` outcomes. Reports missing this or any other required identity, outcome, telemetry, summary, or verification field are unsupported when consumed.
+Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable repository-specific execution facts and corrected setup or verification paths discovered after avoidable detours. Generic advice and task-specific implementation details do not belong there; `none` is valid. All five Mort result fields are required in autonomous and interactive execution, so omitting `LEMURS_LEARNINGS` invalidates the result. Autonomous Mort retries malformed results; interactive Mort stops with the task pending. Every new run report contains `## Repository Learnings` for `done`, `retry`, and `blocked` outcomes. Reports missing this or any other required identity, outcome, telemetry, summary, or verification field are unsupported when consumed.
 
 TTY decoration is conservative. Capable UTF-8 terminals may receive restrained
 color and status symbols; `NO_COLOR`, redirected output, `TERM=dumb`, and

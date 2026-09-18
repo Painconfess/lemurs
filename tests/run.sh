@@ -145,6 +145,13 @@ selected_task=$(printf '%s\n' "$prompt" | awk '
   /^--- Selected task ---$/ { selected = 1; next }
   selected && /^### T[0-9][0-9][0-9] / { print $2; exit }
 ')
+interactive_result=$(printf '%s\n' "$prompt" | sed -n 's/^Write your result to this exact absolute path: //p')
+if [ -n "$interactive_result" ]; then
+  [ -f "$interactive_result" ] && [ ! -L "$interactive_result" ] && [ ! -s "$interactive_result" ] || exit 96
+  case "$interactive_result" in /*/.mort-result.*) ;; *) exit 96 ;; esac
+  case "$(ls -l "$interactive_result")" in -rw-------*) ;; *) exit 96 ;; esac
+  printf 'RESULT_FILE=%s\n' "$interactive_result" >>"$MOCK_LOG"
+fi
 
 mock_pause() {
   pause_role=$1
@@ -853,10 +860,38 @@ LEMURS_LEARNINGS: ${MOCK_LEARNINGS:-none}"
     fi
   else
     printf '%s' "$contract"
+    if [ -n "$interactive_result" ]; then
+      printf '%s\n' "$contract" >"$interactive_result"
+    fi
     if [ -n "${MOCK_REPLACEMENT_OUTCOME:-}" ]; then
+      printf 'LEMURS_OUTCOME: %s\nLEMURS_SUMMARY: corrected selected task\nLEMURS_VERIFICATION: corrected verification passed\nLEMURS_DETAILS: none\nLEMURS_LEARNINGS: none\n' "$MOCK_REPLACEMENT_OUTCOME" >"$interactive_result"
       printf '\rLEMURS_OUTCOME: %s\rLEMURS_SUMMARY: corrected selected task\rLEMURS_VERIFICATION: corrected verification passed\rLEMURS_DETAILS: none\rLEMURS_LEARNINGS: none' "$MOCK_REPLACEMENT_OUTCOME"
       printf '\033]9;LEMURS_OUTCOME: %s LEMURS_SUMMARY: corrected selected task...\007' "$MOCK_REPLACEMENT_OUTCOME"
     fi
+  fi
+fi
+if [ -n "$interactive_result" ]; then
+  defect=$(sequence_value MOCK_RESULT_DEFECT_SEQUENCE "${MOCK_RESULT_DEFECT:-none}")
+  case "$defect" in
+    missing) rm -f "$interactive_result" ;;
+    empty) : >"$interactive_result" ;;
+    duplicate) printf 'LEMURS_SUMMARY: duplicate\n' >>"$interactive_result" ;;
+    missing-field) sed '/^LEMURS_VERIFICATION:/d' "$interactive_result" >"$interactive_result.tmp"; mv "$interactive_result.tmp" "$interactive_result" ;;
+    empty-field) sed 's/^LEMURS_DETAILS:.*/LEMURS_DETAILS:   /' "$interactive_result" >"$interactive_result.tmp"; mv "$interactive_result.tmp" "$interactive_result" ;;
+    order) sed -e 's/^LEMURS_DETAILS:/LEMURS_LEARNINGS:/' -e 's/^LEMURS_VERIFICATION:/LEMURS_DETAILS:/' "$interactive_result" >"$interactive_result.tmp"; mv "$interactive_result.tmp" "$interactive_result" ;;
+    trailing) printf 'extra text\n' >>"$interactive_result" ;;
+    control) printf '\033[2J' >>"$interactive_result" ;;
+    symlink) rm -f "$interactive_result"; ln -s "$MOCK_LINK_TARGET" "$interactive_result" ;;
+    fifo) rm -f "$interactive_result"; mkfifo "$interactive_result" ;;
+    directory) rm -f "$interactive_result"; mkdir "$interactive_result" ;;
+    unreadable) chmod 000 "$interactive_result" ;;
+  esac
+  if [ "${MOCK_TERMINAL_NOISE:-0}" = 1 ]; then
+    printf '\033[2J\033[HLEMURS_OUTCOME: blocked\rredraw\033[K\nLEMURS_SUMMARY: misleading\nwrapped terminal text\n'
+    printf '\033]9;LEMURS_OUTCOME: retry\007'
+  fi
+  if [ "${MOCK_CANCEL_PARENT:-0}" = 1 ]; then
+    kill -TERM "$(cat .lemurs/.lock/pid)"
   fi
 fi
 printf 'DONE=%s\n' "$provider" >>"$MOCK_LOG"
@@ -5089,6 +5124,142 @@ test_interactive_confirmation() {
 
 }
 
+test_interactive_result_files() {
+  for provider in codex claude; do
+    new_repo "interactive result $provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+    activate_plan file-result || return 1
+    : >"$MOCK_LOG"
+    summary=$(printf 'Implemented Markdown unchanged.\n\n#### Evidence\n\n- Unicode: café λ\n- Literal LEMURS_SUMMARY: remains text\n\n    LEMURS_DETAILS: indented example\n\n```sh\nprintf "checked"\n```')
+    long_field=$(awk 'BEGIN { for (i = 0; i < 1500; i++) printf "verified-%d ", i; print "LEMURS_DETAILS: literal marker and final suffix" }')
+    output=$(send_interactive_confirmations 1 0 |
+      env HOME="$TEST_HOME" MOCK_SUMMARY="$summary" MOCK_VERIFICATION="$long_field" MOCK_LEARNINGS="$long_field" \
+      MOCK_TERMINAL_NOISE=1 MOCK_REJECT_PIPE_STDOUT=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/task.txt" \
+      "$LEMURS" mort file-result --interactive 2>&1) || { fail "$output"; return 1; }
+    report=$(find .lemurs/plans/file-result/runs -name '*.md' | head -1)
+    actual_summary=$(awk '/^## Implementation Summary$/ { capture=1; next } /^## Verification$/ { exit } capture { print }' "$report")
+    assert_equals "$actual_summary" "
+$summary" || return 1
+    assert_equals "$(grep -Fxc "$long_field" "$report")" 2 || return 1
+    assert_output_contains "$output" 'Automatic commit: created' || return 1
+    assert_contains .lemurs/plans/file-result/plan.md 'status: completed' || return 1
+    assert_equals "$(find .lemurs/plans/file-result -name '.mort-result.*' | wc -l | tr -d ' ')" 0 || return 1
+
+    # Both explicit retry and reviewer corrections keep fresh-session semantics.
+    for flow in retry correction stale; do
+      activate_plan "file-$flow" || return 1
+      : >"$MOCK_LOG"
+      flow_args=("MOCK_STATE_DIR=$TEST_HOME/$flow" MOCK_TERMINAL_NOISE=1)
+      case "$flow" in
+        retry) flow_args+=(MOCK_OUTCOME_SEQUENCE_T001=retry,done); confirmations=2 ;;
+        correction) flow_args+=(MOCK_REVIEW_SEQUENCE=revise,approve); confirmations=2 ;;
+        stale) flow_args+=(MOCK_OUTCOME_SEQUENCE_T001=retry,done MOCK_RESULT_DEFECT_SEQUENCE=none,empty); confirmations=1 ;;
+      esac
+      flow_status=0
+      output=$(send_interactive_confirmations "$confirmations" 0 |
+        env HOME="$TEST_HOME" "${flow_args[@]}" "$LEMURS" mort "file-$flow" --interactive --max-retries 3 --no-commit 2>&1) || flow_status=$?
+      if [ "$flow" = stale ]; then
+        assert_equals "$flow_status" 1 || return 1
+        assert_contains ".lemurs/plans/file-$flow/plan.md" '### T001 [pending]' || return 1
+      else
+        assert_equals "$flow_status" 0 || { fail "$output"; return 1; }
+        assert_contains ".lemurs/plans/file-$flow/plan.md" 'status: completed' || return 1
+      fi
+      assert_equals "$(grep -c '^RESULT_FILE=' "$MOCK_LOG")" 2 || return 1
+      assert_equals "$(grep '^RESULT_FILE=' "$MOCK_LOG" | sort -u | wc -l | tr -d ' ')" 2 || return 1
+      while IFS= read -r result_path; do
+        [ ! -e "$result_path" ] || fail "result file survived processing: $result_path" || return 1
+      done < <(sed -n 's/^RESULT_FILE=//p' "$MOCK_LOG")
+    done
+
+    activate_plan corrected-file || return 1
+    : >"$MOCK_LOG"
+    output=$(send_interactive_confirmations 1 0 |
+      env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_REPLACEMENT_OUTCOME=done MOCK_TERMINAL_NOISE=1 \
+      "$LEMURS" mort corrected-file --interactive --no-commit 2>&1) || return 1
+    report=$(find .lemurs/plans/corrected-file/runs -name '*.md' | head -1)
+    assert_contains "$report" 'corrected selected task' || return 1
+    assert_contains .lemurs/plans/corrected-file/plan.md 'status: completed' || return 1
+  done
+}
+
+test_interactive_result_failures() {
+  for provider in codex claude; do
+    new_repo "interactive failures $provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+    mkdir "$TEST_HOME/captures"
+    printf '%s\n' 'private symlink target must never be read' >"$TEST_HOME/secret"
+    for failure in missing empty missing-field duplicate order empty-field invalid control trailing symlink fifo directory unreadable provider cancel signal eof integrity; do
+      [ "$failure" != unreadable ] || [ "$(id -u)" -ne 0 ] || continue
+      activate_plan "failure-$failure" || return 1
+      : >"$MOCK_LOG"
+      before_head=$(git rev-parse HEAD)
+      args=("MOCK_RESULT_DEFECT=$failure")
+      expected_status=1
+      provider_status=0
+      case "$failure" in
+        invalid) args=(MOCK_OUTCOME=invalid); reason='Invalid LEMURS_OUTCOME' ;;
+        missing) reason='Result file is missing' ;;
+        empty) reason='Missing LEMURS_OUTCOME' ;;
+        missing-field|order) reason='Expected LEMURS_VERIFICATION' ;;
+        duplicate) reason='found duplicate, unknown, or out-of-order field' ;;
+        empty-field) reason='Empty LEMURS_DETAILS' ;;
+        control) reason='contains control characters' ;;
+        trailing) reason='Unexpected text outside LEMURS_SUMMARY' ;;
+        symlink) args+=("MOCK_LINK_TARGET=$TEST_HOME/secret"); reason='Result file is a symlink' ;;
+        fifo|directory|unreadable) reason='not a readable regular file' ;;
+        provider) args=(MOCK_EXIT=7 MOCK_OUTCOME=blocked); provider_status=7; reason='exited with status 7' ;;
+        cancel) args=(MOCK_EXIT=130); expected_status=130; provider_status=130; reason='exited with status 130' ;;
+        signal) args=(MOCK_CANCEL_PARENT=1); expected_status=130; provider_status=130; reason='was cancelled' ;;
+        eof) args=(); reason='Confirmation ended without an answer' ;;
+        integrity) args=("MOCK_MORT_FILE=$TEST_REPO/.lemurs/plans/failure-integrity/plan.md"); reason='changed protected Lemurs control state' ;;
+      esac
+      status=0
+      output=$(env HOME="$TEST_HOME" TMPDIR="$TEST_HOME/captures" ${args[@]+"${args[@]}"} \
+        MOCK_IMPLEMENT_FILE="$TEST_REPO/retained.txt" MOCK_TERMINAL_NOISE=1 \
+        "$LEMURS" mort "failure-$failure" --interactive --max-retries 3 </dev/null 2>&1) || status=$?
+      assert_equals "$status" "$expected_status" || { fail "$output"; return 1; }
+      assert_equals "$(grep -c '^RESULT_FILE=' "$MOCK_LOG")" 1 || return 1
+      assert_output_not_contains "$output" 'Julien' || return 1
+      if [ "$failure" != eof ]; then
+        assert_output_not_contains "$output" 'Confirm task outcome' || return 1
+      fi
+      assert_contains ".lemurs/plans/failure-$failure/plan.md" '### T001 [pending]' || return 1
+      assert_contains retained.txt implemented || return 1
+      assert_equals "$(git rev-parse HEAD)" "$before_head" || return 1
+      assert_equals "$(git diff --cached --name-only)" '' || return 1
+      [ ! -e .lemurs/.lock ] || fail 'repository lock leaked' || return 1
+      [ ! -e ".lemurs/.locks/plans/failure-$failure" ] || fail 'plan lock leaked' || return 1
+      assert_equals "$(find .lemurs/plans -name '.mort-result.*' | wc -l | tr -d ' ')" 0 || return 1
+      assert_equals "$(find "$TEST_HOME/captures" -name 'lemurs-mort-task.*' -o -name 'lemurs-mort-result.*' | wc -l | tr -d ' ')" 0 || return 1
+      if [ "$failure" = integrity ]; then
+        assert_output_contains "$output" "$reason" || return 1
+        continue
+      fi
+      report=$(find ".lemurs/plans/failure-$failure/runs" -name '*.md' | head -1)
+      assert_contains "$report" "$reason" || return 1
+      assert_contains "$report" "Provider exit status: $provider_status." || return 1
+      diagnostics=$(sed -n 's/^Diagnostics: //p' "$report")
+      assert_file "$diagnostics/terminal.txt" || return 1
+      case "$(ls -ld "$diagnostics")" in drwx------*) ;; *) fail 'diagnostics are not private'; return 1 ;; esac
+      assert_contains "$diagnostics/terminal.txt" 'misleading' || return 1
+      if [ "$failure" = symlink ]; then
+        [ ! -L "$diagnostics/result.txt" ] || fail 'unsafe diagnostic symlink' || return 1
+        assert_not_contains "$diagnostics/result.txt" 'private symlink target' || return 1
+        assert_contains "$TEST_HOME/secret" 'private symlink target' || return 1
+      elif [ "$failure" != missing ] && [ "$failure" != fifo ]; then
+        assert_file "$diagnostics/result.txt" || return 1
+      fi
+    done
+  done
+}
+
 test_removed_execution_options_and_follow_validation() {
   new_repo "removed-options"
   cd "$TEST_REPO" || return 1
@@ -6658,6 +6829,8 @@ run_test "autonomous Mort retries pending attempts and enforces per-task limits"
 run_test "Mort retries hand off reports and worktree state" test_mort_retry_prompt_handoffs
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation
+run_test "interactive Mort result files preserve text and fresh attempts" test_interactive_result_files
+run_test "interactive Mort result failures stop and retain diagnostics" test_interactive_result_failures
 run_test "removed execution options are unknown and standalone follow validates arguments" test_removed_execution_options_and_follow_validation
 run_test "Mort follow streams sequential autonomous runs continuously" test_mort_follow_streams_continuously
 run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
