@@ -1531,8 +1531,12 @@ test_command_specific_help() {
   assert_output_not_contains "$root_help" "--mort-model" || return 1
   assert_output_not_contains "$root_help" "Configuration keys" || return 1
 
-  for help_command in init config maurice mort follow list-plans restart-plan delete-plan; do
+  for help_command in init config maurice mort follow list-plans restart-plan delete-plan validate-plan; do
     case "$help_command" in
+      validate-plan)
+        help_purpose="Check a plan candidate before approval without changing repository state."
+        help_usage="lemurs validate-plan PLAN [--revision]"
+        ;;
       init)
         help_purpose="Initialize Lemurs in a Git repository."
         help_usage="lemurs init [--mort-mode MODE]"
@@ -3062,6 +3066,8 @@ test_maurice_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (src)" || return 1
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Maurice received a synthetic visible prompt" || return 1
   assert_contains "$MOCK_LOG" "developer_instructions=" || return 1
+  assert_contains "$MOCK_LOG" "validate-plan instructed" || return 1
+  assert_contains "$MOCK_LOG" "Correct reported errors and rerun after any content changes" || return 1
   assert_contains "$MOCK_LOG" "plan name is only an identifier" || return 1
   assert_contains "$MOCK_LOG" "refer to yourself as Maurice" || return 1
   assert_contains "$MOCK_LOG" "This naming rule applies only to you" || return 1
@@ -3340,6 +3346,150 @@ test_task_header_contract_and_activation_validation() {
   assert_contains "$TEST_REPO/.lemurs/plans/header-id/plan.md" "### T01 [pending]" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/header-status/plan.md" "### T001 [ready]" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/header-empty/plan.md" "### T001 [pending]" || return 1
+}
+
+test_plan_field_preflight() {
+  new_repo "plan field preflight"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan preflight 2026-07-17T12:00:00Z
+  local candidate="$TEST_REPO/.lemurs/plans/preflight/plan.md"
+  local baseline="$TEST_HOME/preflight-base" schema field style output before provider_before defect
+  cp "$candidate" "$baseline"
+  for schema in 2 3; do
+    for field in Change 'Done when' Verify; do
+      for style in inline nested both missing whitespace empty field task section; do
+        awk -v schema="$schema" -v field="$field" -v style="$style" '
+          /^lemurs:/ { print "lemurs: " schema; next }
+          /^status:/ { print "status: draft"; next }
+          index($0, "- " field ":") == 1 {
+            if (style == "inline") { print; next }
+            if (style == "both") print $0
+            else if (style != "missing") print "- " field ":   "
+            if (style == "nested" || style == "both") {
+              print "  - Run the integration tests."
+              print "  - Confirm the regression test fails before the fix."
+              print "  - Inspect the diff."
+            }
+            if (style == "empty") print "  -   "
+            if (style == "field") print "- Notes: unrelated field\n  - Unrelated content."
+            if (style == "task") print "### T002 [pending] Other task\n  - Unrelated content."
+            if (style == "section") print "## Other section\n  - Unrelated content."
+            next
+          }
+          { print }
+        ' "$baseline" >"$candidate"
+        before=$(lemurs_state_snapshot)
+        provider_before=$(cat "$MOCK_LOG")
+        if output=$(HOME="$TEST_HOME" "$LEMURS" validate-plan preflight 2>&1); then
+          case "$style" in inline|nested|both) ;; *) fail "accepted $schema $field $style"; return 1 ;; esac
+        else
+          case "$style" in
+            inline|nested|both) fail "$schema $field $style: $output"; return 1 ;;
+            missing) assert_output_contains "$output" "T001 is missing $field" || return 1 ;;
+            *) assert_output_contains "$output" "T001 $field needs non-empty" || return 1 ;;
+          esac
+        fi
+        assert_equals "$(lemurs_state_snapshot)" "$before" || return 1
+        assert_equals "$(cat "$MOCK_LOG")" "$provider_before" || return 1
+      done
+    done
+  done
+
+  for defect in questions timestamp duplicate status completed approach; do
+    awk -v defect="$defect" '
+      /^status:/ { print "status: " (defect == "completed" ? "completed" : defect == "status" ? "broken" : "draft"); next }
+      /^updated:/ && defect == "timestamp" { print "updated: not-a-date"; next }
+      /^name:/ && defect == "duplicate" { print }
+      /^- Approach:/ && defect == "approach" { print "- Approach: inline only"; skip = 1; next }
+      skip && /^  / { next }
+      { skip = 0; print }
+      END { if (defect == "questions") print "## Open Questions\n- Unresolved?" }
+    ' "$baseline" >"$candidate"
+    if HOME="$TEST_HOME" "$LEMURS" validate-plan preflight >/dev/null 2>&1; then
+      fail "preflight accepted $defect"; return 1
+    fi
+  done
+  sed -e 's/status: active/status: completed/' -e 's/\[pending\]/[done]/' "$baseline" >"$candidate"
+  HOME="$TEST_HOME" "$LEMURS" validate-plan preflight >/dev/null || return 1
+  cp "$baseline" "$candidate"
+  if HOME="$TEST_HOME" "$LEMURS" validate-plan preflight --revision >/dev/null 2>&1; then
+    fail "missing revision fell back to plan.md"; return 1
+  fi
+  sed 's/status: active/status: draft/' "$baseline" >"${candidate%/*}/revision.md"
+  # Independent schema 2 must not even invoke Python; locks are read-only too.
+  mkdir -p "$TEST_HOME/no-python" "$TEST_REPO/.lemurs/.locks/plans/preflight"
+  printf '%s\n' '#!/bin/sh' 'echo invoked >>"$MOCK_LOG"' 'exit 99' >"$TEST_HOME/no-python/python3"
+  chmod +x "$TEST_HOME/no-python/python3"
+  printf '%s\n' "$$" >"$TEST_REPO/.lemurs/.locks/plans/preflight/pid"
+  before=$(lemurs_state_snapshot)
+  provider_before=$(cat "$MOCK_LOG")
+  env PATH="$TEST_HOME/no-python:$PATH" HOME="$TEST_HOME" "$LEMURS" validate-plan preflight --revision >/dev/null || return 1
+  assert_equals "$(lemurs_state_snapshot)" "$before" || return 1
+  assert_equals "$(cat "$MOCK_LOG")" "$provider_before" || return 1
+  printf '\n- Requires:\n  - backend/0123456789abcdef0123456789abcdef/source/api@1 reviewed\n' >>"${candidate%/*}/revision.md"
+  before=$(lemurs_state_snapshot)
+  output=$(HOME="$TEST_HOME" "$LEMURS" validate-plan preflight --revision) || return 1
+  assert_output_contains "$output" 'prospective schema 3' || return 1
+  assert_equals "$(lemurs_state_snapshot)" "$before" || return 1
+  printf '\n## Open Questions\n- Unresolved?\n' >>"${candidate%/*}/revision.md"
+  if HOME="$TEST_HOME" "$LEMURS" validate-plan preflight --revision >/dev/null 2>&1; then
+    fail "accepted unresolved revision"; return 1
+  fi
+  for name in ../preflight missing; do
+    if HOME="$TEST_HOME" "$LEMURS" validate-plan "$name" >/dev/null 2>&1; then
+      fail "accepted unsafe or missing plan"; return 1
+    fi
+  done
+  for component in "$candidate" "${candidate%/*}" "$TEST_REPO/.lemurs/plans" "$TEST_REPO/.lemurs"; do
+    mv "$component" "$component.saved"
+    ln -s "$component.saved" "$component"
+    output=$(HOME="$TEST_HOME" "$LEMURS" validate-plan preflight 2>&1)
+    local result=$?
+    rm "$component"
+    mv "$component.saved" "$component"
+    [ "$result" -ne 0 ] || { fail "accepted symlink $component"; return 1; }
+    assert_output_contains "$output" 'symlinked plan storage' || return 1
+  done
+  cd "$TEST_HOME" || return 1
+  HOME="$TEST_HOME" "$LEMURS" validate-plan --help >/dev/null || return 1
+}
+
+test_plan_field_activation() {
+  new_repo "plan field activation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan template 2026-07-17T12:00:00Z
+  local schema mode name file output
+  for schema in 2 3; do
+    for mode in nested empty; do
+      name="fields-$schema-$mode"
+      mkdir -p "$TEST_REPO/.lemurs/plans/$name"
+      file="$TEST_REPO/.lemurs/plans/$name/plan.md"
+      awk -v schema="$schema" -v name="$name" -v mode="$mode" '
+        /^lemurs:/ { print "lemurs: " schema; next }
+        /^name:/ { print "name: " name; next }
+        /^status:/ { print "status: draft"; next }
+        /^- (Change|Done when|Verify):/ {
+          sub(/:.*/, ":")
+          print
+          if (mode == "nested") print "  - Concrete task content."
+          else print "  -   "
+          next
+        }
+        { print }
+      ' "$TEST_REPO/.lemurs/plans/template/plan.md" >"$file"
+      if output=$(env HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice "$name" 2>&1); then
+        [ "$mode" = nested ] || { fail "activation accepted empty fields"; return 1; }
+        assert_contains "$file" 'status: active' || return 1
+      else
+        [ "$mode" = empty ] || { fail "$output"; return 1; }
+        assert_contains "$file" 'status: draft' || return 1
+        assert_output_contains "$output" 'T001 Verify needs non-empty' || return 1
+        [ ! -e "${file%/*}/history/activation.md" ] || return 1
+      fi
+    done
+  done
 }
 
 test_schema3_approach_contract_and_execution_prompts() {
@@ -5652,6 +5802,7 @@ test_revision_candidates_and_single_approval() {
   revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice normalized-revision) || return 1
   assert_contains "$plan_dir/plan.md" "status: active" || return 1
   assert_contains "$plan_dir/revision.md" "status: draft" || return 1
+  assert_contains "$MOCK_LOG" 'validate-plan normalized-revision --revision' || return 1
   assert_output_not_contains "$revision_output" "Approve" || return 1
 
   approved_output=$(env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice retained-draft) || return 1
@@ -5785,6 +5936,16 @@ test_maurice_meetings_lock_only_their_plan() {
   assert_dir "$TEST_REPO/.lemurs/.locks/plans/meeting-one" || return 1
   assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.locks/plans/meeting-one/pid")" "$maurice_pid" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Maurice claimed the repository execution lock" || return 1
+
+  local preflight_before preflight_providers preflight_output
+  preflight_before=$(lemurs_state_snapshot)
+  preflight_providers=$(cat "$MOCK_LOG")
+  if preflight_output=$(HOME="$TEST_HOME" "$LEMURS" validate-plan meeting-one 2>&1); then
+    fail "unfinished meeting passed preflight"; return 1
+  fi
+  assert_output_contains "$preflight_output" 'active plans may not contain Open Questions' || return 1
+  assert_equals "$(lemurs_state_snapshot)" "$preflight_before" || return 1
+  assert_equals "$(cat "$MOCK_LOG")" "$preflight_providers" || return 1
 
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new meeting-two >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/meeting-two/plan.md" "status: draft" || return 1
@@ -6191,6 +6352,7 @@ test_maurice_followup_selection_complexity_and_prompt() {
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice follow-root --follow-up \
     --model follow/model --reasoning-effort high >/dev/null || return 1
   child_dir="$TEST_REPO/.lemurs/plans/follow-root-followup-2"
+  assert_contains "$MOCK_LOG" 'validate-plan follow-root-followup-2' || return 1
   assert_contains "$child_dir/plan.md" 'status: draft' || return 1
   assert_contains "$child_dir/plan.md" 'task_complexity: high' || return 1
   assert_contains "$child_dir/history/origin-candidate.md" 'root_plan: follow-root' || return 1
@@ -6691,6 +6853,7 @@ test_review_loop_replan_growth_and_candidate_review() {
   replanned_dir="$TEST_REPO/.lemurs/plans/replanned"
   assert_contains "$replanned_dir/plan.md" 'status: completed' || return 1
   assert_contains "$replanned_dir/plan.md" '### T002 [done] Close the reviewed acceptance gap' || return 1
+  assert_contains "$MOCK_LOG" 'validate-plan replanned --revision' || return 1
   assert_contains "$MOCK_LOG" '--- Review-driven Maurice replan ---' || return 1
   assert_contains "$MOCK_LOG" '--- Julien plan revision review ---' || return 1
   find "$replanned_dir/history/revisions" -type f -name 'proposal-2.md' | grep -q . || return 1
@@ -6965,6 +7128,8 @@ run_test "private repository guidance is idempotent, ordered, shared by every ro
 run_test "interactive private repository guidance changes require post-session confirmation" test_interactive_private_instructions_confirmation
 run_test "autonomous roles always restore private repository guidance changes" test_autonomous_private_instructions_restoration
 run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
+run_test "plan field activation accepts nested fields and rejects empty fields" test_plan_field_activation
+run_test "plan field preflight accepts nested content and rejects invalid candidates without writes" test_plan_field_preflight
 run_test "schema-3 approaches validate and reach direct Mort and Julien prompts" test_schema3_approach_contract_and_execution_prompts
 run_test "current-contract cutoff rejects old plans before mutation or provider launch" test_current_contract_rejections_before_execution
 run_test "Claude Maurice uses Auto permissions and hidden guidance without a synthetic prompt" test_claude_starts_maurice_without_synthetic_prompt

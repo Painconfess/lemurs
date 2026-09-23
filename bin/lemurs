@@ -122,6 +122,7 @@ Commands:
   maurice      Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
   follow       Follow autonomous Mort runs and their reviews.
+  validate-plan Check a plan candidate before approval (read-only).
   list-plans   List plans and optionally filter them by status.
   restart-plan Restart an active or completed plan with fresh task state.
   delete-plan  Permanently delete a plan and its retained data.
@@ -131,6 +132,34 @@ Global options:
   -V, --version  Show the Lemurs version.
 
 Run 'lemurs COMMAND --help' for detailed command help.
+EOF
+}
+
+help_validate_plan() {
+  cat <<'EOF'
+Check a plan candidate before approval without changing repository state.
+
+Usage:
+  lemurs validate-plan PLAN [--revision]
+
+Arguments:
+  PLAN          Existing plan name.
+
+Options:
+  --revision    Select revision.md explicitly (no fallback).
+  -h, --help    Show this help.
+
+Accepted values and defaults:
+  PLAN uses ASCII letters, digits, and interior hyphens.
+  Validate plan.md by default.
+Drafts are checked as prospective active plans; completed-plan checks remain.
+Preview Lemurs-owned schema normalization, including schema-2 coordination.
+No locks or providers are used. Success does not approve or activate a plan;
+final activation, revision safety, lineage, and Julien checks remain authoritative.
+
+Examples:
+  lemurs validate-plan registration
+  lemurs validate-plan registration --revision
 EOF
 }
 
@@ -548,6 +577,7 @@ EOF
 
 command_help() {
   case "$1" in
+    validate-plan) help_validate_plan ;;
     init) help_init ;;
     config) help_config ;;
     messages) help_messages ;;
@@ -1963,11 +1993,17 @@ validate_active_plan() {
     }
     function finish_task() {
       if (!in_task) return
-      if (!task_change) problem(task_id " is missing Change")
+      check_field("Change")
       if (!task_approach) problem(task_id " is missing Approach")
       else if (!task_approach_item) problem(task_id " Approach needs at least one non-empty nested item")
-      if (!task_done) problem(task_id " is missing Done when")
-      if (!task_verify) problem(task_id " is missing Verify")
+      check_field("Done when")
+      check_field("Verify")
+      in_task = 0
+      field = ""
+    }
+    function check_field(name) {
+      if (!field_seen[name]) problem(task_id " is missing " name)
+      else if (!field_content[name]) problem(task_id " " name " needs non-empty inline text or a nested item")
     }
     NR == 1 {
       if ($0 != "---") problem("frontmatter must begin on line 1")
@@ -1990,7 +2026,7 @@ validate_active_plan() {
     $0 == "## Acceptance Criteria" { finish_task(); section = "acceptance"; acceptance = 1; next }
     $0 == "## Scope" { finish_task(); section = "scope"; scope = 1; next }
     $0 == "## Decisions" { finish_task(); section = "decisions"; decisions = 1; next }
-    $0 == "## Open Questions" { open_questions = 1; section = "questions"; next }
+    $0 == "## Open Questions" { finish_task(); open_questions = 1; section = "questions"; next }
     $0 == "## Tasks" { finish_task(); section = "tasks"; tasks_heading = 1; next }
     /^##([[:space:]]|$)/ { finish_task(); section = "other"; next }
     section == "goal" && $0 !~ /^[[:space:]]*$/ { goal_text = 1 }
@@ -2017,9 +2053,29 @@ validate_active_plan() {
       if (plan_status == "completed" && task_state != "done") problem("completed plan contains unfinished task " task_id)
       task_count++
       in_task = 1
-      task_change = task_approach = task_approach_item = in_approach = task_done = task_verify = 0
+      task_approach = task_approach_item = in_approach = 0
+      field = ""
+      for (key in field_seen) delete field_seen[key]
+      for (key in field_content) delete field_content[key]
       next
     }
+    in_task && /^-[[:space:]]/ { field = "" }
+    in_task && /^-[[:space:]]*(Change|Done when|Verify):/ {
+      field = $0
+      sub(/^-[[:space:]]*/, "", field)
+      sub(/:.*/, "", field)
+      field_seen[field] = 1
+      value = $0
+      sub(/^[^:]*:/, "", value)
+      if (value ~ /[^[:space:]]/) field_content[field] = 1
+      in_approach = 0
+      next
+    }
+    in_task && field != "" && /^[[:space:]][[:space:]][[:space:]]*-([[:space:]]|$)/ {
+      if ($0 ~ /^[[:space:]][[:space:]][[:space:]]*-[[:space:]]+[^[:space:]]/) field_content[field] = 1
+      next
+    }
+    in_task && field != "" && !/^[[:space:]]*$/ { field = "" }
     in_task && /^-[[:space:]]*Approach:[[:space:]]*$/ {
       task_approach = 1
       in_approach = 1
@@ -2032,9 +2088,6 @@ validate_active_plan() {
       next
     }
     in_task && in_approach { in_approach = 0 }
-    in_task && $0 ~ /^-[[:space:]]*Change:[[:space:]]+./ { task_change = 1 }
-    in_task && $0 ~ /^-[[:space:]]*Done when:[[:space:]]+./ { task_done = 1 }
-    in_task && $0 ~ /^-[[:space:]]*Verify:[[:space:]]+./ { task_verify = 1 }
     END {
       finish_task()
       if (!front_closed) problem("frontmatter is not closed")
@@ -2051,6 +2104,65 @@ validate_active_plan() {
       exit invalid ? 1 : 0
     }
   ' "$candidate"
+}
+
+# Isolate preview metadata and temporary cleanup from the calling shell.
+cmd_validate_plan() (
+  local name="" selected=plan.md path component preview effective_schema
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) help_validate_plan; return ;;
+      --revision) [ "$selected" = plan.md ] || die "--revision specified twice"; selected=revision.md ;;
+      --*) die "unknown validate-plan option: $1" ;;
+      *) [ -z "$name" ] || die "only one plan may be selected"; name=$1 ;;
+    esac
+    shift
+  done
+  validate_plan_name "$name"
+  require_initialized
+  path="$ROOT/.lemurs/plans/$name/$selected"
+  for component in "$ROOT/.lemurs" "$ROOT/.lemurs/plans" "$ROOT/.lemurs/plans/$name" "$path"; do
+    [ ! -L "$component" ] || die "symlinked plan storage is not supported: $component"
+  done
+  [ -f "$path" ] || die "missing candidate: $path"
+  effective_schema=$(plan_schema "$path")
+  if [ "$effective_schema" = 2 ]; then
+    if has_coordination "$path"; then
+      effective_schema=3
+    elif [ "$selected" = revision.md ]; then
+      [ ! -L "$ROOT/.lemurs/plans/$name/plan.md" ] || die "symlinked plan storage is not supported: plan.md"
+      if [ -f "$ROOT/.lemurs/plans/$name/plan.md" ] &&
+         [ "$(plan_schema "$ROOT/.lemurs/plans/$name/plan.md")" = 3 ]; then
+        effective_schema=3
+      fi
+    fi
+  fi
+  preview=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-preflight.XXXXXX") || die "cannot create validation preview"
+  trap 'rm -rf "$preview"' EXIT
+  trap 'exit 130' HUP INT TERM
+  # Coordination structural validation uses only this isolated candidate.
+  ROOT=$(CDPATH= cd -- "$preview" && pwd -P)
+  awk -v schema="$effective_schema" '
+    NR == 1 { front = ($0 == "---"); print; next }
+    front && /^---$/ { front = 0 }
+    front && /^lemurs:/ { print "lemurs: " schema; next }
+    front && /^status:[[:space:]]*draft$/ { print "status: active"; next }
+    { print }
+  ' "$path" >"$ROOT/$selected" || die "cannot prepare validation preview"
+  validate_active_plan "$ROOT/$selected" "$name" || return 1
+  say "Plan validation passed: $name/$selected (prospective schema $effective_schema). No approval or activation performed."
+)
+
+append_plan_preflight_prompt() {
+  local name=$1 candidate_file=$2 command
+  printf -v command '%q validate-plan %q' "$SCRIPT_DIR/$(basename -- "$0")" "$name"
+  [ "${candidate_file##*/}" != revision.md ] || command="$command --revision"
+  PROMPT="$PROMPT
+
+--- Candidate preflight ---
+Once consequential questions are resolved, remove the Open Questions section, keep draft status, and run this exact read-only command before requesting approval or submitting a proposal:
+$command
+Correct reported errors and rerun after any content changes. Unfinished drafts remain saveable. Preflight does not approve or activate anything; final activation, revision-safety, lineage, and Julien checks remain authoritative. Claim activation only after Lemurs completes it."
 }
 
 validate_draft_identity() {
@@ -5691,6 +5803,7 @@ $(sed -n '1,$p' "$meeting_file")
 ${maurice_escalation_evidence}
 
 This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Lemurs upgrades schema-2 candidates when you declare coordination; never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+  append_plan_preflight_prompt "$maurice_plan" "$meeting_file"
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
@@ -6635,6 +6748,7 @@ End with exactly these three single-line fields:
 LEMURS_REPLAN: proposed|escalate
 LEMURS_SUMMARY: concise revision summary
 LEMURS_DETAILS: exact user decision required for escalation, or none"
+  append_plan_preflight_prompt "$mort_plan" "$replan_candidate"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-replan.XXXXXX") || die "cannot create Maurice output capture"
   run_lifecycle "Maurice replan started: ${replan_task:-goal}"
   run_lifecycle "Maurice session started: $mort_maurice_agent (model: $mort_maurice_model_display, reasoning effort: $mort_maurice_effort_display)"
@@ -8015,7 +8129,7 @@ main() {
     esac
   fi
   case "$command_name" in
-    init|config|retro|maurice|mort|follow|list-plans|restart-plan|delete-plan|messages)
+    init|config|retro|maurice|mort|follow|list-plans|restart-plan|delete-plan|messages|validate-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -8027,6 +8141,7 @@ main() {
   case "$command_name" in
     --version|-V) say "lemurs $LEMURS_VERSION" ;;
     --help|-h|help|"") usage ;;
+    validate-plan) shift; cmd_validate_plan "$@" ;;
     init) shift; cmd_init "$@" ;;
     config) shift; cmd_config "$@" ;;
     messages) shift; cmd_messages "$@" ;;
