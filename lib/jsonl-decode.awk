@@ -406,6 +406,7 @@ function codex_quota(info,    code,message) {
   if (type == "turn.failed") emit_text("final", text)
 
   status = json_top_string($0, "status")
+  if (type == "result" && (json_top_string($0, "is_error", 1) == "true" || subtype ~ /^error/)) status = "failed"
   if (status == "" && type == "turn.completed") status = "success"
   if (status == "" && type == "turn.failed") status = "failed"
   if (status == "" && type == "error") status = "failed"

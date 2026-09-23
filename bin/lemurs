@@ -118,6 +118,7 @@ Commands:
   init         Initialize Lemurs in a Git repository.
   config       Show, get, or set Lemurs configuration.
   messages     Exchange durable, role-addressed project messages.
+  retro        Discuss selected plans with Mort, Julien, and Maurice.
   maurice      Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
   follow       Follow autonomous Mort runs and their reviews.
@@ -550,6 +551,7 @@ command_help() {
     init) help_init ;;
     config) help_config ;;
     messages) help_messages ;;
+    retro) help_retro ;;
     maurice) help_maurice ;;
     mort) help_mort ;;
     follow) help_follow ;;
@@ -1107,6 +1109,7 @@ render_run_events() {
 }
 
 signal_exit() {
+  cleanup_team_retro
   cleanup_meeting_schema
   cleanup_follow
   cleanup_mort
@@ -1120,7 +1123,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'cleanup_team_retro; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -3902,6 +3905,7 @@ normalize_autonomous_session() {
   SESSION_ELAPSED_SECONDS=$((finish_epoch - start_epoch))
   SESSION_STATUS=$cli_status
   SESSION_FINAL_RESPONSE=""
+  SESSION_DECODED_FINAL=0
   SESSION_INPUT_TOKENS=unavailable
   SESSION_CACHED_INPUT_TOKENS=unavailable
   SESSION_OUTPUT_TOKENS=unavailable
@@ -3915,6 +3919,7 @@ normalize_autonomous_session() {
         [ -n "$record_value" ] && printf '%b\n' "$record_value" >>"$normalized_output"
         ;;
       final)
+        SESSION_DECODED_FINAL=1
         SESSION_FINAL_RESPONSE=$(printf '%b' "$record_value")
         ;;
       status)
@@ -3952,7 +3957,7 @@ normalize_autonomous_session() {
         ;;
     esac
   done <"$decoded_file"
-  if [ -z "$SESSION_FINAL_RESPONSE" ]; then
+  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ]; then
     SESSION_FINAL_RESPONSE=$(sed -n '1,$p' "$raw_stdout")
   fi
   if [ -n "$SESSION_FINAL_RESPONSE" ]; then
@@ -4155,7 +4160,7 @@ run_autonomous_role_agent() {
   append_launch_permissions "$quota_role" "$1" autonomous
   original_prompt=$PROMPT
   JULIEN_INTEGRITY_DIAGNOSTIC=""
-  if [ "$quota_role" = Julien ]; then
+  if { [ "$quota_role" = Julien ] || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
     review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
     review_roots=("$ROOT")
     split_writable_roots "$ROLE_WRITABLE_ROOTS"
@@ -4175,7 +4180,7 @@ run_autonomous_role_agent() {
     SESSION_QUOTA_RESET=""
     SESSION_STARTED_AT=""
     protect_private_instructions || return 1
-    if [ "$quota_role" = Julien ]; then
+    if { [ "$quota_role" = Julien ] || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
       review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-julien-integrity.XXXXXX") || return 1
       review_snapshot=$(CDPATH= cd -- "$review_snapshot" && pwd -P) || return 1
       if [ -n "$COORDINATION_PLAN" ]; then
@@ -4196,7 +4201,7 @@ run_autonomous_role_agent() {
     fi
     run_autonomous_role_agent_unprotected "$@"
     private_agent_status=$?
-    if [ "$quota_role" = Julien ]; then
+    if { [ "$quota_role" = Julien ] || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
       if { [ -n "$COORDINATION_PLAN" ] && ! coordination audit "$COORDINATION_PLAN" "$review_snapshot/mailbox.json" 2>>"$review_snapshot/diagnostic"; } ||
          ! capture_julien_state "$review_snapshot/after" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
          ! diff -ru "$review_snapshot/before" "$review_snapshot/after" >>"$review_snapshot/diagnostic" || \
@@ -4221,6 +4226,7 @@ run_autonomous_role_agent() {
     fi
     forget_private_instructions_snapshot
     [ "$private_agent_status" -ne 130 ] && [ "${mort_interrupted:-0}" -eq 0 ] || break
+    [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ] || break
     [ -n "$SESSION_QUOTA_RESET" ] || break
     wait_for_provider_quota "$quota_role" "$1"
     private_agent_status=$?
@@ -7834,6 +7840,173 @@ write_followup_origin_candidate() {
 }
 
 
+help_retro() {
+  cat <<'EOF'
+Usage: lemurs retro [PLAN...]
+       lemurs retro --list
+       lemurs retro --resume ID
+
+Discuss selected current draft, active, or completed plans with Mort, Julien,
+and Maurice. Without names, choose multiple plans by number. Blocked work is
+included. Each role uses its configured provider, model, and reasoning effort.
+Ordinary messages address Maurice; @mort, @julien, @maurice, and @all select
+participants. /retry continues an unfinished turn. /finish previews a report
+and asks for approval. /quit, EOF, or interruption retains a resumable draft.
+Approved commitments carry forward repository-wide; no plans are executed.
+Requires Python 3. Existing `lemurs maurice PLAN --retro` is unchanged.
+EOF
+}
+
+team_retro() {
+  python3 "$(lemurs_lib_dir)/retro.py" "$ROOT" "$@"
+}
+
+cleanup_team_retro() {
+  [ -z "${TEAM_RETRO_TEMP:-}" ] || rm -rf "$TEAM_RETRO_TEMP"
+  TEAM_RETRO_TEMP=""
+}
+
+team_retro_turns() {
+  local participant agent model effort result context
+  while :; do
+    participant=$(team_retro next "$retro_id") || return 1
+    [ -n "$participant" ] || return 0
+    resolve_setting "${participant}_agent" ""
+    agent=$RESOLVED_VALUE
+    require_role_agent "${participant}_agent" "$agent"
+    resolve_setting "${participant}_model" ""
+    model=$RESOLVED_VALUE
+    resolve_setting "${participant}_reasoning_effort" ""
+    effort=$RESOLVED_VALUE
+    resolve_autonomous_role_runtime "$agent" "$model" "$effort"
+    PROMPT=""
+    append_repository_instructions "$agent"
+    append_private_repository_instructions
+    append_repository_knowledge julien
+    append_file_to_prompt 'Lemurs team retrospective instructions' "$(instruction_dir)/team-retro.md"
+    context=$(team_retro context "$retro_id") || return 1
+    PROMPT="$PROMPT
+
+--- Team retrospective participant: $participant ---
+$context"
+    say "${participant}: ($agent; model: $ROLE_MODEL_DISPLAY; reasoning effort: $ROLE_EFFORT_DISPLAY)"
+    SESSION_FINAL_RESPONSE=""
+    SESSION_DECODED_FINAL=0
+    # All participants use the existing read-only Julien integrity contract.
+    run_autonomous_role_agent "$participant" "$ROOT/.lemurs/plans" "$agent" \
+      "$TEAM_RETRO_TEMP/output" "$model" "$ROLE_LAUNCH_EFFORT" </dev/null
+    result=$?
+    if [ -n "$JULIEN_INTEGRITY_DIAGNOSTIC" ]; then
+      die "$participant: $JULIEN_INTEGRITY_DIAGNOSTIC Draft retained: $retro_id"
+    fi
+    case "$SESSION_STATUS" in success|0) ;; *) result=1 ;; esac
+    if [ "$result" -ne 0 ] || [ "$SESSION_DECODED_FINAL" -ne 1 ] || [ -z "$SESSION_FINAL_RESPONSE" ]; then
+      warn "$participant failed; completed replies retained. Use /retry or --resume $retro_id."
+      return 1
+    fi
+    if ! printf '%s\n' "$SESSION_FINAL_RESPONSE" | team_retro reply "$retro_id" "$participant"; then
+      warn "$participant returned an invalid report; use /retry."
+      return 1
+    fi
+  done
+}
+
+cmd_retro() {
+  require_initialized
+  command -v python3 >/dev/null 2>&1 || die "team retrospectives require Python 3"
+  local retro_id="" retro_plan retro_line retro_preview retro_choice retro_item
+  local TEAM_RETRO_ACTIVE=1
+  reset_run_totals
+  local -a retro_plans retro_choices retro_numbers
+  retro_plans=()
+  case "${1:-}" in
+    --list) [ "$#" -eq 1 ] || die "--list takes no plans"; team_retro list; return ;;
+    --resume)
+      [ "$#" -eq 2 ] || die "--resume requires one meeting ID"
+      retro_id=$2
+      retro_line=$(team_retro plans "$retro_id") || return 1
+      while IFS= read -r retro_plan; do retro_plans+=("$retro_plan"); done <<<"$retro_line"
+      ;;
+    *)
+      if [ "$#" -eq 0 ]; then
+        retro_choices=()
+        say 'Choose current plans (space-separated numbers; blocked tasks included):'
+        for retro_plan in "$ROOT/.lemurs/plans/"*; do
+          [ -f "$retro_plan/plan.md" ] || continue
+          retro_plan=${retro_plan##*/}
+          (validate_current_plan_contract "$ROOT/.lemurs/plans/$retro_plan" "$retro_plan") >/dev/null 2>&1 || continue
+          retro_choices+=("$retro_plan")
+          say "${#retro_choices[@]}) $retro_plan ($(plan_status "$ROOT/.lemurs/plans/$retro_plan/plan.md"))"
+        done
+        [ "${#retro_choices[@]}" -gt 0 ] || die "no current plans found"
+        IFS= read -r retro_line || return 0
+        read -r -a retro_numbers <<<"$retro_line"
+        for retro_choice in "${retro_numbers[@]}"; do
+          case "$retro_choice" in ''|*[!0-9]*) die "invalid plan choice" ;; esac
+          [ "${#retro_choice}" -le 6 ] || die "invalid plan choice"
+          retro_item=$((10#$retro_choice))
+          [ "$retro_item" -ge 1 ] && [ "$retro_item" -le "${#retro_choices[@]}" ] || die "invalid plan choice"
+          retro_plans+=("${retro_choices[$((retro_item - 1))]}")
+        done
+      else
+        retro_plans=("$@")
+      fi
+      ;;
+  esac
+  [ "${#retro_plans[@]}" -gt 0 ] || die "select at least one plan"
+  for retro_plan in "${retro_plans[@]}"; do validate_plan_name "$retro_plan"; done
+  retro_line=$(printf '%s\n' "${retro_plans[@]}" | LC_ALL=C sort -u)
+  [ "$(printf '%s\n' "$retro_line" | wc -l | tr -d ' ')" -eq "${#retro_plans[@]}" ] || die "select unique plans"
+  acquire_lock "$ROOT/.lemurs/.lock"
+  while IFS= read -r retro_plan; do acquire_plan_lock "$retro_plan"; done <<<"$retro_line"
+  for retro_plan in "${retro_plans[@]}"; do
+    require_current_plan_contract "$retro_plan"
+  done
+  # Validate every configured participant before creating state or launching any provider.
+  for retro_plan in mort julien maurice; do
+    resolve_setting "${retro_plan}_agent" ""
+    require_role_agent "${retro_plan}_agent" "$RESOLVED_VALUE"
+  done
+  TEAM_RETRO_TEMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-team-retro.XXXXXX") || die "cannot create session captures"
+  if [ -z "$retro_id" ]; then
+    retro_id=$(team_retro create "${retro_plans[@]}") || return 1
+  else
+    team_retro resume "$retro_id" || return 1
+  fi
+  say "Team retrospective: $retro_id"
+  say 'Use @mort, @julien, @maurice, @all; /finish, /retry, /quit.'
+  team_retro_turns || true
+  while :; do
+    retro_preview=$(team_retro proposal "$retro_id") || return 1
+    if [ -n "$retro_preview" ]; then
+      say "$retro_preview"
+      printf 'Approve this report and its commitments? [y/N] '
+      IFS= read -r retro_line || break
+      case "$retro_line" in
+        y|Y|yes|YES)
+          if team_retro approve "$retro_id"; then
+            say "Approved report: .lemurs/retrospectives/$retro_id/report.md"
+            return 0
+          fi
+          ;;
+        /quit) break ;;
+        *) team_retro reject "$retro_id" || return 1 ;;
+      esac
+    fi
+    printf 'retro> '
+    IFS= read -r retro_line || break
+    case "$retro_line" in
+      /quit) break ;;
+      /retry) team_retro_turns || true ;;
+      /finish) team_retro finish "$retro_id" && { team_retro_turns || true; } ;;
+      '') ;;
+      /*) warn "unknown command: $retro_line" ;;
+      *) printf '%s\n' "$retro_line" | team_retro enqueue "$retro_id" && { team_retro_turns || true; } ;;
+    esac
+  done
+  say "Draft retained; resume with: lemurs retro --resume $retro_id"
+}
+
 main() {
   command_name=${1:-}
   if [ "$command_name" = config ] && [ "${2:-}" = connect ]; then
@@ -7842,7 +8015,7 @@ main() {
     esac
   fi
   case "$command_name" in
-    init|config|maurice|mort|follow|list-plans|restart-plan|delete-plan|messages)
+    init|config|retro|maurice|mort|follow|list-plans|restart-plan|delete-plan|messages)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -7857,6 +8030,7 @@ main() {
     init) shift; cmd_init "$@" ;;
     config) shift; cmd_config "$@" ;;
     messages) shift; cmd_messages "$@" ;;
+    retro) shift; cmd_retro "$@" ;;
     maurice) shift; cmd_maurice "$@" ;;
     mort) shift; cmd_mort "$@" ;;
     follow) shift; require_initialized; cmd_follow "$@" ;;
