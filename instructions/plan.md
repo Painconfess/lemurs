@@ -55,7 +55,20 @@ Lemurs may restart an approved active or completed plan outside a Maurice meetin
 
 Acceptance criteria describe observable behavior or preserved engineering outcomes. Scope is brief and always includes both an `Includes` and an `Excludes` item. Decisions include rationale or a “do not” constraint only when it prevents likely drift.
 
-Tasks are cohesive objectives, not file inventories or arbitrary layer splits. Each task has non-empty `Change`, `Done when`, and `Verify` items. Every task, including a completed task, also has an `Approach` field with at least one non-empty nested list item. The approach identifies relevant components or interfaces and the implementation sequence, and records material data-flow, failure, compatibility, preservation, and testing details. Keep it concise and concrete rather than producing an exhaustive file inventory or line-level edit script.
+Tasks are cohesive objectives, not file inventories or arbitrary layer splits. Each task has non-empty `Change`, `Done when`, and `Verify` items. Each accepts inline text, nested bullets, or both, for example:
+
+```markdown
+- Verify:
+  - Run the integration tests.
+  - Confirm the regression test fails before the fix.
+  - Inspect the diff.
+```
+
+Whitespace and empty bullets do not count; content from another field, task, or section cannot satisfy a field. `Approach` still requires a non-empty nested bullet.
+
+Run `lemurs validate-plan PLAN` before approval, or `lemurs validate-plan PLAN --revision` to check exactly `revision.md`. This read-only structural preflight checks drafts as prospective active plans and previews Lemurs-owned schema normalization without changing files, status, or timestamps. Resolve questions and remove `Open Questions` first, retaining draft status. It uses no locks or providers and does not replace final activation, revision-safety, lineage, or Julien checks.
+
+Every task, including a completed task, also has an `Approach` field with at least one non-empty nested list item. The approach identifies relevant components or interfaces and the implementation sequence, and records material data-flow, failure, compatibility, preservation, and testing details. Keep it concise and concrete rather than producing an exhaustive file inventory or line-level edit script.
 
 Plan-level `Decisions` record choices shared across tasks. A task's `Approach` records how that specific objective will be implemented. File order is execution order. Task IDs remain stable, and completed task headers and bodies are immutable.
 
