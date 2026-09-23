@@ -48,7 +48,7 @@ install_file() {
 }
 
 install_file "$SCRIPT_DIR/bin/lemurs" "$BIN_DIR/lemurs" 755
-for instruction_name in maurice.md mort.md julien.md retrospective.md plan.md; do
+for instruction_name in maurice.md mort.md julien.md team-retro.md retrospective.md plan.md; do
   [ -f "$SCRIPT_DIR/instructions/$instruction_name" ] || die "instructions/$instruction_name is missing"
   install_file "$SCRIPT_DIR/instructions/$instruction_name" "$INSTRUCTION_DIR/$instruction_name" 644
 done
@@ -56,5 +56,7 @@ done
 install_file "$SCRIPT_DIR/lib/jsonl-decode.awk" "$LIB_DIR/jsonl-decode.awk" 644
 [ -f "$SCRIPT_DIR/lib/coordination.py" ] || die "lib/coordination.py is missing"
 install_file "$SCRIPT_DIR/lib/coordination.py" "$LIB_DIR/coordination.py" 644
+
+install_file "$SCRIPT_DIR/lib/retro.py" "$LIB_DIR/retro.py" 644
 
 printf 'Installed lemurs %s to %s\n' "$("$BIN_DIR/lemurs" --version | awk '{ print $2 }')" "$PREFIX"

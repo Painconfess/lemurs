@@ -306,6 +306,51 @@ case "$prompt" in
 esac
 mock_quota
 
+if [[ "$prompt" == *'--- Team retrospective participant:'* ]]; then
+  team_role=$(printf '%s\n' "$prompt" | sed -n 's/^--- Team retrospective participant: \(.*\) ---$/\1/p')
+  printf 'TEAM_ROLE=%s\n' "$team_role" >>"$MOCK_LOG"
+  mock_pause "team-$team_role"
+  if [ "${MOCK_TEAM_FAIL:-}" = "$team_role" ]; then
+    printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"FAILED_SECRET"}'
+    exit 0
+  fi
+  if [ "${MOCK_TEAM_RAW:-0}" = 1 ]; then
+    printf '%s\n' 'RAW_SECRET'
+    exit 0
+  fi
+  if [ -n "${MOCK_TEAM_MUTATE:-}" ]; then
+    printf '%s\n' changed >>"$MOCK_TEAM_MUTATE"
+  fi
+  export TEAM_PROMPT="$prompt" TEAM_ROLE="$team_role"
+  python3 - <<'TEAM'
+import json, os, re
+prompt = os.environ['TEAM_PROMPT']
+role = os.environ['TEAM_ROLE']
+reply = role + ' contribution: supported finding; uncertainty retained.'
+if 'Response mode: report' in prompt:
+    ident = re.search(r'^Meeting ID: (.*)$', prompt, re.M)[1]
+    actions = json.loads(re.search(r'^Current approved commitments: (.*)$', prompt, re.M)[1])
+    if not actions:
+        actions = [{'id': ident + '-A1', 'owner': 'team', 'action': 'Verify the retry boundary',
+                    'success_check': 'focused check passes', 'finding': 'F1', 'status': 'open'}]
+    if os.environ.get('MOCK_TEAM_DONE'):
+        actions[0]['status'] = 'done'
+        if os.environ.get('MOCK_TEAM_DONE') == 'evidence':
+            actions[0]['evidence'] = 'User reported focused check passed during this meeting.'
+    reply = json.dumps({'successes': ['Retained evidence'], 'uncertainties': ['Cause not established'],
+        'findings': [{'id': 'F1', 'incident': 'Retry friction', 'impact': 'Rework',
+                      'evidence': [{'kind': 'hypothesis', 'detail': 'Possible missed validation'}],
+                      'causal_chain': ['Detection may have been late; unconfirmed'],
+                      'root_causes': 'Unresolved', 'missing_evidence': ['Inspect initial failure'],
+                      'prevention': 'Check retry boundary'}], 'commitments': actions})
+    if os.environ.get('MOCK_TEAM_INVALID'):
+        reply = '{"findings": []}'
+print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'TOOL_SECRET'}}))
+print(json.dumps({'type': 'result', 'subtype': 'success', 'result': reply}))
+TEAM
+  exit 0
+fi
+
 mutate_repository_knowledge() {
   [ -n "${MOCK_KNOWLEDGE_ACTION:-}" ] || return 0
   knowledge_mock_role=mort
@@ -1474,6 +1519,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "config       Show, get, or set Lemurs configuration." || return 1
   assert_output_contains "$root_help" "maurice      Create, revise, or retrospect on a plan with a coding agent." || return 1
   assert_output_contains "$root_help" "mort         Execute remaining tasks in an active plan." || return 1
+  assert_output_contains "$("$LEMURS" retro --help)" "--resume ID" || return 1
   assert_output_not_contains "$root_help" "julien       " || return 1
   assert_output_contains "$root_help" "follow       Follow autonomous Mort runs and their reviews." || return 1
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
@@ -1609,6 +1655,9 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/instructions/retrospective.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
+  assert_file "$install_prefix/share/lemurs/lib/retro.py" || return 1
+  assert_file "$install_prefix/share/lemurs/instructions/team-retro.md" || return 1
+  assert_output_contains "$("$install_prefix/bin/lemurs" retro --help)" '/retry' || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
   assert_equals "$installed_version" "lemurs 2.1.1" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
@@ -6724,6 +6773,124 @@ test_review_loop_final_replan_and_escalation() {
   [ ! -e "$final_dir/history/completion.md" ] || fail "escalated final review wrote completion" || return 1
 }
 
+test_team_retro_discussion() {
+  new_repo team-retro-discussion
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan alpha || return 1
+  complete_plan beta || return 1
+  activate_plan excluded || return 1
+  mkdir -p .lemurs/plans/alpha/executions/1/runs .lemurs/plans/alpha/runs
+  printf 'ARCHIVED_SECRET\n' >.lemurs/plans/alpha/executions/1/runs/old.md
+  printf 'UNSELECTED_SECRET\n' >.lemurs/plans/excluded/runs/old.md
+  printf 'CURRENT_EVIDENCE\n' >.lemurs/plans/alpha/runs/current.md
+  sed 's/\[pending\]/[blocked]/' .lemurs/plans/alpha/plan.md >blocked.tmp
+  mv blocked.tmp .lemurs/plans/alpha/plan.md
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-model retro-model >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-reasoning-effort high >/dev/null || return 1
+  : >"$MOCK_LOG"
+  printf 'ordinary message\n@mort implementation\n@julien verification\n@maurice synthesis\n@all compare\n/quit\n' |
+    HOME="$TEST_HOME" "$LEMURS" retro beta alpha >output || return 1
+  retro_dir=$(find .lemurs/retrospectives -mindepth 1 -maxdepth 1 -type d)
+  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'mort julien maurice maurice mort julien maurice mort julien maurice ' || return 1
+  assert_contains "$MOCK_LOG" 'PROVIDER=claude' || return 1
+  assert_contains "$MOCK_LOG" '--model retro-model --effort high' || return 1
+  assert_contains "$MOCK_LOG" 'CURRENT_EVIDENCE' || return 1
+  assert_not_contains "$MOCK_LOG" 'ARCHIVED_SECRET' || return 1
+  assert_not_contains "$MOCK_LOG" 'UNSELECTED_SECRET' || return 1
+  assert_contains "$MOCK_LOG" 'mort contribution' || return 1
+  assert_contains "$MOCK_LOG" 'Five Whys' || return 1
+  assert_contains "$MOCK_LOG" 'never invent causes' || return 1
+  assert_contains "$retro_dir/discussion.md" 'ordinary message' || return 1
+  assert_not_contains "$retro_dir/discussion.md" 'TOOL_SECRET' || return 1
+  [ ! -d .lemurs/.lock ] || return 1
+  [ ! -d .lemurs/.locks/plans/alpha ] || return 1
+  : >"$MOCK_LOG"
+  if HOME="$TEST_HOME" "$LEMURS" retro alpha missing >/dev/null 2>&1; then return 1; fi
+  if HOME="$TEST_HOME" "$LEMURS" retro alpha alpha >/dev/null 2>&1; then return 1; fi
+  assert_not_contains "$MOCK_LOG" 'TEAM_ROLE=' || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new draft >/dev/null || return 1
+  printf '1 3\n/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro >chooser || return 1
+  assert_contains chooser 'draft (draft)' || return 1
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" retro --list)" 'draft' || return 1
+}
+
+test_team_retro_retry_reports() {
+  new_repo team-retro-reports
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan alpha || return 1
+  activate_plan beta || return 1
+  printf '/retry\n/quit\n' | HOME="$TEST_HOME" MOCK_TEAM_FAIL=julien "$LEMURS" retro alpha >output 2>&1 || return 1
+  retro_id=$(HOME="$TEST_HOME" "$LEMURS" retro --list | awk 'NR==1 {print $1}')
+  retro_dir=".lemurs/retrospectives/$retro_id"
+  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'mort julien julien ' || return 1
+  assert_not_contains "$retro_dir/discussion.md" 'FAILED_SECRET' || return 1
+  assert_contains output 'julien failed' || return 1
+  : >"$MOCK_LOG"
+  printf '/finish\nno\n/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >output || return 1
+  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'julien maurice maurice ' || return 1
+  assert_contains "$retro_dir/state.json" '"status": "draft"' || return 1
+  [ ! -f "$retro_dir/actions.json" ] || return 1
+  printf '/finish\nyes\n' | HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >output || return 1
+  assert_file "$retro_dir/report.md" || return 1
+  assert_file "$retro_dir/actions.json" || return 1
+  if HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >/dev/null 2>&1; then return 1; fi
+  : >"$MOCK_LOG"
+  printf '/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro beta >/dev/null || return 1
+  next_id=$(HOME="$TEST_HOME" "$LEMURS" retro --list | awk '$2=="draft" {print $1}')
+  assert_contains "$MOCK_LOG" "$retro_id-A1" || return 1
+  printf '/finish\n/quit\n' | HOME="$TEST_HOME" MOCK_TEAM_DONE=missing "$LEMURS" retro --resume "$next_id" >output 2>&1 || return 1
+  assert_contains output 'missing evidence' || return 1
+  printf 'yes\n' | HOME="$TEST_HOME" MOCK_TEAM_DONE=evidence "$LEMURS" retro --resume "$next_id" >output || return 1
+  assert_contains ".lemurs/retrospectives/$next_id/actions.json" '"status": "done"' || return 1
+  python3 "$PROJECT_DIR/tests/retro.py" "$PROJECT_DIR/lib/retro.py" "$TEST_REPO" "$retro_id" "$next_id" || return 1
+}
+
+test_team_retro_integrity() {
+  new_repo team-retro-integrity
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan alpha || return 1
+  prepare_commit_repo || return 1
+  printf '/quit\n' | HOME="$TEST_HOME" MOCK_TEAM_RAW=1 "$LEMURS" retro alpha >output 2>&1 || return 1
+  retro_id=$(HOME="$TEST_HOME" "$LEMURS" retro --list | awk 'NR==1 {print $1}')
+  assert_not_contains ".lemurs/retrospectives/$retro_id/discussion.md" 'RAW_SECRET' || return 1
+  printf 'later drift\n' >new-file
+  printf '/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >output || return 1
+  assert_contains output 'Later repository drift: yes' || return 1
+  if printf '/quit\n' | HOME="$TEST_HOME" MOCK_TEAM_MUTATE="$TEST_REPO/new-file" "$LEMURS" retro alpha >output 2>&1; then
+    fail 'team retro allowed repository mutation'; return 1
+  fi
+  assert_contains output 'Protected repository' || return 1
+  [ ! -d .lemurs/.lock ] || return 1
+  if printf '/quit\n' | HOME="$TEST_HOME" MOCK_TEAM_MUTATE="$TEST_REPO/.lemurs/retrospectives/$retro_id/discussion.md" "$LEMURS" retro alpha >output 2>&1; then
+    fail 'team retro allowed meeting mutation'; return 1
+  fi
+  ready="$TEST_TMP/team-ready"
+  release="$TEST_TMP/team-release"
+  HOME="$TEST_HOME" MOCK_WAIT_ROLE=team-mort MOCK_READY_FILE="$ready" MOCK_RELEASE_FILE="$release" \
+    "$LEMURS" retro alpha </dev/null >output 2>&1 &
+  retro_pid=$!
+  for attempt in $(seq 1 100); do [ ! -f "$ready" ] || break; sleep 0.1; done
+  [ -f "$ready" ] || { kill "$retro_pid"; return 1; }
+  if HOME="$TEST_HOME" "$LEMURS" retro alpha </dev/null >contention 2>&1; then
+    kill "$retro_pid"; return 1
+  fi
+  assert_contains contention 'state is locked' || return 1
+  kill -TERM "$retro_pid"
+  touch "$release"
+  wait "$retro_pid" && return 1
+  [ ! -d .lemurs/.lock ] || return 1
+  [ ! -d .lemurs/.locks/plans/alpha ] || return 1
+  mkdir -p .lemurs/.locks/plans/alpha
+  printf '%s\n' "$$" >.lemurs/.locks/plans/alpha/pid
+  if HOME="$TEST_HOME" "$LEMURS" retro alpha </dev/null >contention 2>&1; then return 1; fi
+  assert_contains contention "plan 'alpha' is locked" || return 1
+  [ ! -d .lemurs/.lock ]
+}
+
 run_test() {
   test_name=$1
   shift
@@ -6762,6 +6929,9 @@ run_test "coordination integrity permits messages and protects immutable evidenc
 run_test "coordination schema defaults upgrades and provider ownership" test_coordination schema_defaults
 run_test "coordination schema compatibility and missing essential context" test_coordination compatibility
 
+run_test "team retro multi-plan discussion selection and role routing" test_team_retro_discussion
+run_test "team retro retries reports approval and carried commitments" test_team_retro_retry_reports
+run_test "team retro integrity locks drift and interruption cleanup" test_team_retro_integrity
 run_test "installation and upgrades in paths with spaces" test_install_and_upgrade
 run_test "remote test runner rejects unsafe snapshots and publishes only with explicit consent" test_remote_runner_preflight_and_publication
 run_test "remote test runner selects the exact dispatch and propagates its result" test_remote_runner_discovery_and_results

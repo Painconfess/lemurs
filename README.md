@@ -126,6 +126,53 @@ history/completion.md
 
 Interactive Maurice revisions retain a material change summary and rationale. Review-driven revisions link the triggering Julien report and retain each Maurice proposal, Julien verdict, and applied snapshot or escalation outcome. Task and final-review reports are immutable. Completion checkpoints record time, Git HEAD, worktree state, and all relevant report, review, and commit references. A dirty completion checkpoint explicitly notes that Git alone cannot reconstruct the exact uncommitted delivery. Active and completed plans without a valid activation snapshot are unsupported; completed plans also require a valid completion checkpoint.
 
+## Team retrospectives
+
+`lemurs retro PLAN...` opens a live roundtable across selected plans' **current executions**.
+Without names, choose multiple current draft, active, or completed plans by number; blocked
+work is included. The existing `lemurs maurice PLAN --retro` outcome audit is unchanged.
+
+```bash
+lemurs retro email-registration checkout
+lemurs retro --list
+lemurs retro --resume 20260923T120000Z-a1b2c3d4
+```
+
+Mort opens with execution friction, Julien challenges evidence and verification, and Maurice
+synthesizes and facilitates. Each uses its configured provider, model, and reasoning effort
+in a fresh session with the saved discussion. Ordinary messages address Maurice; `@mort`,
+`@julien`, `@maurice`, and `@all` address specific participants. `@all` runs Mort → Julien →
+Maurice, sharing each preceding reply. `/retry` continues an unfinished turn without
+repeating successful contributions. Provider errors identify the participant and retain the draft.
+
+The agenda reviews prior commitments, successes, delivery problems, Five Whys investigations,
+and a small prioritized set of prevention actions. Findings distinguish repository evidence,
+user reports, and hypotheses; missing evidence and disagreement remain explicit. Five Whys
+does not require inventing five causes. Commitments have stable IDs, owners, actions, success
+checks, related findings, and `open`, `done`, or `dropped` status. The default target is before
+the next team retro. Done requires supporting evidence; dropped requires a reason.
+
+`/finish` asks Maurice for a structured report, validates it, displays a Markdown preview,
+and asks once for explicit approval. Rejection returns to discussion. `/quit`, EOF, and
+interruption retain a resumable draft. Only approved reports carry commitments forward
+repository-wide, including to meetings about different plans; drafts never change them.
+Actions do not automatically create or execute implementation plans.
+
+Meetings live in `.lemurs/retrospectives/ID/` with `state.json`, `discussion.md`, copied
+`evidence/`, and a `preview.md`. Approval publishes immutable `report.md` and `actions.json`.
+Only user messages and successful decoded final replies enter the discussion. Evidence
+includes current plan, history, run and review reports, and current-execution retrospectives;
+restarted executions and unselected-plan friction are excluded. Git HEAD and worktree state
+are recorded. Resume keeps the original evidence, identifies later drift, and refreshes
+commitments from the latest approved report; stale proposals must be regenerated.
+
+The controller holds the repository execution lock and selected plan locks throughout an
+invocation. Every participant receives read-only instructions and the existing integrity
+checks, including meeting storage. Repository knowledge and private guidance remain read-only.
+Unexpected changes stop the invocation and are retained for inspection. Python 3 is required;
+there are no additional package dependencies. Mock tests verify orchestration and contracts,
+not the quality of model-generated causal analysis.
+
 ## Restarting a plan
 
 After restoring the repository and any external effects yourself, restart an active or completed plan from its latest approved `plan.md`:
