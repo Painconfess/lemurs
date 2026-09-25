@@ -87,7 +87,8 @@ function json_top_string(line, key, unquoted,    i,c,esc,in_string,depth,start,r
         if (unquoted) {
           raw = substr(line, i)
           sub(/[[:space:],}].*$/, "", raw)
-          if (raw ~ /^(true|false|null|0|[1-9][0-9]*)$/) return raw
+          if (unquoted == 2 && raw ~ /^(0|[1-9][0-9]*)(\.[0-9]+)?$/) return raw
+          if (unquoted != 2 && raw ~ /^(true|false|null|0|[1-9][0-9]*)$/) return raw
           return ""
         }
         if (substr(line, i, 1) != "\"") continue
@@ -273,6 +274,16 @@ function emit_text(kind, value) {
   }
 }
 
+# Keep diagnostic labels on one line and never retain conversation content.
+function metadata_label(value) {
+  return value ~ /^[A-Za-z0-9_.:-]+$/ ? value : "unavailable"
+}
+
+function compact_number(metadata, key,    value) {
+  value = json_top_string(metadata, key, key == "duration_ms" ? 2 : 1)
+  return value ~ /^[0-9]+(\.[0-9]+)?$/ ? "; " key ": " value : ""
+}
+
 function has_role_contract(value) {
   return value ~ /(^|\\n|\n)LEMURS_OUTCOME:[[:space:]]*(done|blocked|retry)(\\n|\n|$)/
 }
@@ -326,6 +337,29 @@ function codex_quota(info,    code,message) {
   item_error = json_after_object(item, "error")
   usage = json_top_object($0, "usage")
   error = json_top_object($0, "error")
+
+  if (type == "result") emit_text("session_end", "result")
+  if (type == "thread.started") emit_text("session", json_top_string($0, "thread_id"))
+  if (type == "system" && json_top_string($0, "parent_tool_use_id") != "") next
+  if (type == "system" && subtype == "init") claude_session = metadata_label(json_top_string($0, "session_id"))
+  if (type == "system" && subtype == "compact_boundary") {
+    compact_session = metadata_label(json_top_string($0, "session_id"))
+    if (compact_session == "unavailable") compact_session = claude_session
+    if (compact_session == "") compact_session = "unavailable"
+    compact_id = metadata_label(json_top_string($0, "uuid"))
+    if (compact_id != "unavailable" && compact_seen[compact_session SUBSEP compact_id]++) next
+    compact_metadata = json_top_object($0, "compact_metadata")
+    compact_clock = "date -u +%Y-%m-%dT%H:%M:%SZ"
+    compact_time = "unavailable"
+    compact_clock | getline compact_time
+    close(compact_clock)
+    compact_detail = compact_time "; provider: claude; session: " compact_session "; event: " compact_id
+    compact_trigger = metadata_label(json_top_string(compact_metadata, "trigger"))
+    if (compact_trigger != "unavailable") compact_detail = compact_detail "; trigger: " compact_trigger
+    compact_detail = compact_detail compact_number(compact_metadata, "pre_tokens") compact_number(compact_metadata, "post_tokens") compact_number(compact_metadata, "duration_ms")
+    emit_text("compaction", compact_detail)
+    next
+  }
 
   text = json_top_string($0, "text")
   if (text == "") text = json_top_string($0, "message")

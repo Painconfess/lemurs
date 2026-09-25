@@ -57,6 +57,8 @@ install_file "$SCRIPT_DIR/lib/jsonl-decode.awk" "$LIB_DIR/jsonl-decode.awk" 644
 [ -f "$SCRIPT_DIR/lib/coordination.py" ] || die "lib/coordination.py is missing"
 install_file "$SCRIPT_DIR/lib/coordination.py" "$LIB_DIR/coordination.py" 644
 
+install_file "$SCRIPT_DIR/lib/compactions.py" "$LIB_DIR/compactions.py" 644
+
 install_file "$SCRIPT_DIR/lib/retro.py" "$LIB_DIR/retro.py" 644
 
 printf 'Installed lemurs %s to %s\n' "$("$BIN_DIR/lemurs" --version | awk '{ print $2 }')" "$PREFIX"
