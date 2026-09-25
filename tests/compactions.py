@@ -82,6 +82,10 @@ with tempfile.TemporaryDirectory() as temporary:
     assert "tokens:" not in events[2] and "duration_ms:" not in events[2]
     assert "tokens:" not in events[3]
     assert "PRIVATE" not in decoded
+    fallback = subprocess.check_output(["awk", "-v", "raw_fallback=1", "-f",
+                                        str(PROJECT / "lib/jsonl-decode.awk")],
+                                       input=json.dumps(boundary) + "\nLEMURS_REVIEW: approve\n", text=True)
+    assert fallback == "LEMURS_REVIEW: approve\n", fallback
     assert "final\ttext says compact_boundary" in decoded
     completed = subprocess.check_output(["awk", "-f", str(PROJECT / "lib/jsonl-decode.awk")],
                                        input='{"type":"result","subtype":"success"}\n', text=True)

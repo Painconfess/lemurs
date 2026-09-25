@@ -4163,7 +4163,7 @@ normalize_autonomous_session() {
     esac
   done <"$decoded_file"
   if [ -z "$SESSION_FINAL_RESPONSE" ] && [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ]; then
-    SESSION_FINAL_RESPONSE=$(sed -n '1,$p' "$raw_stdout")
+    SESSION_FINAL_RESPONSE=$(awk -v raw_fallback=1 -f "$(jsonl_decoder)" "$raw_stdout")
   fi
   if [ -n "$SESSION_FINAL_RESPONSE" ]; then
     printf '%s\n' "$SESSION_FINAL_RESPONSE" >>"$normalized_output"

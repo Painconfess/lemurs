@@ -307,6 +307,11 @@ function codex_quota(info,    code,message) {
 }
 
 {
+  if (raw_fallback) {
+    # Legacy plain-text contracts remain readable; compaction bodies never do.
+    if (json_top_string($0, "type") != "system" || json_top_string($0, "subtype") != "compact_boundary") print
+    next
+  }
   if ($0 ~ /^[[:space:]]*\{[[:space:]]*"type"[[:space:]]*:[[:space:]]*"user"[[:space:]]*,/) next
   aggregated_output = index($0, "\"aggregated_output\"")
   if (aggregated_output > 0) {
