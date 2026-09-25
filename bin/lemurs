@@ -1871,6 +1871,7 @@ session_finished() {
 }
 
 set_report_session_from_current() {
+  REPORT_COMPACTIONS=$(write_compaction_report autonomous)
   REPORT_QUOTA_WAITS=$SESSION_QUOTA_WAITS
   REPORT_SESSION_STARTED_AT=$(session_value_or_unavailable SESSION_STARTED_AT)
   REPORT_SESSION_FINISHED_AT=$(session_value_or_unavailable SESSION_FINISHED_AT)
@@ -2656,6 +2657,7 @@ coordination_boundary() {
 
 # Run in isolation so the planning meeting keeps its knowledge candidate and settings.
 review_activation_prerequisites() (
+  reset_compactions
   trap 'cleanup_mort; cleanup_repository_knowledge' EXIT
   KNOWLEDGE_BASELINE="" KNOWLEDGE_JOURNAL_BASELINE="" KNOWLEDGE_CANDIDATE_FILE="" KNOWLEDGE_LOCK_DIR=""
   local mort_plan=$1 plan_file=$2 plan_dir=$3 mort_commit=0
@@ -4003,6 +4005,97 @@ This is a completed-plan retrospective meeting. Inspect the required activation 
   say "Retrospective archived: $retrospective_archive_display"
 }
 
+reset_compactions() {
+  COMPACTION_COUNT=0
+  COMPACTION_OBSERVED=0
+  COMPACTION_INCOMPLETE=0
+  COMPACTION_SESSIONS=0
+  COMPACTION_EVENTS=""
+  COMPACTION_REASONS=""
+}
+
+write_compaction_report() {
+  local coverage count
+  case "$1" in
+    'not run') coverage='not run'; count='not run' ;;
+    interactive) coverage=unavailable; count=unavailable ;;
+    *)
+      coverage=complete
+      count=${COMPACTION_COUNT:-0}
+      if [ "${COMPACTION_SESSIONS:-0}" -eq 0 ]; then
+        coverage='not run'; count='not run'
+      elif [ "${COMPACTION_OBSERVED:-0}" -eq 0 ] && [ "$count" -eq 0 ]; then
+        coverage=unavailable; count=unavailable
+      elif [ "${COMPACTION_INCOMPLETE:-0}" -gt 0 ]; then
+        coverage=partial
+        [ "$count" -gt 0 ] || count=unavailable
+      fi
+      ;;
+  esac
+  printf -- '- Context compactions observed: `%s`\n' "$count"
+  printf -- '- Compaction telemetry coverage: `%s`\n' "$coverage"
+  if [ "$1" = interactive ]; then
+    printf -- '- Compaction telemetry availability: interactive session\n'
+  elif [ "$1" != 'not run' ]; then
+    [ -z "${COMPACTION_REASONS:-}" ] || printf -- '- Compaction telemetry availability: %s\n' "$COMPACTION_REASONS"
+  fi
+  if [ "$1" = autonomous ] && [ -n "${COMPACTION_EVENTS:-}" ]; then
+    printf '\n## Context compactions\n%s\n' "$COMPACTION_EVENTS"
+  fi
+}
+
+collect_compactions() {
+  local provider=$1 decoded=$2 role=$3
+  local thread="" record kind value coverage=unavailable reason="" events="" count=0
+  local terminal=0 malformed=0 helper_output=""
+  while IFS= read -r record; do
+    IFS=$'\t' read -r kind value <<<"$record"
+    case "$kind" in
+      session)
+        if [ -n "$thread" ] && [ "$thread" != "$value" ]; then thread=ambiguous; else thread=$value; fi
+        ;;
+      compaction) events="$events
+- $value"; count=$((count + 1)) ;;
+      status|session_end) terminal=1 ;;
+      malformed) malformed=1 ;;
+    esac
+  done <"$decoded"
+  if [ "$provider" = codex ]; then
+    events=""; count=0
+    if ! command -v python3 >/dev/null 2>&1; then
+      reason='Python 3 unavailable'
+    elif helper_output=$(python3 "$(lemurs_lib_dir)/compactions.py" "$thread" 2>/dev/null); then
+      while IFS=$'\t' read -r kind value; do
+        case "$kind" in
+          compaction)
+            events="$events
+- $value"; count=$((count + 1))
+            run_event_emit transcript "$role (codex) context compaction: $value"
+            ;;
+          coverage) coverage=$value ;;
+          reason) reason=$value ;;
+        esac
+      done <<<"$helper_output"
+    else
+      reason='session telemetry helper unavailable'
+    fi
+  elif [ "$terminal" -eq 1 ] && [ "$malformed" -eq 0 ]; then
+    coverage=complete
+  else
+    reason='incomplete provider event stream'
+    if [ "$terminal" -eq 1 ] || [ "$count" -gt 0 ]; then coverage=partial; fi
+  fi
+  COMPACTION_SESSIONS=$((COMPACTION_SESSIONS + 1))
+  COMPACTION_COUNT=$((COMPACTION_COUNT + count))
+  COMPACTION_EVENTS="$COMPACTION_EVENTS$events"
+  [ "$coverage" = unavailable ] || COMPACTION_OBSERVED=$((COMPACTION_OBSERVED + 1))
+  [ "$coverage" = complete ] || COMPACTION_INCOMPLETE=$((COMPACTION_INCOMPLETE + 1))
+  if [ -n "$reason" ]; then
+    COMPACTION_REASONS="${COMPACTION_REASONS:+$COMPACTION_REASONS; }$provider launch $COMPACTION_SESSIONS: $reason"
+  fi
+  return 0
+}
+
 normalize_autonomous_session() {
   selected_agent=$1
   raw_stdout=$2
@@ -4070,7 +4163,7 @@ normalize_autonomous_session() {
     esac
   done <"$decoded_file"
   if [ -z "$SESSION_FINAL_RESPONSE" ] && [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ]; then
-    SESSION_FINAL_RESPONSE=$(sed -n '1,$p' "$raw_stdout")
+    SESSION_FINAL_RESPONSE=$(awk -v raw_fallback=1 -f "$(jsonl_decoder)" "$raw_stdout")
   fi
   if [ -n "$SESSION_FINAL_RESPONSE" ]; then
     printf '%s\n' "$SESSION_FINAL_RESPONSE" >>"$normalized_output"
@@ -4284,6 +4377,7 @@ run_autonomous_role_agent() {
     done
   fi
   SESSION_QUOTA_WAITS=""
+  reset_compactions
   while :; do
     if [ "${mort_interrupted:-0}" -eq 1 ]; then
       private_agent_status=130
@@ -4393,6 +4487,9 @@ run_autonomous_role_agent_unprotected() {
   set -o pipefail
   "$structured_runner" "$selected_model" "$selected_reasoning_effort" 2>"$SESSION_STDERR_FILE" | tee "$raw_output" | awk -f "$(jsonl_decoder)" | tee "$decoded_output" | while IFS='	' read -r decoded_kind decoded_value decoded_rest; do
     case "$decoded_kind" in
+      compaction)
+        run_event_emit transcript "$quota_role ($selected_agent) context compaction: $decoded_value"
+        ;;
       narration|tool)
         [ -n "$decoded_value" ] && run_event_emit transcript "$(printf '%b' "$decoded_value")"
         ;;
@@ -4402,6 +4499,7 @@ run_autonomous_role_agent_unprotected() {
   set +o pipefail
   session_finish=$(date +%s)
   normalize_autonomous_session "$selected_agent" "$raw_output" "$decoded_output" "$output_file" "$SESSION_STDERR_FILE" "$session_start" "$session_finish" "$command_status"
+  collect_compactions "$selected_agent" "$decoded_output" "$quota_role"
   rm -f "$raw_output" "$decoded_output" "$SESSION_STDERR_FILE"
   SESSION_STDERR_FILE=""
   return "$command_status"
@@ -6332,8 +6430,15 @@ write_run_report() {
     printf -- '- Input tokens: `%s`\n' "$report_input"
     printf -- '- Cached input tokens: `%s`\n' "$report_cached"
     printf -- '- Output tokens: `%s`\n' "$report_output"
-    printf -- '- Context remaining: `%s`\n\n' "$report_context"
-    printf '## Outcome\n\n%s\n\n' "$report_outcome"
+    printf -- '- Context remaining: `%s`\n' "$report_context"
+    if [ "$report_started" = 'not run' ]; then
+      write_compaction_report 'not run'
+    elif [ "$report_mode" = interactive ]; then
+      write_compaction_report interactive
+    else
+      printf '%s\n' "$REPORT_COMPACTIONS"
+    fi
+    printf '\n## Outcome\n\n%s\n\n' "$report_outcome"
     printf '## Implementation Summary\n\n%s\n\n' "$report_summary"
     printf '## Verification\n\n%s\n\n' "$report_verification"
     printf '## Repository Learnings\n\n%s\n' "$report_learnings"
@@ -6492,6 +6597,7 @@ write_review_report() {
     printf -- '- Context remaining: `%s`\n' "$(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
     [ -z "$review_source" ] || printf -- '- Source: `%s`\n' "${review_source#"$ROOT"/}"
     [ -z "$review_previous" ] || printf -- '- Previous review: `%s`\n' "${review_previous#"$ROOT"/}"
+    write_compaction_report autonomous
     printf '\n## Outcome\n\n%s\n' "$review_outcome"
     printf '\n## Feedback\n\n%s\n' "$review_feedback"
     printf '\n## Evidence\n\n%s\n' "$review_evidence"
@@ -6527,6 +6633,7 @@ write_review_report() {
 }
 
 run_julien_review() {
+  reset_compactions
   local review_before review_after review_contract_status review_outcomes
   while :; do
   review_kind=$1
@@ -6850,6 +6957,7 @@ apply_review_revision() {
 }
 
 mort_run_replan_cycle() {
+  reset_compactions
   replan_source=$1
   replan_feedback=$2
   reset_automatic_commit_result 0

@@ -368,6 +368,25 @@ Each physical session is counted once, and its elapsed time excludes quota waits
 Retained reports include optional quota-wait history with interrupted-session
 telemetry and wait timing; their usual session fields describe the final launch.
 
+Compaction diagnostics cover directly launched autonomous Mort and Julien sessions,
+excluding provider-created subagents. Claude `system` / `compact_boundary` notices
+appear as completed compaction events arrive; Codex notices appear after each
+provider session exits, using only the matching thread's local session file under
+`${CODEX_HOME:-$HOME/.codex}/sessions`. Direct `--verbose` and `follow --verbose`
+show role-labelled notices; concise output is unchanged.
+
+Reports retain counts, timestamps, session identities, and supplied numeric metadata,
+never compacted conversation content or summaries. Counts accumulate across quota
+continuations and reset for each task attempt or review. Coverage is `complete`,
+`partial`, `unavailable`, or `not run`. Zero requires complete observation with no
+compactions; missing fields in older reports mean unknown. Missing Python 3,
+missing or ambiguous Codex session files, and unreadable telemetry retain an
+availability reason without affecting the task outcome. Interactive telemetry is
+unavailable. There is no background watcher; telemetry written after the final
+session-file read is not observed. Retrospectives use the selected plan's reports
+under Lessons to relate compaction to scope, exploration, retries, and tokens;
+compaction alone does not show wasted work or poor planning.
+
 Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable repository-specific execution facts and corrected setup or verification paths discovered after avoidable detours. Generic advice and task-specific implementation details do not belong there; `none` is valid. All five Mort result fields are required in autonomous and interactive execution, so omitting `LEMURS_LEARNINGS` invalidates the result. Autonomous Mort retries malformed results; interactive Mort stops with the task pending. Every new run report contains `## Repository Learnings` for `done`, `retry`, and `blocked` outcomes. Reports missing this or any other required identity, outcome, telemetry, summary, or verification field are unsupported when consumed.
 
 TTY decoration is conservative. Capable UTF-8 terminals may receive restrained

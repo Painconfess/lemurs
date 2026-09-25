@@ -304,6 +304,23 @@ case "$prompt" in
     fi
     ;;
 esac
+# Compaction fixtures are emitted before quota termination and role results.
+if [ "${MOCK_COMPACTIONS:-0}" = 1 ] && [ "$structured_output" = 1 ]; then
+  if [ "$provider" = claude ]; then
+    printf '%s\n' '{"type":"system","subtype":"compact_boundary","session_id":"claude-fixture","uuid":"boundary-1","compact_metadata":{"trigger":"auto","pre_tokens":12000,"post_tokens":3000,"duration_ms":42},"summary":"SECRET COMPACTED CONTENT"}'
+    printf '%s\n' '{"type":"system","subtype":"compact_boundary","session_id":"claude-fixture","uuid":"boundary-1","compact_metadata":{"trigger":"auto","pre_tokens":12000}}'
+  else
+    compact_thread=$(printf '00000000-0000-0000-0000-%012d' "$$")
+    compact_root="${CODEX_HOME:-$HOME/.codex}/sessions/2026/09/25"
+    mkdir -p "$compact_root"
+    {
+      printf '{"type":"session_meta","payload":{"id":"%s"}}\n' "$compact_thread"
+      printf '%s\n' '{"type":"compacted","timestamp":"2026-09-25T10:00:00.000Z","payload":{"message":"SECRET COMPACTED CONTENT"}}'
+      printf '%s\n' '{"type":"event_msg","payload":{"type":"context_compacted"}}'
+    } >"$compact_root/rollout-fixture-$compact_thread.jsonl"
+    printf '{"type":"thread.started","thread_id":"%s"}\n' "$compact_thread"
+  fi
+fi
 mock_quota
 
 if [[ "$prompt" == *'--- Team retrospective participant:'* ]]; then
@@ -407,6 +424,14 @@ enrich_unfinished_approaches() {
   mv -f "$approach_file.tmp" "$approach_file"
 }
 
+mock_review_output() {
+  if [ "${MOCK_COMPACTIONS:-0}" = 1 ] && [ "$structured_output" = 1 ]; then
+    python3 -c 'import json, sys; print(json.dumps({"type": "result", "status": "success", "result": sys.stdin.read()}))'
+  else
+    cat
+  fi
+}
+
 case "$prompt" in
   *"--- Julien blocker review ---"*)
     mock_pause blocker-review
@@ -415,22 +440,26 @@ case "$prompt" in
       printf '%s\n' 'malformed blocker review'
       exit 0
     fi
-    printf 'LEMURS_REVIEW: %s\n' "$blocker_review"
-    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_BLOCKER_FEEDBACK:-use the existing repository path and preserve the approved contract}"
-    printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_BLOCKER_EVIDENCE:-original Mort blocker and repository probes}"
-    if [ "$blocker_review" = escalate ]; then
-      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_BLOCKER_DECISION:-choose the required product behavior}"
-    else
-      printf 'LEMURS_USER_DECISION: none\n'
-    fi
+    {
+      printf 'LEMURS_REVIEW: %s\n' "$blocker_review"
+      printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_BLOCKER_FEEDBACK:-use the existing repository path and preserve the approved contract}"
+      printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_BLOCKER_EVIDENCE:-original Mort blocker and repository probes}"
+      if [ "$blocker_review" = escalate ]; then
+        printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_BLOCKER_DECISION:-choose the required product behavior}"
+      else
+        printf 'LEMURS_USER_DECISION: none\n'
+      fi
+    } | mock_review_output
     exit "${MOCK_BLOCKER_EXIT:-0}"
     ;;
   *"--- Julien prerequisite review ---"*)
     mock_pause prerequisites
-    printf 'LEMURS_REVIEW: %s\n' "${MOCK_PREREQUISITE_REVIEW:-approve}"
-    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_PREREQUISITE_FEEDBACK:-all explicit prerequisites have task Requires and correct readiness}"
-    printf 'LEMURS_EVIDENCE: candidate and supplied source contracts\n'
-    printf 'LEMURS_USER_DECISION: none\n'
+    {
+      printf 'LEMURS_REVIEW: %s\n' "${MOCK_PREREQUISITE_REVIEW:-approve}"
+      printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_PREREQUISITE_FEEDBACK:-all explicit prerequisites have task Requires and correct readiness}"
+      printf 'LEMURS_EVIDENCE: candidate and supplied source contracts\n'
+      printf 'LEMURS_USER_DECISION: none\n'
+    } | mock_review_output
     exit "${MOCK_PREREQUISITE_EXIT:-0}"
     ;;
   *"--- Julien task review ---"*)
@@ -440,40 +469,46 @@ case "$prompt" in
       printf '%s\n' 'malformed review result'
       exit "${MOCK_REVIEW_EXIT:-0}"
     fi
-    printf 'LEMURS_REVIEW: %s\n' "$mock_review"
-    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_REVIEW_FEEDBACK:-task implementation and verification satisfy the plan}"
-    printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_REVIEW_EVIDENCE:-Mort report and repository diff match the task contract}"
-    if [ "$mock_review" = escalate ]; then
-      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_USER_DECISION:-choose the required product behavior}"
-    else
-      printf 'LEMURS_USER_DECISION: none\n'
-    fi
+    {
+      printf 'LEMURS_REVIEW: %s\n' "$mock_review"
+      printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_REVIEW_FEEDBACK:-task implementation and verification satisfy the plan}"
+      printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_REVIEW_EVIDENCE:-Mort report and repository diff match the task contract}"
+      if [ "$mock_review" = escalate ]; then
+        printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_USER_DECISION:-choose the required product behavior}"
+      else
+        printf 'LEMURS_USER_DECISION: none\n'
+      fi
+    } | mock_review_output
     exit "${MOCK_REVIEW_EXIT:-0}"
     ;;
   *"--- Julien final goal review ---"*)
     mock_pause final-review
     final_review=$(sequence_value MOCK_FINAL_REVIEW_SEQUENCE "${MOCK_FINAL_REVIEW:-approve}")
-    printf 'LEMURS_REVIEW: %s\n' "$final_review"
-    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_FINAL_REVIEW_FEEDBACK:-all acceptance criteria have complete evidence}"
-    printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_FINAL_REVIEW_EVIDENCE:-task reviews and repository state establish the goal}"
-    if [ "$final_review" = escalate ]; then
-      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_FINAL_USER_DECISION:-decide the unresolved goal-level behavior}"
-    else
-      printf 'LEMURS_USER_DECISION: none\n'
-    fi
+    {
+      printf 'LEMURS_REVIEW: %s\n' "$final_review"
+      printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_FINAL_REVIEW_FEEDBACK:-all acceptance criteria have complete evidence}"
+      printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_FINAL_REVIEW_EVIDENCE:-task reviews and repository state establish the goal}"
+      if [ "$final_review" = escalate ]; then
+        printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_FINAL_USER_DECISION:-decide the unresolved goal-level behavior}"
+      else
+        printf 'LEMURS_USER_DECISION: none\n'
+      fi
+    } | mock_review_output
     exit "${MOCK_FINAL_REVIEW_EXIT:-0}"
     ;;
   *"--- Julien plan revision review ---"*)
     mock_pause revision-review
     revision_review=$(sequence_value MOCK_REVISION_REVIEW_SEQUENCE "${MOCK_REVISION_REVIEW:-approve}")
-    printf 'LEMURS_REVIEW: %s\n' "$revision_review"
-    printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_REVISION_REVIEW_FEEDBACK:-revision is narrow safe and executable}"
-    printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_REVISION_REVIEW_EVIDENCE:-completed tasks and approved scope are preserved}"
-    if [ "$revision_review" = escalate ]; then
-      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_REVISION_USER_DECISION:-decide the unresolved revision behavior}"
-    else
-      printf 'LEMURS_USER_DECISION: none\n'
-    fi
+    {
+      printf 'LEMURS_REVIEW: %s\n' "$revision_review"
+      printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_REVISION_REVIEW_FEEDBACK:-revision is narrow safe and executable}"
+      printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_REVISION_REVIEW_EVIDENCE:-completed tasks and approved scope are preserved}"
+      if [ "$revision_review" = escalate ]; then
+        printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_REVISION_USER_DECISION:-decide the unresolved revision behavior}"
+      else
+        printf 'LEMURS_USER_DECISION: none\n'
+      fi
+    } | mock_review_output
     exit "${MOCK_REVISION_REVIEW_EXIT:-0}"
     ;;
   *"--- Review-driven Maurice replan ---"*)
@@ -1658,6 +1693,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/instructions/maurice.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/retrospective.md" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/julien.md" || return 1
+  assert_file "$install_prefix/share/lemurs/lib/compactions.py" || return 1
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   assert_file "$install_prefix/share/lemurs/lib/retro.py" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/team-retro.md" || return 1
@@ -3711,7 +3747,7 @@ test_quota_mort_waits() {
     : >"$MOCK_LOG"
     : >"$QUOTA_SLEEP_LOG"
     quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
-      MOCK_STATE_DIR="$TEST_HOME/state-$provider" MOCK_QUOTA_MORT=known,weekly,fallback,invalid,expired,assistant,none \
+      MOCK_STATE_DIR="$TEST_HOME/state-$provider" MOCK_COMPACTIONS=1 MOCK_QUOTA_MORT=known,weekly,fallback,invalid,expired,assistant,none \
       MOCK_QUOTA_PARTIAL_FILE="$TEST_REPO/partial-$provider.txt" \
       MOCK_QUOTA_EXIT=0 \
       "$LEMURS" mort "quota-$provider" --model mock-high-model --reasoning-effort high --max-retries 0 --no-commit) || return 1
@@ -3734,6 +3770,8 @@ test_quota_mort_waits() {
     assert_contains "$MOCK_LOG" "?? partial-$provider.txt" || return 1
     assert_contains "$TEST_REPO/partial-$provider.txt" retained-quota-work || return 1
     quota_report=$(find "$TEST_REPO/.lemurs/plans/quota-$provider/runs" -name '*.md' | head -1)
+    assert_contains "$quota_report" 'Context compactions observed: `7`' || return 1
+    assert_contains "$quota_report" 'Compaction telemetry coverage: `complete`' || return 1
     assert_contains "$quota_report" '## Quota waits' || return 1
     assert_equals "$(grep -c 'Interrupted session:' "$quota_report")" 6 || return 1
     assert_contains "$quota_report" 'elapsed seconds: 604860;' || return 1
@@ -3761,11 +3799,13 @@ test_quota_reviews_and_replan() {
     activate_plan "review-quota-$provider" || return 1
     : >"$MOCK_LOG"
     quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
-      MOCK_STATE_DIR="$TEST_HOME/review-state-$provider" MOCK_QUOTA_TASK=known,none MOCK_QUOTA_FINAL=fallback,none \
+      MOCK_COMPACTIONS=1 MOCK_STATE_DIR="$TEST_HOME/review-state-$provider" MOCK_QUOTA_TASK=known,none MOCK_QUOTA_FINAL=fallback,none \
       "$LEMURS" mort "review-quota-$provider" --max-retries 0 --no-commit) || return 1
     assert_output_contains "$quota_output" 'sessions: 5;' || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
     for review in "$TEST_REPO/.lemurs/plans/review-quota-$provider/reviews/"*.md; do
+      assert_contains "$review" 'Context compactions observed: `2`' || return 1
+      assert_contains "$review" 'Compaction telemetry coverage: `complete`' || return 1
       assert_contains "$review" '## Quota waits' || return 1
       assert_not_contains "$review" 'stale feedback' || return 1
     done
@@ -3812,12 +3852,14 @@ test_quota_failure_boundaries() {
     activate_plan "quota-error-$retries" || return 1
     : >"$MOCK_LOG"
     quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
-      MOCK_STATE_DIR="$TEST_HOME/error-$retries-state" MOCK_QUOTA_MORT=known,auth,none \
+      MOCK_COMPACTIONS=1 MOCK_STATE_DIR="$TEST_HOME/error-$retries-state" MOCK_QUOTA_MORT=known,auth,none \
       "$LEMURS" mort "quota-error-$retries" --max-retries "$retries" --no-commit)
     quota_status=$?
     assert_equals "$quota_status" "$((1 - retries))" || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" "$((2 + retries))" || return 1
     if [ "$retries" = 1 ]; then
+      grep -Fq -- 'Context compactions observed: `2`' "$TEST_REPO/.lemurs/plans/quota-error-$retries/runs/"*.md || return 1
+      grep -Fq -- 'Context compactions observed: `1`' "$TEST_REPO/.lemurs/plans/quota-error-$retries/runs/"*.md || return 1
       assert_output_contains "$quota_output" 'Mort attempt 2/2' || return 1
       assert_output_contains "$quota_output" 'sessions: 5;' || return 1
     fi
@@ -3940,6 +3982,45 @@ EOF
   assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
 }
 
+test_compaction_metadata() {
+  python3 "$PROJECT_DIR/tests/compactions.py" || return 1
+  new_repo compaction
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  for provider in claude codex; do
+    HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    activate_plan "compaction-$provider" 2 || return 1
+    compaction_output=$(env HOME="$TEST_HOME" CODEX_HOME="$TEST_HOME/custom-codex" MOCK_COMPACTIONS=1 \
+      "$LEMURS" mort "compaction-$provider" --autonomous --verbose --no-commit) || return 1
+    assert_output_contains "$compaction_output" "Mort ($provider) context compaction:" || return 1
+    assert_output_contains "$compaction_output" "Julien ($provider) context compaction:" || return 1
+    assert_output_not_contains "$compaction_output" 'SECRET COMPACTED CONTENT' || return 1
+    for compaction_report in "$TEST_REPO/.lemurs/plans/compaction-$provider/"{runs,reviews}/*.md; do
+      assert_contains "$compaction_report" 'Context compactions observed: `1`' || return 1
+      assert_contains "$compaction_report" 'Compaction telemetry coverage: `complete`' || return 1
+      assert_contains "$compaction_report" '## Context compactions' || return 1
+      assert_contains "$compaction_report" "provider: $provider; session:" || return 1
+      assert_not_contains "$compaction_report" 'SECRET COMPACTED CONTENT' || return 1
+    done
+    activate_plan "compaction-concise-$provider" || return 1
+    compaction_output=$(env HOME="$TEST_HOME" MOCK_COMPACTIONS=1 \
+      "$LEMURS" mort "compaction-concise-$provider" --autonomous --no-commit) || return 1
+    assert_output_not_contains "$compaction_output" 'context compaction:' || return 1
+    activate_plan "compaction-absent-$provider" || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort "compaction-absent-$provider" --autonomous --no-commit >/dev/null || return 1
+    for compaction_report in "$TEST_REPO/.lemurs/plans/compaction-absent-$provider/"{runs,reviews}/*.md; do
+      if [ "$provider" = claude ] && [[ "$compaction_report" == */runs/* ]]; then
+        assert_contains "$compaction_report" 'Context compactions observed: `0`' || return 1
+        assert_contains "$compaction_report" 'Compaction telemetry coverage: `complete`' || return 1
+      else
+        assert_contains "$compaction_report" 'Context compactions observed: `unavailable`' || return 1
+        assert_contains "$compaction_report" 'Compaction telemetry coverage: `unavailable`' || return 1
+      fi
+    done
+  done
+}
+
 test_jsonl_decoder_provider_fixtures() {
   decoder="$PROJECT_DIR/lib/jsonl-decode.awk"
   fixture="$TEST_TMP/jsonl-provider-fixtures.jsonl"
@@ -4027,7 +4108,7 @@ EOF
   assert_contains "$large_decoded" "LEMURS_DETAILS: none" || return 1
   assert_contains "$large_decoded" "LEMURS_LEARNINGS: none" || return 1
   assert_contains "$large_decoded" "usage	5		8	6	7	20" || return 1
-  assert_equals "$(wc -l <"$large_decoded" | tr -d ' ')" 2 || return 1
+  assert_equals "$(wc -l <"$large_decoded" | tr -d ' ')" 3 || return 1
   [ "$decoder_elapsed" -le 15 ] || fail "large Claude image event took ${decoder_elapsed}s to skip" || return 1
 }
 
@@ -5076,6 +5157,7 @@ test_blocker_and_maurice_recovery() {
   assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
   blocked_reports=$(find "$TEST_REPO/.lemurs/plans/blocked-work/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$blocked_reports" 2 || return 1
+  grep -Fq -- 'Compaction telemetry coverage: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || return 1
   grep -Fq -- 'Started: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run telemetry" || return 1
   grep -Fq -- 'Input tokens: `not run`' "$TEST_REPO/.lemurs/plans/blocked-work/runs/"*.md || fail "already-blocked task did not record not run tokens" || return 1
   revision_output=$(env HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice blocked-work) || return 1
@@ -5255,6 +5337,7 @@ test_interactive_confirmation() {
   report_count=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
   grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md
+  grep -Fq -- 'Compaction telemetry coverage: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || return 1
   grep -Fq -- 'Input tokens: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || fail "interactive telemetry did not remain unavailable" || return 1
 
   activate_plan interactive-blocked || return 1
@@ -5497,9 +5580,10 @@ test_mort_follow_streams_continuously() {
   activate_plan follow-first 2 || return 1
   write_active_plan follow-second 2026-07-17T11:00:00Z
 
-  follow_output="$TEST_REPO/follower.out"
-  follow_status="$TEST_REPO/follower.err"
-  tail_log="$TEST_REPO/tail.log"
+  # Live follower logs must not mutate the repository Julien is auditing.
+  follow_output="$TEST_HOME/follower.out"
+  follow_status="$TEST_HOME/follower.err"
+  tail_log="$TEST_HOME/tail.log"
   follow_bin="$TEST_TMP/follow-bin"
   system_tail=$(command -v tail)
   mkdir -p "$follow_bin"
@@ -5561,7 +5645,7 @@ EOF
   active_mort_pid=""
 
   first_ready="$TEST_REPO/ready-first"
-  env HOME="$TEST_HOME" MOCK_PROGRESS=first-live-progress MOCK_FINISH_PROGRESS=first-final-progress \
+  env HOME="$TEST_HOME" MOCK_COMPACTIONS=1 MOCK_PROGRESS=first-live-progress MOCK_FINISH_PROGRESS=first-final-progress \
     MOCK_READY_FILE="$first_ready" MOCK_RELEASE_FILE="$first_release" \
     "$LEMURS" mort follow-first --autonomous --no-commit >"$TEST_REPO/first.out" 2>"$TEST_REPO/first.err" &
   active_mort_pid=$!
@@ -5571,6 +5655,7 @@ EOF
   : >"$first_release"
   wait "$active_mort_pid" || return 1
   active_mort_pid=""
+  wait_for_contains "$follow_output" "Mort (codex) context compaction:" || return 1
   wait_for_contains "$follow_output" first-final-progress || return 1
   wait_for_contains "$follow_output" "Julien task review" || return 1
   wait_for_contains "$follow_output" "Julien final review" || return 1
@@ -5581,13 +5666,14 @@ EOF
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   second_ready="$TEST_REPO/ready-second"
-  env HOME="$TEST_HOME" MOCK_PROGRESS=second-live-progress MOCK_FINISH_PROGRESS=second-final-progress \
+  env HOME="$TEST_HOME" MOCK_COMPACTIONS=1 MOCK_PROGRESS=second-live-progress MOCK_FINISH_PROGRESS=second-final-progress \
     MOCK_STATE_DIR="$TEST_HOME/follow-recovery" MOCK_OUTCOME_SEQUENCE_T001=blocked,done \
     MOCK_BLOCKER_REVIEW=replan MOCK_REPLAN_ACTION=pending \
     MOCK_READY_FILE="$second_ready" MOCK_RELEASE_FILE="$second_release" \
     "$LEMURS" mort follow-second --autonomous --no-commit >"$TEST_REPO/second.out" 2>"$TEST_REPO/second.err" &
   active_mort_pid=$!
   wait_for_file "$second_ready" || return 1
+  wait_for_contains "$follow_output" "Mort (claude) context compaction:" || return 1
   wait_for_contains "$follow_output" second-live-progress || return 1
   : >"$second_release"
   wait "$active_mort_pid" || return 1
@@ -5639,16 +5725,18 @@ test_follow_concise_suppresses_transcript() {
   ) &
   follow_pid=$!
   wait_for_contains "$follow_status" "waiting for autonomous runs" || return 1
-  env HOME="$TEST_HOME" MOCK_PROGRESS=concise-hidden-progress MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" \
+  env HOME="$TEST_HOME" MOCK_COMPACTIONS=1 MOCK_PROGRESS=concise-hidden-progress MOCK_READY_FILE="$ready_file" MOCK_RELEASE_FILE="$release_file" \
     "$LEMURS" mort concise-follow --autonomous --no-commit >"$TEST_REPO/mort.out" 2>"$TEST_REPO/mort.err" &
   mort_pid=$!
   wait_for_file "$ready_file" || return 1
   sleep 0.2
+  assert_not_contains "$follow_output" "context compaction:" || return 1
   assert_not_contains "$follow_output" concise-hidden-progress || return 1
   : >"$release_file"
   wait "$mort_pid" || return 1
   mort_pid=""
   wait_for_contains "$follow_output" "Mort outcome: done" || return 1
+  assert_not_contains "$follow_output" "context compaction:" || return 1
   assert_not_contains "$follow_output" concise-hidden-progress || return 1
   kill -TERM "$follow_pid" || return 1
   wait "$follow_pid"
@@ -6051,6 +6139,11 @@ test_retrospective_selection_options_and_prompt() {
   activate_plan active-plan || return 1
   complete_plan completed-old || return 1
   complete_plan completed-latest || return 1
+  # Older reports omit optional compaction metadata and remain valid evidence.
+  for old_report in "$TEST_REPO/.lemurs/plans/completed-latest/"{runs,reviews}/*.md; do
+    sed '/^- Context compactions observed:/d; /^- Compaction telemetry /d' "$old_report" >"$old_report.tmp" || return 1
+    mv -f "$old_report.tmp" "$old_report" || return 1
+  done
   sed 's/^updated: .*/updated: 2099-12-31T23:59:59Z/' "$TEST_REPO/.lemurs/plans/completed-latest/plan.md" >"$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" || return 1
   mv -f "$TEST_REPO/.lemurs/plans/completed-latest/plan.md.tmp" "$TEST_REPO/.lemurs/plans/completed-latest/plan.md"
 
@@ -6062,6 +6155,9 @@ test_retrospective_selection_options_and_prompt() {
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" ] || fail "retrospective --latest selected the wrong completed plan" || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --model retrospective/model --effort high --append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" 'Context compactions observed' || return 1
+  assert_contains "$MOCK_LOG" 'Missing fields in older reports mean unknown, not zero' || return 1
+  assert_contains "$MOCK_LOG" 'Compaction alone does not establish wasted work or poor planning' || return 1
   assert_contains "$MOCK_LOG" "Inspect evidence before asking the user questions" || return 1
   assert_contains "$MOCK_LOG" "Open the discussion with a provisional verdict" || return 1
   assert_contains "$MOCK_LOG" "Run only focused checks needed" || return 1
@@ -7138,6 +7234,7 @@ run_test "provider quota Mort waits preserve retries work and telemetry" test_qu
 run_test "provider quota reviews and replanning resume with mixed providers" test_quota_reviews_and_replan
 run_test "provider quota failures preserve result contracts and ordinary retry handling" test_quota_failure_boundaries
 run_test "provider quota waits retain followers locks and clean up on cancellation" test_quota_wait_cancellation_and_follow
+run_test "compaction metadata reports and role isolation" test_compaction_metadata
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "autonomous providers prevent macOS idle sleep and launch directly elsewhere" test_autonomous_provider_idle_sleep_prevention
