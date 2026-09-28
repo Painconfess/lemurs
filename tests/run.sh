@@ -286,7 +286,7 @@ if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT
 fi
 
 case "$prompt" in
-  *"--- Julien "*" review ---"*)
+  *"--- Julien "*" review ---"*|*"--- Clover "*" review ---"*)
     if [ -n "${MOCK_JULIEN_FILE:-}" ] &&
        { [ -z "${MOCK_JULIEN_KIND:-}" ] || [[ "$prompt" == *"Review kind: $MOCK_JULIEN_KIND"* ]]; }; then
       case "${MOCK_JULIEN_ACTION:-append}" in
@@ -433,6 +433,15 @@ mock_review_output() {
 }
 
 case "$prompt" in
+  *"--- Clover "*" review ---"*)
+    {
+      printf 'LEMURS_REVIEW: %s\n' "${MOCK_CLOVER_REVIEW:-approve}"
+      printf 'LEMURS_FEEDBACK: conventions and readability reviewed\n'
+      printf 'LEMURS_EVIDENCE: shared guidance and current diff\n'
+      printf 'LEMURS_USER_DECISION: none\n'
+    } | mock_review_output
+    exit 0
+    ;;
   *"--- Julien blocker review ---"*)
     mock_pause blocker-review
     blocker_review=$(sequence_value MOCK_BLOCKER_REVIEW_SEQUENCE "${MOCK_BLOCKER_REVIEW:-escalate}")
@@ -7150,6 +7159,39 @@ test_team_retro_integrity() {
   [ ! -d .lemurs/.lock ]
 }
 
+test_clover_role_foundation() (
+  new_repo clover
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  write_active_plan clover 2026-09-28T10:00:00Z
+  # Exercise the internal reviewer through the existing legacy controller entrypoint.
+  bash "$PROJECT_DIR/install.sh" --prefix "$TEST_HOME/beta" >/dev/null || return 1
+  local binary="$TEST_HOME/beta/bin/lemurs"
+  python3 - "$binary" <<'PYROLE'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text().replace('local REVIEWER_ID=julien REVIEWER_NAME=Julien',
+                          'local REVIEWER_ID=clover REVIEWER_NAME=Clover')
+p.write_text(s)
+PYROLE
+  local output
+  output=$(HOME="$TEST_HOME" "$binary" mort clover --no-commit 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Clover session started:' || return 1
+  assert_contains "$MOCK_LOG" 'Lemurs clover instructions' || return 1
+  assert_contains "$MOCK_LOG" 'Personal style preferences' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/clover/plan.md" 'status: completed' || return 1
+  grep -rq '# Clover task review' "$TEST_REPO/.lemurs/plans/clover/reviews" || return 1
+  write_active_plan clover-mutation 2026-09-28T10:00:00Z
+  if output=$(env HOME="$TEST_HOME" MOCK_JULIEN_FILE="$TEST_REPO/source.txt" \
+      "$binary" mort clover-mutation --no-commit 2>&1); then
+    fail 'Clover mutation was accepted'; return 1
+  fi
+  assert_output_contains "$output" 'Protected repository or Lemurs control state changed during Clover review' || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/clover-mutation/plan.md" 'status: completed'
+)
+
 run_test() {
   test_name=$1
   shift
@@ -7173,6 +7215,7 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "Clover role inherits reviewer execution and rejects mutations" test_clover_role_foundation
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names
 run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase
 run_test "coordination activation prerequisite review" test_coordination activation
