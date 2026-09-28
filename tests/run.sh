@@ -18,7 +18,8 @@ fi
 TEST_GROUP_COUNT=0
 
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
-LEMURS="$PROJECT_DIR/bin/lemurs"
+SOURCE_LEMURS="$PROJECT_DIR/bin/lemurs"
+LEMURS="$SOURCE_LEMURS"
 REMOTE_RUNNER="$PROJECT_DIR/tests/remote.sh"
 REAL_GIT=$(command -v git)
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-tests.XXXXXX") || exit 1
@@ -40,6 +41,16 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 mkdir -p "$MOCK_BIN" "$REMOTE_MOCK_BIN"
+
+# Exercise existing schema-2/3 workflows with their historical draft factory.
+# Only this constant changes; dedicated v3 checks use SOURCE_LEMURS unchanged.
+mkdir -p "$TEST_TMP/legacy-source/bin"
+sed 's/^NEW_PLAN_SCHEMA=4$/NEW_PLAN_SCHEMA=3/' "$SOURCE_LEMURS" >"$TEST_TMP/legacy-source/bin/lemurs"
+chmod +x "$TEST_TMP/legacy-source/bin/lemurs"
+ln -s "$PROJECT_DIR/instructions" "$TEST_TMP/legacy-source/instructions"
+ln -s "$PROJECT_DIR/lib" "$TEST_TMP/legacy-source/lib"
+LEMURS="$TEST_TMP/legacy-source/bin/lemurs"
+
 
 cat >"$MOCK_BIN/provider-mock" <<'MOCK'
 #!/usr/bin/env bash
@@ -710,6 +721,17 @@ EOF
 - Done when: The final behavior works.
 - Verify: Run its focused tests.
 EOF
+        fi
+        if [ "$supplied_schema" = 4 ]; then
+          python3 - "$plan_file" "${MOCK_GROUP_VERIFY:-true}" <<'PYGROUP'
+from pathlib import Path
+import re, sys
+p = Path(sys.argv[1])
+s = p.read_text()
+tasks = ' '.join(re.findall(r'^### (T\d{3}) \[', s, re.M))
+s = s.replace('## Tasks', f'## Review Commits\n\n#### C001 Deliver the feature\n- Tasks: {tasks}\n- Verify: {sys.argv[2]}\n\n## Tasks')
+p.write_text(s)
+PYGROUP
         fi
         case "${MOCK_TASK_HEADER_DEFECT:-none}" in
           none) ;;
@@ -7264,6 +7286,7 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "schema-4 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$SOURCE_LEMURS"
 run_test "schema-4 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
 run_test "schema-4 requires both reviewers and replans cannot approve code" test_schema4_approval_gate approve disagree replan
 run_test "schema-4 commit failures prevent completion" test_schema4_approval_gate commit-failure

@@ -1,6 +1,6 @@
 # Lemurs plan format contract (schemas 2, 3, and 4)
 
-Plans are concise Markdown with YAML-like frontmatter. New plans, including follow-ups, use `lemurs: 3`. Schema 2 remains supported for existing independent plans. Lemurs owns the schema number and normalizes schema-2 candidates with coordination to schema 3 during interactive planning. Applying that upgrade to an active plan requires approval of the complete revision. Older plans are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
+Plans are concise Markdown with YAML-like frontmatter. New v3 plans, including follow-ups, use `lemurs: 4`. Existing schema-2/3 plans retain their approved workflows. Schema 2 remains supported for existing independent plans. Lemurs owns the schema number and normalizes schema-2 candidates with coordination to schema 3 during interactive planning. Applying that upgrade to an active plan requires approval of the complete revision. Schemas older than 2 are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
 
 ```markdown
 ---
@@ -129,3 +129,21 @@ Lemurs checks prerequisites before each selected task, at implementation/review 
 ## Schema-4 code approval
 
 Schema-4 tasks and final acceptance require both Julien and Clover to approve the same source, requirements, shared guidance, and prerequisite snapshot. Planning revision approval never completes a task. Lemurs retains reviewer identity and immutable approval evidence; corrections invalidate approvals. Schema-2/3 plans retain their legacy workflow and are not automatically converted.
+
+## Schema-4 delivery target and review commits
+
+The controller resolves the GitHub repository, target branch, and starting commit before planning. Show the supplied pinned target in the approval walkthrough. Configuration changes affect future plans only. Never edit delivery records or convert an existing schema-2/3 plan to schema 4.
+
+Before `## Tasks`, include an ordered outline like this. Map every task exactly once. Verification must be a concrete focused shell command meaningful at that intermediate commit, within approved permissions.
+
+```markdown
+## Review Commits
+
+#### C001 Add the service operation
+- Tasks: T001 T002
+- Verify: bash tests/service.sh
+
+#### C002 Connect the user interface
+- Tasks: T003
+- Verify: bash tests/ui.sh
+```

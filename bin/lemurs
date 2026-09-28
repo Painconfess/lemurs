@@ -5,6 +5,7 @@
 set -u
 
 LEMURS_VERSION="2.1.2"
+NEW_PLAN_SCHEMA=4
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -209,6 +210,7 @@ Examples:
   lemurs config set mort-agent codex
   lemurs config set maurice-agent claude
   lemurs config set julien-agent claude
+  lemurs config set default-base develop
   lemurs init --mort-mode interactive --mort-model default
   lemurs init --mort-reasoning-effort high
   lemurs init --maurice-model default --julien-reasoning-effort high
@@ -284,6 +286,7 @@ Options:
 
 Accepted values and defaults:
   mort_agent, mort-agent; maurice_agent, maurice-agent;
+  default_base, default-base (project → global → master)
   julien_agent, julien-agent
     codex, claude. Each role provider is required before that role runs.
     Resolution uses project configuration, then global configuration. There
@@ -584,6 +587,7 @@ command_help() {
     retro) help_retro ;;
     maurice) help_maurice ;;
     mort) help_mort ;;
+    pr) help_pr ;;
     follow) help_follow ;;
     list-plans) help_list_plans ;;
     restart-plan) help_restart_plan ;;
@@ -1250,6 +1254,7 @@ normalize_key() {
     mort_agent|mort-agent) printf '%s\n' mort_agent ;;
     maurice_agent|maurice-agent) printf '%s\n' maurice_agent ;;
     julien_agent|julien-agent) printf '%s\n' julien_agent ;;
+    default_base|default-base) printf '%s\n' default_base ;;
     mort_mode|mort-mode) printf '%s\n' mort_mode ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
@@ -1267,6 +1272,9 @@ validate_setting() {
     mort_agent|maurice_agent|julien_agent)
       case "$2" in codex|claude) return 0 ;; esac
       die "$1 must be 'codex' or 'claude'"
+      ;;
+    default_base)
+      git check-ref-format --branch "$2" >/dev/null 2>&1 || die "default_base must be a valid branch name"
       ;;
     mort_mode)
       case "$2" in autonomous|interactive) return 0 ;; esac
@@ -1385,6 +1393,7 @@ resolve_setting() {
       RESOLVED_SOURCE=unconfigured
       return
       ;;
+    default_base) RESOLVED_VALUE=master ;;
     mort_mode) RESOLVED_VALUE=autonomous ;;
     mort_model|maurice_model|julien_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
@@ -1582,7 +1591,7 @@ create_draft() {
   plan_time=$(utc_iso)
   cat >"$plan_dir/plan.md" <<EOF
 ---
-lemurs: 3
+lemurs: $NEW_PLAN_SCHEMA
 name: $plan_name
 status: draft
 task_complexity: $plan_task_complexity
@@ -5492,6 +5501,8 @@ cmd_config() {
     say "mort_agent=$display_mort_agent ($display_mort_agent_source)"
     say "maurice_agent=$display_maurice_agent ($display_maurice_agent_source)"
     say "julien_agent=$display_julien_agent ($display_julien_agent_source)"
+    resolve_setting default_base ""
+    say "default_base=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     say "mort_mode=$display_mode ($display_mode_source)"
     say "mort_model=$display_model ($display_model_source)"
     say "mort_reasoning_effort=$display_reasoning_effort ($display_reasoning_effort_source)"
@@ -5560,6 +5571,7 @@ cmd_maurice() {
   maurice_reasoning_effort=""
   maurice_task_complexity_option=""
   maurice_new=0
+  maurice_base=""
   maurice_latest=0
   maurice_followup=0
   maurice_retrospective=0
@@ -5575,6 +5587,12 @@ cmd_maurice() {
   cleanup_maurice_lineage_protection
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --base)
+        [ "$#" -ge 2 ] || die "--base requires a branch"
+        validate_setting default_base "$2"
+        maurice_base=$2
+        shift 2
+        ;;
       --new)
         [ "$#" -ge 2 ] || die "--new requires a plan name"
         maurice_new=1
@@ -5895,11 +5913,27 @@ $(cat "$prerequisite_review")"
       maurice_complexity_transition="This candidate raises the approved profile from $maurice_approved_task_complexity to $maurice_task_complexity. Broader future tasks are permitted within the new upper bound, but do not merge existing tasks merely because the profile is higher."
     fi
   fi
+  maurice_target_context=""
+  if [ "$(plan_schema "$meeting_file")" = 4 ]; then
+    if [ -f "$plan_dir/delivery.json" ]; then
+      maurice_target_context=$(delivery target "$maurice_plan" "$maurice_base") || die "cannot validate pinned delivery target"
+    else
+      resolve_setting default_base "$maurice_base"
+      maurice_target_context=$(delivery target "$maurice_plan" "$RESOLVED_VALUE") || die "cannot select delivery target"
+    fi
+    maurice_target_hash=$(git hash-object "$plan_dir/delivery.json") || die "cannot protect delivery target"
+    maurice_target_context="Pinned delivery target: $maurice_target_context
+Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
+  elif [ -n "$maurice_base" ]; then
+    die "--base is available only for new schema-4 delivery plans"
+  fi
   maurice_supplied_schema=$(plan_schema "$meeting_file")
   [ "$maurice_supplied_schema" != 3 ] || require_planning_python || die "cannot launch schema-3 planning"
   build_base_prompt maurice "$maurice_agent"
   append_coordination_prompt "$maurice_plan" maurice
   PROMPT="$PROMPT
+
+${maurice_target_context}
 
 --- Task complexity ---
 $(task_complexity_rubric "$maurice_task_complexity")
@@ -5923,6 +5957,9 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   MAURICE_SCHEMA_SESSION=1
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
+  if [ -n "$maurice_target_context" ] && [ "$maurice_target_hash" != "$(git hash-object "$plan_dir/delivery.json")" ]; then
+    die "Maurice changed the protected delivery target; inspect retained evidence before resuming"
+  fi
   if ! normalize_meeting_schema "$meeting_file" "$maurice_supplied_schema"; then
     maurice_status=1
   fi
@@ -6102,6 +6139,12 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
       warn "prerequisite review did not approve activation; draft and feedback retained for Maurice"
       release_lock
       return 1
+    fi
+  fi
+  if [ "$(plan_schema "$meeting_file")" = 4 ]; then
+    if ! delivery activate "$maurice_plan" "$meeting_file"; then
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || true
+      die "delivery outline or target validation failed; candidate retained"
     fi
   fi
   rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot update plan metadata"
@@ -6652,6 +6695,23 @@ write_review_report() {
      [ "$(task_state "$review_plan_dir/plan.md" "$review_target")" = done ]; then
     publish_plan_handoffs "$review_plan" "$review_target" "$review_file" || die "review retained; handoff publication needs correction"
   fi
+}
+
+help_pr() {
+  cat <<'EOF'
+Usage: lemurs pr PLAN
+
+Read-only delivery status: stage, active task, pinned target, PR, checks,
+blocker, and next action. Does not acquire execution locks or launch agents.
+EOF
+}
+
+cmd_pr() {
+  require_initialized
+  [ "$#" -eq 1 ] || die "usage: lemurs pr PLAN"
+  validate_plan_name "$1"
+  [ "$(plan_schema "$ROOT/.lemurs/plans/$1/plan.md")" = 4 ] || die "legacy plans have no v3 delivery record"
+  delivery status "$1"
 }
 
 delivery() {
@@ -8341,7 +8401,7 @@ main() {
     esac
   fi
   case "$command_name" in
-    init|config|retro|maurice|mort|follow|list-plans|restart-plan|delete-plan|messages|validate-plan)
+    init|config|retro|maurice|mort|pr|follow|list-plans|restart-plan|delete-plan|messages|validate-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -8360,6 +8420,7 @@ main() {
     retro) shift; cmd_retro "$@" ;;
     maurice) shift; cmd_maurice "$@" ;;
     mort) shift; cmd_mort "$@" ;;
+    pr) shift; cmd_pr "$@" ;;
     follow) shift; require_initialized; cmd_follow "$@" ;;
     list-plans) shift; cmd_list_plans "$@" ;;
     restart-plan) shift; cmd_restart_plan "$@" ;;

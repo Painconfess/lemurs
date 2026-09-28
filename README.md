@@ -531,3 +531,18 @@ Use the exact checkout ID from `config connections`. `spec` requires an approved
 Mort waits for valid unfinished prerequisites by default, including `--latest`: it polls every five seconds without a timeout, provider calls, or retry consumption. The consumer keeps its execution locks; source execution and messages remain independent. The affected unfinished task stays pending with its work and reports retained, then resumes its execution or review boundary automatically. Completed tasks stay done during final-completion waits. Ctrl-C cancels promptly, releases locks, and exits **130**. Use `--no-wait` for immediate exit **2** and lock release. Invalid contracts also exit **2**, with actionable diagnostics. Independent earlier tasks may run in existing file order. Checks repeat at task/review boundaries and final completion. A source restart invalidates its old implementation readiness; dependency cycles, stale identities, missing sources, malformed evidence, and superseded revisions produce diagnostics. Direct output and `lemurs follow` show each changed waiting reason and resumption. Changed readiness evidence during a Julien session invalidates that result and starts fresh review without consuming a retry. Users launch each project explicitly; Lemurs does not start another project's agents or infrastructure.
 
 Material corrections, including prerequisite changes with an unchanged API, supersede the handoff. Preserve old definitions and introduce a higher handoff revision through Maurice/Julien replanning; new consequential decisions require user approval. Completed tasks stay immutable. Add an approved corrective task when completed work needs a newer prerequisite; its later requirement for the same source handoff at the same or stronger readiness level governs final completion while the historical task and evidence remain available. Recipients verify applicability locally, and Maurice/Mort may retain verified durable local implications through their existing knowledge candidates. Reviewed implementation does not imply deployment or a running backend: those need explicit deliverables and verification.
+
+## V3 beta development
+
+V3 is being built on `v3-beta`; `master` remains stable v2. The complete delivery workflow is not released yet. Development PRs target `v3-beta` and must pass their exact checks before merge.
+
+New v3 plans pin a GitHub repository, target branch, and starting commit:
+
+```bash
+lemurs-beta config set default-base develop
+lemurs-beta config --global set default-base main
+lemurs-beta maurice --new feature --base develop
+lemurs-beta pr feature
+```
+
+Base precedence is explicit `--base`, project `default-base`, global `default-base`, then `master`. Missing branches fail before planning. Status is read-only, works while execution is active, and never migrates state. Schema-2/3 plans keep their legacy workflow; stable v2 rejects schema 4.
