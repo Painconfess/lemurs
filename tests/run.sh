@@ -7441,6 +7441,138 @@ PYCOMMENT
   done
 )
 
+test_handoff_ci_wait() (
+  local LEMURS=$SOURCE_LEMURS output status scenario expected elapsed logs branch
+  new_repo handoff-ci
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
+  if HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/setup.out" 2>&1; then return 1; fi
+  branch=$(git branch --show-current)
+  cp -R .lemurs "$TEST_HOME/baseline"
+  cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
+  for scenario in transition absent deadline pending final-pending final-absent ready failure-first failure-last final-failure head state author-state reset interrupt; do
+    printf '  handoff: %s\n' "$scenario"
+    git switch -q "$branch" || return 1
+    rm -rf .lemurs
+    cp -R "$TEST_HOME/baseline" .lemurs
+    cp "$TEST_HOME/github-baseline" "$TEST_HOME/mock-github.json"
+    # Successful handoff removes its prepared worktree; restore the fixture registration too.
+    python3 - <<'PYPREP' || return 1
+import json, pathlib, shutil, subprocess
+prep = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())['preparation']
+directory = pathlib.Path(prep['path'])
+if not pathlib.Path((directory / '.git').read_text().strip().removeprefix('gitdir: ')).exists():
+    shutil.rmtree(directory)
+    subprocess.run(['git', 'worktree', 'add', '--quiet', '--detach', str(directory), prep['head']], check=True)
+PYPREP
+    setup_quota_clock
+    python3 - "$TEST_HOME/mock-github.json" "$scenario" <<'PYCI' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text()); case = sys.argv[2]
+passed = {'statusCheckRollup': [{'name': 'test', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}
+pending = {'statusCheckRollup': [{'name': 'test', 'status': 'IN_PROGRESS', 'conclusion': ''}]}
+failed = {'name': 'failed', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}
+absent = {'statusCheckRollup': []}
+s['prs'][1].update(passed)
+sequences = {
+    'transition': [absent, absent, pending, passed, passed],
+    'absent': [absent], 'deadline': [absent],
+    'pending': [pending] * 10 + [passed, passed],
+    'final-pending': [passed, pending, passed, passed],
+    'final-absent': [passed, absent, passed, passed],
+    'failure-first': [{'statusCheckRollup': [failed] + pending['statusCheckRollup']}],
+    'failure-last': [{'statusCheckRollup': pending['statusCheckRollup'] + [failed]}],
+    'final-failure': [passed, {'statusCheckRollup': [failed]}],
+    'head': [passed, dict(passed, headRefOid='changed')],
+    'state': [passed, dict(passed, state='MERGED')],
+    'reset': [absent] * 16 + [pending] + [absent] * 18,
+    'interrupt': [pending],
+}
+s['ci_sequence'] = sequences.get(case, [])
+if case == 'ready':
+    s['prs'][1].update(absent)
+    s['on_ready'] = passed
+if case == 'deadline': s['ci_after'] = {'seconds': 120, 'checks': passed['statusCheckRollup']}
+if case == 'author-state': s['prs'][0]['state'] = 'MERGED'
+p.write_text(json.dumps(s))
+PYCI
+    status=0
+    if [ "$scenario" = interrupt ]; then
+      (
+        for attempt in $(seq 1 400); do
+          if [ -e "$TEST_HOME/sleep-ready" ]; then
+            kill -INT "$(cat "$TEST_HOME/handoff-pid")"
+            exit
+          fi
+          /bin/sleep 0.05
+        done
+        kill -TERM "$(cat "$TEST_HOME/handoff-pid")"
+        exit 1
+      ) &
+      local signal_pid=$!
+      bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' signal-launcher "$TEST_HOME/handoff-pid" \
+        env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" QUOTA_SLEEP_READY="$TEST_HOME/sleep-ready" QUOTA_SLEEP_RELEASE="$TEST_HOME/sleep-release" \
+        "$LEMURS" pr feature --handoff >"$TEST_HOME/ci.out" 2>&1 || status=$?
+      wait "$signal_pid" || { fail 'handoff never slept'; return 1; }
+      local sleep_pid
+      sleep_pid=$(sed -n 's/^SLEEP_PID=//p' "$QUOTA_SLEEP_LOG")
+      ! kill -0 "$sleep_pid" 2>/dev/null || { fail 'handoff leaked sleep'; return 1; }
+    else
+      env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/ci.out" 2>&1 || status=$?
+    fi
+    output=$(cat "$TEST_HOME/ci.out")
+    expected=0; elapsed=0; logs=0
+    case "$scenario" in
+      transition) elapsed=30; logs=2 ;;
+      absent) expected=1; elapsed=120; logs=2 ;;
+      deadline) elapsed=120; logs=2 ;;
+      pending) elapsed=150; logs=3 ;;
+      final-pending|final-absent) elapsed=15; logs=1 ;;
+      failure-*|final-failure|head|state|author-state) expected=1 ;;
+      reset) expected=1; elapsed=255; logs=5 ;;
+      interrupt) expected=130; logs=1 ;;
+    esac
+    assert_equals "$status" "$expected" || { fail "$output"; return 1; }
+    assert_equals "$(cat "$QUOTA_CLOCK")" "$((1800000000 + elapsed))" || { fail "$output"; return 1; }
+    assert_equals "$(grep -c 'Waiting for CI (' "$TEST_HOME/ci.out" || true)" "$logs" || return 1
+    if [ "$scenario" != interrupt ]; then
+      assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG" || true)" "$((elapsed / 15))" || return 1
+    fi
+    ! grep '^SLEEP=' "$QUOTA_SLEEP_LOG" | grep -v '^SLEEP=15$' || return 1
+    [ ! -d .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature ] || { fail 'handoff leaked locks'; return 1; }
+    python3 - "$TEST_HOME/mock-github.json" "$expected" "$scenario" <<'PYASSERT' || return 1
+import json, pathlib, sys
+remote = json.loads(pathlib.Path(sys.argv[1]).read_text())
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert len(remote['prs']) == 2
+if sys.argv[2] == '0':
+    assert s['stage'] == 'colleague-review' and s['ci']['result'] == 'passed'
+    assert remote['prs'][0]['state'] == 'CLOSED'
+else:
+    assert s['stage'] == 'colleague-preparation'
+    assert remote['prs'][0]['state'] == ('MERGED' if sys.argv[3] == 'author-state' else 'OPEN')
+if 'failure' in sys.argv[3]: assert 'CI failed:' in s['ci']['result']
+if sys.argv[3] in ('head', 'state'): assert 'PR head or state changed' in s['ci']['result']
+for pr in remote['prs']: assert pr['body'].count('Related ') <= 1
+PYASSERT
+    if [ "$scenario" = absent ]; then
+      assert_output_contains "$output" 'pr feature --handoff' || return 1
+      # A retry starts a fresh absence window, then recovers without duplicate PRs.
+      status=0
+      HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/retry.out" 2>&1 || status=$?
+      assert_equals "$status" 1 && assert_equals "$(cat "$QUOTA_CLOCK")" 1800000240 || return 1
+      python3 - "$TEST_HOME/mock-github.json" <<'PYRETRY' || return 1
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1]); s=json.loads(p.read_text())
+s['prs'][1]['statusCheckRollup']=[{'name':'test','status':'COMPLETED','conclusion':'SUCCESS'}]
+p.write_text(json.dumps(s))
+PYRETRY
+      HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/retry.out" 2>&1 || return 1
+    fi
+  done
+)
+
 test_feedback_delivery() (
   local LEMURS=$SOURCE_LEMURS output
   new_repo feedback-delivery
@@ -7592,6 +7724,7 @@ test_coordination() {
 run_test "schema-4 preparation defects return through reviewed corrective work" test_preparation_corrections
 run_test "interactive feedback meetings and autonomous resume" test_interactive_feedback
 run_test "schema-4 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
+run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "schema-4 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
 run_test "schema-4 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-4 automatic draft recovers lost PR responses" test_draft_delivery_recovery

@@ -60,12 +60,21 @@ elif args[:2] == ['pr', 'create']:
 elif args[:2] == ['pr', 'view']:
     result = next(pr for pr in state['prs'] if str(pr['number']) == args[2])
     result['headRefOid'] = head(result['headRefName'])
+    if 'statusCheckRollup' in option('--json', '') and result['number'] == 2:
+        sequence = state.get('ci_sequence', [])
+        if sequence:
+            result.update(sequence.pop(0))
+        if 'ci_after' in state:
+            elapsed = int(Path(os.environ['QUOTA_CLOCK']).read_text()) - 1800000000
+            result['statusCheckRollup'] = state['ci_after']['checks'] if elapsed >= state['ci_after']['seconds'] else []
+        save()
 elif args[:2] in (['pr', 'edit'], ['pr', 'ready'], ['pr', 'close']):
     result = next(pr for pr in state['prs'] if str(pr['number']) == args[2])
     if args[1] == 'edit':
         result['body'] = Path(option('--body-file')).read_text()
     elif args[1] == 'ready':
         result['isDraft'] = False
+        result.update(state.get('on_ready', {}))
     else:
         result['state'] = 'CLOSED'
     save()
