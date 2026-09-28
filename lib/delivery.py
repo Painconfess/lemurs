@@ -605,14 +605,24 @@ def preparation_context(root, plan):
     return canonical({'accepted': state['accepted'], 'preparation': state.get('preparation'), 'groups': state['groups'], 'grouping': state.get('grouping')})
 
 
+def is_collaborator(root, state, username):
+    # Unlike listing organization collaborators, this endpoint only requires push access.
+    endpoint = f"repos/{state['repository']}/collaborators/{quote(username, safe='')}"
+    result = subprocess.run(['gh', 'api', endpoint, '--include', '--silent'], cwd=root, capture_output=True)
+    codes = re.findall(rb'^HTTP/\S+\s+(\d{3})\b', result.stdout, re.M)
+    if codes and codes[-1] == b'404':
+        return False
+    require(result.returncode == 0 and codes and codes[-1] == b'204',
+            f"cannot verify collaborator {username}: {result.stderr.decode(errors='replace').strip() or 'unexpected GitHub response'}")
+    return True
+
+
 def feedback(root, plan):
     parent, state = delivery_state(root, plan)
     role = state.get('active_role', 'draft')
     require(role in state['prs'], 'there is no published PR to review')
     number = state['prs'][role]['number']
-    collaborators = set()
-    if role == 'colleague':
-        collaborators = {item['login'] for item in api(root, state, 'collaborators?affiliation=all', paginate=True)}
+    collaborators = {}
     entries, submitted = [], set()
     for kind, endpoint in [('review', f'pulls/{number}/reviews'), ('inline', f'pulls/{number}/comments'), ('comment', f'issues/{number}/comments')]:
         for item in api(root, state, endpoint, paginate=True):
@@ -623,8 +633,13 @@ def feedback(root, plan):
             user = item.get('user') or {}
             if user.get('type') == 'Bot' or not user.get('login') or (kind == 'review' and not item.get('submitted_at')):
                 continue
-            if user['login'] != state['author'] and user['login'] not in collaborators:
-                continue
+            if user['login'] != state['author']:
+                if role != 'colleague':
+                    continue
+                if user['login'] not in collaborators:
+                    collaborators[user['login']] = is_collaborator(root, state, user['login'])
+                if not collaborators[user['login']]:
+                    continue
             entry = {'id': f'{number}:{kind}:{item["id"]}', 'body': item.get('body') or '', 'author': user['login'],
                      'url': item.get('html_url'), 'path': item.get('path'), 'line': item.get('line'), 'commit': item.get('commit_id'), 'state': item.get('state')}
             entry['hash'] = digest(canonical([entry['id'], entry['author'], entry['body']]).encode())

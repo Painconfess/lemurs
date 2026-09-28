@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="2.1.2"
+LEMURS_VERSION="3.0.0-beta.1"
 NEW_PLAN_SCHEMA=4
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
@@ -122,7 +122,7 @@ Commands:
   retro        Discuss selected plans with Mort, Julien, and Maurice.
   maurice      Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
-  pr           Show delivery status for a schema-4 plan.
+  pr           Show status, correct feedback, or hand off a schema-4 PR.
   follow       Follow autonomous Mort runs and their reviews.
   validate-plan Check a plan candidate before approval (read-only).
   list-plans   List plans and optionally filter them by status.

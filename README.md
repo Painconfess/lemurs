@@ -532,9 +532,9 @@ Mort waits for valid unfinished prerequisites by default, including `--latest`: 
 
 Material corrections, including prerequisite changes with an unchanged API, supersede the handoff. Preserve old definitions and introduce a higher handoff revision through Maurice/Julien replanning; new consequential decisions require user approval. Completed tasks stay immutable. Add an approved corrective task when completed work needs a newer prerequisite; its later requirement for the same source handoff at the same or stronger readiness level governs final completion while the historical task and evidence remain available. Recipients verify applicability locally, and Maurice/Mort may retain verified durable local implications through their existing knowledge candidates. Reviewed implementation does not imply deployment or a running backend: those need explicit deliverables and verification.
 
-## V3 beta development
+## V3 beta
 
-V3 is being built on `v3-beta`; `master` remains stable v2. The complete delivery workflow is not released yet. Development PRs target `v3-beta` and must pass their exact checks before merge.
+Release `3.0.0-beta.1` provides the complete delivery workflow on `v3-beta`; `master` remains stable v2. Development PRs target `v3-beta` and must pass their exact checks before merge. Beta release tags are immutable annotated tags, starting with `v3.0.0-beta.1`.
 
 New v3 plans pin a GitHub repository, target branch, and starting commit:
 
@@ -556,3 +556,26 @@ Clear general lessons may update private `.lemurs/instructions.md` or verified f
 `lemurs-beta pr PLAN --handoff` approves the current reviewed source snapshot. It rejects unfinished corrections, unexplained changes, and unprocessed feedback (run `--fix` to classify it first). Lemurs folds author corrections into a fresh colleague branch, verifies every intermediate logical commit and exact final-tree equality, and has Clover review the history. It creates a colleague draft, cross-links both PRs, and waits for checks on the exact colleague head. Failed preparation or CI preserves the author draft; rerunning resumes and reconciles operations. Absent CI is reported explicitly. Only after successful preparation does Lemurs mark the colleague PR ready and close the author draft **without merging**. Later `--fix` rounds add commits to the colleague PR. Final merge belongs to the user or repository automation.
 
 `lemurs-beta follow` includes correction, preparation, and delivery events. Plain `pr PLAN` stays read-only and shows live GitHub checks when a PR exists. Guidance publication waits until other plan sessions finish; source work remains retained for a later resume. New unexplained edits are never silently included in a resumed delivery.
+
+Install beta alongside stable from the verified beta checkout or release tag:
+
+```bash
+bash install.sh --prefix "$HOME/.local/lemurs-beta"
+alias lemurs-beta='"$HOME/.local/lemurs-beta/bin/lemurs"'
+lemurs-beta --version
+```
+
+Add the alias to your shell configuration to retain it across sessions. The real executable remains `bin/lemurs`; the separate prefix preserves the stable installation. Upgrade beta by running the same installer with the same prefix, then resume with `mort PLAN`, `pr PLAN --fix`, or `pr PLAN --handoff` as appropriate. Installation does not rewrite project state. Delivery format 1 and plan schema 4 are independent of the software version. Unknown newer formats are rejected without mutation; any future migration must be explicit and backed up. Active v3 work is not supported by older binaries.
+
+Begin beta testing in a separate clone or Git worktree. Run `lemurs-beta init` for fresh project state, then copy only the private guidance from the stable project if wanted:
+
+```bash
+# Run in the new beta project; replace the source paths with your stable clone.
+cp /path/to/stable-clone/.lemurs/instructions.md .lemurs/instructions.md
+cp /path/to/stable-clone/.lemurs/knowledge.md .lemurs/knowledge.md
+chmod 600 .lemurs/instructions.md .lemurs/knowledge.md
+```
+
+Review embedded absolute paths before using the copies; the two projects' guidance subsequently evolves independently. Do not copy plans, delivery records, connections, or execution locks. Prefer project-local configuration: installation prefixes do **not** isolate global Lemurs configuration. Commit any initialization changes needed for a clean starting tree before running Mort.
+
+Initial delivery requires a GitHub repository where the configured Git/`gh` identity can push branches to the target repository. Fork automation, migration of an existing delivery to another checkout, arbitrary VCS platforms, and automatic beta-to-stable promotion are deferred. Additional review sessions increase execution time and provider cost. Logical commits improve review structure; they do not make an oversized feature small.

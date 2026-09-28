@@ -33,6 +33,12 @@ elif args == ['api', 'user']:
     result = {'login': 'author'}
 elif args[:1] == ['api'] and '/branches/' in args[1]:
     result = {'commit': {'sha': head(unquote(args[1].split('/branches/')[1]))}}
+elif args[:1] == ['api'] and '/collaborators/' in args[1]:
+    assert '--include' in args and '--silent' in args
+    username = unquote(args[1].split('/collaborators/')[1])
+    known = {item['login'] for page in state['feedback'].get('collaborators?affiliation=all', []) for item in page}
+    print('HTTP/2.0 204 No Content' if username in known else 'HTTP/2.0 404 Not Found')
+    raise SystemExit(0 if username in known else 1)
 elif args[:1] == ['api'] and '--paginate' in args:
     assert '--slurp' in args
     endpoint = args[1].removeprefix('repos/example/project/')

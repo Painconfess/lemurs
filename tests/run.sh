@@ -1753,7 +1753,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/instructions/team-retro.md" || return 1
   assert_output_contains "$("$install_prefix/bin/lemurs" retro --help)" '/retry' || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 2.1.2" || return 1
+  assert_equals "$installed_version" "lemurs 3.0.0-beta.1" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
@@ -7342,6 +7342,15 @@ PYROLE
 test_feedback_delivery() (
   local LEMURS=$SOURCE_LEMURS output
   new_repo feedback-delivery
+  local beta_prefix="$TEST_HOME/lemurs-beta" stable_prefix="$TEST_HOME/stable" stable_source="$TEST_HOME/stable-source"
+  mkdir -p "$stable_source" || return 1
+  git -C "$PROJECT_DIR" archive v2.1.2 >"$TEST_HOME/stable.tar" || return 1
+  tar -xf "$TEST_HOME/stable.tar" -C "$stable_source" || return 1
+  bash "$stable_source/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
+  cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
+  bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
+  LEMURS="$beta_prefix/bin/lemurs"
+  assert_output_contains "$("$LEMURS" --version)" '3.0.0-beta.1' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   prepare_commit_repo || return 1
@@ -7349,6 +7358,10 @@ test_feedback_delivery() (
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   cp .lemurs/plans/feature/plan.md "$TEST_HOME/original-plan"
+  if output=$(HOME="$TEST_HOME" "$stable_prefix/bin/lemurs" validate-plan feature 2>&1); then
+    fail 'stable v2 accepted a schema-4 plan'; return 1
+  fi
+  assert_output_contains "$output" 'lemurs schema must be 2 or 3' || { fail "$output"; return 1; }
   local round
   for round in 1 2; do
     python3 - "$TEST_HOME/mock-github.json" "$round" <<'PYCOMMENT' || return 1
@@ -7365,6 +7378,14 @@ PYCOMMENT
     cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
     output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'No new actionable feedback' || return 1
+    if [ "$round" -eq 1 ]; then
+      cp .lemurs/plans/feature/delivery.json "$TEST_HOME/delivery-before-upgrade" || return 1
+      # Exercise replacement of a beta installation while persisted work is paused.
+      printf '%s\n' stale >"$beta_prefix/share/lemurs/instructions/clover.md"
+      bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
+      cmp -s .lemurs/plans/feature/delivery.json "$TEST_HOME/delivery-before-upgrade" || return 1
+      cmp -s "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
+    fi
   done
   python3 - <<'PYCHECK' || return 1
 import json, pathlib, subprocess
