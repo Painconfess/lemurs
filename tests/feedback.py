@@ -157,6 +157,7 @@ Keep the feature readable.
     child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
     assert 'task_complexity: low' in (child / 'plan.md').read_text()
     assert d.feedback_begin(root, plan) == child.name
+    d.feedback_meeting(root, child, 'start')
     old_child = child
     pages['issues/1/comments'][1][0]['body'] = 'Clarification after a paused planning decision'
     child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
@@ -169,6 +170,47 @@ Keep the feature readable.
     rejected(lambda: d.classification(root, child, child / 'feedback.json'), 'invalid feedback classification')
     revision = child / 'feedback-candidate/revision.md'
     revision.write_text(revision.read_text() + '\n- Feedback: 1:comment:6\n')
+    meeting_candidate = child / 'feedback-candidate'
+    assert d.feedback_meeting(root, child, 'status') == 'absent'
+    evidence = Path(d.feedback_meeting(root, child, 'start'))
+    assert d.feedback_meeting(root, child, 'status') == 'unresolved'
+    (meeting_candidate / 'summary.md').write_text('User chose the existing scope.\n')
+    result_file = meeting_candidate / 'result.txt'
+    result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\n')
+    assert d.feedback_meeting(root, child, 'save') == 'proposed'
+    d.feedback_meeting_ready(root, child)
+    assert d.feedback_meeting(root, child, 'status') == 'ready'
+    assert 'User chose the existing scope.' in d.feedback_meeting_context(root, child)
+    before = revision.read_text()
+    revision.write_text(before + '\nTampered proposal\n')
+    rejected(lambda: d.feedback_meeting(root, child, 'status'), 'evidence changed')
+    rejected(lambda: d.feedback_meeting(root, child, 'start'), 'evidence changed')
+    revision.write_text(before)
+    (root / 'unrelated.txt').write_text('new source')
+    rejected(lambda: d.feedback_meeting(root, child, 'status'), 'working tree changes')
+    (root / 'unrelated.txt').unlink()
+    d.git(root, 'commit', '--allow-empty', '-qm', 'external source snapshot')
+    rejected(lambda: d.feedback_meeting(root, child, 'status'), 'HEAD changed')
+    d.git(root, 'reset', '--hard', head)
+    d.feedback_meeting(root, child, 'start')
+    assert 'User chose the existing scope.' in d.feedback_meeting_context(root, child)
+    result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\nextra output\n')
+    rejected(lambda: d.feedback_meeting(root, child, 'save'), 'invalid interactive correction result')
+    assert d.feedback_meeting(root, child, 'status') == 'unresolved'
+    d.feedback_meeting(root, child, 'start')
+    result_file.unlink()
+    result_file.symlink_to(evidence / 'result.txt')
+    rejected(lambda: d.feedback_meeting(root, child, 'save'), 'symbolic links')
+    result_file.unlink()
+    result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\n')
+    d.feedback_meeting(root, child, 'start')
+    d.feedback_meeting(root, child, 'save')
+    d.feedback_meeting_ready(root, child)
+    revision.write_text(revision.read_text().replace('Inspect the submitted feedback', 'Honor the agreed decisions and inspect the submitted feedback'))
+    d.feedback_meeting_ready(root, child, 'proposed', 'revised after Julien review')
+    assert d.feedback_meeting(root, child, 'status') == 'ready'
+    context = d.feedback_meeting_context(root, child)
+    assert 'User chose the existing scope.' in context and 'Honor the agreed decisions' in context
     report = child / 'planning.md'
     report.write_text('# Julien feedback review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
     saved = revision.read_text()
@@ -193,6 +235,7 @@ Keep the feature readable.
         raise AssertionError('missing activation interruption')
     d.atomic = original_atomic
     assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'activating'
+    rejected(lambda: d.feedback_begin(root, plan, interactive=True), 'already activated')
     assert d.feedback_begin(root, plan) == child.name
     assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'active'
     assert (plan / 'plan.md').read_text() == original
