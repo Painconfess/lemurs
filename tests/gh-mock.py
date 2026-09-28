@@ -33,6 +33,10 @@ elif args == ['api', 'user']:
     result = {'login': 'author'}
 elif args[:1] == ['api'] and '/branches/' in args[1]:
     result = {'commit': {'sha': head(unquote(args[1].split('/branches/')[1]))}}
+elif args[:1] == ['api'] and '--paginate' in args:
+    assert '--slurp' in args
+    endpoint = args[1].removeprefix('repos/example/project/')
+    result = state['feedback'].get(endpoint, [[], []])
 elif args[:2] == ['pr', 'list']:
     result = [pr for pr in state['prs'] if pr['headRefName'] == option('--head') and pr['baseRefName'] == option('--base')]
 elif args[:2] == ['pr', 'create']:
@@ -41,6 +45,8 @@ elif args[:2] == ['pr', 'create']:
     result = {'number': number, 'url': f'https://github.com/example/project/pull/{number}',
               'headRefName': option('--head'), 'baseRefName': option('--base'), 'headRefOid': head(option('--head')),
               'isDraft': True, 'state': 'OPEN', 'body': Path(option('--body-file')).read_text(), 'statusCheckRollup': []}
+    if os.environ.get('MOCK_GH_CI_FAILURE') == '1':
+        result['statusCheckRollup'] = [{'name': 'focused', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
     state['prs'].append(result)
     save()
     if os.environ.get('MOCK_GH_LOST_CREATE') == '1':
@@ -48,6 +54,17 @@ elif args[:2] == ['pr', 'create']:
 elif args[:2] == ['pr', 'view']:
     result = next(pr for pr in state['prs'] if str(pr['number']) == args[2])
     result['headRefOid'] = head(result['headRefName'])
+elif args[:2] in (['pr', 'edit'], ['pr', 'ready'], ['pr', 'close']):
+    result = next(pr for pr in state['prs'] if str(pr['number']) == args[2])
+    if args[1] == 'edit':
+        result['body'] = Path(option('--body-file')).read_text()
+    elif args[1] == 'ready':
+        result['isDraft'] = False
+    else:
+        result['state'] = 'CLOSED'
+    save()
+    if os.environ.get('MOCK_GH_LOST_CLOSE') == '1' and args[1] == 'close':
+        raise SystemExit('lost close response after server closed author draft')
 else:
     raise SystemExit('unexpected gh operation: ' + repr(args))
 print(json.dumps(result))
