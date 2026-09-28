@@ -7372,7 +7372,7 @@ test_interactive_feedback() (
     feedback_head=$(git rev-parse HEAD)
     feedback_branch=$(git branch --show-current)
     for arguments in '--interactive' '--handoff --interactive' '--fix --interactive'; do
-      if output=$(HOME="$TEST_HOME" "$LEMURS" pr feature $arguments </dev/null 2>&1); then fail "invalid nonterminal command accepted: $arguments"; return 1; fi
+      if output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest $arguments </dev/null 2>&1); then fail "invalid nonterminal command accepted: $arguments"; return 1; fi
     done
     cp -R .lemurs "$TEST_HOME/baseline"
     cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
@@ -7402,7 +7402,7 @@ PYCOMMENT
         malformed|symlink|questions|source|control|guidance) defect=$scenario ;;
       esac
       status=0
-      output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr feature --interactive --fix 2>&1) || status=$?
+      output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
       [ ! -e .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || { fail "meeting leaked locks: $scenario"; return 1; }
       case "$scenario" in
         no|eof|reopen)
@@ -7411,10 +7411,10 @@ PYCOMMENT
           assert_contains .lemurs/plans/feature-fix-001/plan.md 'status: draft' || return 1
           : >"$MOCK_LOG"
           if [ "$scenario" = reopen ]; then
-            output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) || { fail "$output"; return 1; }
+            output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr --latest --fix --interactive 2>&1) || { fail "$output"; return 1; }
             assert_contains "$MOCK_LOG" '--- Interactive feedback meeting ---' || return 1
           elif [ "$scenario" = no ]; then
-            output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT=none MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+            output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT=none MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
             assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
             assert_contains "$MOCK_LOG" 'User agreed: preserve the feature contract.' || return 1
           fi ;;
@@ -7433,7 +7433,7 @@ PYCOMMENT
           case "$output" in *'Continue autonomously'*) fail "$scenario offered continuation"; return 1 ;; esac
           if [ "$scenario" = escalate ] || [ "$scenario" = failure ]; then
             : >"$MOCK_LOG"
-            if HOME="$TEST_HOME" "$LEMURS" pr feature --fix >/dev/null 2>&1; then fail 'unresolved meeting resumed autonomously'; return 1; fi
+            if HOME="$TEST_HOME" "$LEMURS" pr --latest --fix >/dev/null 2>&1; then fail 'unresolved meeting resumed autonomously'; return 1; fi
             assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
           fi ;;
       esac
@@ -7459,6 +7459,10 @@ test_feedback_delivery() (
   setup_delivery_remote || return 1
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Stage: author-review' || return 1
+  [ ! -s "$MOCK_LOG" ] || { fail 'status launched a provider'; return 1; }
   cp .lemurs/plans/feature/plan.md "$TEST_HOME/original-plan"
   if output=$(HOME="$TEST_HOME" "$stable_prefix/bin/lemurs" validate-plan feature 2>&1); then
     fail 'stable v2 accepted a schema-4 plan'; return 1
@@ -7473,13 +7477,14 @@ s['feedback']['issues/1/comments'] = [[], [{'id': 10, 'body': 'Correction round 
 p.write_text(json.dumps(s))
 PYCOMMENT
     : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
     assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
     assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
     cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
-    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'No new actionable feedback' || return 1
+    assert_equals "$(HOME="$TEST_HOME" "$LEMURS" pr --latest)" "$(HOME="$TEST_HOME" "$LEMURS" pr feature)" || return 1
     if [ "$round" -eq 1 ]; then
       cp .lemurs/plans/feature/delivery.json "$TEST_HOME/delivery-before-upgrade" || return 1
       # Exercise replacement of a beta installation while persisted work is paused.
@@ -7498,7 +7503,7 @@ assert s['stage'] == 'author-review'
 assert pathlib.Path('.lemurs/instructions.md').read_text().count('Use descriptive public names.') == 1
 assert sum(p.read_text().startswith('# Clover final review') for p in pathlib.Path('.lemurs/plans/feature-fix-001/reviews').glob('*.md')) == 2
 PYCHECK
-  if output=$(HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr feature --handoff 2>&1); then
+  if output=$(HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr --latest --handoff 2>&1); then
     fail 'failed CI completed handoff'; return 1
   fi
   assert_output_contains "$output" 'CI failed:' || return 1
@@ -7509,10 +7514,10 @@ assert len(s['prs']) == 2 and s['prs'][0]['state']=='OPEN' and s['prs'][1]['isDr
 s['prs'][1]['statusCheckRollup']=[{'name':'focused','status':'COMPLETED','conclusion':'SUCCESS'}]
 p.write_text(json.dumps(s))
 PYCI
-  if output=$(HOME="$TEST_HOME" MOCK_GH_LOST_CLOSE=1 "$LEMURS" pr feature --handoff 2>&1); then
+  if output=$(HOME="$TEST_HOME" MOCK_GH_LOST_CLOSE=1 "$LEMURS" pr --latest --handoff 2>&1); then
     fail 'lost close response unexpectedly succeeded'; return 1
   fi
-  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --handoff 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Colleague PR ready:' || return 1
   python3 - "$TEST_HOME/mock-github.json" <<'PYHANDOFF' || return 1
 import json, pathlib, subprocess, sys
@@ -7528,7 +7533,7 @@ gh['feedback']['collaborators?affiliation=all']=[[],[{'login':'colleague'}]]
 gh['feedback']['issues/2/comments']=[[{'id':20,'body':'Colleague correction','user':{'login':'colleague','type':'User'}}]]
 p.write_text(json.dumps(gh))
 PYHANDOFF
-  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
   cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
   python3 - <<'PYFINAL' || return 1
