@@ -122,6 +122,7 @@ Commands:
   retro        Discuss selected plans with Mort, Julien, and Maurice.
   maurice      Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
+  pr           Show delivery status for a schema-4 plan.
   follow       Follow autonomous Mort runs and their reviews.
   validate-plan Check a plan candidate before approval (read-only).
   list-plans   List plans and optionally filter them by status.
@@ -384,6 +385,12 @@ EOF
 help_mort() {
   cat <<'EOF'
 Execute remaining tasks in an active plan.
+
+Schema-4 delivery requires Julien and Clover approval of one snapshot. Start
+with a clean working tree; commits are required. Final acceptance automatically
+prepares, verifies, and publishes a logical draft PR. Rerun the same command to
+resume interrupted preparation, including after implementation is completed.
+Schema-2/3 plans retain the legacy review and completion workflow below.
 
 Usage:
   lemurs mort [PLAN] [OPTIONS]
@@ -2113,7 +2120,10 @@ validate_active_plan() {
       if (plan_status == "active" && open_questions) problem("active plans may not contain Open Questions")
       exit invalid ? 1 : 0
     }
-  ' "$candidate"
+  ' "$candidate" || return 1
+  if [ "$(plan_schema "$candidate")" = 4 ]; then
+    delivery groups "$expected_name" "$candidate" || return 1
+  fi
 }
 
 # Isolate preview metadata and temporary cleanup from the calling shell.
@@ -2297,7 +2307,7 @@ new_revision_history() {
     [ -z "$history_task" ] || printf -- '- Task: `%s`\n' "$history_task"
     if [ -n "$history_trigger_report" ]; then
       case "$history_trigger_report" in
-        */reviews/*) printf -- '- Triggering Julien review: [`%s`](../../../reviews/%s)\n' "$(basename -- "$history_trigger_report")" "$(basename -- "$history_trigger_report")" ;;
+        */reviews/*) printf -- '- Triggering %s review: [`%s`](../../../reviews/%s)\n' "$(review_report_identity "$history_trigger_report")" "$(basename -- "$history_trigger_report")" "$(basename -- "$history_trigger_report")" ;;
         *) printf -- '- Triggering Mort report: [`%s`](../../../runs/%s)\n' "$(basename -- "$history_trigger_report")" "$(basename -- "$history_trigger_report")" ;;
       esac
     else
@@ -2412,7 +2422,7 @@ write_completion_checkpoint() {
     for completion_review in "$completion_plan_dir/reviews/"*.md; do
       [ -f "$completion_review" ] || continue
       completion_found=1
-      printf -- '- Julien review: [%s](../reviews/%s)\n' "$(basename -- "$completion_review")" "$(basename -- "$completion_review")"
+      printf -- '- %s review: [%s](../reviews/%s)\n' "$(review_report_identity "$completion_review")" "$(basename -- "$completion_review")" "$(basename -- "$completion_review")"
     done
     for completion_run in "$completion_plan_dir/runs/"*.md; do
       [ -f "$completion_run" ] || continue
@@ -2894,7 +2904,7 @@ $invocation_worktree_display"
       LC_ALL=C grep -Fvx -f <(printf '%s\n' "$MORT_INVOCATION_WORKTREE_STATUS") || true)
     retained_retry_display=${retained_retry_status:-none}
     case "$previous_report" in
-      */reviews/*) previous_report_label="Previous Julien review" ;;
+      */reviews/*) previous_report_label="Previous $(review_report_identity "$previous_report") review" ;;
       *) previous_report_label="Previous Mort report" ;;
     esac
     PROMPT="$PROMPT
@@ -2905,7 +2915,7 @@ $retained_retry_display
 --- $previous_report_label ---
 $(sed -n '1,$p' "$previous_report")
 
-Continue from the previous report or review and retained task work. Apply Julien's requested corrections when present. Changes the evidence says a prior attempt made are retained task work, even when uncommitted or also represented in the invocation-start status. Preserve invocation-start changes and genuinely unrelated work."
+Continue from the previous report or review and retained task work. Apply the reviewers' requested corrections when present. Changes the evidence says a prior attempt made are retained task work, even when uncommitted or also represented in the invocation-start status. Preserve invocation-start changes and genuinely unrelated work."
   fi
   PROMPT="$PROMPT
 
@@ -3038,7 +3048,7 @@ confidence: low
 - Verdict: \`inconclusive\`
 - Confidence: \`low\`
 - Goal result: Assessment in progress.
-- Execution: $RETROSPECTIVE_TASK_COUNT completed tasks, $RETROSPECTIVE_RUN_COUNT Mort reports, $RETROSPECTIVE_REVIEW_COUNT Julien reviews, and $RETROSPECTIVE_REVISION_COUNT recorded plan revisions.
+- Execution: $RETROSPECTIVE_TASK_COUNT completed tasks, $RETROSPECTIVE_RUN_COUNT Mort reports, $RETROSPECTIVE_REVIEW_COUNT review reports, and $RETROSPECTIVE_REVISION_COUNT recorded plan revisions.
 - Next step: Complete the evidence review with Maurice.
 
 ## Outcome
@@ -3977,7 +3987,7 @@ Git HEAD: $retrospective_head
 Worktree state:
 $retrospective_worktree
 
-This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, Julien review reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to .lemurs/instructions.md; Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, reviewer reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to .lemurs/instructions.md; Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
   say "Starting the retrospective with Maurice for $retrospective_plan..."
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
@@ -4355,6 +4365,7 @@ capture_reviewer_state() (
         -o -path "$snapshot_root/.lemurs/.knowledge.lock" -o -path "$snapshot_root/.lemurs/.knowledge-candidate.*" \
         -o -path "$KNOWLEDGE_FILE" -o -path "$snapshot_root/.lemurs/.knowledge-publications" \
         -o -path "$snapshot_root/.lemurs/.knowledge-publication-pending.*" -o -path "$KNOWLEDGE_FILE.replacement.*" \
+        -o -path "$snapshot_root/.lemurs/.delivery-worktrees" \
         -o -path "$snapshot_root/.lemurs/.run-events.*" \
         -o \( -path "$ROOT/.lemurs/plans/*" ! -path "$snapshot_plan_dir" ! -path "$snapshot_plan_dir/*" \) \) -prune \
         -o -print0 >"$snapshot_dir/control-paths" || exit 1
@@ -4394,6 +4405,7 @@ run_autonomous_role_agent() {
   if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
     review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
     review_roots=("$ROOT")
+    [ -z "${REVIEW_EXTRA_ROOT:-}" ] || review_roots+=("$REVIEW_EXTRA_ROOT")
     split_writable_roots "$ROLE_WRITABLE_ROOTS"
     for review_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
       review_root=$(CDPATH= cd -- "$review_root" 2>/dev/null && pwd -P) || continue
@@ -5674,10 +5686,10 @@ cmd_maurice() {
         die "unsupported Lemurs contract: revision candidate for $maurice_plan"
     fi
     if [ "$maurice_followup" -eq 0 ] && [ "$maurice_retrospective" -eq 0 ] &&
-       latest_julien_escalation "$maurice_preflight_dir"; then
+       latest_review_escalation "$maurice_preflight_dir"; then
       if [ "$(plan_status "$maurice_preflight_file")" = active ] ||
-         grep -Fq '# Julien initial-planning escalation' "$LATEST_JULIEN_ESCALATION" 2>/dev/null; then
-        maurice_escalation_evidence "$LATEST_JULIEN_ESCALATION" >/dev/null ||
+         grep -Fq '# Julien initial-planning escalation' "$LATEST_REVIEW_ESCALATION" 2>/dev/null; then
+        maurice_escalation_evidence "$LATEST_REVIEW_ESCALATION" >/dev/null ||
           die "unsupported Lemurs contract: Julien escalation for $maurice_plan"
       fi
     fi
@@ -5886,10 +5898,10 @@ $maurice_retrospective_context
 This is an interactive, manually approved follow-up. The lineage records structural ancestry only; it does not assert an acceptance failure. The user may approve related work outside the immediate parent's criteria or the root's original scope. Ground the new goal and scope in the conversation and repository evidence. Do not impose Julien's autonomous shortfall or root-scope restrictions, and do not require a retrospective verdict."
   fi
   maurice_escalation_evidence=""
-  if latest_julien_escalation "$plan_dir"; then
+  if latest_review_escalation "$plan_dir"; then
     if [ "$meeting_kind" = revision ] ||
-       grep -Fq '# Julien initial-planning escalation' "$LATEST_JULIEN_ESCALATION" 2>/dev/null; then
-      maurice_escalation_evidence=$(maurice_escalation_evidence "$LATEST_JULIEN_ESCALATION") ||
+       grep -Fq '# Julien initial-planning escalation' "$LATEST_REVIEW_ESCALATION" 2>/dev/null; then
+      maurice_escalation_evidence=$(maurice_escalation_evidence "$LATEST_REVIEW_ESCALATION") ||
         die "unsupported Lemurs contract: Julien escalation for $maurice_plan"
     fi
   fi
@@ -6584,6 +6596,10 @@ complete_plan_after_review() {
   validate_current_plan_contract "$completion_plan_dir" "$completion_plan"
 }
 
+review_report_identity() {
+  awk 'NR == 1 { print ($2 == "Julien" || $2 == "Clover" || $2 == "Lemurs") ? $2 : "Reviewer"; exit }' "$1"
+}
+
 latest_task_review() {
   review_dir=$1
   review_target=$2
@@ -6697,6 +6713,92 @@ write_review_report() {
   fi
 }
 
+run_mort_grouping() {
+  local candidate captures grouping_status grouping_result
+  candidate=$(delivery grouping-candidate "$mort_plan") || return 1
+  captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-grouping.XXXXXX") || return 1
+  build_base_prompt mort "$mort_agent"
+  PROMPT="$PROMPT
+
+--- Logical commit grouping adjustment ---
+Edit only: $candidate
+Current preparation: $(delivery preparation-context "$mort_plan")
+Review feedback: ${REVIEW_FEEDBACK:-Native replay or intermediate verification failed.}
+Preserve every planned source group exactly once. You may combine or reorder source groups and improve titles. Lemurs retains every original verification command. Do not change implementation, plans, Git state, or delivery records. If a code defect prevents preparation, report blocked with concrete corrective work; never hide a code change inside compaction.
+
+Return two single-line fields:
+LEMURS_GROUPING: proposed|blocked
+LEMURS_DETAILS: concise rationale or blocker"
+  capture_autonomous_planning_worktree_state "$captures/source-before"
+  capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
+  ROLE_OUTPUT_FILE="$captures/output"
+  run_lifecycle "Mort is adjusting logical commit grouping."
+  run_autonomous_role_agent Mort "$plan_dir" "$mort_agent" "$ROLE_OUTPUT_FILE" "$mort_model" "$mort_launch_reasoning_effort"
+  grouping_status=$?
+  capture_autonomous_planning_worktree_state "$captures/source-after"
+  capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
+  if ! cmp -s "$captures/source-before" "$captures/source-after" || ! cmp -s "$captures/control-before" "$captures/control-after"; then
+    die "grouping changed protected source or controller state; inspect $captures"
+  fi
+  grouping_result=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_GROUPING:' 2>/dev/null || true)
+  REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_DETAILS:' 2>/dev/null || true)
+  discard_repository_knowledge_candidate
+  ROLE_OUTPUT_FILE=""
+  [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = proposed ] || {
+    run_lifecycle "Preparation blocked: $REVIEW_FEEDBACK (evidence: $captures)"
+    return 1
+  }
+  delivery grouping-apply "$mort_plan" || return 1
+  run_lifecycle "Grouping adjusted; source content and all planned checks remain required."
+}
+
+finish_delivery() {
+  local stage published prepared attempt=0
+  stage=$(delivery field "$mort_plan" stage) || return 1
+  if [ "$stage" = author-review ] && [ "$(delivery field "$mort_plan" preparation)" = null ]; then
+    delivery status "$mort_plan"
+    return
+  fi
+  published=$(delivery field "$mort_plan" prs draft url) || return 1
+  if [ "$published" != null ]; then
+    delivery activate-branch "$mort_plan" draft || return 1
+    run_lifecycle "Author draft ready: $published"
+    return
+  fi
+  local REVIEWER_ID=clover REVIEWER_NAME=Clover REVIEW_EXTRA_ROOT=""
+  REVIEW_SNAPSHOT=""
+  REVIEW_APPROVAL_SET=""
+  while [ "$attempt" -le "$mort_max_retries" ]; do
+    run_lifecycle "Preparing logical draft commits (attempt $((attempt + 1)))."
+    if prepared=$(delivery prepare "$mort_plan" draft); then
+      if [ "$(delivery field "$mort_plan" preparation review path)" != null ]; then
+        published=$(delivery publish "$mort_plan" draft) || return 1
+        delivery activate-branch "$mort_plan" draft || return 1
+        run_lifecycle "Author draft ready: $published"
+        return 0
+      fi
+      REVIEW_EXTRA_ROOT=$prepared
+      review_attempt=$((attempt + 1))
+      review_attempt_total=$((mort_max_retries + 1))
+      run_reviewer_review history
+      write_review_report "$plan_dir" "$mort_plan" history history "Logical review commits" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+      if [ "$REVIEW_RESULT" = approve ]; then
+        delivery preparation-review "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
+        published=$(delivery publish "$mort_plan" draft) || return 1
+        delivery activate-branch "$mort_plan" draft || return 1
+        run_lifecycle "Author draft ready: $published"
+        return 0
+      fi
+      [ "$REVIEW_RESULT" != escalate ] || return 1
+    fi
+    [ "$attempt" -lt "$mort_max_retries" ] || break
+    run_mort_grouping || return 1
+    attempt=$((attempt + 1))
+  done
+  run_lifecycle "Draft preparation remains blocked; retained execution and preparation evidence are available."
+  return 1
+}
+
 help_pr() {
   cat <<'EOF'
 Usage: lemurs pr PLAN
@@ -6715,7 +6817,7 @@ cmd_pr() {
 }
 
 delivery() {
-  python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" "$@"
+  LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" "$@"
 }
 
 run_code_reviews() {
@@ -6747,6 +6849,7 @@ run_code_reviews() {
       write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
       delivery approval-record "$mort_plan" "$REVIEWER_ID" "$LAST_REVIEW_REPORT" "$REVIEW_SNAPSHOT" "$COORDINATION_EVIDENCE" || die "review snapshot changed; retained work requires fresh approvals"
       retained_report=$LAST_REVIEW_REPORT
+      [ "$review_status" -ne 130 ] || return 130
     fi
     gate_feedback="$gate_feedback $REVIEWER_NAME: $REVIEW_FEEDBACK"
     gate_evidence="$gate_evidence $REVIEWER_NAME: $retained_report"
@@ -6846,6 +6949,13 @@ $(sed -n '1,$p' "$review_source")"
 $(sed -n '1,$p' "$review_candidate")"
       review_instruction="Approve only if the revision is the narrowest safe in-scope response. A current reviewed task may remain review only when its implementation is still valid; return it to pending when its contract changed. A blocked task must return to pending, never review or done; recovery requires fresh Mort execution and normal task review. Use revise or replan for another Maurice pass."
       ;;
+    history)
+      review_heading="${REVIEWER_NAME} compact history review"
+      review_target=history
+      review_title="Logical review commits"
+      review_evidence_block="$(delivery preparation-context "$mort_plan")"
+      review_instruction="Inspect the supplied temporary worktree and each logical commit from the recorded base. Assess coherent purpose, reading order, meaningful planned verification, and readable titles. The final tree must match the accepted implementation. Do not change source or history. Use revise for grouping corrections and replan for a code defect that needs implementation and fresh reviews."
+      ;;
     final)
       review_heading="${REVIEWER_NAME} final goal review"
       review_target=goal
@@ -6855,7 +6965,7 @@ $(plan_review_evidence "$plan_dir")"
       review_instruction="Approve only if the complete goal and every acceptance criterion are achieved. Use replan for narrow in-scope additional work and escalate for a required user decision."
       ;;
   esac
-  if [ "$REVIEWER_ID" = clover ]; then
+  if [ "$REVIEWER_ID" = clover ] && [ "$review_kind" != history ]; then
     review_instruction="Review agreed conventions and concrete readability problems only. Blocking findings must cite the applicable rule or explain the reading difficulty and required correction. Personal preferences and architectural suggestions are advisory. Do not duplicate correctness review."
   fi
   PROMPT="$PROMPT
@@ -7094,6 +7204,9 @@ apply_review_revision() {
     if [ "$(task_state "$plan_file" "$apply_task")" = blocked ]; then
       [ "$(task_state "$apply_candidate" "$apply_task")" = pending ] || return 1
     fi
+  fi
+  if [ "$(plan_schema "$plan_file")" = 4 ]; then
+    delivery activate "$mort_plan" "$apply_candidate" || return 1
   fi
   apply_replacement="$plan_file.replacement.$$"
   cp "$apply_candidate" "$apply_replacement" || return 1
@@ -7576,7 +7689,15 @@ cmd_mort() {
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$mort_plan"
   current_status=$(plan_status "$plan_file")
-  [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
+  if [ "$(plan_schema "$plan_file")" = 4 ]; then
+    [ "$mort_commit" -eq 1 ] || die "schema-4 delivery requires commits; --no-commit is only supported for legacy plans"
+    case "$current_status" in active|completed) ;; *) die "Mort requires an approved plan" ;; esac
+    if [ "$current_status" = active ]; then
+      delivery start "$mort_plan" || die "cannot start or resume delivery work"
+    fi
+  else
+    [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
+  fi
   validate_current_plan_contract "$plan_dir" "$mort_plan" ||
     die "unsupported Lemurs contract: $mort_plan"
   for retained_run_report in "$plan_dir/runs/"*.md; do
@@ -7669,6 +7790,13 @@ cmd_mort() {
       warn "could not resolve the Codex model-default reasoning effort; Codex configuration may apply"
     fi
   fi
+  if [ "$current_status" = completed ] && [ "$(plan_schema "$plan_file")" = 4 ]; then
+    finish_delivery
+    local delivery_result=$?
+    release_lock
+    cleanup_mort
+    return "$delivery_result"
+  fi
   mort_current_task=""
   mort_retry_count=0
   mort_previous_report=""
@@ -7690,7 +7818,7 @@ cmd_mort() {
       fi
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
-      run_code_reviews final "" "" "$mort_previous_report"
+      run_code_reviews final "" "" "$mort_previous_report" || return "$?"
       reset_automatic_commit_result 0
       write_review_report "$plan_dir" "$mort_plan" final goal "Goal acceptance" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
       mort_previous_report=$LAST_REVIEW_REPORT
@@ -7701,11 +7829,25 @@ cmd_mort() {
             run_lifecycle "Readiness evidence changed before completion; fresh Julien review required (no retry consumed)."
             continue
           fi
+          if [ "$(plan_schema "$plan_file")" = 4 ]; then
+            delivery accept "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "cannot record accepted implementation"
+          fi
           complete_plan_after_review "$plan_dir" "$mort_plan" "$LAST_REVIEW_REPORT" || die "cannot complete reviewed plan"
           run_summary completed
+          if [ "$(plan_schema "$plan_file")" = 4 ]; then
+            if ! finish_delivery; then
+              release_lock
+              cleanup_mort
+              return 1
+            fi
+          fi
           release_lock
           cleanup_mort
-          say "Plan completed: $mort_plan"
+          if [ "$(plan_schema "$plan_file")" = 4 ]; then
+            say "Implementation completed: $mort_plan"
+          else
+            say "Plan completed: $mort_plan"
+          fi
           return 0
           ;;
         replan|revise)
@@ -7768,7 +7910,7 @@ cmd_mort() {
       fi
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
-      run_code_reviews task "$LATEST_TASK_REPORT" "" "$review_prior"
+      run_code_reviews task "$LATEST_TASK_REPORT" "" "$review_prior" || return "$?"
       # ponytail: exact feedback catches stuck loops; add structured defect kinds if semantic matching is needed.
       if [ "$REVIEW_RESULT" = revise ] && [ -f "$review_prior" ] &&
          [ "$(review_report_outcome "$review_prior")" = revise ] &&
@@ -7789,6 +7931,7 @@ cmd_mort() {
               REVIEW_EVIDENCE=$AUTOMATIC_COMMIT_DIAGNOSTIC
             else
               delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "content changed during commit; fresh code approvals required"
+              delivery task-commit "$mort_plan" "$TASK_ID" "$REVIEW_APPROVAL_SET" || die "cannot record reviewed task commit"
               update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
             fi
           else
@@ -7862,6 +8005,9 @@ cmd_mort() {
     if [ "$mort_mode" = interactive ]; then
       MORT_RESULT_FILE=$(mktemp "$plan_dir/.mort-result.XXXXXX") || die "cannot create Mort result file"
       MORT_RESULT_SNAPSHOT=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-result.XXXXXX") || die "cannot create Mort result snapshot"
+    fi
+    if [ "$(plan_schema "$plan_file")" = 4 ]; then
+      delivery approval-invalidate "$mort_plan" || die "cannot invalidate approvals before implementation"
     fi
     build_mort_task_prompt "$mort_agent" "$plan_file" "$mort_plan" "$TASK_ID" "$TASK_TITLE" session "$mort_previous_report"
     MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
@@ -8073,9 +8219,9 @@ latest_task_report() {
 }
 
 
-latest_julien_escalation() {
+latest_review_escalation() {
   escalation_plan_dir=$1
-  LATEST_JULIEN_ESCALATION=""
+  LATEST_REVIEW_ESCALATION=""
   for escalation_candidate in "$escalation_plan_dir/reviews/"*.md; do
     [ -f "$escalation_candidate" ] || continue
     # Prerequisite reviews are supplied separately to every Maurice meeting.
@@ -8084,15 +8230,15 @@ latest_julien_escalation() {
        [ "$(review_report_outcome "$escalation_candidate")" != escalate ]; then
       continue
     fi
-    LATEST_JULIEN_ESCALATION=$escalation_candidate
+    LATEST_REVIEW_ESCALATION=$escalation_candidate
   done
-  [ -n "$LATEST_JULIEN_ESCALATION" ]
+  [ -n "$LATEST_REVIEW_ESCALATION" ]
 }
 
 maurice_escalation_evidence() {
   escalation_report=$1
-  if grep -Fq '# Julien final review' "$escalation_report" 2>/dev/null; then
-    printf '\n--- Retained Julien final-review escalation ---\n'
+  if grep -Eq '^# (Julien|Clover|Lemurs) final review$' "$escalation_report" 2>/dev/null; then
+    printf '\n--- Retained %s final-review escalation ---\n' "$(review_report_identity "$escalation_report")"
     sed -n '1,$p' "$escalation_report"
     printf '\nUse the retained goal-level evidence to resolve the exact decision interactively.\n'
     return 0
