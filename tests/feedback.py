@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
@@ -121,6 +122,17 @@ Keep the feature readable.
         calls.append(endpoint)
         return [entry for page in pages[endpoint] for entry in page]
     d.api = api
+    original_run = d.subprocess.run
+    try:
+        for status, expected in [('204', True), ('404', False)]:
+            d.subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=0 if status == '204' else 1, stdout=('HTTP/2.0 ' + status + '\r\n').encode(), stderr=b'')
+            assert d.is_collaborator(root, state, 'colleague') is expected
+        for response in (b'HTTP/2.0 403 Forbidden\r\n', b''):
+            d.subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=response, stderr=b'permission or transport failure')
+            rejected(lambda: d.is_collaborator(root, state, 'colleague'), 'cannot verify collaborator')
+    finally:
+        d.subprocess.run = original_run
+    d.is_collaborator = lambda root, state, username: username == 'colleague'
     d.gh_json = lambda *args: {'state': 'OPEN', 'headRefOid': head}
     entries = d.feedback(root, plan)
     assert {x['id'] for x in entries} == {'1:review:1', '1:inline:3', '1:comment:6'}
