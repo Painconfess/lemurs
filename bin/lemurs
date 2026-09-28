@@ -4789,6 +4789,7 @@ latest_plan() {
     latest_candidate_name=${latest_dir##*/}
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
+      pr) [ "$(plan_schema "$latest_file")" = 4 ] || continue ;;
       mort|julien) [ "$latest_status" = active ] || continue ;;
       julien-retro) [ "$latest_status" = active ] || [ "$latest_status" = completed ] || continue ;;
       maurice) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
@@ -4809,6 +4810,7 @@ latest_plan() {
     return 0
   done <<<"$(printf '%s' "$latest_candidates" | LC_ALL=C sort -t "$latest_separator" -k1,1r -k2,2r)"
   case "$command_kind" in
+    pr) die "no supported v3 plans found" ;;
     maurice) die "no draft or active plans found" ;;
     maurice-followup) die "no completed plans found" ;;
     maurice-retrospective) die "no completed plans found" ;;
@@ -7068,10 +7070,12 @@ finish_delivery() {
 
 help_pr() {
   cat <<'EOF'
-Usage: lemurs pr PLAN [--fix [--interactive]|--handoff]
+Usage: lemurs pr PLAN|--latest [--fix [--interactive]|--handoff]
 
 Read-only delivery status: stage, active task, pinned target, PR, checks,
 blocker, and next action. Plain status does not acquire locks or launch agents.
+--latest selects the most recently updated supported v3 plan (any status).
+Linked corrections use their owning delivery's PR.
 --fix plans and implements submitted feedback under exclusive delivery locks.
 --interactive opens an initial Maurice discussion (requires --fix and a terminal).
 After saving the draft, confirm continuation into autonomous review and correction.
@@ -7083,25 +7087,36 @@ EOF
 
 cmd_pr() {
   require_initialized
-  [ "$#" -ge 1 ] || die "usage: lemurs pr PLAN [--fix [--interactive]|--handoff]"
-  local pr_plan=$1 DELIVERY_ACTION="" PR_INTERACTIVE=0
-  shift
-  validate_plan_name "$pr_plan"
-  [ "$(plan_schema "$ROOT/.lemurs/plans/$pr_plan/plan.md")" = 4 ] || die "legacy plans have no v3 delivery record"
+  local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_INTERACTIVE=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --latest)
+        [ "$pr_latest" -eq 0 ] || die "duplicate --latest"
+        pr_latest=1 ;;
       --fix|--handoff)
         [ -z "$DELIVERY_ACTION" ] || die "choose one pr action"
         DELIVERY_ACTION=${1#--} ;;
       --interactive) [ "$PR_INTERACTIVE" -eq 0 ] || die "duplicate --interactive"; PR_INTERACTIVE=1 ;;
-      *) die "unknown pr option: $1" ;;
+      -*) die "unknown pr option: $1" ;;
+      *) [ -z "$pr_plan" ] || die "choose one plan"; pr_plan=$1 ;;
     esac
     shift
   done
+  if [ "$pr_latest" -eq 1 ]; then
+    [ -z "$pr_plan" ] || die "choose a plan or --latest, not both"
+  else
+    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--fix [--interactive]|--handoff]"
+  fi
   if [ "$PR_INTERACTIVE" -eq 1 ]; then
     [ "$DELIVERY_ACTION" = fix ] || die "--interactive requires --fix"
     [ -t 0 ] && [ -t 1 ] || die "--interactive requires a terminal"
   fi
+  if [ "$pr_latest" -eq 1 ]; then
+    pr_plan=$(latest_plan pr) || return 1
+    pr_plan=$(delivery parent "$pr_plan") || return 1
+  fi
+  validate_plan_name "$pr_plan"
+  [ "$(plan_schema "$ROOT/.lemurs/plans/$pr_plan/plan.md")" = 4 ] || die "legacy plans have no v3 delivery record"
   if [ -z "$DELIVERY_ACTION" ]; then delivery status "$pr_plan"; else cmd_mort "$pr_plan" --autonomous; fi
 }
 

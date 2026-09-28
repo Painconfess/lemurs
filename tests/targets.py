@@ -1,6 +1,8 @@
 """Offline target selection and read-only delivery status through the actual beta CLI."""
 import json
 import os
+import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -48,7 +50,8 @@ else:
     git('config', 'user.name', 'Test')
     git('config', 'user.email', 'test@example.invalid')
     run('init')
-    run('config', 'set', 'maurice-agent', 'codex')
+    for role in ('maurice', 'mort', 'julien'):
+        run('config', 'set', role + '-agent', 'codex')
     git('add', '.gitignore')
     git('commit', '-qm', 'baseline')
     for branch in ('develop', 'main'):
@@ -75,13 +78,56 @@ else:
     run('config', 'set', 'default-base', 'develop')
     create('project', 'develop')
     create('explicit', 'master', '--base', 'master')
-    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in default.rglob('*') if p.is_file()}
+
+    def updated(name, timestamp):
+        path = root / '.lemurs/plans' / name / 'plan.md'
+        path.write_text(re.sub(r'^updated: .*$', 'updated: ' + timestamp, path.read_text(), flags=re.M))
+
+    updated('default', '2090-01-01T00:00:00Z')
+    assert 'master at ' in run('pr', '--latest')
+    updated('global', '2090-01-01T00:00:00Z')
+    assert 'main at ' in run('pr', '--latest')  # Descending name breaks ties.
+    run('maurice', '--new', 'draft', extra={'MOCK_ACTION': 'save'})
+    updated('draft', '2091-01-01T00:00:00Z')
+    assert 'Stage: planning' in run('pr', '--latest')
+    output = run('pr', '--fix', '--latest', status=1)
+    assert 'Mort requires an approved plan' in output, output
+    output = run('pr', '--latest', '--handoff', status=1)
+    assert 'Mort requires an approved plan' in output, output
+    for name, schema in [('legacy-two', 2), ('legacy-three', 3), ('unsupported', 999)]:
+        path = root / '.lemurs/plans' / name
+        shutil.copytree(root / '.lemurs/plans/draft', path)
+        plan = path / 'plan.md'
+        plan.write_text(plan.read_text().replace('lemurs: 4', f'lemurs: {schema}').replace('name: draft', 'name: ' + name))
+        updated(name, '2099-01-01T00:00:00Z')
+    assert 'Stage: planning' in run('pr', '--latest')
+    for args, error in [
+        ([], 'usage:'),
+        (['default', '--latest'], 'choose a plan or --latest'),
+        (['--latest', 'default'], 'choose a plan or --latest'),
+        (['--latest', '--latest'], 'duplicate --latest'),
+        (['default', 'global'], 'choose one plan'),
+        (['--latest', '--fix', '--handoff'], 'choose one pr action'),
+        (['--latest', '--fix', '--fix'], 'choose one pr action'),
+        (['--latest', '--interactive'], '--interactive requires --fix'),
+        (['--latest', '--handoff', '--interactive'], '--interactive requires --fix'),
+        (['--latest', '--fix', '--interactive', '--interactive'], 'duplicate --interactive'),
+        (['--latest', '--fix', '--interactive'], '--interactive requires a terminal'),
+        (['--latest', '--unknown'], 'unknown pr option'),
+    ]:
+        assert error in run('pr', *args, status=1)
+    assert '--latest' in run('pr', '--help')
+    updated('default', '2098-01-01T00:00:00Z')
     lock = root / '.lemurs/.lock'
     lock.mkdir()
     (lock / 'pid').write_text(str(os.getpid()) + '\n')
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (root / '.lemurs').rglob('*') if p.is_file()}
+    provider_log = Path(env['MOCK_LOG']).read_bytes()
     output = run('pr', 'default')
     assert 'example/project master at ' in output and 'Task: T001' in output
-    assert all(p.read_bytes() == data and p.stat().st_mtime_ns == stamp for p, (data, stamp) in before.items())
+    assert run('pr', '--latest') == output
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (root / '.lemurs').rglob('*') if p.is_file()}
+    assert Path(env['MOCK_LOG']).read_bytes() == provider_log
     (lock / 'pid').unlink()
     lock.rmdir()
     output = run('maurice', '--new', 'missing', '--base', 'does-not-exist', status=1)
@@ -92,5 +138,12 @@ else:
     path.write_text(json.dumps(state))
     before = path.read_bytes()
     assert 'unsupported delivery format' in run('pr', 'default', status=1)
+    assert 'unsupported delivery format' in run('pr', '--latest', status=1)
     assert path.read_bytes() == before
+    updated('missing', '2099-12-31T00:00:00Z')
+    assert 'missing/delivery.json' in run('pr', '--latest', status=1)
+    for name in ('default', 'global', 'project', 'explicit', 'draft', 'missing'):
+        shutil.rmtree(root / '.lemurs/plans' / name)
+    output = run('pr', '--latest', status=1)
+    assert 'no supported v3 plans found' in output, output
 print('target and read-only status checks passed')
