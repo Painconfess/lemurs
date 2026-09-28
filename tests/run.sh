@@ -315,6 +315,23 @@ if os.environ.get('MOCK_FEEDBACK_SCOPE'):
     s = s.replace('## Scope\n', '## Scope\n\nUnapproved new scope.\n')
 p.write_text(s)
 PYFEEDBACK
+  if [[ "$prompt" == *"--- Interactive feedback meeting ---"* ]]; then
+    result_file=$(printf '%s\n' "$prompt" | sed -n 's/^Write the two result fields above to this exact result file: //p')
+    summary_file=$(printf '%s\n' "$prompt" | sed -n 's/^Write the meeting summary and decisions to: //p')
+    printf 'LEMURS_CORRECTIONS: %s\nLEMURS_DETAILS: agreed locally\n' "${MOCK_FEEDBACK_RESULT:-proposed}" >"$result_file"
+    printf '%s\n' 'User agreed: preserve the feature contract.' >"$summary_file"
+    case "${MOCK_FEEDBACK_DEFECT:-}" in
+      signal) printf 'MOCK_FEEDBACK_INTERRUPT_READY\n'; sleep 60 ;;
+      malformed) printf '%s\n' 'terminal noise' >>"$result_file" ;;
+      symlink) mv "$result_file" "$result_file.real"; ln -s "$result_file.real" "$result_file" ;;
+      questions) printf '\n## Open Questions\n- Which behavior?\n' >>"$candidate" ;;
+      source) printf '%s\n' 'unauthorized' >>feature.txt ;;
+      control) printf '%s\n' 'unauthorized' >>.lemurs/plans/feature/plan.md ;;
+      guidance) printf '%s\n' 'unauthorized' >>.lemurs/instructions.md ;;
+    esac
+    printf 'LEMURS_CORRECTIONS: escalate\nLEMURS_DETAILS: misleading terminal output\n'
+    exit "${MOCK_FEEDBACK_EXIT:-0}"
+  fi
   printf '{"type":"result","status":"success","result":"LEMURS_CORRECTIONS: %s\\nLEMURS_DETAILS: inspected submitted feedback"}\n' "${MOCK_FEEDBACK_RESULT:-proposed}"
   exit 0
 fi
@@ -7339,6 +7356,91 @@ PYROLE
   assert_not_contains "$TEST_REPO/.lemurs/plans/clover-mutation/plan.md" 'status: completed'
 )
 
+feedback_terminal() {
+  python3 "$PROJECT_DIR/tests/feedback-terminal.py" "$@"
+}
+
+test_interactive_feedback() (
+  local LEMURS=$SOURCE_LEMURS provider scenario output status
+  for provider in codex claude; do
+    new_repo "interactive-feedback-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
+    local feedback_head feedback_branch
+    feedback_head=$(git rev-parse HEAD)
+    feedback_branch=$(git branch --show-current)
+    for arguments in '--interactive' '--handoff --interactive' '--fix --interactive'; do
+      if output=$(HOME="$TEST_HOME" "$LEMURS" pr feature $arguments </dev/null 2>&1); then fail "invalid nonterminal command accepted: $arguments"; return 1; fi
+    done
+    cp -R .lemurs "$TEST_HOME/baseline"
+    cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
+    for scenario in no eof yes reopen failure interrupt escalate none malformed symlink questions source control guidance; do
+      # Restore only this disposable fixture between independent conversations.
+      rm -rf .lemurs
+      cp -R "$TEST_HOME/baseline" .lemurs
+      cp "$TEST_HOME/github-baseline" "$TEST_HOME/mock-github.json"
+      git reset --hard -q "$feedback_head" || return 1
+      git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$feedback_branch" "$feedback_head" || return 1
+      python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Please clarify this behavior', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+      : >"$MOCK_LOG"
+      printf '  meeting: %s / %s\n' "$provider" "$scenario"
+      local reply=no outcome=proposed provider_exit=0 defect=""
+      case "$scenario" in
+        eof) reply=eof ;;
+        yes) reply=yes ;;
+        none) reply=yes; outcome=none ;;
+        failure) provider_exit=1 ;;
+        interrupt) defect=signal ;;
+        escalate) outcome=escalate ;;
+        malformed|symlink|questions|source|control|guidance) defect=$scenario ;;
+      esac
+      status=0
+      output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr feature --interactive --fix 2>&1) || status=$?
+      [ ! -e .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || { fail "meeting leaked locks: $scenario"; return 1; }
+      case "$scenario" in
+        no|eof|reopen)
+          [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
+          assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          assert_contains .lemurs/plans/feature-fix-001/plan.md 'status: draft' || return 1
+          : >"$MOCK_LOG"
+          if [ "$scenario" = reopen ]; then
+            output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) || { fail "$output"; return 1; }
+            assert_contains "$MOCK_LOG" '--- Interactive feedback meeting ---' || return 1
+          elif [ "$scenario" = no ]; then
+            output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT=none MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+            assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
+            assert_contains "$MOCK_LOG" 'User agreed: preserve the feature contract.' || return 1
+          fi ;;
+        yes|none)
+          [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
+          assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          if [ "$scenario" = yes ]; then
+            assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+          else
+            assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+          fi ;;
+        *)
+          [ "$status" -ne 0 ] || { fail "$scenario unexpectedly succeeded: $output"; return 1; }
+          [ "$scenario" != interrupt ] || assert_equals "$status" 130 || return 1
+          assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          case "$output" in *'Continue autonomously'*) fail "$scenario offered continuation"; return 1 ;; esac
+          if [ "$scenario" = escalate ] || [ "$scenario" = failure ]; then
+            : >"$MOCK_LOG"
+            if HOME="$TEST_HOME" "$LEMURS" pr feature --fix >/dev/null 2>&1; then fail 'unresolved meeting resumed autonomously'; return 1; fi
+            assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
+          fi ;;
+      esac
+    done
+  done
+)
+
 test_feedback_delivery() (
   local LEMURS=$SOURCE_LEMURS output
   new_repo feedback-delivery
@@ -7483,6 +7585,7 @@ test_coordination() {
 }
 
 run_test "schema-4 preparation defects return through reviewed corrective work" test_preparation_corrections
+run_test "interactive feedback meetings and autonomous resume" test_interactive_feedback
 run_test "schema-4 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "schema-4 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
 run_test "schema-4 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"

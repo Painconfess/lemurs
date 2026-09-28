@@ -1,0 +1,40 @@
+"""Give the mocked CLI a terminal; answer only its continuation prompt."""
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+reply, *command = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvpe(command[0], command, os.environ)
+output = bytearray()
+answered = False
+deadline = time.monotonic() + 180
+while True:
+    if time.monotonic() > deadline:
+        os.kill(pid, signal.SIGKILL)
+        raise RuntimeError('feedback terminal timed out')
+    if not select.select([fd], [], [], 1)[0]:
+        continue
+    try:
+        data = os.read(fd, 65536)
+    except OSError as error:
+        if error.errno == errno.EIO:
+            break
+        raise
+    if not data:
+        break
+    output.extend(data)
+    os.write(1, data)
+    if b'MOCK_FEEDBACK_INTERRUPT_READY' in data:
+        os.write(fd, b'\x03')
+    if not answered and b'Continue autonomously with review, implementation, and publishing corrections? [y/N]' in output:
+        os.write(fd, b'\x04' if reply == 'eof' else (reply + '\n').encode())
+        answered = True
+_, status = os.waitpid(pid, 0)
+os.close(fd)
+sys.exit(os.waitstatus_to_exitcode(status))

@@ -648,7 +648,7 @@ def feedback(root, plan):
     return entries
 
 
-def feedback_begin(root, plan, internal=None, materialize=True):
+def feedback_begin(root, plan, internal=None, materialize=True, interactive=False):
     parent, state = delivery_state(root, plan)
     require(state['stage'] in ('author-review', 'colleague-review', 'corrections') or (internal and state['stage'] in ('draft-preparation', 'colleague-preparation')), 'feedback is available during human review or failed preparation only')
     if state['rounds'] and state['rounds'][-1]['status'] == 'planning' and not state['rounds'][-1].get('internal'):
@@ -681,6 +681,7 @@ def feedback_begin(root, plan, internal=None, materialize=True):
         state.pop('blocker', None)
         state.update(stage='corrections', pending={'operation': 'feedback-plan', 'plan': round['plan']})
         store_delivery(root, parent, state)
+    require(not interactive or round['status'] == 'planning', 'corrections already activated; plain --fix resumes implementation')
     if materialize:
         feedback_materialize(root, parent)
     return round['plan']
@@ -722,6 +723,108 @@ def feedback_materialize(root, parent):
     return child.name
 
 
+def feedback_meeting(root, plan, operation):
+    parent, state = delivery_state(root, plan)
+    round = state['rounds'][-1]
+    require(round['plan'] == plan.name and round['status'] == 'planning',
+            'corrections already activated; plain --fix resumes implementation')
+    meeting = round.get('meeting')
+    if not meeting and operation == 'status':
+        return 'absent'
+    assert_accepted(root, state)
+    if meeting:
+        for path, expected in meeting['inputs'].items():
+            require(digest(read(root, path)) == expected, 'interactive proposal inputs changed; inspect retained evidence')
+        for path, expected in {**meeting.get('history', {}), **meeting.get('files', {})}.items():
+            require(digest(read(root, path)) == expected, 'interactive proposal evidence changed; inspect retained evidence')
+    candidate = plan / 'feedback-candidate'
+    if operation == 'status':
+        return meeting['status'] if meeting else 'absent'
+    if operation == 'start':
+        inputs = [parent / 'plan.md', plan / 'plan.md', plan / 'feedback.json',
+                  root / '.lemurs/instructions.md', root / '.lemurs/knowledge.md']
+        evidence = plan / 'history' / ('meeting-' + uuid.uuid4().hex)
+        atomic(root, evidence / 'before.md', read(root, candidate / 'revision.md'), immutable=True)
+        history = dict(meeting.get('history', {})) if meeting else {}
+        if meeting:
+            history.update({p: h for p, h in meeting.get('files', {}).items() if Path(p).parent == Path(meeting['evidence'])})
+        # Preserve unfinished session notes too, including sessions interrupted
+        # before the controller could seal their result.
+        for name in ('summary.md', 'result.txt', 'classification.json'):
+            path = candidate / name
+            if safe(root, path).exists():
+                before = evidence / ('before-' + name)
+                atomic(root, before, read(root, path), immutable=True)
+                history[str(before)] = digest(read(root, before))
+        history[str(evidence / 'before.md')] = digest(read(root, evidence / 'before.md'))
+        round['meeting'] = {'status': 'unresolved', 'evidence': str(evidence), 'history': history,
+                            'inputs': {str(p): digest(read(root, p)) for p in inputs}}
+        store_delivery(root, parent, state)
+        return str(evidence)
+    require(operation == 'save' and meeting, 'missing interactive feedback meeting')
+    evidence = Path(meeting['evidence'])
+    files = {}
+    for name in ('revision.md', 'classification.json', 'result.txt', 'summary.md'):
+        path = candidate / name
+        if safe(root, path).exists():
+            data = read(root, path)
+            atomic(root, evidence / name, data, immutable=True)
+            files[str(evidence / name)] = digest(data)
+            files[str(path)] = digest(data)
+    # Seal even invalid output before parsing. It can only be replaced by a new meeting.
+    meeting['files'] = files
+    store_delivery(root, parent, state)
+    result = read(root, evidence / 'result.txt').decode()
+    match = re.fullmatch(r'LEMURS_CORRECTIONS: (proposed|none|escalate)\nLEMURS_DETAILS: ([^\x00-\x1f\x7f]+)\n?', result)
+    require(match and match[2].strip(), 'invalid interactive correction result')
+    require(read(root, evidence / 'summary.md').strip(), 'missing meeting summary and decisions')
+    return match[1]
+
+
+def feedback_meeting_ready(root, plan, action=None, details=None):
+    parent, state = delivery_state(root, plan)
+    meeting = state['rounds'][-1].get('meeting')
+    if not meeting:
+        return
+    assert_accepted(root, state)
+    candidate = plan / 'feedback-candidate'
+    editable = {str(candidate / name) for name in ('revision.md', 'classification.json')}
+    # Controller-validated autonomous revisions may replace the live proposal,
+    # but never the original meeting decisions or retained snapshots.
+    for path, expected in {**meeting['inputs'], **meeting.get('history', {}), **meeting['files']}.items():
+        if path not in editable:
+            require(digest(read(root, path)) == expected, 'interactive proposal evidence changed; inspect retained evidence')
+    if action is not None:
+        require(action in ('proposed', 'none') and details and '\n' not in details, 'invalid correction outcome')
+        atomic(root, candidate / 'result.txt', f'LEMURS_CORRECTIONS: {action}\nLEMURS_DETAILS: {details}\n'.encode())
+    evidence = plan / 'history' / ('proposal-' + uuid.uuid4().hex)
+    for name in ('revision.md', 'classification.json', 'result.txt'):
+        path = candidate / name
+        data = read(root, path)
+        if digest(data) != meeting['files'].get(str(path)):
+            atomic(root, evidence / name, data, immutable=True)
+            meeting['history'][str(evidence / name)] = digest(data)
+            meeting['files'][str(path)] = digest(data)
+    meeting['status'] = 'ready'
+    store_delivery(root, parent, state)
+
+
+def feedback_meeting_context(root, plan):
+    parent, state = delivery_state(root, plan)
+    meeting = state['rounds'][-1].get('meeting')
+    if not meeting:
+        return ''
+    # Only controller-retained snapshots are supplied to later autonomous roles.
+    context = [f"Latest feedback meeting: {meeting['evidence']}. Its summary records the latest user decisions."]
+    for path, expected in {**meeting.get('history', {}), **meeting.get('files', {})}.items():
+        if Path(path).parent != plan / 'feedback-candidate':
+            data = read(root, path)
+            require(digest(data) == expected, 'interactive proposal evidence changed; inspect retained evidence')
+            context.append(f'--- Retained feedback meeting evidence: {path} ---\n' + data.decode())
+    return '\n'.join(context)
+
+
+
 def classification(root, plan, path):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
@@ -738,6 +841,27 @@ def classification(root, plan, path):
         require(isinstance(lesson['sources'], list) and lesson['sources'] and set(lesson['sources']) <= ids and isinstance(lesson['evidence'], str) and lesson['evidence'].strip(), 'lessons need source comments and evidence')
     save(root, plan / 'classification.json', {'format': FORMAT, **value})
     return 'proposed' if value['actionable'] or value['lessons'] else 'none'
+
+
+def feedback_validate(root, plan):
+    parent, state = delivery_state(root, plan)
+    round = state['rounds'][-1]
+    value = load(root, plan / 'classification.json')
+    candidate = plan / 'feedback-candidate/revision.md'
+    outline = groups(root, candidate)
+    text = read(root, candidate).decode()
+    require(not re.search(r'^## Open Questions\s*$', text, re.M), 'unresolved Open Questions require another feedback meeting')
+    covered = re.findall(r'^- Feedback: (.+)$', text, re.M)
+    covered = set(' '.join(covered).split())
+    require(set(value['actionable']) <= covered <= {item['id'] for item in round['feedback']}, 'each actionable comment must be linked to a corrective task')
+    before = read(root, plan / 'plan.md').decode()
+    for section in ('Goal', 'Acceptance Criteria', 'Scope'):
+        pattern = rf'^## {section}\n(.*?)(?=^## |\Z)'
+        original = re.search(pattern, before, re.M | re.S)
+        proposed = re.search(pattern, text, re.M | re.S)
+        require(original and proposed and original[1].strip() == proposed[1].strip(), 'corrections cannot alter the approved goal, scope, or acceptance')
+    require(not re.search(r'^### T\d{3} \[(done|review|blocked)\]', text, re.M), 'corrective tasks must start pending')
+    return outline, text
 
 
 def feedback_approve(root, plan, report, action):
@@ -758,16 +882,7 @@ def feedback_approve(root, plan, report, action):
         state['stage'] = {'work': 'draft-preparation', 'draft': 'author-review', 'colleague': 'colleague-review'}[round['role']]
     else:
         candidate = plan / 'feedback-candidate/revision.md'
-        outline = groups(root, candidate)
-        text = read(root, candidate).decode()
-        covered = re.findall(r'^- Feedback: (.+)$', text, re.M)
-        covered = set(' '.join(covered).split())
-        require(set(value['actionable']) <= covered <= {item['id'] for item in round['feedback']}, 'each actionable comment must be linked to a corrective task')
-        before = read(root, plan / 'plan.md').decode()
-        for section in ('Goal', 'Acceptance Criteria', 'Scope'):
-            pattern = rf'^## {section}\n(.*?)(?=^## |\Z)'
-            require(re.search(pattern, before, re.M | re.S)[1].strip() == re.search(pattern, text, re.M | re.S)[1].strip(), 'corrections cannot alter the approved goal, scope, or acceptance')
-        require(not re.search(r'^### T\d{3} \[(done|review|blocked)\]', text, re.M), 'corrective tasks must start pending')
+        outline, text = feedback_validate(root, plan)
         round.update(status='activating', candidate_hash=digest(read(root, candidate)), classification_hash=digest(read(root, plan / 'classification.json')), review_hash=digest(read(root, report)))
         store_delivery(root, parent, state)
         lessons_prepare(root, plan)
@@ -1010,11 +1125,19 @@ def main():
         if path.exists() and load(root, path)['status'] == 'pending':
             print('changed' if lessons_publish(root, plan, load(root, path)['approval'], '', args[0]) else 'unchanged')
     elif command == "feedback-begin":
-        print(feedback_begin(root, plan, materialize=False))
+        print(feedback_begin(root, plan, materialize=False, interactive=args == ['1']))
     elif command == "feedback-materialize":
         feedback_materialize(root, plan)
+    elif command == "feedback-meeting":
+        print(feedback_meeting(root, plan, *args))
+    elif command == "feedback-meeting-ready":
+        feedback_meeting_ready(root, plan, *args)
+    elif command == "feedback-meeting-context":
+        print(feedback_meeting_context(root, plan))
     elif command == "feedback-classify":
         print(classification(root, plan, *args))
+    elif command == "feedback-validate":
+        feedback_validate(root, plan)
     elif command == "feedback-approve":
         feedback_approve(root, plan, *args)
     elif command == "correction-finish":
