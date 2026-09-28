@@ -33,10 +33,10 @@ PLAN_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 IDENTITY = r"[0-9a-f]{32}"
 MESSAGE_ID = r"[0-9a-f]{64}"
 HANDOFF = NAME + r"@[1-9][0-9]*"
-ADDRESS = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/(maurice|mort|julien|all)"
+ADDRESS = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/(maurice|mort|julien|clover|all)"
 REQUIREMENT = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/({HANDOFF}) (spec|reviewed)"
 TASK = re.compile(r"^### (T[0-9]{3}) \[(pending|review|done|blocked)\] .+$", re.M)
-ROLES = ("maurice", "mort", "julien", "all")
+ROLES = ("maurice", "mort", "julien", "clover", "all")
 FIELDS = ("Recipient", "Contract", "Prerequisites", "Pitfalls", "Environment", "Verification limits", "Evidence")
 LIMIT = 4 * 1024 * 1024
 
@@ -766,7 +766,7 @@ def main():
         with mailbox(root):
             print(publish_record(root, record))
     elif action in ("inbox", "context"):
-        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|all]")
+        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|clover|all]")
         name, role = rest[0], rest[1] if len(rest) > 1 else "all"
         require(role in ROLES, "invalid recipient role")
         for path, item in collect(root, name):

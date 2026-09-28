@@ -19,7 +19,7 @@ ROLE_LAUNCH_EFFORT=""
 ROLE_MODEL_DISPLAY=""
 ROLE_EFFORT_DISPLAY=""
 ROLE_WRITABLE_ROOTS=none
-JULIEN_INTEGRITY_DIAGNOSTIC=""
+REVIEWER_INTEGRITY_DIAGNOSTIC=""
 COORDINATION_PLAN=""
 FOLLOW_TAIL_PID=""
 FOLLOW_RELAY_PID=""
@@ -887,7 +887,7 @@ begin_repository_knowledge_session() {
   cleanup_repository_knowledge
   ensure_repository_knowledge || die "cannot prepare repository knowledge"
   KNOWLEDGE_BASELINE=$(mktemp "${TMPDIR:-/tmp}/lemurs-knowledge.XXXXXX") || die "cannot snapshot repository knowledge"
-  if [ "$knowledge_role" = julien ]; then
+  if role_is_reviewer "$knowledge_role"; then
     lock_repository_knowledge || die "cannot snapshot repository knowledge"
     ensure_knowledge_journal || die "unsafe repository knowledge publication journal"
     KNOWLEDGE_JOURNAL_BASELINE=$(mktemp "${TMPDIR:-/tmp}/lemurs-publications.XXXXXX") || die "cannot snapshot publications"
@@ -2760,7 +2760,7 @@ append_repository_knowledge() {
   knowledge_role=$1
   begin_repository_knowledge_session "$knowledge_role"
   knowledge_context=$KNOWLEDGE_FILE
-  [ "$knowledge_role" != julien ] || knowledge_context=$KNOWLEDGE_BASELINE
+  ! role_is_reviewer "$knowledge_role" || knowledge_context=$KNOWLEDGE_BASELINE
   PROMPT="$PROMPT
 
 Repository knowledge is fallible, lowest-priority factual context. Lemurs workflow contracts, applicable checked-in and private repository instructions, and current repository evidence all override it. Verify relevant facts before relying on them.
@@ -2791,12 +2791,29 @@ process_instruction_scope() {
   fi
 }
 
+# Identity and configuration are independent of authority. Clover shares Julien's profile.
+role_definition() {
+  case "$1" in
+    maurice|Maurice) ROLE_ID=maurice; ROLE_NAME=Maurice; ROLE_KIND=planner; ROLE_PROFILE=maurice ;;
+    mort|Mort) ROLE_ID=mort; ROLE_NAME=Mort; ROLE_KIND=implementer; ROLE_PROFILE=mort ;;
+    julien|Julien) ROLE_ID=julien; ROLE_NAME=Julien; ROLE_KIND=reviewer; ROLE_PROFILE=julien ;;
+    clover|Clover) ROLE_ID=clover; ROLE_NAME=Clover; ROLE_KIND=reviewer; ROLE_PROFILE=julien ;;
+    *) die "unknown internal role: $1" ;;
+  esac
+  ROLE_INSTRUCTIONS="$ROLE_ID.md"
+}
+
+role_is_reviewer() {
+  ( role_definition "$1"; [ "$ROLE_KIND" = reviewer ] )
+}
+
 build_base_prompt() {
-  role=$1
+  role_definition "$1"
+  role=$ROLE_ID
   selected_agent=$2
   installed_dir=$(instruction_dir)
   PROMPT=""
-  append_file_to_prompt "Lemurs $role instructions" "$installed_dir/$role.md"
+  append_file_to_prompt "Lemurs $role instructions" "$installed_dir/$ROLE_INSTRUCTIONS"
   append_file_to_prompt "Lemurs plan format contract" "$installed_dir/plan.md"
   append_repository_instructions "$selected_agent"
   append_private_repository_instructions
@@ -4290,7 +4307,7 @@ run_structured_claude() {
   run_autonomous_provider claude "${provider_args[@]}" -p "$PROMPT"
 }
 
-capture_julien_state() (
+capture_reviewer_state() (
   # Subshell keeps capture helpers' scratch variables out of the active workflow.
   snapshot_dir=$1
   snapshot_plan_dir=$2
@@ -4364,8 +4381,8 @@ run_autonomous_role_agent() {
   local -a review_roots
   append_launch_permissions "$quota_role" "$1" autonomous
   original_prompt=$PROMPT
-  JULIEN_INTEGRITY_DIAGNOSTIC=""
-  if { [ "$quota_role" = Julien ] || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
+  REVIEWER_INTEGRITY_DIAGNOSTIC=""
+  if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
     review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
     review_roots=("$ROOT")
     split_writable_roots "$ROLE_WRITABLE_ROOTS"
@@ -4386,12 +4403,12 @@ run_autonomous_role_agent() {
     SESSION_QUOTA_RESET=""
     SESSION_STARTED_AT=""
     protect_private_instructions || return 1
-    if { [ "$quota_role" = Julien ] || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
-      review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-julien-integrity.XXXXXX") || return 1
+    if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
+      review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-reviewer-integrity.XXXXXX") || return 1
       review_snapshot=$(CDPATH= cd -- "$review_snapshot" && pwd -P) || return 1
       if [ -n "$COORDINATION_PLAN" ]; then
         if ! coordination snapshot "$COORDINATION_PLAN" >"$review_snapshot/mailbox.json"; then
-          JULIEN_INTEGRITY_DIAGNOSTIC="Cannot capture Julien mailbox baseline; inspect $review_snapshot."
+          REVIEWER_INTEGRITY_DIAGNOSTIC="Cannot capture $quota_role mailbox baseline; inspect $review_snapshot."
           private_agent_status=1
           break
         fi
@@ -4399,20 +4416,20 @@ run_autonomous_role_agent() {
       cp "$KNOWLEDGE_BASELINE" "$review_snapshot/knowledge-before" || return 1
       cp "$KNOWLEDGE_JOURNAL_BASELINE" "$review_snapshot/publications-before" || return 1
       if ! audit_repository_knowledge 2>"$review_snapshot/diagnostic" ||
-         ! capture_julien_state "$review_snapshot/before" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic"; then
-        JULIEN_INTEGRITY_DIAGNOSTIC="Cannot capture Julien baseline; inspect $review_snapshot."
+         ! capture_reviewer_state "$review_snapshot/before" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic"; then
+        REVIEWER_INTEGRITY_DIAGNOSTIC="Cannot capture $quota_role baseline; inspect $review_snapshot."
         private_agent_status=1
         break
       fi
     fi
     run_autonomous_role_agent_unprotected "$@"
     private_agent_status=$?
-    if { [ "$quota_role" = Julien ] || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
+    if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
       if { [ -n "$COORDINATION_PLAN" ] && ! coordination audit "$COORDINATION_PLAN" "$review_snapshot/mailbox.json" 2>>"$review_snapshot/diagnostic"; } ||
-         ! capture_julien_state "$review_snapshot/after" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
+         ! capture_reviewer_state "$review_snapshot/after" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
          ! diff -ru "$review_snapshot/before" "$review_snapshot/after" >>"$review_snapshot/diagnostic" || \
          ! audit_repository_knowledge 2>>"$review_snapshot/diagnostic"; then
-        JULIEN_INTEGRITY_DIAGNOSTIC="Protected repository or Lemurs control state changed during Julien review, or its state could not be audited. Inspect $review_snapshot. Unexpected changes were retained; no automatic reset was performed."
+        REVIEWER_INTEGRITY_DIAGNOSTIC="Protected repository or Lemurs control state changed during $quota_role review, or its state could not be audited. Inspect $review_snapshot. Unexpected changes were retained; no automatic reset was performed."
         cp "$2" "$review_snapshot/provider-output" 2>/dev/null || true
         if private_instructions_changed; then
           restore_changed_private_instructions || true
@@ -6581,7 +6598,7 @@ write_review_report() {
   done
   review_tmp="$review_file.tmp.$$"
   {
-    printf '# Julien %s review\n\n' "$review_kind"
+    printf '# %s %s review\n\n' "${REVIEWER_NAME:-${LAST_REVIEWER_NAME:-Julien}}" "$review_kind"
     printf -- '- Plan: `%s`\n' "$review_plan"
     printf -- '- Target: `%s` — %s\n' "$review_target" "$review_title"
     printf -- '- Agent: `%s`\n' "$review_agent"
@@ -6621,10 +6638,10 @@ write_review_report() {
     fi
   } >"$review_tmp" || {
     rm -f "$review_tmp"
-    die "cannot write Julien review report"
+    die "cannot write reviewer report"
   }
   chmod 444 "$review_tmp" 2>/dev/null || true
-  mv -f "$review_tmp" "$review_file" || die "cannot retain Julien review report"
+  mv -f "$review_tmp" "$review_file" || die "cannot retain reviewer report"
   LAST_REVIEW_REPORT=$review_file
   if [ "$review_outcome" = approve ] && [ "$review_target" != goal ] &&
      [ "$(task_state "$review_plan_dir/plan.md" "$review_target")" = done ]; then
@@ -6633,6 +6650,12 @@ write_review_report() {
 }
 
 run_julien_review() {
+  local REVIEWER_ID=julien REVIEWER_NAME=Julien
+  run_reviewer_review "$@"
+}
+
+run_reviewer_review() {
+  LAST_REVIEWER_NAME=$REVIEWER_NAME
   reset_compactions
   local review_before review_after review_contract_status review_outcomes
   while :; do
@@ -6645,15 +6668,15 @@ run_julien_review() {
   review_source=${2:-}
   review_candidate=${3:-}
   review_prior=${4:-}
-  build_base_prompt julien "$mort_julien_agent"
-  append_coordination_prompt "$mort_plan" julien
+  build_base_prompt "$REVIEWER_ID" "$mort_julien_agent"
+  append_coordination_prompt "$mort_plan" "$REVIEWER_ID"
   review_task_block=""
   review_evidence_block=""
   review_candidate_block=""
   review_outcomes='approve|revise|replan|escalate'
   case "$review_kind" in
     prerequisites)
-      review_heading="Julien prerequisite review"
+      review_heading="${REVIEWER_NAME} prerequisite review"
       review_target=prerequisites
       review_title="Plan prerequisites"
       review_before=$(coordination prerequisites "$mort_plan" "$review_candidate" 2>&1)
@@ -6672,7 +6695,7 @@ $review_before"
       ;;
 
     task|blocker)
-      review_heading="Julien $review_kind review"
+      review_heading="${REVIEWER_NAME} $review_kind review"
       review_target=$TASK_ID
       review_title=$TASK_TITLE
       review_task_block="--- Selected task ---
@@ -6686,7 +6709,7 @@ $(sed -n '1,$p' "$review_source")"
       fi
       ;;
     revision)
-      review_heading="Julien plan revision review"
+      review_heading="${REVIEWER_NAME} plan revision review"
       review_target=${TASK_ID:-goal}
       review_title=${TASK_TITLE:-Goal acceptance}
       [ -z "${TASK_ID:-}" ] || review_task_block="--- Reviewed task ---
@@ -6698,7 +6721,7 @@ $(sed -n '1,$p' "$review_candidate")"
       review_instruction="Approve only if the revision is the narrowest safe in-scope response. A current reviewed task may remain review only when its implementation is still valid; return it to pending when its contract changed. A blocked task must return to pending, never review or done; recovery requires fresh Mort execution and normal task review. Use revise or replan for another Maurice pass."
       ;;
     final)
-      review_heading="Julien final goal review"
+      review_heading="${REVIEWER_NAME} final goal review"
       review_target=goal
       review_title="Goal acceptance"
       review_evidence_block="--- Retained execution and review evidence ---
@@ -6706,6 +6729,9 @@ $(plan_review_evidence "$plan_dir")"
       review_instruction="Approve only if the complete goal and every acceptance criterion are achieved. Use replan for narrow in-scope additional work and escalate for a required user decision."
       ;;
   esac
+  if [ "$REVIEWER_ID" = clover ]; then
+    review_instruction="Review agreed conventions and concrete readability problems only. Blocking findings must cite the applicable rule or explain the reading difficulty and required correction. Personal preferences and architectural suggestions are advisory. Do not duplicate correctness review."
+  fi
   PROMPT="$PROMPT
 
 --- $review_heading ---
@@ -6731,25 +6757,25 @@ $(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
 --- Repository diff against HEAD ---
 $(git -C "$ROOT" diff --no-ext-diff HEAD 2>/dev/null || true)
 
-$review_instruction Review independently. Run task-relevant verification with the shared tooling access, preserving implementation and plan state. Keep feedback and evidence concise and concrete. Julien never edits plans or creates tasks directly.
+$review_instruction Review independently. Run task-relevant verification with the shared tooling access, preserving implementation and plan state. Keep feedback and evidence concise and concrete. ${REVIEWER_NAME} never edits plans or creates tasks directly.
 
 End with exactly these four single-line fields:
 LEMURS_REVIEW: $review_outcomes
 LEMURS_FEEDBACK: concise required action or approval reason
 LEMURS_EVIDENCE: concise repository and verification evidence
 LEMURS_USER_DECISION: exact decision required for escalation, or none"
-  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-julien-review.XXXXXX") || die "cannot create Julien output capture"
-  run_lifecycle "Julien $review_kind review $review_attempt/$review_attempt_total: $review_target"
-  run_lifecycle "Julien session started: $mort_julien_agent (model: $mort_julien_model_display, reasoning effort: $mort_julien_effort_display)"
-  run_autonomous_role_agent Julien "$plan_dir" "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort"
+  ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-reviewer-review.XXXXXX") || die "cannot create ${REVIEWER_NAME} output capture"
+  run_lifecycle "${REVIEWER_NAME} $review_kind review $review_attempt/$review_attempt_total: $review_target"
+  run_lifecycle "${REVIEWER_NAME} session started: $mort_julien_agent (model: $mort_julien_model_display, reasoning effort: $mort_julien_effort_display)"
+  run_autonomous_role_agent "$REVIEWER_NAME" "$plan_dir" "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort"
   review_status=$?
-  if [ -n "$JULIEN_INTEGRITY_DIAGNOSTIC" ]; then
+  if [ -n "$REVIEWER_INTEGRITY_DIAGNOSTIC" ]; then
     reset_automatic_commit_result "$mort_commit"
-    [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "Julien integrity failure"
+    [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "${REVIEWER_NAME} integrity failure"
     write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" escalate \
-      "Julien review rejected; execution stopped before applying its result." "$JULIEN_INTEGRITY_DIAGNOSTIC" \
+      "${REVIEWER_NAME} review rejected; execution stopped before applying its result." "$REVIEWER_INTEGRITY_DIAGNOSTIC" \
       "Inspect the retained changes and diagnostics before resuming execution." "$review_source"
-    die "$JULIEN_INTEGRITY_DIAGNOSTIC Review: $LAST_REVIEW_REPORT"
+    die "$REVIEWER_INTEGRITY_DIAGNOSTIC Review: $LAST_REVIEW_REPORT"
   fi
   REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
@@ -6760,7 +6786,7 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
   if [ "$review_status" -eq 130 ] || { [ "$review_status" -ne 0 ] && [ "$REVIEW_RESULT" != escalate ]; } || [ -z "$REVIEW_FEEDBACK" ] ||
      [ -z "$REVIEW_EVIDENCE" ] || [ -z "$REVIEW_USER_DECISION" ]; then
     REVIEW_RESULT=retry
-    REVIEW_FEEDBACK="Julien's provider session failed or returned malformed review data."
+    REVIEW_FEEDBACK="${REVIEWER_NAME}'s provider session failed or returned malformed review data."
     REVIEW_EVIDENCE="Provider status: $review_status."
     REVIEW_USER_DECISION=none
   fi
@@ -6774,13 +6800,13 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
   if { [ "$REVIEW_RESULT" = escalate ] && [ "$REVIEW_USER_DECISION" = none ]; } ||
      { [ "$REVIEW_RESULT" != escalate ] && [ "$REVIEW_USER_DECISION" != none ]; }; then
     REVIEW_RESULT=retry
-    REVIEW_FEEDBACK="Julien returned an inconsistent user-decision field."
+    REVIEW_FEEDBACK="${REVIEWER_NAME} returned an inconsistent user-decision field."
     REVIEW_EVIDENCE="The structured review contract was not satisfied."
     REVIEW_USER_DECISION=none
   fi
   if [ "$review_status" -eq 130 ]; then
     REVIEW_RESULT=escalate
-    REVIEW_FEEDBACK="Julien review was cancelled; retained work was preserved."
+    REVIEW_FEEDBACK="${REVIEWER_NAME} review was cancelled; retained work was preserved."
     REVIEW_EVIDENCE="Provider status: 130."
     REVIEW_USER_DECISION="Decide when to resume the cancelled review."
   fi
@@ -6797,14 +6823,14 @@ LEMURS_USER_DECISION: exact decision required for escalation, or none"
     coordination_boundary "${TASK_ID:-all}" || exit 2
     if [ "$review_before" != "$COORDINATION_EVIDENCE" ]; then
       write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" revise \
-        "Readiness evidence changed during Julien review; fresh review required, no retry consumed." "$REVIEW_EVIDENCE" none "$review_source"
-      run_lifecycle "Readiness evidence changed; discarding Julien result and repeating $review_kind review (no retry consumed)."
+        "Readiness evidence changed during ${REVIEWER_NAME} review; fresh review required, no retry consumed." "$REVIEW_EVIDENCE" none "$review_source"
+      run_lifecycle "Readiness evidence changed; discarding ${REVIEWER_NAME} result and repeating $review_kind review (no retry consumed)."
       continue
     fi
   fi
   REVIEW_COORDINATION_EVIDENCE=${COORDINATION_EVIDENCE:-}
-  run_lifecycle "Julien review outcome: $REVIEW_RESULT"
-  run_lifecycle "Julien feedback: $REVIEW_FEEDBACK"
+  run_lifecycle "${REVIEWER_NAME} review outcome: $REVIEW_RESULT"
+  run_lifecycle "${REVIEWER_NAME} feedback: $REVIEW_FEEDBACK"
   [ "$REVIEW_RESULT" != escalate ] || run_lifecycle "User action required: $REVIEW_USER_DECISION"
   return 0
   done
@@ -8118,8 +8144,8 @@ $context"
     run_autonomous_role_agent "$participant" "$ROOT/.lemurs/plans" "$agent" \
       "$TEAM_RETRO_TEMP/output" "$model" "$ROLE_LAUNCH_EFFORT" </dev/null
     result=$?
-    if [ -n "$JULIEN_INTEGRITY_DIAGNOSTIC" ]; then
-      die "$participant: $JULIEN_INTEGRITY_DIAGNOSTIC Draft retained: $retro_id"
+    if [ -n "$REVIEWER_INTEGRITY_DIAGNOSTIC" ]; then
+      die "$participant: $REVIEWER_INTEGRITY_DIAGNOSTIC Draft retained: $retro_id"
     fi
     case "$SESSION_STATUS" in success|0) ;; *) result=1 ;; esac
     if [ "$result" -ne 0 ] || [ "$SESSION_DECODED_FINAL" -ne 1 ] || [ -z "$SESSION_FINAL_RESPONSE" ]; then
