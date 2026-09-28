@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Offline GitHub boundary backed by real temporary Git remotes."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import unquote
+
+args = sys.argv[1:]
+path = Path(os.environ['HOME']) / 'mock-github.json'
+state = json.loads(path.read_text()) if path.exists() else {'prs': [], 'feedback': {}}
+
+
+def option(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+def head(branch):
+    text = subprocess.check_output(['git', 'ls-remote', '--heads', 'origin', 'refs/heads/' + branch], text=True)
+    if not text.strip():
+        raise SystemExit('missing target branch')
+    return text.split()[0]
+
+
+def save():
+    path.write_text(json.dumps(state))
+
+
+if args[:2] == ['repo', 'view']:
+    result = {'nameWithOwner': 'example/project', 'viewerPermission': 'WRITE'}
+elif args == ['api', 'user']:
+    result = {'login': 'author'}
+elif args[:1] == ['api'] and '/branches/' in args[1]:
+    result = {'commit': {'sha': head(unquote(args[1].split('/branches/')[1]))}}
+elif args[:2] == ['pr', 'list']:
+    result = [pr for pr in state['prs'] if pr['headRefName'] == option('--head') and pr['baseRefName'] == option('--base')]
+elif args[:2] == ['pr', 'create']:
+    assert '--draft' in args and option('--repo') == 'example/project'
+    number = len(state['prs']) + 1
+    result = {'number': number, 'url': f'https://github.com/example/project/pull/{number}',
+              'headRefName': option('--head'), 'baseRefName': option('--base'), 'headRefOid': head(option('--head')),
+              'isDraft': True, 'state': 'OPEN', 'body': Path(option('--body-file')).read_text(), 'statusCheckRollup': []}
+    state['prs'].append(result)
+    save()
+    if os.environ.get('MOCK_GH_LOST_CREATE') == '1':
+        raise SystemExit('lost create response after server accepted PR')
+elif args[:2] == ['pr', 'view']:
+    result = next(pr for pr in state['prs'] if str(pr['number']) == args[2])
+    result['headRefOid'] = head(result['headRefName'])
+else:
+    raise SystemExit('unexpected gh operation: ' + repr(args))
+print(json.dumps(result))

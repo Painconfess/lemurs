@@ -451,7 +451,7 @@ case "$prompt" in
       printf 'LEMURS_EVIDENCE: shared guidance and current diff\n'
       printf 'LEMURS_USER_DECISION: none\n'
     } | mock_review_output
-    exit 0
+    exit "${MOCK_CLOVER_EXIT:-0}"
     ;;
   *"--- Julien blocker review ---"*)
     mock_pause blocker-review
@@ -1175,6 +1175,7 @@ MOCK_SLEEP
 ln -s "$MOCK_BIN/git" "$REMOTE_MOCK_BIN/git"
 chmod +x "$REMOTE_MOCK_BIN/gh" "$REMOTE_MOCK_BIN/sleep"
 
+ln -s "$PROJECT_DIR/tests/gh-mock.py" "$MOCK_BIN/gh"
 export PATH="$MOCK_BIN:$PATH"
 export MOCK_LOG REAL_GIT REMOTE_MOCK_LOG REMOTE_MOCK_STATE
 
@@ -7181,24 +7182,36 @@ test_team_retro_integrity() {
   [ ! -d .lemurs/.lock ]
 }
 
+setup_delivery_remote() {
+  git branch -M master || return 1
+  mkdir -p "$TEST_HOME/example" || return 1
+  git init -q --bare "$TEST_HOME/example/project.git" || return 1
+  git remote add origin "$TEST_HOME/example/project.git" || return 1
+  git push -q origin master || return 1
+}
+
 test_schema4_approval_gate() (
-  new_repo "schema4-$1"
-  cd "$TEST_REPO" || return 1
-  init_repo || return 1
-  prepare_commit_repo || return 1
+  local LEMURS=$SOURCE_LEMURS
   for scenario in "$@"; do
-    write_active_plan "$scenario" 2026-09-28T10:00:00Z
-    python3 - "$TEST_REPO/.lemurs/plans/$scenario" <<'PYPLAN'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-for f in (p / 'plan.md', p / 'history/activation.md'):
-    f.chmod(0o600)
-    f.write_text(f.read_text().replace('lemurs: 2', 'lemurs: 4'))
-PYPLAN
+    new_repo "schema4-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    setup_delivery_remote || return 1
+    activate_plan "$scenario" || return 1
     : >"$MOCK_LOG"
     local output
     case "$scenario" in
+      interrupted)
+        if output=$(env HOME="$TEST_HOME" MOCK_CLOVER_EXIT=130 MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" 2>&1); then
+          fail 'interrupted review unexpectedly completed'; return 1
+        fi
+        assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [review]' || return 1
+        : >"$MOCK_LOG"
+        output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
+        assert_output_contains "$output" 'Julien approval reused for T001:' || return 1
+        assert_not_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+        ;;
       commit-failure)
         if output=$(env HOME="$TEST_HOME" MOCK_GIT_FAIL_PHASE=commit MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" \
             "$LEMURS" mort "$scenario" --max-retries 0 2>&1); then
@@ -7208,12 +7221,12 @@ PYPLAN
         assert_not_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [done]' || return 1
         ;;
       approve)
-        output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" --no-commit 2>&1) || { fail "$output"; return 1; }
+        output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
         assert_output_contains "$output" 'Clover session started:' || return 1
         assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'status: completed' || return 1
         ;;
       disagree)
-        if output=$(env HOME="$TEST_HOME" MOCK_CLOVER_REVIEW=revise "$LEMURS" mort "$scenario" --max-retries 0 --no-commit 2>&1); then
+        if output=$(env HOME="$TEST_HOME" MOCK_CLOVER_REVIEW=revise MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" --max-retries 0 2>&1); then
           fail 'one reviewer completed the task'; return 1
         fi
         assert_output_contains "$output" 'Julien review outcome: approve' || return 1
@@ -7221,13 +7234,54 @@ PYPLAN
         assert_not_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [done]' || return 1
         ;;
       replan)
-        output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/replan-state" MOCK_REVIEW_SEQUENCE=replan,approve \
-          "$LEMURS" mort "$scenario" --no-commit 2>&1) || { fail "$output"; return 1; }
+        output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_STATE_DIR="$TEST_HOME/replan-state" MOCK_REVIEW_SEQUENCE=replan,approve \
+          "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
         assert_equals "$(grep -Fc -- '--- Julien task review ---' "$MOCK_LOG")" 2 || return 1
         assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'status: completed' || return 1
         ;;
     esac
   done
+)
+
+test_draft_delivery_recovery() (
+  local LEMURS=$SOURCE_LEMURS output
+  new_repo draft-recovery
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  printf '%s\n' unrelated >unrelated.txt
+  if output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1); then
+    fail 'dirty delivery started'; return 1
+  fi
+  assert_output_contains "$output" 'new delivery requires a clean working tree' || return 1
+  assert_equals "$(git branch --show-current)" master || return 1
+  git diff --cached --quiet || return 1
+  rm unrelated.txt
+  if output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_GH_LOST_CREATE=1 "$LEMURS" mort feature 2>&1); then
+    fail 'lost response fixture unexpectedly succeeded'; return 1
+  fi
+  assert_output_contains "$output" 'lost create response' || return 1
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Author draft ready:' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Clover compact history review ---' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+  python3 - "$TEST_REPO" "$TEST_HOME" <<'PYDRAFT'
+import json, subprocess, sys
+from pathlib import Path
+root, home = map(Path, sys.argv[1:])
+state = json.loads((root / '.lemurs/plans/feature/delivery.json').read_text())
+remote = json.loads((home / 'mock-github.json').read_text())
+assert len(remote['prs']) == 1 and remote['prs'][0]['isDraft']
+assert state['stage'] == 'author-review'
+def git(*args): return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+assert git('branch', '--show-current') == state['branches']['draft']
+assert git('rev-parse', state['branches']['work'] + '^{tree}') == git('rev-parse', 'HEAD^{tree}') == state['accepted']['tree']
+assert git('rev-list', '--count', state['start'] + '..HEAD') == '1'
+assert 'Commit reading order:' in remote['prs'][0]['body']
+PYDRAFT
 )
 
 test_clover_role_foundation() (
@@ -7286,9 +7340,12 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "schema-4 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
+run_test "schema-4 automatic draft recovers lost PR responses" test_draft_delivery_recovery
 run_test "schema-4 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$SOURCE_LEMURS"
 run_test "schema-4 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
 run_test "schema-4 requires both reviewers and replans cannot approve code" test_schema4_approval_gate approve disagree replan
+run_test "schema-4 interrupted review reuses only matching approval" test_schema4_approval_gate interrupted
 run_test "schema-4 commit failures prevent completion" test_schema4_approval_gate commit-failure
 run_test "Clover role inherits reviewer execution and rejects mutations" test_clover_role_foundation
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names

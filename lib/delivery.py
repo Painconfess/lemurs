@@ -77,6 +77,15 @@ def approval_begin(root, plan, kind, target, evidence):
     return current["snapshot"]
 
 
+def approval_invalidate(root, plan):
+    path = safe(root, plan / 'approval.json')
+    if path.exists():
+        value = load(root, path)
+        atomic(root, plan / 'history/approvals' / f'{uuid.uuid4().hex}.json',
+               (canonical(value) + '\n').encode(), immutable=True)
+        path.unlink()
+
+
 def report_fields(root, report):
     text = read(root, report).decode()
     fields = []
@@ -263,6 +272,273 @@ def delivery_status(root, plan):
     print(f"Next: {actions[state['stage']]}")
 
 
+def gh(root, state, *args):
+    return run(root, "gh", *args, "--repo", state["repository"])
+
+
+def gh_json(root, state, *args):
+    return json.loads(gh(root, state, *args))
+
+
+def start_delivery(root, plan):
+    parent, state = delivery_state(root, plan)
+    role = state.get('active_role', 'work')
+    branch = state['branches'][role]
+    current = git(root, 'branch', '--show-current')
+    if not state.get('started'):
+        require(not git(root, 'status', '--porcelain'), 'new delivery requires a clean working tree')
+        require(state['stage'] == 'implementation', 'delivery is not approved for implementation')
+        state['pending'] = {'operation': 'start', 'branch': branch}
+        store_delivery(root, parent, state)
+        exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], cwd=root).returncode == 0
+        if exists:
+            require(git(root, 'rev-parse', branch) == state['start'], 'unexpected delivery work branch content')
+            git(root, 'switch', branch)
+        else:
+            git(root, 'switch', '-c', branch, state['start'])
+        require(subprocess.run(['git', 'check-ignore', '-q', '.lemurs/plans/' + parent.name + '/plan.md'], cwd=root).returncode == 0, 'the recorded base must ignore .lemurs; configure local Git excludes before resuming')
+        state.update(started=True, pending=None)
+        store_delivery(root, parent, state)
+    else:
+        require(current == branch, f'delivery expects active branch {branch}; inspect checkout before resuming')
+    return state
+
+
+def task_commit(root, plan, task, approval):
+    parent, state = delivery_state(root, plan)
+    outline = groups(root, plan / 'plan.md')
+    group = next(g['id'] for g in outline if task in g['tasks'])
+    require(group in {g['id'] for g in state['groups']}, 'correction refers to an unknown review group')
+    head = git(root, 'rev-parse', 'HEAD')
+    previous = state['commits'][-1]['head'] if state['commits'] else state['start']
+    existing = [c for c in state['commits'] if c['plan'] == plan.name and c['task'] == task]
+    if existing:
+        require(existing[-1]['head'] == head, 'completed task commit changed unexpectedly')
+        return
+    # Draft compaction changes commit ancestry; corrections begin at the recorded accepted head.
+    if parent != plan:
+        previous = state.get('correction_head', state['accepted']['head'])
+    require(git(root, 'rev-list', '--count', f'{previous}..{head}') in ('0', '1'), 'unexpected commits appeared during task execution')
+    state['commits'].append({'plan': plan.name, 'task': task, 'group': group, 'head': head,
+                             'empty': previous == head, 'approval': approval})
+    if parent != plan:
+        state['correction_head'] = head
+    store_delivery(root, parent, state)
+
+
+def accept_delivery(root, plan, approval, evidence):
+    parent, state = delivery_state(root, plan)
+    require(not git(root, 'status', '--porcelain'), 'accepted delivery must be committed and clean')
+    sealed = load(root, approval)
+    require(sealed['snapshot'] == snapshot(root, plan, evidence) and sealed['kind'] == 'final', 'final approval does not match accepted content')
+    state['accepted'] = {'plan': plan.name, 'prerequisites': evidence, 'head': git(root, 'rev-parse', 'HEAD'), 'tree': git(root, 'rev-parse', 'HEAD^{tree}'), 'approval': approval,
+                         'guidance': {f: digest(read(root, f'.lemurs/{f}')) for f in ('instructions.md', 'knowledge.md')}}
+    state['stage'] = 'corrections' if parent != plan else 'draft-preparation'
+    store_delivery(root, parent, state)
+
+
+def assert_accepted(root, state):
+    require(state['accepted'], 'final internal approval is missing')
+    require(not git(root, 'status', '--porcelain'), 'unexplained working tree changes block delivery')
+    require(git(root, 'rev-parse', 'HEAD') == state['accepted']['head'], 'source HEAD changed since internal approval')
+    require(git(root, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'accepted tree does not match source HEAD')
+    accepted = state['accepted']
+    sealed = load(root, accepted['approval'])
+    evidence = accepted['prerequisites']
+    if evidence:
+        from coordination import check
+        evidence = canonical(check(root, accepted['plan'], 'all'))
+    reviewed_plan = safe(root, f".lemurs/plans/{accepted['plan']}")
+    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence), 'reviewed requirements, guidance, or prerequisites changed')
+    require(sealed['required'] == REVIEWERS and sealed['kind'] == 'final' and sealed['plan'] == accepted['plan'], 'final approval identity mismatch')
+    for reviewer in REVIEWERS:
+        report = sealed['reports'][reviewer]
+        require(report['outcome'] == 'approve' and digest(read(root, report['path'])) == report['hash'], 'accepted review evidence changed')
+    for name, expected in state['accepted']['guidance'].items():
+        require(digest(read(root, f'.lemurs/{name}')) == expected, 'guidance changed; fresh code approval required')
+
+
+def prepare_history(root, plan, role):
+    parent, state = delivery_state(root, plan)
+    assert_accepted(root, state)
+    require(role in ('draft', 'colleague'), 'invalid delivery destination')
+    previous = state.get('preparation')
+    if previous and previous.get('complete'):
+        require(previous['role'] == role, 'another preparation is pending')
+        directory = Path(previous['path'])
+        require(git(directory, 'rev-parse', 'HEAD') == previous['head'] and not git(directory, 'status', '--porcelain'), 'prepared history changed')
+        return str(directory)
+    if previous:
+        # Retain failed worktrees; restart native replay from immutable task commits.
+        state.setdefault('preparations', []).append(previous)
+    directory = safe(root, f'.lemurs/.delivery-worktrees/{parent.name}/{role}-{uuid.uuid4().hex}')
+    prep = {'role': role, 'path': str(directory), 'head': state['start'], 'verified': [], 'review': None, 'complete': False}
+    state['preparation'] = prep
+    state['pending'] = {'operation': 'compact', 'role': role, 'path': str(directory)}
+    store_delivery(root, parent, state)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    git(root, 'worktree', 'add', '--detach', str(directory), state['start'])
+    outline = state.get('grouping') or [{'title': g['title'], 'sources': [g['id']]} for g in state['groups']]
+    for index, group in enumerate(outline):
+        group_id = f'C{index + 1:03d}'
+        commits = [c for c in state['commits'] if c['group'] in group['sources'] and not c['empty']]
+        for commit in commits:
+            git(directory, 'cherry-pick', '--no-commit', commit['head'])
+        expected_tree = git(directory, 'write-tree')
+        evidence = parent / 'preparation' / f'{directory.name}-{group_id}.log'
+        output = b''
+        for original in state['groups']:
+            if original['id'] not in group['sources']:
+                continue
+            checked = subprocess.run(['bash', '-lc', original['verify']], cwd=directory, capture_output=True)
+            output += ('$ ' + original['verify'] + '\n').encode() + checked.stdout + checked.stderr
+            if checked.returncode:
+                atomic(root, evidence, output, immutable=True)
+                raise Invalid(f'intermediate verification failed; retained {directory}, evidence {evidence}')
+        atomic(root, evidence, output, immutable=True)
+        require(git(directory, 'write-tree') == expected_tree and not git(directory, 'diff', '--name-only') and not git(directory, 'ls-files', '--others', '--exclude-standard'), 'verification changed source content')
+        git(directory, 'commit', '--allow-empty', '-m', group['title'])
+        require(git(directory, 'rev-parse', 'HEAD^{tree}') == expected_tree, 'commit hook changed verified content')
+        prep['head'] = git(directory, 'rev-parse', 'HEAD')
+        prep['verified'].append({'group': group_id, 'title': group['title'], 'head': prep['head'], 'evidence': str(evidence), 'hash': digest(read(root, evidence))})
+        store_delivery(root, parent, state)
+    require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compaction changed accepted content; publication blocked')
+    prep['complete'] = True
+    state['pending'] = None
+    store_delivery(root, parent, state)
+    return str(directory)
+
+
+def preparation_review(root, plan, report):
+    parent, state = delivery_state(root, plan)
+    prep = state['preparation']
+    require(report_fields(root, report)[0] == 'approve', 'Clover must approve compact history')
+    require(read(root, report).decode().startswith('# Clover history review\n'), 'history review identity mismatch')
+    require(git(Path(prep['path']), 'rev-parse', 'HEAD') == prep['head'], 'compact head changed during review')
+    require(git(Path(prep['path']), 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compact content changed during review')
+    require(not git(Path(prep['path']), 'status', '--porcelain'), 'compact source changed during review')
+    prep['review'] = {'path': report, 'hash': digest(read(root, report))}
+    store_delivery(root, parent, state)
+
+
+def push_head(root, parent, state, branch, head):
+    require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'origin changed since planning')
+    state['pending'] = {'operation': 'push', 'branch': branch, 'head': head}
+    store_delivery(root, parent, state)
+    remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+    if not remote or remote[0] != head:
+        git(root, 'push', 'origin', f'{head}:refs/heads/{branch}')
+    remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+    require(remote and remote[0] == head, 'remote branch did not retain intended head')
+    state['pending'] = None
+    store_delivery(root, parent, state)
+
+
+def publish_pr(root, plan, role):
+    parent, state = delivery_state(root, plan)
+    assert_accepted(root, state)
+    prep = state['preparation']
+    require(prep['role'] == role and prep['review'], 'compact history approval is missing')
+    require(digest(read(root, prep['review']['path'])) == prep['review']['hash'], 'history approval was modified')
+    directory, head = Path(prep['path']), prep['head']
+    require(git(directory, 'rev-parse', 'HEAD') == head and not git(directory, 'status', '--porcelain'), 'prepared history changed')
+    require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'prepared tree mismatch')
+    branch = state['branches'][role]
+    exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], cwd=root).returncode == 0
+    if exists:
+        require(git(root, 'rev-parse', branch) == head, 'delivery branch already points to another snapshot')
+    else:
+        git(root, 'branch', branch, head)
+    push_head(root, parent, state, branch, head)
+    state['pending'] = {'operation': 'create-pr', 'role': role, 'branch': branch, 'head': head}
+    store_delivery(root, parent, state)
+    matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--base', state['base'], '--head', branch,
+                      '--json', 'number,url,headRefOid,state,isDraft', '--limit', '100')
+    require(len(matches) <= 1, 'multiple PRs for the delivery branch; inspect before resuming')
+    if not matches:
+        title = re.search(r'^# (.+)$', read(root, parent / 'plan.md').decode(), re.M)[1]
+        describe_pr(root, parent, state)
+        body = read(root, parent / 'pr-description.md')
+        require(body.strip(), 'compact PR description is missing')
+        gh(root, state, 'pr', 'create', '--draft', '--base', state['base'], '--head', branch,
+           '--title', title, '--body-file', str(parent / 'pr-description.md'))
+        matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--base', state['base'], '--head', branch,
+                          '--json', 'number,url,headRefOid,state,isDraft', '--limit', '100')
+    require(len(matches) == 1 and matches[0]['headRefOid'] == head and matches[0]['state'] == 'OPEN', 'PR does not match intended open snapshot')
+    state['prs'][role] = matches[0]
+    state['pending'] = None
+    state['stage'] = 'author-review' if role == 'draft' else 'colleague-preparation'
+    store_delivery(root, parent, state)
+    return matches[0]['url']
+
+
+def activate_published_branch(root, plan, role):
+    parent, state = delivery_state(root, plan)
+    prep = state['preparation']
+    require(role in state['prs'] and prep['role'] == role, 'published preparation is missing')
+    directory = Path(prep['path'])
+    require(git(root, 'rev-parse', 'HEAD') in (state['accepted']['head'], prep['head']), 'source HEAD changed before branch activation')
+    require(not git(root, 'status', '--porcelain'), 'working tree changed before branch activation')
+    # Remove only a clean controller-owned worktree; never reset either published branch.
+    if directory.exists():
+        require(git(directory, 'rev-parse', 'HEAD') == prep['head'] and not git(directory, 'status', '--porcelain'), 'prepared worktree changed')
+        git(root, 'worktree', 'remove', str(directory))
+    git(root, 'switch', state['branches'][role])
+    require(git(root, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'published source mismatch')
+    state['accepted']['head'] = prep['head']
+    state['active_role'] = role
+    state.setdefault('preparations', []).append(prep)
+    state['preparation'] = None
+    store_delivery(root, parent, state)
+
+
+
+def describe_pr(root, plan, state):
+    text = read(root, plan / 'plan.md').decode()
+    def section(name):
+        found = re.search(rf'^## {name}\n(.*?)(?=^## |\Z)', text, re.M | re.S)
+        return found[1].strip() if found else ''
+    order = '\n'.join(f"{i + 1}. {item['title']}" for i, item in enumerate(state['preparation']['verified']))
+    checks = '\n'.join(f"- `{item['verify']}`" for item in state['groups'])
+    body = section('Goal') + '\n\n' + section('Acceptance Criteria')
+    body += '\n\nCommit reading order:\n\n' + order
+    body += '\n\nValidation (passed at the corresponding intermediate commits):\n\n' + checks
+    body += '\n\nThe final tree matches the internally accepted implementation. CI results are reported separately by GitHub.'
+    if section('Limitations'):
+        body += '\n\nLimitations:\n\n' + section('Limitations')
+    atomic(root, plan / 'pr-description.md', (body + '\n').encode())
+
+
+def grouping_candidate(root, plan):
+    parent, state = delivery_state(root, plan)
+    outline = state.get('grouping') or [{'title': g['title'], 'sources': [g['id']]} for g in state['groups']]
+    path = parent / 'grouping-candidate.json'
+    atomic(root, path, (canonical(outline) + '\n').encode())
+    return str(path)
+
+
+def apply_grouping(root, plan):
+    parent, state = delivery_state(root, plan)
+    proposed = json.loads(read(root, parent / 'grouping-candidate.json'))
+    require(isinstance(proposed, list) and proposed, 'grouping must be a nonempty list')
+    sources = []
+    for item in proposed:
+        require(set(item) == {'title', 'sources'} and isinstance(item['title'], str) and item['title'].strip() and '\n' not in item['title'], 'invalid logical commit title')
+        require(isinstance(item['sources'], list) and item['sources'], 'logical commits must include planned groups')
+        sources += item['sources']
+    require(sorted(sources) == sorted(g['id'] for g in state['groups']), 'grouping must preserve every planned group and its verification exactly once')
+    if state.get('preparation'):
+        state.setdefault('preparations', []).append(state['preparation'])
+    atomic(root, parent / 'history/groupings' / f'{uuid.uuid4().hex}.json', (canonical(proposed) + '\n').encode(), immutable=True)
+    state.update(grouping=proposed, preparation=None)
+    store_delivery(root, parent, state)
+
+
+def preparation_context(root, plan):
+    parent, state = delivery_state(root, plan)
+    return canonical({'accepted': state['accepted'], 'preparation': state.get('preparation'), 'groups': state['groups'], 'grouping': state.get('grouping')})
+
+
 def main():
     root = Path(sys.argv[1]).resolve()
     command, name, *args = sys.argv[2:]
@@ -271,14 +547,43 @@ def main():
     if command == "target":
         value = target(root, plan, *args)
         print(f"{value['repository']} {value['base']} at {value['start']}")
+    elif command == "groups":
+        groups(root, args[0])
     elif command == "activate":
         activate_delivery(root, plan, *args)
     elif command == "status":
         delivery_status(root, plan)
+    elif command == "start":
+        start_delivery(root, plan)
+    elif command == "task-commit":
+        task_commit(root, plan, *args)
+    elif command == "accept":
+        accept_delivery(root, plan, *args)
+    elif command == "prepare":
+        print(prepare_history(root, plan, *args))
+    elif command == "preparation-review":
+        preparation_review(root, plan, *args)
+    elif command == "publish":
+        print(publish_pr(root, plan, *args))
+    elif command == "activate-branch":
+        activate_published_branch(root, plan, *args)
+    elif command == "grouping-candidate":
+        print(grouping_candidate(root, plan))
+    elif command == "grouping-apply":
+        apply_grouping(root, plan)
+    elif command == "preparation-context":
+        print(preparation_context(root, plan))
+    elif command == "field":
+        _, value = delivery_state(root, plan)
+        for key in args:
+            value = value.get(key) if isinstance(value, dict) else None
+        print(value if isinstance(value, str) else canonical(value))
     elif command == "snapshot":
         print(snapshot(root, plan, args[0]))
     elif command == "approval-begin":
         print(approval_begin(root, plan, *args))
+    elif command == "approval-invalidate":
+        approval_invalidate(root, plan)
     elif command == "approval-record":
         approval_record(root, plan, *args)
     elif command == "approval-report":

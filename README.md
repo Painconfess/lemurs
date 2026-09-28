@@ -546,3 +546,5 @@ lemurs-beta pr feature
 ```
 
 Base precedence is explicit `--base`, project `default-base`, global `default-base`, then `master`. Missing branches fail before planning. Status is read-only, works while execution is active, and never migrates state. Schema-2/3 plans keep their legacy workflow; stable v2 rejects schema 4.
+
+`lemurs-beta mort PLAN` now creates a dedicated execution branch from the pinned start, requires both reviewers, and automatically prepares an author draft. Planned focused checks run at each logical commit; Clover reviews the history, and publication requires exact final-tree equality. Task history and failed preparations remain available locally. Published history is never amended or force-pushed. Rerunning Mort resumes preparation or reconciles an interrupted push/PR creation. A schema-4 delivery requires commits and a clean starting tree; `--no-commit` remains a legacy option.
