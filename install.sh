@@ -59,6 +59,8 @@ install_file "$SCRIPT_DIR/lib/coordination.py" "$LIB_DIR/coordination.py" 644
 
 install_file "$SCRIPT_DIR/lib/compactions.py" "$LIB_DIR/compactions.py" 644
 
+install_file "$SCRIPT_DIR/lib/delivery.py" "$LIB_DIR/delivery.py" 644
+
 install_file "$SCRIPT_DIR/lib/retro.py" "$LIB_DIR/retro.py" 644
 
 printf 'Installed lemurs %s to %s\n' "$("$BIN_DIR/lemurs" --version | awk '{ print $2 }')" "$PREFIX"

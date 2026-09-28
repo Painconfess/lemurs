@@ -435,7 +435,7 @@ mock_review_output() {
 case "$prompt" in
   *"--- Clover "*" review ---"*)
     {
-      printf 'LEMURS_REVIEW: %s\n' "${MOCK_CLOVER_REVIEW:-approve}"
+      printf 'LEMURS_REVIEW: %s\n' "$(sequence_value MOCK_CLOVER_SEQUENCE "${MOCK_CLOVER_REVIEW:-approve}")"
       printf 'LEMURS_FEEDBACK: conventions and readability reviewed\n'
       printf 'LEMURS_EVIDENCE: shared guidance and current diff\n'
       printf 'LEMURS_USER_DECISION: none\n'
@@ -7159,6 +7159,55 @@ test_team_retro_integrity() {
   [ ! -d .lemurs/.lock ]
 }
 
+test_schema4_approval_gate() (
+  new_repo "schema4-$1"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  for scenario in "$@"; do
+    write_active_plan "$scenario" 2026-09-28T10:00:00Z
+    python3 - "$TEST_REPO/.lemurs/plans/$scenario" <<'PYPLAN'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+for f in (p / 'plan.md', p / 'history/activation.md'):
+    f.chmod(0o600)
+    f.write_text(f.read_text().replace('lemurs: 2', 'lemurs: 4'))
+PYPLAN
+    : >"$MOCK_LOG"
+    local output
+    case "$scenario" in
+      commit-failure)
+        if output=$(env HOME="$TEST_HOME" MOCK_GIT_FAIL_PHASE=commit MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" \
+            "$LEMURS" mort "$scenario" --max-retries 0 2>&1); then
+          fail 'failed commit completed schema-4 task'; return 1
+        fi
+        grep -rq 'Commit failed; task remains in review.' "$TEST_REPO/.lemurs/plans/$scenario/reviews" || { fail "$output"; return 1; }
+        assert_not_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [done]' || return 1
+        ;;
+      approve)
+        output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" --no-commit 2>&1) || { fail "$output"; return 1; }
+        assert_output_contains "$output" 'Clover session started:' || return 1
+        assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'status: completed' || return 1
+        ;;
+      disagree)
+        if output=$(env HOME="$TEST_HOME" MOCK_CLOVER_REVIEW=revise "$LEMURS" mort "$scenario" --max-retries 0 --no-commit 2>&1); then
+          fail 'one reviewer completed the task'; return 1
+        fi
+        assert_output_contains "$output" 'Julien review outcome: approve' || return 1
+        assert_output_contains "$output" 'Clover review outcome: revise' || return 1
+        assert_not_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [done]' || return 1
+        ;;
+      replan)
+        output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/replan-state" MOCK_REVIEW_SEQUENCE=replan,approve \
+          "$LEMURS" mort "$scenario" --no-commit 2>&1) || { fail "$output"; return 1; }
+        assert_equals "$(grep -Fc -- '--- Julien task review ---' "$MOCK_LOG")" 2 || return 1
+        assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'status: completed' || return 1
+        ;;
+    esac
+  done
+)
+
 test_clover_role_foundation() (
   new_repo clover
   cd "$TEST_REPO" || return 1
@@ -7215,6 +7264,9 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "schema-4 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
+run_test "schema-4 requires both reviewers and replans cannot approve code" test_schema4_approval_gate approve disagree replan
+run_test "schema-4 commit failures prevent completion" test_schema4_approval_gate commit-failure
 run_test "Clover role inherits reviewer execution and rejects mutations" test_clover_role_foundation
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names
 run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase

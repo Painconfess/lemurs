@@ -1652,7 +1652,7 @@ normalize_meeting_schema() {
     return 1
   fi
   local effective_schema=${maurice_approved_schema:-$supplied_schema}
-  if has_coordination "$candidate"; then
+  if [ "$effective_schema" != 4 ] && has_coordination "$candidate"; then
     effective_schema=3
   fi
   if [ "$effective_schema" != "$supplied_schema" ]; then
@@ -1665,8 +1665,8 @@ validate_plan_schema() {
   schema_file=$1
   schema_context=$2
   actual_schema=$(plan_schema "$schema_file")
-  if [ "$actual_schema" != 2 ] && [ "$actual_schema" != 3 ]; then
-    printf '%s\n' "$schema_context: lemurs schema must be 2 or 3" >&2
+  if [ "$actual_schema" != 2 ] && [ "$actual_schema" != 3 ] && [ "$actual_schema" != 4 ]; then
+    printf '%s\n' "$schema_context: lemurs schema must be 2, 3, or 4" >&2
     return 1
   fi
 }
@@ -2092,7 +2092,7 @@ validate_active_plan() {
     END {
       finish_task()
       if (!front_closed) problem("frontmatter is not closed")
-      if (schema != "2" && schema != "3") problem("lemurs schema must be 2 or 3")
+      if (schema != "2" && schema != "3" && schema != "4") problem("lemurs schema must be 2, 3, or 4")
       if (plan_name != expected_name) problem("frontmatter name does not match directory")
       if (plan_status != "active" && plan_status != "completed") problem("candidate status must be active or completed")
       if (updated == "") problem("updated timestamp is required")
@@ -2187,8 +2187,8 @@ validate_draft_identity() {
   if awk 'NR == 1 && $0 == "---" { opened=1; next } opened && $0 == "---" { found=1; exit } END { exit found ? 0 : 1 }' "$draft_file"; then
     draft_frontmatter=1
   fi
-  if [ "$draft_frontmatter" -ne 1 ] || { [ "$draft_schema" != 2 ] && [ "$draft_schema" != 3 ]; } || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ]; then
-    warn "draft frontmatter must retain schema 2 or 3, its directory name, draft status, and current metadata"
+  if [ "$draft_frontmatter" -ne 1 ] || { [ "$draft_schema" != 2 ] && [ "$draft_schema" != 3 ] && [ "$draft_schema" != 4 ]; } || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ]; then
+    warn "draft frontmatter must retain schema 2, 3, or 4, its directory name, draft status, and current metadata"
     return 1
   fi
   validate_schema2_approaches "$draft_file" "lemurs: warning"
@@ -2207,7 +2207,7 @@ validate_current_revision_candidate() {
 validate_revision_safety() {
   original=$1
   revised=$2
-  if [ "$(plan_schema "$original")" = 3 ] || [ "$(plan_schema "$revised")" = 3 ]; then
+  if [ "$(plan_schema "$original")" != 2 ] || [ "$(plan_schema "$revised")" != 2 ]; then
     coordination revision-safety "$original" "$revised" || return 1
   fi
   safety_dir="$ROOT/.lemurs/.safety.$$"
@@ -2579,11 +2579,11 @@ jsonl_decoder() {
 
 coordination() {
   command -v python3 >/dev/null 2>&1 || { warn "project coordination requires Python 3"; return 1; }
-  LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" python3 "$(lemurs_lib_dir)/coordination.py" "$ROOT" "$@"
+  LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" python3 -B "$(lemurs_lib_dir)/coordination.py" "$ROOT" "$@"
 }
 
 validate_coordination() {
-  if [ "$(plan_schema "$1")" = 3 ] || has_coordination "$1"; then
+  if [ "$(plan_schema "$1")" != 2 ] || has_coordination "$1"; then
     coordination validate "$1" "$2"
   fi
 }
@@ -2612,14 +2612,14 @@ ${message_context:-No messages yet.}"
 }
 
 publish_plan_handoffs() {
-  [ "$(plan_schema "$ROOT/.lemurs/plans/$1/plan.md")" = 3 ] || return 0
+  [ "$(plan_schema "$ROOT/.lemurs/plans/$1/plan.md")" != 2 ] || return 0
   coordination publish "$@"
 }
 
 coordination_boundary() {
   local boundary_task=$1 boundary_output boundary_status boundary_previous="" boundary_state=""
   COORDINATION_EVIDENCE=""
-  [ "$(plan_schema "$plan_file")" = 3 ] || return 0
+  [ "$(plan_schema "$plan_file")" != 2 ] || return 0
   while :; do
     boundary_output=$(coordination check "$mort_plan" "$boundary_task" 2>&1)
     boundary_status=$?
@@ -6533,6 +6533,9 @@ complete_plan_after_review() {
   completion_plan_dir=$1
   completion_plan=$2
   completion_review=$3
+  if [ "$(plan_schema "$completion_plan_dir/plan.md")" = 4 ]; then
+    delivery approval-check "$completion_plan" "$COORDINATION_EVIDENCE" >/dev/null || return 1
+  fi
   rewrite_metadata "$completion_plan_dir/plan.md" completed "$(utc_iso)" || return 1
   write_completion_checkpoint "$completion_plan_dir" "$completion_plan" "$completion_review" || return 1
   validate_current_plan_contract "$completion_plan_dir" "$completion_plan"
@@ -6599,6 +6602,8 @@ write_review_report() {
   review_tmp="$review_file.tmp.$$"
   {
     printf '# %s %s review\n\n' "${REVIEWER_NAME:-${LAST_REVIEWER_NAME:-Julien}}" "$review_kind"
+    [ -z "${REVIEW_APPROVAL_SET:-}" ] || printf -- '- Approval set: `%s`\n' "$REVIEW_APPROVAL_SET"
+    [ -z "${REVIEW_SNAPSHOT:-}" ] || printf -- '- Reviewed snapshot: `%s`\n' "$REVIEW_SNAPSHOT"
     printf -- '- Plan: `%s`\n' "$review_plan"
     printf -- '- Target: `%s` — %s\n' "$review_target" "$review_title"
     printf -- '- Agent: `%s`\n' "$review_agent"
@@ -6649,7 +6654,68 @@ write_review_report() {
   fi
 }
 
+delivery() {
+  python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" "$@"
+}
+
+run_code_reviews() {
+  if [ "$(plan_schema "$plan_file")" != 4 ]; then
+    run_julien_review "$@"
+    return
+  fi
+  local gate_kind=$1 gate_target=${TASK_ID:-goal}
+  [ "$gate_kind" != final ] || gate_target=goal
+  local REVIEWER_ID REVIEWER_NAME retained_report
+  local gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none
+  local candidate_rank result_rank=0
+  coordination_boundary "${TASK_ID:-all}" || exit 2
+  REVIEW_APPROVAL_SET=""
+  REVIEW_SNAPSHOT=$(delivery approval-begin "$mort_plan" "$gate_kind" "$gate_target" "$COORDINATION_EVIDENCE") || die "cannot begin approval set"
+  for REVIEWER_ID in julien clover; do
+    role_definition "$REVIEWER_ID"
+    REVIEWER_NAME=$ROLE_NAME
+    retained_report=$(delivery approval-report "$mort_plan" "$REVIEWER_ID") || die "cannot read retained approval"
+    if [ -n "$retained_report" ]; then
+      REVIEW_RESULT=approve
+      REVIEW_FEEDBACK="Retained approval of the unchanged snapshot."
+      REVIEW_EVIDENCE=$retained_report
+      REVIEW_USER_DECISION=none
+      run_lifecycle "$REVIEWER_NAME approval reused for $gate_target: $REVIEW_SNAPSHOT"
+    else
+      run_reviewer_review "$@"
+      reset_automatic_commit_result 0
+      write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
+      delivery approval-record "$mort_plan" "$REVIEWER_ID" "$LAST_REVIEW_REPORT" "$REVIEW_SNAPSHOT" "$COORDINATION_EVIDENCE" || die "review snapshot changed; retained work requires fresh approvals"
+      retained_report=$LAST_REVIEW_REPORT
+    fi
+    gate_feedback="$gate_feedback $REVIEWER_NAME: $REVIEW_FEEDBACK"
+    gate_evidence="$gate_evidence $REVIEWER_NAME: $retained_report"
+    case "$REVIEW_RESULT" in
+      approve) candidate_rank=0 ;;
+      retry) candidate_rank=1 ;;
+      revise) candidate_rank=2 ;;
+      replan) candidate_rank=3 ;;
+      escalate) candidate_rank=4; gate_decision="$REVIEWER_NAME: $REVIEW_USER_DECISION" ;;
+    esac
+    if [ "$candidate_rank" -gt "$result_rank" ]; then
+      gate_result=$REVIEW_RESULT
+      result_rank=$candidate_rank
+    fi
+  done
+  REVIEW_RESULT=$gate_result
+  REVIEW_FEEDBACK=$gate_feedback
+  REVIEW_EVIDENCE=$gate_evidence
+  REVIEW_USER_DECISION=$gate_decision
+  REVIEW_COORDINATION_EVIDENCE=$COORDINATION_EVIDENCE
+  LAST_REVIEWER_NAME=Lemurs
+  if [ "$REVIEW_RESULT" = approve ]; then
+    REVIEW_APPROVAL_SET=$(delivery approval-seal "$mort_plan" "$COORDINATION_EVIDENCE") || die "cannot seal complete approval set"
+  fi
+}
+
 run_julien_review() {
+  REVIEW_SNAPSHOT=""
+  REVIEW_APPROVAL_SET=""
   local REVIEWER_ID=julien REVIEWER_NAME=Julien
   run_reviewer_review "$@"
 }
@@ -7026,7 +7092,7 @@ mort_run_replan_cycle() {
         REVIEW_USER_DECISION=none
         [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "invalid revision"
       elif [ -n "${TASK_ID:-}" ] && [ "$(task_state "$plan_file" "$TASK_ID")" = review ]; then
-        if [ "$REVIEW_COORDINATION_EVIDENCE" = "$COORDINATION_EVIDENCE" ]; then
+        if [ "$(plan_schema "$plan_file")" != 4 ] && [ "$REVIEW_COORDINATION_EVIDENCE" = "$COORDINATION_EVIDENCE" ]; then
           [ "$mort_commit" -eq 0 ] || automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true
           update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
         else
@@ -7564,7 +7630,7 @@ cmd_mort() {
       fi
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
-      run_julien_review final "" "" "$mort_previous_report"
+      run_code_reviews final "" "" "$mort_previous_report"
       reset_automatic_commit_result 0
       write_review_report "$plan_dir" "$mort_plan" final goal "Goal acceptance" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
       mort_previous_report=$LAST_REVIEW_REPORT
@@ -7642,7 +7708,7 @@ cmd_mort() {
       fi
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
-      run_julien_review task "$LATEST_TASK_REPORT" "" "$review_prior"
+      run_code_reviews task "$LATEST_TASK_REPORT" "" "$review_prior"
       # ponytail: exact feedback catches stuck loops; add structured defect kinds if semantic matching is needed.
       if [ "$REVIEW_RESULT" = revise ] && [ -f "$review_prior" ] &&
          [ "$(review_report_outcome "$review_prior")" = revise ] &&
@@ -7655,8 +7721,20 @@ cmd_mort() {
       reset_automatic_commit_result "$mort_commit"
       case "$REVIEW_RESULT" in
         approve)
-          [ "$mort_commit" -eq 0 ] || automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true
-          update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
+          if [ "$(plan_schema "$plan_file")" = 4 ]; then
+            delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "fresh code approvals required"
+            if [ "$mort_commit" -eq 1 ] && ! automatic_commit_task "$TASK_ID" "$TASK_TITLE"; then
+              REVIEW_RESULT=retry
+              REVIEW_FEEDBACK="Commit failed; task remains in review."
+              REVIEW_EVIDENCE=$AUTOMATIC_COMMIT_DIAGNOSTIC
+            else
+              delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "content changed during commit; fresh code approvals required"
+              update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
+            fi
+          else
+            [ "$mort_commit" -eq 0 ] || automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true
+            update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
+          fi
           ;;
         revise)
           [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted revise
