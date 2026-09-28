@@ -313,6 +313,7 @@ def approved(root, name, value):
 def revision_safety(root, original, candidate, autonomous=False):
     name = Path(original).parent.name
     before, after = plan(root, name, Path(original)), plan(root, name, Path(candidate))
+    require((before["metadata"]["lemurs"] == "4") == (after["metadata"]["lemurs"] == "4"), "schema-4 delivery requires a new plan; legacy plans cannot be converted")
     require(not autonomous or before["metadata"]["lemurs"] == after["metadata"]["lemurs"], "adding coordination requires interactive Maurice approval")
     require(int(after["metadata"]["lemurs"]) >= int(before["metadata"]["lemurs"]), "coordinated plans cannot downgrade schema")
     for ref, data in before["handoffs"].items():
