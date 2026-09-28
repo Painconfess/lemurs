@@ -1048,29 +1048,35 @@ def check_ci(root, state, role):
     checks = value['statusCheckRollup']
     if not checks:
         return 'absent: no CI checks reported for this exact head'
+    pending = False
     for check in checks:
         status = check.get('status', check.get('state', '')).upper()
         if status in ('QUEUED', 'IN_PROGRESS', 'PENDING', 'WAITING', 'REQUESTED'):
-            return 'pending'
+            pending = True
+            continue
         conclusion = check.get('conclusion', check.get('state', '')).upper()
         require(conclusion in ('SUCCESS', 'NEUTRAL', 'SKIPPED'), f"CI failed: {check.get('name', check.get('context'))}: {conclusion}")
-    return 'passed'
+    return 'pending' if pending else 'passed'
 
 
 def handoff_finish(root, plan):
     parent, state = delivery_state(root, plan)
     assert_accepted(root, state)
-    try:
-        outcome = check_ci(root, state, 'colleague')
-    except Invalid as error:
-        state['ci'] = {'head': state['prs']['colleague']['headRefOid'], 'result': str(error)}
-        store_delivery(root, parent, state)
-        raise
-    if outcome == 'pending':
+
+    def observe_ci():
+        try:
+            outcome = check_ci(root, state, 'colleague')
+        except Invalid as error:
+            state['ci'] = {'head': state['prs']['colleague']['headRefOid'], 'result': str(error)}
+            store_delivery(root, parent, state)
+            raise
         state['ci'] = {'head': state['prs']['colleague']['headRefOid'], 'result': outcome}
         store_delivery(root, parent, state)
         return outcome
-    state['ci'] = {'head': state['prs']['colleague']['headRefOid'], 'result': outcome}
+
+    outcome = observe_ci()
+    if outcome == 'pending':
+        return outcome
     state['pending'] = {'operation': 'handoff', 'author': state['prs']['draft']['number'], 'colleague': state['prs']['colleague']['number']}
     store_delivery(root, parent, state)
     for role, other in [('draft', 'colleague'), ('colleague', 'draft')]:
@@ -1085,7 +1091,9 @@ def handoff_finish(root, plan):
             gh(root, state, 'pr', 'edit', str(pr['number']), '--body-file', str(path))
         if role == 'colleague' and value['isDraft']:
             gh(root, state, 'pr', 'ready', str(pr['number']))
-    require(check_ci(root, state, 'colleague') == outcome, 'CI changed during handoff; author draft retained')
+    outcome = observe_ci()
+    if outcome != 'passed':
+        return outcome
     colleague = gh_json(root, state, 'pr', 'view', str(state['prs']['colleague']['number']), '--json', 'isDraft,state,headRefOid')
     require(not colleague['isDraft'] and colleague['state'] == 'OPEN' and colleague['headRefOid'] == state['prs']['colleague']['headRefOid'], 'colleague PR is not ready at its verified head')
     draft = gh_json(root, state, 'pr', 'view', str(state['prs']['draft']['number']), '--json', 'state,headRefOid')

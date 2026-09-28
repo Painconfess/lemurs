@@ -6968,14 +6968,33 @@ correct_preparation_issue() {
 }
 
 finish_delivery_publication() {
-  local published outcome
+  local published outcome started now absent_since="" previous="" last_log=0
   published=$(delivery publish "$mort_plan" "$delivery_role") || return 1
   if [ "$delivery_role" = colleague ]; then
+    started=$(date +%s)
     while :; do
       outcome=$(delivery handoff-finish "$mort_plan") || return 1
-      [ "$outcome" = pending ] || break
-      run_lifecycle "Waiting for CI on the exact colleague PR head: $published"
-      sleep 15
+      [ "$outcome" != passed ] || break
+      now=$(date +%s)
+      case "$outcome" in
+        absent:*)
+          [ -n "$absent_since" ] || absent_since=$now
+          if [ "$((now - absent_since))" -ge 120 ]; then
+            warn "No CI checks reported for 120 seconds: $published. Author draft and prepared delivery retained. Inspect CI on the PR, then resume with: pr $mort_plan --handoff"
+            return 1
+          fi ;;
+        pending) absent_since="" ;;
+        *) warn "Unexpected CI result: $outcome"; return 1 ;;
+      esac
+      if [ "$outcome" != "$previous" ] || [ "$((now - last_log))" -ge 60 ]; then
+        run_lifecycle "Waiting for CI ($outcome; $((now - started))s elapsed) on the exact colleague PR head: $published"
+        previous=$outcome
+        last_log=$now
+      fi
+      sleep 15 &
+      QUOTA_WAIT_PID=$!
+      wait "$QUOTA_WAIT_PID"
+      QUOTA_WAIT_PID=""
     done
     run_lifecycle "Colleague PR checks: $outcome"
   fi
@@ -7081,7 +7100,10 @@ Linked corrections use their owning delivery's PR.
 After saving the draft, confirm continuation into autonomous review and correction.
 No or EOF retains the proposal; plain --fix resumes at Julien review.
 --handoff approves this snapshot, compacts the colleague PR, waits for its CI,
-and closes the author draft without merging. Final merge remains manual.
+and closes the author draft only after reported checks pass, without merging.
+Polls every 15 seconds; pending checks have no timeout. If checks stay absent
+for two minutes, inspect CI on the PR and resume with pr PLAN --handoff.
+The author draft and prepared delivery are retained. Final merge remains manual.
 EOF
 }
 
