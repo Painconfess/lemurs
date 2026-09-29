@@ -328,6 +328,8 @@ def gh_json(root, state, *args):
 
 def start_delivery(root, plan):
     parent, state = delivery_state(root, plan)
+    require((state.get('pending') or {}).get('operation') != 'revision-inputs',
+            'interrupted revision input application; reopen Maurice for fresh approval and inspect retained revision evidence')
     role = state.get('active_role', 'work')
     branch = state['branches'][role]
     current = git(root, 'branch', '--show-current')
@@ -353,8 +355,76 @@ def start_delivery(root, plan):
         if head != expected:
             require(retained.get('head') == expected and retained.get('content') == digest(canonical(source_content(root)).encode()) and git(root, 'rev-parse', 'HEAD^') == expected, 'unexplained committed source changes block execution')
         if git(root, 'status', '--porcelain'):
-            require(retained.get('head') == git(root, 'rev-parse', 'HEAD') and retained.get('content') == digest(canonical(source_content(root)).encode()), 'unexplained source changes block execution; preserve and inspect them before resuming')
+            require(retained.get('head') == git(root, 'rev-parse', 'HEAD') and retained.get('content') == digest(canonical(source_content(root)).encode()), 'unexplained source changes block execution; for newly supplied prerequisite files reopen Maurice and explicitly approve revision inputs; preserve other changes for inspection')
     return state
+
+
+def revision_inputs(root, plan, revision=None, *, applied=False):
+    """Validate selected additions against the unchanged format-1 checkpoint."""
+    candidate = load(root, plan / 'revision-inputs.json')
+    identity = candidate.get('revision')
+    require(isinstance(identity, str) and re.fullmatch(r'[A-Za-z0-9_-]+', identity), 'invalid revision input identity')
+    require(revision is None or identity == revision, 'stale revision inputs; obtain fresh meeting approval')
+    history = plan / 'history/revisions' / identity
+    record = read(root, history / 'record.md').decode()
+    require('- Source: `interactive-maurice`' in record and
+            (('- Outcome: `applied`' in record) if applied else '- Finished:' not in record),
+            'revision inputs require the current interactive meeting')
+    parent, state = delivery_state(root, plan)
+    require(parent == plan and state['stage'] == 'implementation' and state.get('started'),
+            'revision inputs require a started implementation delivery')
+    require(re.search(r'^lemurs: 4$', read(root, plan / 'plan.md').decode(), re.M), 'revision inputs require schema 4')
+    expected = state['commits'][-1]['head'] if state['commits'] else state['start']
+    retained = state.get('working', {})
+    require(git(root, 'branch', '--show-current') == state['branches']['work'], 'revision inputs require the delivery work branch')
+    require(git(root, 'rev-parse', 'HEAD') == expected, 'revision inputs require the recorded checkpoint HEAD')
+    pending = state.get('pending')
+    require(not pending or pending.get('operation') == 'revision-inputs', 'delivery operation is pending')
+    entries = candidate.get('files')
+    require(isinstance(entries, list) and entries, 'revision inputs require explicitly selected files')
+    untracked = {os.fsdecode(p) for p in run(root, 'git', 'ls-files', '-z', '--others', '--exclude-standard').split(b'\0') if p}
+    contents = source_content(root)
+    inventory = {entry[0]: entry[1:] for entry in contents}
+    selected = set()
+    for entry in entries:
+        require(isinstance(entry, dict), 'invalid revision input entry')
+        path = entry.get('path')
+        require(isinstance(path, str) and path and not Path(path).is_absolute() and
+                str(Path(path)) == path and path not in selected, 'duplicate or unsafe revision input path')
+        file = safe(root, path)
+        require(file.is_file() and path in untracked and not path.startswith(('.git/', '.lemurs/')),
+                'revision inputs must be new non-ignored untracked regular files')
+        require(inventory.get(path) == [entry.get('mode'), entry.get('sha256')], 'revision input contents or mode changed')
+        selected.add(path)
+    old = digest(canonical([entry for entry in contents if entry[0] not in selected]).encode())
+    require(old == retained.get('content'), 'unexplained source changes beyond selected revision inputs')
+    return {'format': FORMAT, 'revision': identity, 'files': entries, 'head': expected,
+            'old_content': old, 'new_content': digest(canonical(contents).encode())}
+
+
+def revision_inputs_prepare(root, plan, revision):
+    evidence = revision_inputs(root, plan, revision)
+    history = plan / 'history/revisions' / revision
+    atomic(root, history / 'inputs.json', (canonical(evidence) + '\n').encode(), immutable=True)
+    parent, state = delivery_state(root, plan)
+    state['pending'] = {'operation': 'revision-inputs', 'revision': revision}
+    store_delivery(root, parent, state)
+
+
+def revision_inputs_finish(root, plan, revision):
+    history = plan / 'history/revisions' / revision
+    frozen = load(root, history / 'inputs.json')
+    # The archive is complete before checkpoint publication. Never replay an old approval.
+    require(read(root, history / 'applied.md') == read(root, plan / 'plan.md'), 'applied revision changed')
+    require('- Outcome: `applied`' in read(root, history / 'record.md').decode(), 'revision was not archived as applied')
+    parent, state = delivery_state(root, plan)
+    require(state.get('pending') == {'operation': 'revision-inputs', 'revision': revision}, 'revision input application is not pending')
+    require(revision_inputs(root, plan, revision, applied=True) == frozen,
+            'source changed during revision application; fresh approval required')
+    approval_invalidate(root, plan)
+    state['working'].update(head=frozen['head'], refs=git(root, 'show-ref'), content=frozen['new_content'])
+    state['pending'] = None
+    store_delivery(root, parent, state)
 
 
 def work_checkpoint(root, plan, phase):
@@ -1114,7 +1184,13 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == "blocker":
+    if command == "revision-inputs":
+        revision_inputs(root, plan, *args)
+    elif command == "revision-inputs-prepare":
+        revision_inputs_prepare(root, plan, *args)
+    elif command == "revision-inputs-finish":
+        revision_inputs_finish(root, plan, *args)
+    elif command == "blocker":
         parent, state = delivery_state(root, plan)
         state['blocker'] = args[0]
         store_delivery(root, parent, state)
