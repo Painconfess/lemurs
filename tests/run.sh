@@ -686,6 +686,20 @@ EOF
     revision_summary=$(printf '%s\n' "$prompt" | sed -n 's/^Maintain a concise change summary and rationale in: //p' | sed -n '1p')
     origin_candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Editable origin candidate: //p' | sed -n '1p')
     immutable_origin=$(printf '%s\n' "$prompt" | sed -n 's/^Immutable origin: //p' | sed -n '1p')
+    if [ -n "${MOCK_REVISION_INPUT:-}" ]; then
+      input_candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Optional supplied prerequisite inputs: //p')
+      input_revision=$(printf '%s\n' "$prompt" | sed -n 's/^Current revision identity: //p')
+      python3 - "$input_candidate" "$input_revision" "$MOCK_REVISION_INPUT" <<'PYINPUT'
+import hashlib, json, os, pathlib, sys
+candidate, revision, name = sys.argv[1:]
+p = pathlib.Path(name)
+if os.environ.get('MOCK_INPUT_DURING') == '1':
+    p.write_text('user supplied during meeting')
+pathlib.Path(candidate).write_text(json.dumps({'format': 1, 'revision': revision, 'files': [
+    {'path': name, 'mode': 'executable' if p.stat().st_mode & 0o111 else 'file',
+     'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}]}))
+PYINPUT
+    fi
     if [ -n "$revision_summary" ]; then
       cat >"$revision_summary" <<'EOF'
 ## Change summary
@@ -816,7 +830,7 @@ PYGROUP
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
       unblock)
-        sed -e 's/^status: .*/status: active/' -e 's/### T001 \[blocked\]/### T001 [pending]/' "$plan_file" >"$plan_file.tmp"
+        sed -e 's/^status: .*/status: active/' -e 's/\[blocked\]/[pending]/g' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
         enrich_unfinished_approaches "$plan_file"
         ;;
@@ -880,6 +894,12 @@ EOF
           rm -f "$origin_candidate"
           ;;
       esac
+    fi
+    if [ -n "${MOCK_REVISION_INPUT:-}" ] && [ "${MOCK_ACTION:-}" = unblock ]; then
+      preflight=$(printf '%s\n' "$prompt" | awk '/^Once consequential questions are resolved,/{getline; print; exit}')
+      before_preflight=$(cat "${plan_file%/*}/delivery.json")
+      bash -c "$preflight" || exit 91
+      [ "$(cat "${plan_file%/*}/delivery.json")" = "$before_preflight" ] || exit 92
     fi
     if [ -n "$immutable_origin" ] && [ "${MOCK_MUTATE_IMMUTABLE_ORIGIN:-0}" = 1 ]; then
       chmod 644 "$immutable_origin" 2>/dev/null || true
@@ -7244,6 +7264,65 @@ setup_delivery_remote() {
   git push -q origin master || return 1
 }
 
+test_revision_inputs_recovery() (
+  local LEMURS=$SOURCE_LEMURS scenario output baseline first_head plan
+  for scenario in before during pending; do
+    new_repo "revision-inputs-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    setup_delivery_remote || return 1
+    activate_plan recovery 2 || return 1
+    plan="$TEST_REPO/.lemurs/plans/recovery"
+    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/first.txt" "$LEMURS" mort recovery --one-task >/dev/null 2>&1 || return 1
+    first_head=$(git rev-parse HEAD)
+    if HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_IMPLEMENT_FILE="$TEST_REPO/unfinished.txt" \
+      "$LEMURS" mort recovery >/dev/null 2>&1; then return 1; fi
+    assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+    assert_contains "$plan/plan.md" 'T002 [blocked]' || return 1
+    if [ "$scenario" = pending ]; then
+      HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice recovery >/dev/null || return 1
+    fi
+    baseline=$(cat "$plan/delivery.json")
+    if [ "$scenario" != during ]; then printf 'user supplied mockup\n' >mockup; fi
+    if [ "$scenario" = before ]; then
+      # Draft, cancellation, provider failure and lock contention cannot advance the checkpoint.
+      HOME="$TEST_HOME" MOCK_ACTION=save MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null || return 1
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      printf 'n\n' | HOME="$TEST_HOME" MOCK_ACTION=request_delete MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null || return 1
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_EXIT=7 MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      mkdir .lemurs/.lock
+      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
+      rmdir .lemurs/.lock
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      printf 'unapproved\n' >extra
+      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
+      rm extra
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+    fi
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup \
+      MOCK_INPUT_DURING="$([ "$scenario" = during ] && printf 1 || printf 0)" "$LEMURS" maurice recovery 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Revision approved: recovery' || return 1
+    assert_equals "$(git rev-parse HEAD)" "$first_head" || return 1
+    assert_file unfinished.txt || return 1
+    assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort recovery 2>&1) || { fail "$output"; return 1; }
+    assert_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+    assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+    assert_contains "$plan/plan.md" 'T002 [done]' || return 1
+    local task_head
+    task_head=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(next(c["head"] for c in s["commits"] if c["task"] == "T002"))' "$plan/delivery.json") || return 1
+    git cat-file -e "$task_head:mockup" || return 1
+    git cat-file -e "$task_head:unfinished.txt" || return 1
+    git cat-file -e HEAD:mockup || return 1
+    git cat-file -e HEAD:unfinished.txt || return 1
+    [ -z "$(git status --porcelain)" ] || return 1
+  done
+)
+
 test_schema4_approval_gate() (
   local LEMURS=$SOURCE_LEMURS
   for scenario in "$@"; do
@@ -7288,6 +7367,8 @@ test_schema4_approval_gate() (
         assert_not_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [done]' || return 1
         ;;
       replan)
+        # Autonomous replanning must not interpret a leftover interactive input candidate.
+        printf '%s\n' '{"format":1,"revision":"stale","files":[]}' >"$TEST_REPO/.lemurs/plans/$scenario/revision-inputs.json"
         output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_STATE_DIR="$TEST_HOME/replan-state" MOCK_REVIEW_SEQUENCE=replan,approve \
           "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
         assert_equals "$(grep -Fc -- '--- Julien task review ---' "$MOCK_LOG")" 2 || return 1
@@ -7744,6 +7825,8 @@ run_test "schema-4 release acceptance: feedback learning and compact colleague h
 run_test "schema-4 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-4 automatic draft recovers lost PR responses" test_draft_delivery_recovery
 run_test "schema-4 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$SOURCE_LEMURS"
+run_test "schema-4 revision inputs checkpoint guards" python3 "$PROJECT_DIR/tests/revision_inputs.py"
+run_test "schema-4 revision inputs interactive recovery" test_revision_inputs_recovery
 run_test "schema-4 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
 run_test "schema-4 requires both reviewers and replans cannot approve code" test_schema4_approval_gate approve disagree replan
 run_test "schema-4 interrupted review reuses only matching approval" test_schema4_approval_gate interrupted

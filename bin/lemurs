@@ -2169,6 +2169,9 @@ cmd_validate_plan() (
       fi
     fi
   fi
+  if [ "$selected" = revision.md ] && [ -e "${path%/*}/revision-inputs.json" ]; then
+    delivery revision-inputs "$name" || return 1
+  fi
   preview=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-preflight.XXXXXX") || die "cannot create validation preview"
   trap 'rm -rf "$preview"' EXIT
   trap 'exit 130' HUP INT TERM
@@ -5975,6 +5978,12 @@ Show this repository, target branch, and starting commit in the approval walkthr
   elif [ -n "$maurice_base" ]; then
     die "--base is available only for new schema-4 delivery plans"
   fi
+  if [ "$meeting_kind" = revision ] && [ "$(plan_schema "$meeting_file")" = 4 ]; then
+    maurice_target_context="$maurice_target_context
+Optional supplied prerequisite inputs: $plan_dir/revision-inputs.json
+Current revision identity: $MAURICE_HISTORY_ID
+For a started implementation delivery only, explicitly select new untracked regular files supplied by the user before or during this meeting. Inspect each file, explain its purpose and exact path in the single approval walkthrough, and write JSON with format: 1, revision: the current identity, and files: [{path: repository-relative path, mode: file or executable, sha256: SHA-256 of bytes}]. Refresh the identity and hashes after inspection, then obtain fresh approval; an older candidate is not authorization. Run the supplied read-only preflight after selecting inputs and before requesting approval. Never edit source files or delivery checkpoints. Existing-file edits, ignored files, symlinks, deletions, and unexplained changes are unsupported. Return blocked tasks to pending; an already pending task may stay pending. Leave draft status without approval."
+  fi
   maurice_supplied_schema=$(plan_schema "$meeting_file")
   [ "$maurice_supplied_schema" != 3 ] || require_planning_python || die "cannot launch schema-3 planning"
   build_base_prompt maurice "$maurice_agent"
@@ -6189,6 +6198,13 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
       return 1
     fi
   fi
+  maurice_accept_inputs=0
+  if [ "$meeting_kind" = revision ] && [ -e "$plan_dir/revision-inputs.json" ]; then
+    acquire_lock "$ROOT/.lemurs/.lock"
+    delivery revision-inputs-prepare "$maurice_plan" "$MAURICE_HISTORY_ID" ||
+      die "revision inputs rejected; checkpoint unchanged and candidate retained"
+    maurice_accept_inputs=1
+  fi
   if [ "$(plan_schema "$meeting_file")" = 4 ]; then
     if ! delivery activate "$maurice_plan" "$meeting_file"; then
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || true
@@ -6214,6 +6230,11 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     cp "$plan_dir/plan.md" "$MAURICE_HISTORY_DIR/applied.md" || die "cannot save applied revision history"
     rm -f "$meeting_file"
     finish_interactive_revision_history applied
+    if [ "$maurice_accept_inputs" -eq 1 ]; then
+      delivery revision-inputs-finish "$maurice_plan" "$MAURICE_HISTORY_ID" ||
+        die "revision applied but inputs not checkpointed; retained evidence requires fresh Maurice approval"
+      rm -f "$plan_dir/revision-inputs.json"
+    fi
     say "Revision approved: $maurice_plan"
   else
     save_activation_snapshot "$plan_dir"
