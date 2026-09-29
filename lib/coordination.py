@@ -703,9 +703,11 @@ def main():
         connect(root, options.alias, options.path, options.own_alias)
     elif action == "connections":
         require(not rest, "connections accepts no arguments")
-        with mailbox(root):
-            print(f"This checkout: {identity(root, True)} {root}")
-        for alias, item in connections(root).items():
+        items = connections(root)
+        own = identity(root) if safe(root, ".lemurs/project.json").exists() else None
+        require(own is not None or not items, "missing checkout identity; reconnect explicitly")
+        print(f"This checkout: {own or 'uninitialized'} {root}")
+        for alias, item in items.items():
             try:
                 peer(root, alias)
                 state = "connected"
