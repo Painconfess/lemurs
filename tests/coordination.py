@@ -410,9 +410,31 @@ def final_replan_order():
             process.wait(timeout=15)
 
 
+def storage_snapshot(root):
+    return {str(p.relative_to(root)): (p.lstat().st_mode,
+            os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None)
+            for p in [root / ".lemurs", *(root / ".lemurs").rglob("*")]}
+
+
+def listing(root, expected, status=0):
+    before = storage_snapshot(root)
+    assert expected in run(root, "config", "connections", status=status)
+    assert storage_snapshot(root) == before
+
+
 def connections():
     local, target = repo("Client Space"), repo("backend space")
     LOG.write_text("")
+    for _ in range(2):
+        listing(local, f"This checkout: uninitialized {local.resolve()}")
+    locks = [local / ".lemurs/.lock", local / ".lemurs/.messages.lock"]
+    for lock in locks:
+        lock.mkdir()
+        (lock / "owner").write_text(f"{os.getpid()} {'a' * 32}")
+    listing(local, f"This checkout: uninitialized {local.resolve()}")
+    for lock in locks:
+        (lock / "owner").unlink()
+        lock.rmdir()
     before = {root: {str(p.relative_to(root)): p.read_bytes()
                      for p in (root / ".lemurs").rglob("*") if p.is_file()}
               for root in (local, target)}
@@ -438,6 +460,27 @@ def connections():
         assert json.loads((root / f".lemurs/connections/{alias}.json").read_text()) == {
             "id": checkout(other), "path": str(other.resolve())}
     identities = checkout(local), checkout(target)
+    listing(local, f"This checkout: {identities[0]} {local.resolve()}\nbackend {identities[1]} {target.resolve()} [connected]")
+    identity = local / ".lemurs/project.json"
+    saved = identity.read_bytes()
+    identity.unlink()
+    listing(local, "missing checkout identity; reconnect explicitly", status=1)
+    identity.write_text('{"id":"bad","path":"bad"}')
+    listing(local, "invalid checkout identity", status=1)
+    identity.write_text(json.dumps({"id": identities[0], "path": str(target)}))
+    listing(local, "stale checkout identity", status=1)
+    identity.unlink()
+    identity.symlink_to(target / ".lemurs/project.json")
+    listing(local, "symbolic links", status=1)
+    identity.unlink()
+    identity.write_bytes(saved)
+    edge = local / ".lemurs/connections/backend.json"
+    edge_saved = edge.read_bytes()
+    edge.unlink()
+    edge.symlink_to(target / ".lemurs/connections/client.json")
+    listing(local, "symbolic links", status=1)
+    edge.unlink()
+    edge.write_bytes(edge_saved)
     run(local, "config", "connect", str(target), "--as", "backend", "--self-as", "client")
     run(target, "config", "disconnect", "client")
     run(local, "config", "connect", str(target), "--as", "backend", "--self-as", "client")

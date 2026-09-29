@@ -2296,7 +2296,7 @@ test_julien_local_tmpdir_integrity() {
 test_julien_independent_planning() {
   for provider in codex claude; do
     for location in local backend; do
-      for activity in edit new finished running; do
+      for activity in edit new finished running listing-task listing-final; do
         new_repo "independent-$provider-$location-$activity"
         cd "$TEST_REPO" || return 1
         init_repo || return 1
@@ -2324,7 +2324,9 @@ test_julien_independent_planning() {
           [ -z "$planning_pid" ] || wait "$planning_pid" 2>/dev/null || true
         }
         trap independent_cleanup EXIT
-        env HOME="$TEST_HOME" MOCK_WAIT_ROLE=julien-review MOCK_READY_FILE="$review_ready" MOCK_RELEASE_FILE="$review_release" \
+        wait_role=julien-review
+        [ "$activity" != listing-final ] || wait_role=final-review
+        env HOME="$TEST_HOME" MOCK_WAIT_ROLE="$wait_role" MOCK_READY_FILE="$review_ready" MOCK_RELEASE_FILE="$review_release" \
           "$LEMURS" mort reviewed --no-commit >"$TEST_HOME/review-output" 2>&1 &
         review_pid=$!
         wait_for_file "$review_ready" || return 1
@@ -2334,7 +2336,7 @@ test_julien_independent_planning() {
             mkdir "$planning_root/.lemurs/plans/new-draft"
             cp "$planning_root/.lemurs/plans/unrelated/plan.md" "$planning_root/.lemurs/plans/new-draft/plan.md"
             ;;
-          finished|running)
+          finished|running|listing-task|listing-final)
             (cd "$planning_root" && exec env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_WAIT_ROLE=maurice \
               MOCK_READY_FILE="$planning_ready" MOCK_RELEASE_FILE="$planning_release" \
               "$LEMURS" maurice --new parallel >"$TEST_HOME/planning-output" 2>&1) &
@@ -2345,6 +2347,13 @@ test_julien_independent_planning() {
               wait "$planning_pid" || return 1
               planning_pid=""
             fi
+            ;;
+        esac
+        case "$activity" in
+          listing-*)
+            listing_output=$(HOME="$TEST_HOME" "$LEMURS" config connections) || return 1
+            assert_output_contains "$listing_output" "This checkout: uninitialized " || return 1
+            [ ! -e "$TEST_REPO/.lemurs/project.json" ] || return 1
             ;;
         esac
         : >"$review_release"
@@ -2461,7 +2470,7 @@ test_repository_knowledge_during_julien() {
 
 test_julien_review_integrity() {
   for provider in codex claude; do
-    for mutation in tracked untracked stage commit backend config knowledge knowledge-mode plan evidence revision final quota; do
+    for mutation in tracked untracked stage commit backend config identity-new identity-existing knowledge knowledge-mode plan evidence revision final quota; do
       new_repo "integrity-$provider-$mutation"
       cd "$TEST_REPO" || return 1
       init_repo || return 1
@@ -2493,6 +2502,12 @@ test_julien_review_integrity() {
           HOME="$TEST_HOME" "$LEMURS" config set writable-roots "$mutation_backend" >/dev/null || return 1
           ;;
         config) mutation_file="$TEST_REPO/.lemurs/config" ;;
+        identity-new|identity-existing)
+          mutation_file="$TEST_REPO/.lemurs/project.json"
+          if [ "$mutation" = identity-existing ]; then
+            printf '{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":"%s"}\n' "$(pwd -P)" >"$mutation_file"
+          fi
+          ;;
         knowledge) mutation_file="$TEST_REPO/.lemurs/knowledge.md" ;;
         knowledge-mode) mutation_file="$TEST_REPO/.lemurs/knowledge.md"; mutation_action=mode ;;
         plan) mutation_file="$TEST_REPO/.lemurs/plans/integrity/plan.md" ;;
