@@ -438,6 +438,9 @@ Accepted values and defaults:
   Mort accepts a dirty worktree and supplies its invocation-start state to each
   task. Existing changes may be included in the next successful automatic
   commit. When retained task evidence exists, Mort also supplies it for resume.
+  Schema-4 delivery automatically selects its recorded branch and leaves it
+  checked out. Switching requires a clean index and worktree, including
+  nonignored untracked files; same-branch retained-work recovery is unchanged.
   New autonomous blockers receive Julien review for guidance, bounded Maurice
   revision, or escalation. Recovery shares --max-retries with other feedback.
   Valid unfinished handoffs wait by default, including --latest, polling every
@@ -7116,6 +7119,9 @@ Read-only delivery status: stage, active task, pinned target, PR, checks,
 blocker, and next action. Plain status does not acquire locks or launch agents.
 --latest selects the most recently updated supported v3 plan (any status).
 Linked corrections use their owning delivery's PR.
+--fix and --handoff automatically select the recorded delivery branch and leave
+it checked out. Switching requires a clean index and worktree, including
+nonignored untracked files. Same-branch retained-work recovery is unchanged.
 --fix plans and implements submitted feedback under exclusive delivery locks.
 --interactive opens an initial Maurice discussion (requires --fix and a terminal).
 After saving the draft, confirm continuation into autonomous review and correction.
@@ -8058,6 +8064,7 @@ cmd_mort() {
   if [ "$(plan_schema "$plan_file")" = 4 ]; then
     [ "$mort_commit" -eq 1 ] || die "schema-4 delivery requires commits; --no-commit is only supported for legacy plans"
     case "$current_status" in active|completed) ;; *) die "Mort requires an approved plan" ;; esac
+    delivery select-branch "$mort_plan" || die "cannot select delivery branch"
     if [ "$current_status" = active ]; then
       publish_delivery_lessons lessons-recover "$mort_plan" || die "guidance publication recovery requires attention"
       delivery start "$mort_plan" || die "cannot start or resume delivery work"

@@ -7497,8 +7497,10 @@ PYCOMMENT
         escalate) outcome=escalate ;;
         malformed|symlink|questions|source|control|guidance) defect=$scenario ;;
       esac
+      git switch -q master || return 1
       status=0
       output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
+      assert_equals "$(git branch --show-current)" "$feedback_branch" || return 1
       [ ! -e .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || { fail "meeting leaked locks: $scenario"; return 1; }
       case "$scenario" in
         no|eof|reopen)
@@ -7731,6 +7733,7 @@ assert s['stage'] == 'author-review'
 assert pathlib.Path('.lemurs/instructions.md').read_text().count('Use descriptive public names.') == 1
 assert sum(p.read_text().startswith('# Clover final review') for p in pathlib.Path('.lemurs/plans/feature-fix-001/reviews').glob('*.md')) == 2
 PYCHECK
+  git switch -q master || return 1
   if output=$(HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr --latest --handoff 2>&1); then
     fail 'failed CI completed handoff'; return 1
   fi
@@ -7761,6 +7764,7 @@ gh['feedback']['collaborators?affiliation=all']=[[],[{'login':'colleague'}]]
 gh['feedback']['issues/2/comments']=[[{'id':20,'body':'Colleague correction','user':{'login':'colleague','type':'User'}}]]
 p.write_text(json.dumps(gh))
 PYHANDOFF
+  git switch -q master || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
   cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
@@ -7770,6 +7774,80 @@ s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
 assert s['stage']=='colleague-review' and len(s['rounds'])==3
 assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='2'
 PYFINAL
+)
+
+test_automatic_checkout() (
+  local LEMURS=$SOURCE_LEMURS output name branch_one branch_two head_one head_two lock
+  new_repo automatic-checkout
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  for name in plan-one plan-two; do
+    git switch -q master || return 1
+    activate_plan "$name" 2 || return 1
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="$name" "$LEMURS" mort "$name" --one-task 2>&1) || { fail "$output"; return 1; }
+    git switch -q master || return 1
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="$name" "$LEMURS" mort --latest 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Switched to delivery branch' || return 1
+  done
+  branch_two=$(git branch --show-current)
+  head_two=$(git rev-parse HEAD)
+  branch_one=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/plan-one/delivery.json"))["branches"]["draft"])')
+  head_one=$(git rev-parse "$branch_one")
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(git branch --show-current)" "$branch_two" || return 1
+  [ ! -s "$MOCK_LOG" ] || return 1
+  for lock in .lemurs/.lock .lemurs/.locks/plans/plan-one; do
+    mkdir -p "$lock"
+    echo "$$" >"$lock/pid"
+    if output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one --fix 2>&1); then fail 'lock allowed checkout'; return 1; fi
+    assert_equals "$(git branch --show-current)" "$branch_two" || return 1
+    rm -r "$lock"
+  done
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENTS' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+for number in (1, 2):
+    s['feedback'][f'issues/{number}/comments'] = [[{'id': number, 'body': 'Correct this plan', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENTS
+  for name in plan-one plan-two; do
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="$name-corrected" "$LEMURS" pr "$name" --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Switched to delivery branch' || return 1
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    assert_equals "$(cat feature.txt)" "$name-corrected" || return 1
+    if [ "$name" = plan-one ]; then
+      assert_equals "$(git rev-parse "$branch_two")" "$head_two" || return 1
+      head_one=$(git rev-parse HEAD)
+    else
+      assert_equals "$(git rev-parse "$branch_one")" "$head_one" || return 1
+    fi
+  done
+  python3 - "$TEST_HOME/mock-github.json" <<'PYHEADS' || return 1
+import json, pathlib, subprocess, sys
+s = json.loads(pathlib.Path(sys.argv[1]).read_text())
+for pr in s['prs']:
+    branch = pr['headRefName']
+    local = subprocess.check_output(['git', 'rev-parse', branch], text=True).strip()
+    remote = subprocess.check_output(['git', 'ls-remote', 'origin', 'refs/heads/' + branch], text=True).split()[0]
+    assert local == remote
+    assert subprocess.check_output(['git', 'show', branch + ':feature.txt'], text=True).strip() == ('plan-one' if pr['number'] == 1 else 'plan-two') + '-corrected'
+PYHEADS
+  # A linked completed correction selects its parent's branch before publication recovery.
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort plan-one-fix-001 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(git branch --show-current)" "$branch_one" || return 1
+  # Remote drift still blocks after selecting the correct local branch.
+  git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$branch_one" "$head_two" || return 1
+  git switch -q "$branch_two" || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one --fix 2>&1); then fail 'remote drift accepted'; return 1; fi
+  assert_output_contains "$output" 'review PR changed' || return 1
+  assert_equals "$(git branch --show-current)" "$branch_one" || return 1
+  git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$branch_one" "$head_one" || return 1
+  git commit --allow-empty -qm 'unexpected local commit' || return 1
+  git switch -q "$branch_two" || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one --fix 2>&1); then fail 'unexpected target commit accepted'; return 1; fi
+  assert_output_contains "$output" 'source HEAD changed since internal approval' || return 1
+  assert_equals "$(git branch --show-current)" "$branch_one" || return 1
 )
 
 test_preparation_corrections() (
@@ -7817,6 +7895,8 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "schema-4 automatic checkout across plans" test_automatic_checkout
+run_test "schema-4 automatic checkout safety guards" python3 "$PROJECT_DIR/tests/checkout.py"
 run_test "schema-4 preparation defects return through reviewed corrective work" test_preparation_corrections
 run_test "interactive feedback meetings and autonomous resume" test_interactive_feedback
 run_test "schema-4 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
