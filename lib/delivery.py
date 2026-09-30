@@ -1,0 +1,1307 @@
+"""Durable schema-4 review and delivery operations; provider execution stays in Bash."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import uuid
+from urllib.parse import quote
+
+from coordination import Invalid, atomic, canonical, read, require, safe
+
+FORMAT = 1
+REVIEWERS = ["julien", "clover"]
+
+
+def run(root, *args, **kwargs):
+    result = subprocess.run(args, cwd=root, capture_output=True, **kwargs)
+    require(result.returncode == 0, f"{args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def git(root, *args):
+    return run(root, "git", *args).decode().strip()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def load(root, path):
+    value = json.loads(read(root, path))
+    require(isinstance(value, dict) and value.get("format") == FORMAT,
+            "unsupported delivery format; use a compatible Lemurs version (no state was migrated)")
+    return value
+
+
+def save(root, path, value):
+    atomic(root, path, (canonical(value) + "\n").encode())
+
+
+def source_content(root):
+    """Read-only source identity, independent of commit boundaries."""
+    paths = set(run(root, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"))
+    contents = []
+    for raw in sorted(paths - {b""}):
+        path = root / os.fsdecode(raw)
+        if path.is_symlink():
+            content, mode = os.fsencode(os.readlink(path)), "link"
+        elif path.is_file():
+            content, mode = path.read_bytes(), "executable" if path.stat().st_mode & 0o111 else "file"
+        else:
+            require(not path.exists(), f"unsupported source entry: {path}")
+            continue
+        contents.append([os.fsdecode(raw), mode, digest(content)])
+    return contents
+
+
+def snapshot(root, plan, evidence):
+    contents = source_content(root)
+    text = read(root, plan / "plan.md").decode()
+    text = re.sub(r"^(status|updated):.*$", "", text, flags=re.M)
+    text = re.sub(r"^(### T\d{3}) \[(pending|review|done|blocked)\]", r"\1", text, flags=re.M)
+    guidance = [(name, digest(read(root, f".lemurs/{name}")))
+                for name in ("instructions.md", "knowledge.md")]
+    correction = []
+    if safe(root, plan / 'delivery-link.json').exists():
+        parent, _ = delivery_state(root, plan)
+        correction = [read(root, parent / 'plan.md').decode(),
+                      read(root, plan / 'feedback.json').decode(), read(root, plan / 'classification.json').decode(),
+                      read(root, plan / 'lessons.json').decode() if safe(root, plan / 'lessons.json').exists() else '']
+    values = [contents, text, guidance, evidence]
+    return digest(canonical(values + ([correction] if correction else [])).encode())
+
+
+def approval_begin(root, plan, kind, target, evidence):
+    path = plan / "approval.json"
+    current = {"format": FORMAT, "plan": plan.name, "snapshot": snapshot(root, plan, evidence),
+               "kind": kind, "target": target, "required": REVIEWERS, "reports": {}}
+    if safe(root, path).exists():
+        previous = load(root, path)
+        if all(previous.get(key) == current[key] for key in ("plan", "snapshot", "kind", "target", "required")):
+            current = previous
+        else:
+            atomic(root, plan / "history" / "approvals" / f"{uuid.uuid4().hex}.json",
+                   (canonical(previous) + "\n").encode(), immutable=True)
+    save(root, path, current)
+    return current["snapshot"]
+
+
+def approval_invalidate(root, plan):
+    path = safe(root, plan / 'approval.json')
+    if path.exists():
+        value = load(root, path)
+        atomic(root, plan / 'history/approvals' / f'{uuid.uuid4().hex}.json',
+               (canonical(value) + '\n').encode(), immutable=True)
+        path.unlink()
+
+
+def report_fields(root, report):
+    text = read(root, report).decode()
+    fields = []
+    for section in ("Outcome", "Feedback", "Evidence", "User Decision"):
+        found = re.search(rf"^## {section}\n\s*\n([^\n]+)", text, re.M)
+        require(found, f"missing review field: {section}")
+        fields.append(found[1])
+    return fields
+
+
+def approval_record(root, plan, reviewer, report, expected, evidence):
+    value = load(root, plan / "approval.json")
+    require(reviewer in value["required"] == REVIEWERS, "unexpected reviewer set")
+    require(value["snapshot"] == expected == snapshot(root, plan, evidence),
+            "reviewed content or guidance changed; fresh approvals required")
+    fields = report_fields(root, report)
+    text = read(root, report).decode()
+    require(text.startswith(f"# {reviewer.title()} {value['kind']} review\n"), "review identity mismatch")
+    require(f"- Plan: `{plan.name}`" in text, "review plan mismatch")
+    require(f"- Target: `{value['target']}`" in text, "review target mismatch")
+    value["reports"][reviewer] = {"path": str(report), "hash": digest(text.encode()), "outcome": fields[0]}
+    save(root, plan / "approval.json", value)
+
+
+def approval_report(root, plan, reviewer):
+    value = load(root, plan / "approval.json")
+    require(value["required"] == REVIEWERS, "reviewer set changed")
+    report = value["reports"].get(reviewer)
+    if report and report["outcome"] == "approve":
+        require(digest(read(root, report["path"])) == report["hash"], "retained review was modified")
+        return report["path"]
+    return ""
+
+
+def approval_check(root, plan, evidence):
+    value = load(root, plan / "approval.json")
+    require(value["snapshot"] == snapshot(root, plan, evidence), "approval snapshot changed")
+    require(value["required"] == REVIEWERS and all(approval_report(root, plan, r) for r in REVIEWERS),
+            "complete approval set required")
+    return value["snapshot"]
+
+
+def approval_seal(root, plan, evidence):
+    approval_check(root, plan, evidence)
+    data = read(root, plan / "approval.json")
+    path = plan / "history" / "approvals" / f"{digest(data)}.json"
+    atomic(root, path, data, immutable=True)
+    return str(path)
+
+
+def validate_set_report(root, text, target):
+    match = re.search(r"^- Approval set: `([^`]+)`$", text, re.M)
+    require(match, "schema-4 completion requires complete approval evidence")
+    value = load(root, match[1])
+    require(safe(root, match[1]).parent == root / f".lemurs/plans/{value['plan']}/history/approvals", "approval is outside plan history")
+    require(f"- Plan: `{value['plan']}`" in text, "approval plan mismatch")
+    require(value["required"] == REVIEWERS and value["target"] == target and value["kind"] == "task",
+            "approval identity mismatch")
+    require(f"- Reviewed snapshot: `{value['snapshot']}`" in text, "approval snapshot mismatch")
+    paths = [match[1]]
+    for reviewer in REVIEWERS:
+        report = value["reports"][reviewer]
+        require(report["outcome"] == "approve" and digest(read(root, report["path"])) == report["hash"],
+                "reviewer approval missing or modified")
+        require(read(root, report["path"]).decode().startswith(f"# {reviewer.title()} task review\n"),
+                "reviewer identity mismatch")
+        paths.append(report["path"])
+    return paths
+
+
+
+
+
+
+def api(root, state, endpoint, paginate=False):
+    args = ["gh", "api", f"repos/{state['repository']}/{endpoint}"]
+    if paginate:
+        args += ["--paginate", "--slurp"]
+    value = json.loads(run(root, *args))
+    return [item for page in value for item in page] if paginate else value
+
+
+def delivery_state(root, plan):
+    link = plan / "delivery-link.json"
+    if safe(root, link).exists():
+        parent = load(root, link)["parent"]
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", parent), "invalid parent delivery")
+        plan = safe(root, f".lemurs/plans/{parent}")
+    state = load(root, plan / "delivery.json")
+    require(state["checkout"] == str(root), "delivery belongs to another checkout; checkout migration is unsupported")
+    return plan, state
+
+
+def store_delivery(root, plan, state):
+    save(root, plan / "delivery.json", state)
+
+
+def groups(root, path):
+    text = read(root, path).decode()
+    sections = re.findall(r"^## Review Commits\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    require(len(sections) == 1, "approved plans require one Review Commits section")
+    headers = list(re.finditer(r"^#### (C\d{3}) (.+)$", sections[0], re.M))
+    result, seen = [], set()
+    for index, heading in enumerate(headers):
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(sections[0])
+        body = sections[0][heading.end():end]
+        fields = {}
+        for key in ("Tasks", "Verify"):
+            values = re.findall(rf"^- {key}: (.+)$", body, re.M)
+            require(len(values) == 1, f"{heading[1]} requires one inline {key} field")
+            fields[key] = values[0]
+        tasks = fields['Tasks'].split()
+        require(tasks and all(re.fullmatch(r"T\d{3}", task) and task not in seen for task in tasks), "review tasks must be mapped once")
+        seen.update(tasks)
+        result.append({"id": heading[1], "title": heading[2], "tasks": tasks, "verify": fields["Verify"]})
+    task_ids = re.findall(r"^### (T\d{3}) \[", text, re.M)
+    require(result and len({g['id'] for g in result}) == len(result), "review group IDs must be unique")
+    require(seen == set(task_ids) and sum(len(g['tasks']) for g in result) == len(task_ids), "map every task exactly once to a review commit")
+    return result
+
+
+def target(root, plan, base):
+    path = plan / "delivery.json"
+    if safe(root, path).exists():
+        _, state = delivery_state(root, plan)
+        baseline = load(root, plan / "history/target.json")
+        require(all(state[key] == baseline[key] for key in ("repository", "remote", "base", "start", "author")), "pinned target record changed")
+        require(not base or base == state["base"], "approved target is pinned; create a new plan to change it")
+        api(root, state, f"branches/{quote(state['base'], safe='')}")
+        return state
+    pinned = safe(root, plan / 'history/target.json')
+    if pinned.exists():
+        state = load(root, pinned)
+        require(state['checkout'] == str(root) and (not base or base == state['base']), 'pinned planning target differs from requested target')
+        api(root, state, f"branches/{quote(state['base'], safe='')}")
+        store_delivery(root, plan, state)
+        return state
+    require(re.search(r"^status: draft$", read(root, plan / "plan.md").decode(), re.M), "missing delivery record for approved plan")
+    require(not git(root, "check-ref-format", "--branch", base).startswith("-"), "invalid target branch")
+    remote = git(root, "remote", "get-url", "origin")
+    repository_info = json.loads(run(root, "gh", "repo", "view", "--json", "nameWithOwner,viewerPermission"))
+    repository = repository_info["nameWithOwner"]
+    origin_path = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$", remote)
+    require(origin_path and origin_path[1].lower() == repository.lower(), "GitHub target must match origin; fork automation is unsupported")
+    require(repository_info["viewerPermission"] in ("WRITE", "MAINTAIN", "ADMIN"), "delivery requires push permission on the target repository")
+    state = {"format": FORMAT, "checkout": str(root), "repository": repository, "remote": git(root, "remote", "get-url", "origin"), "base": base}
+    branch = api(root, state, f"branches/{quote(base, safe='')}")
+    start = branch["commit"]["sha"]
+    git(root, "fetch", "origin", f"refs/heads/{base}")
+    require(git(root, "rev-parse", "FETCH_HEAD") == start, "target moved during planning; retry target selection")
+    author = json.loads(run(root, "gh", "api", "user"))["login"]
+    token = uuid.uuid4().hex[:12]
+    stem = f"lemurs/{plan.name}-{token}"
+    state.update(start=start, author=author, stage="planning", branches={"work": stem + "-work", "draft": stem + "-draft", "colleague": stem + "-colleague"},
+                 prs={}, groups=[], commits=[], feedback={}, rounds=[], pending=None, accepted=None)
+    atomic(root, plan / "history/target.json", (canonical(state) + "\n").encode(), immutable=True)
+    store_delivery(root, plan, state)
+    return state
+
+
+def activate_delivery(root, plan, candidate):
+    parent, state = delivery_state(root, plan)
+    outline = groups(root, candidate)
+    if parent != plan:
+        completed = {c['task']: c['group'] for c in state['commits'] if c['plan'] == plan.name}
+        proposed = {task: g['id'] for g in outline for task in g['tasks']}
+        require(all(proposed.get(t) == group for t, group in completed.items()), 'completed correction grouping is immutable')
+        for group in outline:
+            existing = next((g for g in state['groups'] if g['id'] == group['id']), None)
+            if existing:
+                checks = existing.setdefault('checks', [existing['verify']])
+                if group['verify'] not in checks:
+                    checks.append(group['verify'])
+            else:
+                state['groups'].append(group)
+        state.pop('grouping', None)
+        store_delivery(root, parent, state)
+        return
+    target(root, plan, state['base'])
+    if state["stage"] == "planning":
+        state.update(stage="implementation", groups=outline)
+    else:
+        # Completed task mappings stay pinned; new in-scope tasks may extend the outline.
+        completed = {c['task'] for c in state['commits'] if c['plan'] == plan.name}
+        old = {task: g['id'] for g in state['groups'] for task in g['tasks']}
+        new = {task: g['id'] for g in outline for task in g['tasks']}
+        require(all(old[t] == new.get(t) for t in completed), "completed task grouping is immutable")
+        state['groups'] = outline
+    store_delivery(root, plan, state)
+
+
+
+
+def delivery_status(root, plan):
+    parent, state = delivery_state(root, plan)
+    if state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
+        child = safe(root, f".lemurs/plans/{state['rounds'][-1]['plan']}")
+        if (child / 'plan.md').exists():
+            plan = child
+    text = read(root, plan / 'plan.md').decode()
+    active = re.search(r'^### (T\d{3}) \[(pending|review|blocked)\] (.+)$', text, re.M)
+    role = 'colleague' if 'colleague' in state['prs'] else 'draft'
+    print(f"Stage: {state['stage']}\nTask: {active[1] + ' ' + active[3] if active else 'none'}")
+    print(f"Target: {state['repository']} {state['base']} at {state['start']}")
+    print(f"PR: {state['prs'].get(role, {}).get('url', 'not created')}")
+    checks = 'not verified'
+    if role in state['prs']:
+        try:
+            checks = check_ci(root, state, role)
+        except (Invalid, OSError, ValueError, KeyError) as error:
+            checks = str(error)
+    print(f'Checks: {checks}')
+    print(f"Blocker: {state.get('blocker') or state.get('pending') or ('task blocked' if active and active[2] == 'blocked' else 'none recorded')}")
+    actions = {'planning': 'approve the plan with Maurice', 'implementation': 'run mort', 'draft-preparation': 'rerun mort',
+               'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
+               'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge'}
+    print(f"Next: {actions[state['stage']]}")
+
+
+def gh(root, state, *args):
+    return run(root, "gh", *args, "--repo", state["repository"])
+
+
+def gh_json(root, state, *args):
+    return json.loads(gh(root, state, *args))
+
+
+def select_branch(root, plan):
+    _, state = delivery_state(root, plan)
+    if not state.get('started'):
+        return
+    branch = state['branches'][state.get('active_role', 'work')]
+    if git(root, 'branch', '--show-current') == branch:
+        return
+    try:
+        git(root, 'show-ref', '--verify', f'refs/heads/{branch}')
+        require(not git(root, 'status', '--porcelain', '--untracked-files=all'),
+                'switching requires a clean index and working tree, including untracked files')
+        git(root, 'switch', '--no-guess', '--no-overwrite-ignore', branch)
+    except Invalid as error:
+        raise Invalid(f'cannot select delivery branch {branch}: {error}') from error
+    print(f'Switched to delivery branch {branch}')
+
+
+def start_delivery(root, plan):
+    parent, state = delivery_state(root, plan)
+    require((state.get('pending') or {}).get('operation') != 'revision-inputs',
+            'interrupted revision input application; reopen Maurice for fresh approval and inspect retained revision evidence')
+    role = state.get('active_role', 'work')
+    branch = state['branches'][role]
+    current = git(root, 'branch', '--show-current')
+    if not state.get('started'):
+        require(not git(root, 'status', '--porcelain'), 'new delivery requires a clean working tree')
+        require(state['stage'] == 'implementation', 'delivery is not approved for implementation')
+        state['pending'] = {'operation': 'start', 'branch': branch}
+        store_delivery(root, parent, state)
+        exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], cwd=root).returncode == 0
+        if exists:
+            require(git(root, 'rev-parse', branch) == state['start'], 'unexpected delivery work branch content')
+            git(root, 'switch', branch)
+        else:
+            git(root, 'switch', '-c', branch, state['start'])
+        require(subprocess.run(['git', 'check-ignore', '-q', '.lemurs/plans/' + parent.name + '/plan.md'], cwd=root).returncode == 0, 'the recorded base must ignore .lemurs; configure local Git excludes before resuming')
+        state.update(started=True, pending=None)
+        store_delivery(root, parent, state)
+    else:
+        require(current == branch, f'delivery expects active branch {branch}; inspect checkout before resuming')
+        retained = state.get('working', {})
+        expected = state.get('correction_head', state['accepted']['head']) if parent != plan else (state['commits'][-1]['head'] if state['commits'] else state['start'])
+        head = git(root, 'rev-parse', 'HEAD')
+        if head != expected:
+            require(retained.get('head') == expected and retained.get('content') == digest(canonical(source_content(root)).encode()) and git(root, 'rev-parse', 'HEAD^') == expected, 'unexplained committed source changes block execution')
+        if git(root, 'status', '--porcelain'):
+            require(retained.get('head') == git(root, 'rev-parse', 'HEAD') and retained.get('content') == digest(canonical(source_content(root)).encode()), 'unexplained source changes block execution; for newly supplied prerequisite files reopen Maurice and explicitly approve revision inputs; preserve other changes for inspection')
+    return state
+
+
+def revision_inputs(root, plan, revision=None, *, applied=False):
+    """Validate selected additions against the unchanged format-1 checkpoint."""
+    candidate = load(root, plan / 'revision-inputs.json')
+    identity = candidate.get('revision')
+    require(isinstance(identity, str) and re.fullmatch(r'[A-Za-z0-9_-]+', identity), 'invalid revision input identity')
+    require(revision is None or identity == revision, 'stale revision inputs; obtain fresh meeting approval')
+    history = plan / 'history/revisions' / identity
+    record = read(root, history / 'record.md').decode()
+    require('- Source: `interactive-maurice`' in record and
+            (('- Outcome: `applied`' in record) if applied else '- Finished:' not in record),
+            'revision inputs require the current interactive meeting')
+    parent, state = delivery_state(root, plan)
+    require(parent == plan and state['stage'] == 'implementation' and state.get('started'),
+            'revision inputs require a started implementation delivery')
+    require(re.search(r'^lemurs: 4$', read(root, plan / 'plan.md').decode(), re.M), 'revision inputs require schema 4')
+    expected = state['commits'][-1]['head'] if state['commits'] else state['start']
+    retained = state.get('working', {})
+    require(git(root, 'branch', '--show-current') == state['branches']['work'], 'revision inputs require the delivery work branch')
+    require(git(root, 'rev-parse', 'HEAD') == expected, 'revision inputs require the recorded checkpoint HEAD')
+    pending = state.get('pending')
+    require(not pending or pending.get('operation') == 'revision-inputs', 'delivery operation is pending')
+    entries = candidate.get('files')
+    require(isinstance(entries, list) and entries, 'revision inputs require explicitly selected files')
+    untracked = {os.fsdecode(p) for p in run(root, 'git', 'ls-files', '-z', '--others', '--exclude-standard').split(b'\0') if p}
+    contents = source_content(root)
+    inventory = {entry[0]: entry[1:] for entry in contents}
+    selected = set()
+    for entry in entries:
+        require(isinstance(entry, dict), 'invalid revision input entry')
+        path = entry.get('path')
+        require(isinstance(path, str) and path and not Path(path).is_absolute() and
+                str(Path(path)) == path and path not in selected, 'duplicate or unsafe revision input path')
+        file = safe(root, path)
+        require(file.is_file() and path in untracked and not path.startswith(('.git/', '.lemurs/')),
+                'revision inputs must be new non-ignored untracked regular files')
+        require(inventory.get(path) == [entry.get('mode'), entry.get('sha256')], 'revision input contents or mode changed')
+        selected.add(path)
+    old = digest(canonical([entry for entry in contents if entry[0] not in selected]).encode())
+    require(old == retained.get('content'), 'unexplained source changes beyond selected revision inputs')
+    return {'format': FORMAT, 'revision': identity, 'files': entries, 'head': expected,
+            'old_content': old, 'new_content': digest(canonical(contents).encode())}
+
+
+def revision_inputs_prepare(root, plan, revision):
+    evidence = revision_inputs(root, plan, revision)
+    history = plan / 'history/revisions' / revision
+    atomic(root, history / 'inputs.json', (canonical(evidence) + '\n').encode(), immutable=True)
+    parent, state = delivery_state(root, plan)
+    state['pending'] = {'operation': 'revision-inputs', 'revision': revision}
+    store_delivery(root, parent, state)
+
+
+def revision_inputs_finish(root, plan, revision):
+    history = plan / 'history/revisions' / revision
+    frozen = load(root, history / 'inputs.json')
+    # The archive is complete before checkpoint publication. Never replay an old approval.
+    require(read(root, history / 'applied.md') == read(root, plan / 'plan.md'), 'applied revision changed')
+    require('- Outcome: `applied`' in read(root, history / 'record.md').decode(), 'revision was not archived as applied')
+    parent, state = delivery_state(root, plan)
+    require(state.get('pending') == {'operation': 'revision-inputs', 'revision': revision}, 'revision input application is not pending')
+    require(revision_inputs(root, plan, revision, applied=True) == frozen,
+            'source changed during revision application; fresh approval required')
+    approval_invalidate(root, plan)
+    state['working'].update(head=frozen['head'], refs=git(root, 'show-ref'), content=frozen['new_content'])
+    state['pending'] = None
+    store_delivery(root, parent, state)
+
+
+def work_checkpoint(root, plan, phase):
+    parent, state = delivery_state(root, plan)
+    head, refs = git(root, 'rev-parse', 'HEAD'), git(root, 'show-ref')
+    if phase == 'begin':
+        state['working'] = {'head': head, 'refs': refs}
+    else:
+        require(state['working']['head'] == head and state['working']['refs'] == refs,
+                'Mort changed Git history or refs; controller-only commits are required')
+        state['working']['content'] = digest(canonical(source_content(root)).encode())
+    store_delivery(root, parent, state)
+
+
+def task_commit(root, plan, task, approval):
+    parent, state = delivery_state(root, plan)
+    outline = groups(root, plan / 'plan.md')
+    group = next(g['id'] for g in outline if task in g['tasks'])
+    require(group in {g['id'] for g in state['groups']}, 'correction refers to an unknown review group')
+    head = git(root, 'rev-parse', 'HEAD')
+    previous = state['commits'][-1]['head'] if state['commits'] else state['start']
+    existing = [c for c in state['commits'] if c['plan'] == plan.name and c['task'] == task]
+    if existing:
+        require(existing[-1]['head'] == head, 'completed task commit changed unexpectedly')
+        return
+    # Draft compaction changes commit ancestry; corrections begin at the recorded accepted head.
+    if parent != plan:
+        previous = state.get('correction_head', state['accepted']['head'])
+    require(git(root, 'rev-list', '--count', f'{previous}..{head}') in ('0', '1'), 'unexpected commits appeared during task execution')
+    state['commits'].append({'plan': plan.name, 'task': task, 'group': group, 'head': head,
+                             'empty': previous == head, 'approval': approval})
+    if parent != plan:
+        state['correction_head'] = head
+    store_delivery(root, parent, state)
+
+
+def accept_delivery(root, plan, approval, evidence):
+    parent, state = delivery_state(root, plan)
+    require(not git(root, 'status', '--porcelain'), 'accepted delivery must be committed and clean')
+    sealed = load(root, approval)
+    require(sealed['snapshot'] == snapshot(root, plan, evidence) and sealed['kind'] == 'final', 'final approval does not match accepted content')
+    state['accepted'] = {'plan': plan.name, 'prerequisites': evidence, 'head': git(root, 'rev-parse', 'HEAD'), 'tree': git(root, 'rev-parse', 'HEAD^{tree}'), 'approval': approval,
+                         'guidance': {f: digest(read(root, f'.lemurs/{f}')) for f in ('instructions.md', 'knowledge.md')}}
+    state['stage'] = 'corrections' if parent != plan else 'draft-preparation'
+    store_delivery(root, parent, state)
+
+
+def assert_accepted(root, state):
+    require(state['accepted'], 'final internal approval is missing')
+    require(not git(root, 'status', '--porcelain'), 'unexplained working tree changes block delivery')
+    require(git(root, 'rev-parse', 'HEAD') == state['accepted']['head'], 'source HEAD changed since internal approval')
+    require(git(root, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'accepted tree does not match source HEAD')
+    accepted = state['accepted']
+    sealed = load(root, accepted['approval'])
+    evidence = accepted['prerequisites']
+    if evidence:
+        from coordination import check
+        evidence = canonical(check(root, accepted['plan'], 'all'))
+    reviewed_plan = safe(root, f".lemurs/plans/{accepted['plan']}")
+    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence), 'reviewed requirements, guidance, or prerequisites changed')
+    require(sealed['required'] == REVIEWERS and sealed['kind'] == 'final' and sealed['plan'] == accepted['plan'], 'final approval identity mismatch')
+    for reviewer in REVIEWERS:
+        report = sealed['reports'][reviewer]
+        require(report['outcome'] == 'approve' and digest(read(root, report['path'])) == report['hash'], 'accepted review evidence changed')
+    for name, expected in state['accepted']['guidance'].items():
+        require(digest(read(root, f'.lemurs/{name}')) == expected, 'guidance changed; fresh code approval required')
+
+
+def prepare_history(root, plan, role):
+    parent, state = delivery_state(root, plan)
+    assert_accepted(root, state)
+    require(role in ('draft', 'colleague'), 'invalid delivery destination')
+    previous = state.get('preparation')
+    if previous and previous.get('complete'):
+        require(previous['role'] == role, 'another preparation is pending')
+        directory = Path(previous['path'])
+        require(git(directory, 'rev-parse', 'HEAD') == previous['head'] and not git(directory, 'status', '--porcelain'), 'prepared history changed')
+        return str(directory)
+    if previous:
+        # Retain failed worktrees; restart native replay from immutable task commits.
+        state.setdefault('preparations', []).append(previous)
+    directory = safe(root, f'.lemurs/.delivery-worktrees/{parent.name}/{role}-{uuid.uuid4().hex}')
+    prep = {'role': role, 'path': str(directory), 'head': state['start'], 'verified': [], 'review': None, 'complete': False}
+    state['preparation'] = prep
+    state['pending'] = {'operation': 'compact', 'role': role, 'path': str(directory)}
+    store_delivery(root, parent, state)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    git(root, 'worktree', 'add', '--detach', str(directory), state['start'])
+    outline = state.get('grouping') or [{'title': g['title'], 'sources': [g['id']]} for g in state['groups']]
+    for index, group in enumerate(outline):
+        group_id = f'C{index + 1:03d}'
+        commits = [c for c in state['commits'] if c['group'] in group['sources'] and not c['empty']]
+        for commit in commits:
+            git(directory, 'cherry-pick', '--no-commit', commit['head'])
+        expected_tree = git(directory, 'write-tree')
+        evidence = parent / 'preparation' / f'{directory.name}-{group_id}.log'
+        output = b''
+        for original in state['groups']:
+            if original['id'] not in group['sources']:
+                continue
+            for command in original.get('checks', [original['verify']]):
+                checked = subprocess.run(['bash', '-lc', command], cwd=directory, capture_output=True)
+                output += ('$ ' + command + '\n').encode() + checked.stdout + checked.stderr
+                if checked.returncode:
+                    atomic(root, evidence, output, immutable=True)
+                    raise Invalid(f'intermediate verification failed; retained {directory}, evidence {evidence}')
+        atomic(root, evidence, output, immutable=True)
+        require(git(directory, 'write-tree') == expected_tree and not git(directory, 'diff', '--name-only') and not git(directory, 'ls-files', '--others', '--exclude-standard'), 'verification changed source content')
+        git(directory, 'commit', '--allow-empty', '-m', group['title'])
+        require(git(directory, 'rev-parse', 'HEAD^{tree}') == expected_tree, 'commit hook changed verified content')
+        prep['head'] = git(directory, 'rev-parse', 'HEAD')
+        prep['verified'].append({'group': group_id, 'title': group['title'], 'head': prep['head'], 'evidence': str(evidence), 'hash': digest(read(root, evidence))})
+        store_delivery(root, parent, state)
+    require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compaction changed accepted content; publication blocked')
+    prep['complete'] = True
+    state['pending'] = None
+    store_delivery(root, parent, state)
+    return str(directory)
+
+
+def preparation_review(root, plan, report):
+    parent, state = delivery_state(root, plan)
+    prep = state['preparation']
+    require(report_fields(root, report)[0] == 'approve', 'Clover must approve compact history')
+    require(read(root, report).decode().startswith('# Clover history review\n'), 'history review identity mismatch')
+    require(git(Path(prep['path']), 'rev-parse', 'HEAD') == prep['head'], 'compact head changed during review')
+    require(git(Path(prep['path']), 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compact content changed during review')
+    require(not git(Path(prep['path']), 'status', '--porcelain'), 'compact source changed during review')
+    prep['review'] = {'path': report, 'hash': digest(read(root, report))}
+    store_delivery(root, parent, state)
+
+
+def push_head(root, parent, state, branch, head):
+    require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'origin changed since planning')
+    state['pending'] = {'operation': 'push', 'branch': branch, 'head': head}
+    store_delivery(root, parent, state)
+    remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+    if not remote or remote[0] != head:
+        git(root, 'push', 'origin', f'{head}:refs/heads/{branch}')
+    remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+    require(remote and remote[0] == head, 'remote branch did not retain intended head')
+    state['pending'] = None
+    store_delivery(root, parent, state)
+
+
+def publish_pr(root, plan, role):
+    parent, state = delivery_state(root, plan)
+    assert_accepted(root, state)
+    prep = state['preparation']
+    require(prep['role'] == role and prep['review'], 'compact history approval is missing')
+    require(digest(read(root, prep['review']['path'])) == prep['review']['hash'], 'history approval was modified')
+    directory, head = Path(prep['path']), prep['head']
+    require(git(directory, 'rev-parse', 'HEAD') == head and not git(directory, 'status', '--porcelain'), 'prepared history changed')
+    require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'prepared tree mismatch')
+    branch = state['branches'][role]
+    exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], cwd=root).returncode == 0
+    if exists:
+        require(git(root, 'rev-parse', branch) == head, 'delivery branch already points to another snapshot')
+    else:
+        git(root, 'branch', branch, head)
+    push_head(root, parent, state, branch, head)
+    state['pending'] = {'operation': 'create-pr', 'role': role, 'branch': branch, 'head': head}
+    store_delivery(root, parent, state)
+    matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--base', state['base'], '--head', branch,
+                      '--json', 'number,url,headRefOid,state,isDraft', '--limit', '100')
+    require(len(matches) <= 1, 'multiple PRs for the delivery branch; inspect before resuming')
+    if not matches:
+        title = re.search(r'^# (.+)$', read(root, parent / 'plan.md').decode(), re.M)[1]
+        describe_pr(root, parent, state)
+        body = read(root, parent / 'pr-description.md')
+        require(body.strip(), 'compact PR description is missing')
+        gh(root, state, 'pr', 'create', '--draft', '--base', state['base'], '--head', branch,
+           '--title', title, '--body-file', str(parent / 'pr-description.md'))
+        matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--base', state['base'], '--head', branch,
+                          '--json', 'number,url,headRefOid,state,isDraft', '--limit', '100')
+    require(len(matches) == 1 and matches[0]['headRefOid'] == head and matches[0]['state'] == 'OPEN', 'PR does not match intended open snapshot')
+    state['prs'][role] = matches[0]
+    state['pending'] = None
+    state['stage'] = 'author-review' if role == 'draft' else 'colleague-preparation'
+    store_delivery(root, parent, state)
+    return matches[0]['url']
+
+
+def activate_published_branch(root, plan, role):
+    parent, state = delivery_state(root, plan)
+    prep = state['preparation']
+    require(role in state['prs'] and prep['role'] == role, 'published preparation is missing')
+    directory = Path(prep['path'])
+    require(git(root, 'rev-parse', 'HEAD') in (state['accepted']['head'], prep['head']), 'source HEAD changed before branch activation')
+    require(not git(root, 'status', '--porcelain'), 'working tree changed before branch activation')
+    # Remove only a clean controller-owned worktree; never reset either published branch.
+    if directory.exists():
+        require(git(directory, 'rev-parse', 'HEAD') == prep['head'] and not git(directory, 'status', '--porcelain'), 'prepared worktree changed')
+        git(root, 'worktree', 'remove', str(directory))
+    git(root, 'switch', state['branches'][role])
+    require(git(root, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'published source mismatch')
+    state['accepted']['head'] = prep['head']
+    state['active_role'] = role
+    state.setdefault('preparations', []).append(prep)
+    state['preparation'] = None
+    store_delivery(root, parent, state)
+
+
+
+def describe_pr(root, plan, state):
+    text = read(root, plan / 'plan.md').decode()
+    def section(name):
+        found = re.search(rf'^## {name}\n(.*?)(?=^## |\Z)', text, re.M | re.S)
+        return found[1].strip() if found else ''
+    order = '\n'.join(f"{i + 1}. {item['title']}" for i, item in enumerate(state['preparation']['verified']))
+    checks = '\n'.join(f'- `{command}`' for item in state['groups'] for command in item.get('checks', [item['verify']]))
+    body = section('Goal') + '\n\n' + section('Acceptance Criteria')
+    body += '\n\nCommit reading order:\n\n' + order
+    body += '\n\nValidation (passed at the corresponding intermediate commits):\n\n' + checks
+    body += '\n\nThe final tree matches the internally accepted implementation. CI results are reported separately by GitHub.'
+    if section('Limitations'):
+        body += '\n\nLimitations:\n\n' + section('Limitations')
+    atomic(root, plan / 'pr-description.md', (body + '\n').encode())
+
+
+def grouping_candidate(root, plan):
+    parent, state = delivery_state(root, plan)
+    outline = state.get('grouping') or [{'title': g['title'], 'sources': [g['id']]} for g in state['groups']]
+    path = parent / 'grouping-candidate.json'
+    atomic(root, path, (canonical(outline) + '\n').encode())
+    return str(path)
+
+
+def apply_grouping(root, plan):
+    parent, state = delivery_state(root, plan)
+    proposed = json.loads(read(root, parent / 'grouping-candidate.json'))
+    require(isinstance(proposed, list) and proposed, 'grouping must be a nonempty list')
+    sources = []
+    for item in proposed:
+        require(set(item) == {'title', 'sources'} and isinstance(item['title'], str) and item['title'].strip() and '\n' not in item['title'], 'invalid logical commit title')
+        require(isinstance(item['sources'], list) and item['sources'], 'logical commits must include planned groups')
+        sources += item['sources']
+    require(sorted(sources) == sorted(g['id'] for g in state['groups']), 'grouping must preserve every planned group and its verification exactly once')
+    if state.get('preparation'):
+        state.setdefault('preparations', []).append(state['preparation'])
+    atomic(root, parent / 'history/groupings' / f'{uuid.uuid4().hex}.json', (canonical(proposed) + '\n').encode(), immutable=True)
+    state.update(grouping=proposed, preparation=None)
+    store_delivery(root, parent, state)
+
+
+def preparation_context(root, plan):
+    parent, state = delivery_state(root, plan)
+    return canonical({'accepted': state['accepted'], 'preparation': state.get('preparation'), 'groups': state['groups'], 'grouping': state.get('grouping')})
+
+
+def is_collaborator(root, state, username):
+    # Unlike listing organization collaborators, this endpoint only requires push access.
+    endpoint = f"repos/{state['repository']}/collaborators/{quote(username, safe='')}"
+    result = subprocess.run(['gh', 'api', endpoint, '--include', '--silent'], cwd=root, capture_output=True)
+    codes = re.findall(rb'^HTTP/\S+\s+(\d{3})\b', result.stdout, re.M)
+    if codes and codes[-1] == b'404':
+        return False
+    require(result.returncode == 0 and codes and codes[-1] == b'204',
+            f"cannot verify collaborator {username}: {result.stderr.decode(errors='replace').strip() or 'unexpected GitHub response'}")
+    return True
+
+
+def feedback(root, plan):
+    parent, state = delivery_state(root, plan)
+    role = state.get('active_role', 'draft')
+    require(role in state['prs'], 'there is no published PR to review')
+    number = state['prs'][role]['number']
+    collaborators = {}
+    entries, submitted = [], set()
+    for kind, endpoint in [('review', f'pulls/{number}/reviews'), ('inline', f'pulls/{number}/comments'), ('comment', f'issues/{number}/comments')]:
+        for item in api(root, state, endpoint, paginate=True):
+            if kind == 'review' and item.get('submitted_at'):
+                submitted.add(item['id'])
+            if kind == 'inline' and item.get('pull_request_review_id') not in submitted:
+                continue
+            user = item.get('user') or {}
+            if user.get('type') == 'Bot' or not user.get('login') or (kind == 'review' and not item.get('submitted_at')):
+                continue
+            if user['login'] != state['author']:
+                if role != 'colleague':
+                    continue
+                if user['login'] not in collaborators:
+                    collaborators[user['login']] = is_collaborator(root, state, user['login'])
+                if not collaborators[user['login']]:
+                    continue
+            entry = {'id': f'{number}:{kind}:{item["id"]}', 'body': item.get('body') or '', 'author': user['login'],
+                     'url': item.get('html_url'), 'path': item.get('path'), 'line': item.get('line'), 'commit': item.get('commit_id'), 'state': item.get('state')}
+            entry['hash'] = digest(canonical([entry['id'], entry['author'], entry['body']]).encode())
+            if entry['body'].strip() and state['feedback'].get(entry['id']) != entry['hash']:
+                entries.append(entry)
+    return entries
+
+
+def feedback_begin(root, plan, internal=None, materialize=True, interactive=False):
+    parent, state = delivery_state(root, plan)
+    require(state['stage'] in ('author-review', 'colleague-review', 'corrections') or (internal and state['stage'] in ('draft-preparation', 'colleague-preparation')), 'feedback is available during human review or failed preparation only')
+    if state['rounds'] and state['rounds'][-1]['status'] == 'planning' and not state['rounds'][-1].get('internal'):
+        latest = feedback(root, parent)
+        previous = state['rounds'][-1]['feedback']
+        if sorted((x['id'], x['hash']) for x in latest) != sorted((x['id'], x['hash']) for x in previous):
+            # No implementation exists yet; retain the paused proposal and plan fresh input.
+            state['rounds'][-1]['status'] = 'superseded'
+            state.pop('blocker', None)
+            state['stage'] = 'author-review' if state['active_role'] == 'draft' else 'colleague-review'
+            store_delivery(root, parent, state)
+    if state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
+        round = state['rounds'][-1]
+    else:
+        assert_accepted(root, state)
+        role = state.get('active_role', 'work')
+        if internal:
+            entries = [internal]
+        else:
+            pr = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,state')
+            require(pr['state'] == 'OPEN' and pr['headRefOid'] == state['accepted']['head'], 'review PR changed; inspect before correcting it')
+            entries = feedback(root, parent)
+        if not entries:
+            return ''
+        number = len(state['rounds']) + 1
+        round = {'number': number, 'plan': f'{parent.name}-fix-{number:03d}', 'feedback': entries,
+                 'status': 'planning', 'role': role, 'internal': bool(internal), 'created': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+        require(not safe(root, f".lemurs/plans/{round['plan']}").exists(), 'correction plan name already exists; preserve the existing plan before retrying')
+        state['rounds'].append(round)
+        state.pop('blocker', None)
+        state.update(stage='corrections', pending={'operation': 'feedback-plan', 'plan': round['plan']})
+        store_delivery(root, parent, state)
+    require(not interactive or round['status'] == 'planning', 'corrections already activated; plain --fix resumes implementation')
+    if materialize:
+        feedback_materialize(root, parent)
+    return round['plan']
+
+
+def feedback_materialize(root, parent):
+    parent, state = delivery_state(root, parent)
+    round = state['rounds'][-1]
+    require(round['status'] in ('planning', 'activating', 'active'), 'no unfinished correction round')
+    child = safe(root, f".lemurs/plans/{round['plan']}")
+    if child.exists() and not safe(root, child / 'delivery-link.json').exists():
+        require(not any(child.iterdir()), 'correction directory belongs to other work; no files were overwritten')
+    child.mkdir(parents=True, exist_ok=True)
+    link = {'format': FORMAT, 'parent': parent.name}
+    atomic(root, child / 'delivery-link.json', (canonical(link) + '\n').encode(), immutable=True)
+    atomic(root, child / 'feedback.json', (canonical(round['feedback']) + '\n').encode(), immutable=True)
+    if not (child / 'plan.md').exists():
+        original = read(root, parent / 'plan.md').decode()
+        sections = []
+        for section in ('Goal', 'Acceptance Criteria', 'Scope', 'Decisions'):
+            found = re.search(rf'^## {section}\n(.*?)(?=^## |\Z)', original, re.M | re.S)
+            require(found, f'original plan is missing {section}')
+            sections.append(f'## {section}\n' + found[1].strip())
+        group = state['groups'][0]
+        complexity = re.search(r'^task_complexity: (.+)$', original, re.M)[1]
+        text = f"---\nlemurs: 4\nname: {child.name}\nstatus: draft\ntask_complexity: {complexity}\ncreated: {round['created']}\nupdated: {round['created']}\n---\n\n# Corrections for {parent.name}\n\n"
+        text += '\n\n'.join(sections)
+        text += f"\n\n## Review Commits\n\n#### {group['id']} {group['title']}\n- Tasks: T001\n- Verify: {group['verify']}\n\n## Tasks\n\n"
+        text += '### T001 [pending] Address submitted review feedback\n- Change: Address actionable feedback within the original approved scope.\n- Approach:\n  - Inspect the submitted feedback and preserve original acceptance and completed tasks.\n- Done when: Actionable feedback is corrected and both reviewers approve.\n- Verify: Run relevant focused checks.\n'
+        atomic(root, child / 'plan.md', text.encode())
+    if round['status'] == 'activating':
+        require(round['candidate_hash'] == digest(read(root, child / 'feedback-candidate/revision.md')) and round['classification_hash'] == digest(read(root, child / 'classification.json')) and round['review_hash'] == digest(read(root, round['review'])), 'approved correction inputs changed during recovery')
+        feedback_approve(root, child, round['review'], 'proposed')
+    if round['status'] == 'active' and re.search(r'^status: draft$', read(root, child / 'plan.md').decode(), re.M):
+        atomic(root, child / 'plan.md', read(root, child / 'history/activation.md'))
+    (child / 'feedback-candidate').mkdir(exist_ok=True)
+    if not (child / 'feedback-candidate/revision.md').exists():
+        atomic(root, child / 'feedback-candidate/revision.md', read(root, child / 'plan.md'))
+    return child.name
+
+
+def feedback_meeting(root, plan, operation):
+    parent, state = delivery_state(root, plan)
+    round = state['rounds'][-1]
+    require(round['plan'] == plan.name and round['status'] == 'planning',
+            'corrections already activated; plain --fix resumes implementation')
+    meeting = round.get('meeting')
+    if not meeting and operation == 'status':
+        return 'absent'
+    assert_accepted(root, state)
+    if meeting:
+        for path, expected in meeting['inputs'].items():
+            require(digest(read(root, path)) == expected, 'interactive proposal inputs changed; inspect retained evidence')
+        for path, expected in {**meeting.get('history', {}), **meeting.get('files', {})}.items():
+            require(digest(read(root, path)) == expected, 'interactive proposal evidence changed; inspect retained evidence')
+    candidate = plan / 'feedback-candidate'
+    if operation == 'status':
+        return meeting['status'] if meeting else 'absent'
+    if operation == 'start':
+        inputs = [parent / 'plan.md', plan / 'plan.md', plan / 'feedback.json',
+                  root / '.lemurs/instructions.md', root / '.lemurs/knowledge.md']
+        evidence = plan / 'history' / ('meeting-' + uuid.uuid4().hex)
+        atomic(root, evidence / 'before.md', read(root, candidate / 'revision.md'), immutable=True)
+        history = dict(meeting.get('history', {})) if meeting else {}
+        if meeting:
+            history.update({p: h for p, h in meeting.get('files', {}).items() if Path(p).parent == Path(meeting['evidence'])})
+        # Preserve unfinished session notes too, including sessions interrupted
+        # before the controller could seal their result.
+        for name in ('summary.md', 'result.txt', 'classification.json'):
+            path = candidate / name
+            if safe(root, path).exists():
+                before = evidence / ('before-' + name)
+                atomic(root, before, read(root, path), immutable=True)
+                history[str(before)] = digest(read(root, before))
+        history[str(evidence / 'before.md')] = digest(read(root, evidence / 'before.md'))
+        round['meeting'] = {'status': 'unresolved', 'evidence': str(evidence), 'history': history,
+                            'inputs': {str(p): digest(read(root, p)) for p in inputs}}
+        store_delivery(root, parent, state)
+        return str(evidence)
+    require(operation == 'save' and meeting, 'missing interactive feedback meeting')
+    evidence = Path(meeting['evidence'])
+    files = {}
+    for name in ('revision.md', 'classification.json', 'result.txt', 'summary.md'):
+        path = candidate / name
+        if safe(root, path).exists():
+            data = read(root, path)
+            atomic(root, evidence / name, data, immutable=True)
+            files[str(evidence / name)] = digest(data)
+            files[str(path)] = digest(data)
+    # Seal even invalid output before parsing. It can only be replaced by a new meeting.
+    meeting['files'] = files
+    store_delivery(root, parent, state)
+    result = read(root, evidence / 'result.txt').decode()
+    match = re.fullmatch(r'LEMURS_CORRECTIONS: (proposed|none|escalate)\nLEMURS_DETAILS: ([^\x00-\x1f\x7f]+)\n?', result)
+    require(match and match[2].strip(), 'invalid interactive correction result')
+    require(read(root, evidence / 'summary.md').strip(), 'missing meeting summary and decisions')
+    return match[1]
+
+
+def feedback_meeting_ready(root, plan, action=None, details=None):
+    parent, state = delivery_state(root, plan)
+    meeting = state['rounds'][-1].get('meeting')
+    if not meeting:
+        return
+    assert_accepted(root, state)
+    candidate = plan / 'feedback-candidate'
+    editable = {str(candidate / name) for name in ('revision.md', 'classification.json')}
+    # Controller-validated autonomous revisions may replace the live proposal,
+    # but never the original meeting decisions or retained snapshots.
+    for path, expected in {**meeting['inputs'], **meeting.get('history', {}), **meeting['files']}.items():
+        if path not in editable:
+            require(digest(read(root, path)) == expected, 'interactive proposal evidence changed; inspect retained evidence')
+    if action is not None:
+        require(action in ('proposed', 'none') and details and '\n' not in details, 'invalid correction outcome')
+        atomic(root, candidate / 'result.txt', f'LEMURS_CORRECTIONS: {action}\nLEMURS_DETAILS: {details}\n'.encode())
+    evidence = plan / 'history' / ('proposal-' + uuid.uuid4().hex)
+    for name in ('revision.md', 'classification.json', 'result.txt'):
+        path = candidate / name
+        data = read(root, path)
+        if digest(data) != meeting['files'].get(str(path)):
+            atomic(root, evidence / name, data, immutable=True)
+            meeting['history'][str(evidence / name)] = digest(data)
+            meeting['files'][str(path)] = digest(data)
+    meeting['status'] = 'ready'
+    store_delivery(root, parent, state)
+
+
+def feedback_meeting_context(root, plan):
+    parent, state = delivery_state(root, plan)
+    meeting = state['rounds'][-1].get('meeting')
+    if not meeting:
+        return ''
+    # Only controller-retained snapshots are supplied to later autonomous roles.
+    context = [f"Latest feedback meeting: {meeting['evidence']}. Its summary records the latest user decisions."]
+    for path, expected in {**meeting.get('history', {}), **meeting.get('files', {})}.items():
+        if Path(path).parent != plan / 'feedback-candidate':
+            data = read(root, path)
+            require(digest(data) == expected, 'interactive proposal evidence changed; inspect retained evidence')
+            context.append(f'--- Retained feedback meeting evidence: {path} ---\n' + data.decode())
+    return '\n'.join(context)
+
+
+
+def classification(root, plan, path):
+    parent, state = delivery_state(root, plan)
+    round = state['rounds'][-1]
+    require(round['plan'] == plan.name and round['status'] == 'planning', 'unexpected correction round')
+    value = json.loads(read(root, path))
+    require(isinstance(value, dict) and set(value) == {'actionable', 'ignored', 'lessons'}, 'invalid feedback classification')
+    ids = {item['id'] for item in round['feedback']}
+    require(isinstance(value['actionable'], list) and isinstance(value['ignored'], list) and isinstance(value['lessons'], list), 'classification fields must be lists')
+    classified = value['actionable'] + value['ignored']
+    require(len(classified) == len(ids) and set(classified) == ids, 'classify every submitted comment exactly once')
+    for lesson in value['lessons']:
+        require(set(lesson) == {'kind', 'text', 'sources', 'evidence'}, 'invalid lesson fields')
+        require(lesson['kind'] in ('convention', 'verification', 'fact') and isinstance(lesson['text'], str) and lesson['text'].strip(), 'invalid lesson')
+        require(isinstance(lesson['sources'], list) and lesson['sources'] and set(lesson['sources']) <= ids and isinstance(lesson['evidence'], str) and lesson['evidence'].strip(), 'lessons need source comments and evidence')
+    save(root, plan / 'classification.json', {'format': FORMAT, **value})
+    return 'proposed' if value['actionable'] or value['lessons'] else 'none'
+
+
+def feedback_validate(root, plan):
+    parent, state = delivery_state(root, plan)
+    round = state['rounds'][-1]
+    value = load(root, plan / 'classification.json')
+    candidate = plan / 'feedback-candidate/revision.md'
+    outline = groups(root, candidate)
+    text = read(root, candidate).decode()
+    require(not re.search(r'^## Open Questions\s*$', text, re.M), 'unresolved Open Questions require another feedback meeting')
+    covered = re.findall(r'^- Feedback: (.+)$', text, re.M)
+    covered = set(' '.join(covered).split())
+    require(set(value['actionable']) <= covered <= {item['id'] for item in round['feedback']}, 'each actionable comment must be linked to a corrective task')
+    before = read(root, plan / 'plan.md').decode()
+    for section in ('Goal', 'Acceptance Criteria', 'Scope'):
+        pattern = rf'^## {section}\n(.*?)(?=^## |\Z)'
+        original = re.search(pattern, before, re.M | re.S)
+        proposed = re.search(pattern, text, re.M | re.S)
+        require(original and proposed and original[1].strip() == proposed[1].strip(), 'corrections cannot alter the approved goal, scope, or acceptance')
+    require(not re.search(r'^### T\d{3} \[(done|review|blocked)\]', text, re.M), 'corrective tasks must start pending')
+    return outline, text
+
+
+def feedback_approve(root, plan, report, action):
+    parent, state = delivery_state(root, plan)
+    round = state['rounds'][-1]
+    require(round['plan'] == plan.name and report_fields(root, report)[0] == 'approve', 'feedback planning is not approved')
+    require(read(root, report).decode().startswith('# Julien feedback review\n'), 'feedback review identity mismatch')
+    value = load(root, plan / 'classification.json')
+    require((action == 'none') == (not value['actionable'] and not value['lessons']), 'classification outcome mismatch')
+    state.pop('blocker', None)
+    round['classification'] = str(plan / 'classification.json')
+    round['review'] = report
+    if action == 'none':
+        require(not value['lessons'], 'lessons require a reviewed correction round')
+        for entry in round['feedback']:
+            state['feedback'][entry['id']] = entry['hash']
+        round['status'] = 'noop'
+        state['stage'] = {'work': 'draft-preparation', 'draft': 'author-review', 'colleague': 'colleague-review'}[round['role']]
+    else:
+        candidate = plan / 'feedback-candidate/revision.md'
+        outline, text = feedback_validate(root, plan)
+        round.update(status='activating', candidate_hash=digest(read(root, candidate)), classification_hash=digest(read(root, plan / 'classification.json')), review_hash=digest(read(root, report)))
+        store_delivery(root, parent, state)
+        lessons_prepare(root, plan)
+        active = re.sub(r'^status: draft$', 'status: active', text, flags=re.M)
+        atomic(root, plan / 'history/activation.md', active.encode(), immutable=True)
+        for group in outline:
+            existing = next((g for g in state['groups'] if g['id'] == group['id']), None)
+            if existing:
+                checks = existing.setdefault('checks', [existing['verify']])
+                if group['verify'] not in checks:
+                    checks.append(group['verify'])
+            else:
+                state['groups'].append(group)
+        state.pop('grouping', None)
+        round['status'] = 'active'
+        state['correction_head'] = state['accepted']['head']
+    state['pending'] = None
+    store_delivery(root, parent, state)
+    if action != 'none':
+        atomic(root, plan / 'plan.md', read(root, plan / 'history/activation.md'))
+
+
+def finish_correction(root, plan):
+    parent, state = delivery_state(root, plan)
+    assert_accepted(root, state)
+    round = state['rounds'][-1]
+    require(round['plan'] == plan.name and round['status'] in ('active', 'completed'), 'unexpected completed correction plan')
+    require(re.search(r'^status: completed$', read(root, plan / 'plan.md').decode(), re.M), 'correction implementation is unfinished')
+    role, head = round['role'], state['accepted']['head']
+    if role != 'work':
+        push_head(root, parent, state, state['branches'][role], head)
+        pr = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,state')
+        require(pr['state'] == 'OPEN' and pr['headRefOid'] == head, 'correction push does not match the open PR')
+        state['prs'][role]['headRefOid'] = head
+    for entry in round['feedback']:
+        state['feedback'][entry['id']] = entry['hash']
+    round.update(status='completed', head=head, approval=state['accepted']['approval'])
+    state.update(stage={'work': 'draft-preparation', 'draft': 'author-review', 'colleague': 'colleague-review'}[role], pending=None)
+    if round.get('internal'):
+        state.pop('author_approval', None)
+    store_delivery(root, parent, state)
+    return state['prs'][role]['url'] if role != 'work' else 'Internal preparation corrections accepted'
+
+
+def preparation_issue(root, plan, report, budget):
+    parent, state = delivery_state(root, plan)
+    require(not state['prs'].get('colleague'), 'published colleague history cannot be replaced; use new correction commits')
+    require(sum(bool(r.get('internal')) for r in state['rounds']) < int(budget), 'preparation correction retry limit exhausted; a user decision is required')
+    body = read(root, report).decode()
+    entry = {'id': 'preparation:' + digest(body.encode()), 'body': body, 'author': 'Lemurs', 'path': str(report)}
+    entry['hash'] = digest(canonical(entry).encode())
+    if state.get('preparation'):
+        state.setdefault('preparations', []).append(state['preparation'])
+    state['preparation'] = None
+    store_delivery(root, parent, state)
+    return feedback_begin(root, parent, entry, materialize=False)
+
+
+def author_approve(root, plan):
+    parent, state = delivery_state(root, plan)
+    require(state['stage'] in ('author-review', 'colleague-preparation'), 'handoff requires finished author corrections')
+    assert_accepted(root, state)
+    require(not feedback(root, parent), 'new submitted feedback requires classification with pr --fix before handoff')
+    current = gh_json(root, state, 'pr', 'view', str(state['prs']['draft']['number']), '--json', 'state,headRefOid')
+    require(current['headRefOid'] == state['accepted']['head'] and current['state'] in ('OPEN', 'CLOSED'), 'author draft no longer matches the reviewed snapshot')
+    if not state.get('author_approval'):
+        require(current['state'] == 'OPEN', 'author draft is closed before handoff approval')
+        state['author_approval'] = dict(state['accepted'])
+    require(state['author_approval']['head'] == state['accepted']['head'], 'source changed after handoff approval')
+    state['stage'] = 'colleague-preparation'
+    store_delivery(root, parent, state)
+
+
+def lessons_prepare(root, plan):
+    path = plan / 'lessons.json'
+    if safe(root, path).exists():
+        return
+    lessons = load(root, plan / 'classification.json')['lessons']
+    files = {}
+    for name in ('instructions.md', 'knowledge.md'):
+        before = read(root, f'.lemurs/{name}').decode()
+        selected = [lesson for lesson in lessons if (lesson['kind'] == 'fact') == (name == 'knowledge.md')]
+        after = before
+        for lesson in selected:
+            # Exact paragraph deduplication; reviewers resolve semantic conflicts.
+            addition = lesson['text'].strip()
+            if lesson['kind'] == 'fact':
+                addition += '\nEvidence: ' + lesson['evidence'].strip()
+            if addition not in [part.strip() for part in after.split('\n\n')]:
+                after = after.rstrip() + '\n\n' + addition + '\n'
+        files[name] = {'before': before, 'after': after, 'lessons': selected}
+    atomic(root, path, (canonical({'format': FORMAT, 'files': files}) + '\n').encode(), immutable=True)
+
+
+def lessons_publish(root, plan, approval, evidence, owner):
+    path = safe(root, plan / 'lessons.json')
+    if not path.exists():
+        return False
+    publication = plan / 'guidance-publication.json'
+    # The Bash controller holds .knowledge.lock; new plan sessions use that same short barrier.
+    # ponytail: wait for other plan processes; use session-level readers only if this blocks useful parallel work.
+    lock = safe(root, '.lemurs/.knowledge.lock/pid')
+    require(read(root, lock).decode().strip() == owner, 'guidance publication requires the controller lock')
+    for pid_file in safe(root, '.lemurs/.locks/plans').glob('*/pid'):
+        pid = read(root, pid_file).decode().strip()
+        require(pid.isdigit(), 'invalid plan lock owner')
+        if pid != owner:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            raise Invalid('another plan session is active; resume guidance publication after it finishes')
+    lessons = load(root, path)
+    if safe(root, publication).exists():
+        record = load(root, publication)
+        require(record['lessons'] == digest(read(root, path)) and record['approval_hash'] == digest(read(root, record['approval'])), 'guidance publication inputs or evidence changed')
+        if record['status'] == 'complete':
+            return False
+    else:
+        require(approval_check(root, plan, evidence), 'guidance needs both code reviewers')
+        require(read(root, approval) == read(root, plan / 'approval.json'), 'guidance approval evidence mismatch')
+        for name, item in lessons['files'].items():
+            if item['before'] == item['after']:
+                continue
+            require(read(root, f'.lemurs/{name}').decode() == item['before'], 'guidance changed concurrently; proposed lessons require reconciliation and fresh review')
+        record = {'format': FORMAT, 'status': 'pending', 'lessons': digest(read(root, path)), 'approval': approval, 'approval_hash': digest(read(root, approval)), 'files': {}}
+        for name, item in lessons['files'].items():
+            if item['before'] != item['after']:
+                record['files'][name] = {'before': digest(item['before'].encode()), 'after': digest(item['after'].encode())}
+        save(root, publication, record)
+    # Preflight both files before modifying either; recovery accepts only the recorded before or after bytes.
+    for name, hashes in record['files'].items():
+        require(digest(read(root, f'.lemurs/{name}')) in hashes.values(), 'human guidance edits conflict with pending publication; retained before/after evidence requires reconciliation')
+    source = str(publication.relative_to(root))
+    for name, hashes in record['files'].items():
+        item = lessons['files'][name]
+        journal = root / '.lemurs' / ('.knowledge-publications' if name == 'knowledge.md' else '.instructions-publications')
+        if not safe(root, journal).exists():
+            atomic(root, journal, b'')
+        before = run(root, 'git', 'hash-object', '--stdin', input=item['before'].encode()).decode().strip()
+        after = run(root, 'git', 'hash-object', '--stdin', input=item['after'].encode()).decode().strip()
+        line = f'{before}\t{after}\t{source}\n'.encode()
+        pending = root / '.lemurs' / ('.knowledge-publication-pending.lessons' if name == 'knowledge.md' else '.instructions-publication-pending.lessons')
+        atomic(root, pending, line)
+        if digest(read(root, f'.lemurs/{name}')) == hashes['before']:
+            atomic(root, f'.lemurs/{name}', item['after'].encode())
+        existing = read(root, journal)
+        if line not in existing.splitlines(keepends=True):
+            atomic(root, journal, existing + line)
+        safe(root, pending).unlink()
+    record['status'] = 'complete'
+    save(root, publication, record)
+    return bool(record['files'])
+
+
+
+def check_ci(root, state, role):
+    pr = state['prs'][role]
+    value = gh_json(root, state, 'pr', 'view', str(pr['number']), '--json', 'headRefOid,statusCheckRollup,state')
+    require(value['headRefOid'] == pr['headRefOid'] and value['state'] == 'OPEN', 'PR head or state changed during CI verification')
+    checks = value['statusCheckRollup']
+    if not checks:
+        return 'absent: no CI checks reported for this exact head'
+    pending = False
+    for check in checks:
+        status = check.get('status', check.get('state', '')).upper()
+        if status in ('QUEUED', 'IN_PROGRESS', 'PENDING', 'WAITING', 'REQUESTED'):
+            pending = True
+            continue
+        conclusion = check.get('conclusion', check.get('state', '')).upper()
+        require(conclusion in ('SUCCESS', 'NEUTRAL', 'SKIPPED'), f"CI failed: {check.get('name', check.get('context'))}: {conclusion}")
+    return 'pending' if pending else 'passed'
+
+
+def handoff_finish(root, plan):
+    parent, state = delivery_state(root, plan)
+    assert_accepted(root, state)
+
+    def observe_ci():
+        try:
+            outcome = check_ci(root, state, 'colleague')
+        except Invalid as error:
+            state['ci'] = {'head': state['prs']['colleague']['headRefOid'], 'result': str(error)}
+            store_delivery(root, parent, state)
+            raise
+        state['ci'] = {'head': state['prs']['colleague']['headRefOid'], 'result': outcome}
+        store_delivery(root, parent, state)
+        return outcome
+
+    outcome = observe_ci()
+    if outcome == 'pending':
+        return outcome
+    state['pending'] = {'operation': 'handoff', 'author': state['prs']['draft']['number'], 'colleague': state['prs']['colleague']['number']}
+    store_delivery(root, parent, state)
+    for role, other in [('draft', 'colleague'), ('colleague', 'draft')]:
+        pr = state['prs'][role]
+        value = gh_json(root, state, 'pr', 'view', str(pr['number']), '--json', 'body,headRefOid,isDraft,state')
+        require(value['headRefOid'] == pr['headRefOid'], 'PR head changed during handoff')
+        require(value['state'] == 'OPEN' or (role == 'draft' and value['state'] == 'CLOSED'), 'unexpected PR state during handoff')
+        link = f"Related {'author draft' if other == 'draft' else 'colleague PR'}: {state['prs'][other]['url']}"
+        if link not in value['body']:
+            path = parent / f'{role}-linked-description.md'
+            atomic(root, path, (value['body'].rstrip() + '\n\n' + link + '\n').encode())
+            gh(root, state, 'pr', 'edit', str(pr['number']), '--body-file', str(path))
+        if role == 'colleague' and value['isDraft']:
+            gh(root, state, 'pr', 'ready', str(pr['number']))
+    outcome = observe_ci()
+    if outcome != 'passed':
+        return outcome
+    colleague = gh_json(root, state, 'pr', 'view', str(state['prs']['colleague']['number']), '--json', 'isDraft,state,headRefOid')
+    require(not colleague['isDraft'] and colleague['state'] == 'OPEN' and colleague['headRefOid'] == state['prs']['colleague']['headRefOid'], 'colleague PR is not ready at its verified head')
+    draft = gh_json(root, state, 'pr', 'view', str(state['prs']['draft']['number']), '--json', 'state,headRefOid')
+    require(draft['headRefOid'] == state['prs']['draft']['headRefOid'], 'author draft head changed')
+    if draft['state'] == 'OPEN':
+        gh(root, state, 'pr', 'close', str(state['prs']['draft']['number']))
+    else:
+        require(draft['state'] == 'CLOSED', 'author draft was merged unexpectedly')
+    state.update(stage='colleague-review', pending=None)
+    store_delivery(root, parent, state)
+    return outcome
+
+
+
+
+def main():
+    root = Path(sys.argv[1]).resolve()
+    command, name, *args = sys.argv[2:]
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
+    plan = safe(root, f".lemurs/plans/{name}")
+    if command == "revision-inputs":
+        revision_inputs(root, plan, *args)
+    elif command == "revision-inputs-prepare":
+        revision_inputs_prepare(root, plan, *args)
+    elif command == "revision-inputs-finish":
+        revision_inputs_finish(root, plan, *args)
+    elif command == "blocker":
+        parent, state = delivery_state(root, plan)
+        state['blocker'] = args[0]
+        store_delivery(root, parent, state)
+    elif command == "preparation-issue":
+        print(preparation_issue(root, plan, *args))
+    elif command == "work-checkpoint":
+        work_checkpoint(root, plan, *args)
+    elif command == "author-approve":
+        author_approve(root, plan)
+    elif command == "handoff-finish":
+        print(handoff_finish(root, plan))
+    elif command == "lessons-publish":
+        print('changed' if lessons_publish(root, plan, *args) else 'unchanged')
+    elif command == "lessons-recover":
+        path = safe(root, plan / 'guidance-publication.json')
+        if path.exists() and load(root, path)['status'] == 'pending':
+            print('changed' if lessons_publish(root, plan, load(root, path)['approval'], '', args[0]) else 'unchanged')
+    elif command == "feedback-begin":
+        print(feedback_begin(root, plan, materialize=False, interactive=args == ['1']))
+    elif command == "feedback-materialize":
+        feedback_materialize(root, plan)
+    elif command == "feedback-meeting":
+        print(feedback_meeting(root, plan, *args))
+    elif command == "feedback-meeting-ready":
+        feedback_meeting_ready(root, plan, *args)
+    elif command == "feedback-meeting-context":
+        print(feedback_meeting_context(root, plan))
+    elif command == "feedback-classify":
+        print(classification(root, plan, *args))
+    elif command == "feedback-validate":
+        feedback_validate(root, plan)
+    elif command == "feedback-approve":
+        feedback_approve(root, plan, *args)
+    elif command == "correction-finish":
+        print(finish_correction(root, plan))
+    elif command == "parent":
+        print(delivery_state(root, plan)[0].name)
+    elif command == "target":
+        value = target(root, plan, *args)
+        print(f"{value['repository']} {value['base']} at {value['start']}")
+    elif command == "groups":
+        groups(root, args[0])
+    elif command == "activate":
+        activate_delivery(root, plan, *args)
+    elif command == "status":
+        delivery_status(root, plan)
+    elif command == "start":
+        start_delivery(root, plan)
+    elif command == "select-branch":
+        select_branch(root, plan)
+    elif command == "task-commit":
+        task_commit(root, plan, *args)
+    elif command == "accept":
+        accept_delivery(root, plan, *args)
+    elif command == "prepare":
+        print(prepare_history(root, plan, *args))
+    elif command == "preparation-review":
+        preparation_review(root, plan, *args)
+    elif command == "publish":
+        print(publish_pr(root, plan, *args))
+    elif command == "activate-branch":
+        activate_published_branch(root, plan, *args)
+    elif command == "grouping-candidate":
+        print(grouping_candidate(root, plan))
+    elif command == "grouping-apply":
+        apply_grouping(root, plan)
+    elif command == "preparation-context":
+        print(preparation_context(root, plan))
+    elif command == "field":
+        _, value = delivery_state(root, plan)
+        for key in args:
+            value = value.get(key) if isinstance(value, dict) else None
+        print(value if isinstance(value, str) else canonical(value))
+    elif command == "snapshot":
+        print(snapshot(root, plan, args[0]))
+    elif command == "approval-begin":
+        print(approval_begin(root, plan, *args))
+    elif command == "approval-invalidate":
+        approval_invalidate(root, plan)
+    elif command == "approval-record":
+        approval_record(root, plan, *args)
+    elif command == "approval-report":
+        print(approval_report(root, plan, *args))
+    elif command == "approval-seal":
+        print(approval_seal(root, plan, *args))
+    elif command == "approval-check":
+        print(approval_check(root, plan, *args))
+    else:
+        raise Invalid(f"unknown delivery operation: {command}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Invalid, OSError, ValueError, KeyError) as error:
+        print(f"lemurs: delivery: {error}", file=sys.stderr)
+        sys.exit(1)

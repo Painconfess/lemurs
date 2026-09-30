@@ -48,7 +48,7 @@ install_file() {
 }
 
 install_file "$SCRIPT_DIR/bin/lemurs" "$BIN_DIR/lemurs" 755
-for instruction_name in maurice.md mort.md julien.md team-retro.md retrospective.md plan.md; do
+for instruction_name in maurice.md mort.md julien.md clover.md team-retro.md retrospective.md plan.md; do
   [ -f "$SCRIPT_DIR/instructions/$instruction_name" ] || die "instructions/$instruction_name is missing"
   install_file "$SCRIPT_DIR/instructions/$instruction_name" "$INSTRUCTION_DIR/$instruction_name" 644
 done
@@ -58,6 +58,8 @@ install_file "$SCRIPT_DIR/lib/jsonl-decode.awk" "$LIB_DIR/jsonl-decode.awk" 644
 install_file "$SCRIPT_DIR/lib/coordination.py" "$LIB_DIR/coordination.py" 644
 
 install_file "$SCRIPT_DIR/lib/compactions.py" "$LIB_DIR/compactions.py" 644
+
+install_file "$SCRIPT_DIR/lib/delivery.py" "$LIB_DIR/delivery.py" 644
 
 install_file "$SCRIPT_DIR/lib/retro.py" "$LIB_DIR/retro.py" 644
 

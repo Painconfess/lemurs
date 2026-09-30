@@ -2,7 +2,7 @@
 
 Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execution. It wraps the installed Codex or Claude Code CLI; it does not use provider APIs.
 
-Maurice runs structured planning meetings inside a Git repository. Every task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. After Mort reports success, fresh independent Julien reviews the task before it can complete. Julien can return work to Mort or request a narrow Maurice plan revision, and reviews the full goal before Lemurs completes the plan. Plans and retained reports live in the gitignored `.lemurs/` directory.
+Maurice runs structured planning meetings inside a Git repository. Every task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. After Mort reports success, independent Julien (correctness and acceptance) and Clover (agreed conventions and readability) review schema-4 tasks and the full goal before completion. Julien can return work to Mort or request a narrow Maurice plan revision. Existing schema-2/3 plans retain Julien-only code review. Clover uses the Julien provider configuration. Plans and retained reports live in the gitignored `.lemurs/` directory.
 
 After a plan completes, `lemurs maurice PLAN --retro` runs an evidence-led review of whether the goal was actually achieved. The completed plan stays immutable regardless of the verdict.
 
@@ -24,9 +24,9 @@ git pull --ff-only
 lemurs --version
 ```
 
-### Upgrading to 2.0
+### Upgrading to 3.0
 
-Lemurs 2.0 is a deliberate current-contract cutoff. Operational workflows accept schema-3 plans and existing schema-2 plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
+Lemurs 3.0 creates schema-4 plans and preserves existing schema-2/3 workflows. Operational workflows require plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
 
 Explicitly selecting an unsupported plan for Maurice, Mort, restart, or retrospective work fails before plan mutation or provider launch. `--latest` and operational choosers ignore unsupported plans. `list-plans` identifies them as `[unsupported]`, while an explicit `delete-plan PLAN` can still remove them.
 
@@ -70,11 +70,11 @@ lemurs maurice --latest --task-complexity high
 
 `low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Maurice, or Julien provider models and reasoning effort. Every task, including a completed task, requires at least one nested `Approach` item regardless of profile. Existing current plans preserve their required profile when the option is omitted.
 
-New Maurice drafts, including follow-ups, use plan schema 3 and require Python 3. Standalone plans need no connections or coordination declarations. Lemurs owns the schema metadata; existing schema-2 plans retain their schema unless an approved interactive revision introduces coordination. Maurice inspects relevant code, tests, configuration, instructions, documentation, and focused non-mutating checks before interrupting the user only for consequential uncertainty. Each task approach captures stable implementation intent, meaningful component or interface anchors, sequencing, compatibility and failure constraints, and testing—not line numbers or an exhaustive file list. Shared architecture belongs under `Decisions`; task-specific implementation belongs under `Approach`. Before one final approval request, Maurice walks through scope, decisions, task order, approaches, risks, and verification.
+New Maurice drafts, including follow-ups, use plan schema 4 and require Python 3. Standalone plans need no connections or coordination declarations. Lemurs owns the schema metadata; existing schema-2 plans retain their schema unless an approved interactive revision introduces coordination. Maurice inspects relevant code, tests, configuration, instructions, documentation, and focused non-mutating checks before interrupting the user only for consequential uncertainty. Each task approach captures stable implementation intent, meaningful component or interface anchors, sequencing, compatibility and failure constraints, and testing—not line numbers or an exhaustive file list. Shared architecture belongs under `Decisions`; task-specific implementation belongs under `Approach`. Before one final approval request, Maurice walks through scope, decisions, task order, approaches, risks, and verification.
 
-Under `## Tasks`, every task header uses exactly `### TNNN [pending|review|done|blocked] Title`, with three digits, a non-empty title, and file order matching execution order. Mort moves `pending` work to `review`; only Julien approval moves it to `done`. Level-three headings are reserved for tasks and are invalid everywhere else; use task fields, nested bullets, or lower-level headings for task details.
+Under `## Tasks`, every task header uses exactly `### TNNN [pending|review|done|blocked] Title`, with three digits, a non-empty title, and file order matching execution order. Mort moves `pending` work to `review`; schema-4 tasks require both Julien and Clover approval to move to `done`, while schema-2/3 tasks require Julien approval. Level-three headings are reserved for tasks and are invalid everywhere else; use task fields, nested bullets, or lower-level headings for task details.
 
-Schema 2 is the only supported plan contract. Schema-1 plans and candidates are not executable, retrospectable, restartable, or eligible for follow-up creation, and opening them never triggers migration.
+Plan schemas 2, 3, and 4 are supported. Schema-1 plans and candidates are not executable, retrospectable, restartable, or eligible for follow-up creation, and opening them never triggers migration.
 
 ## Interactive follow-up plans
 
@@ -392,14 +392,14 @@ Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable reposi
 TTY decoration is conservative. Capable UTF-8 terminals may receive restrained
 color and status symbols; `NO_COLOR`, redirected output, `TERM=dumb`, and
 non-UTF-8 locales use deterministic ASCII with no ANSI control sequences. The
-ordinary schema-2 workflow still uses Bash and awk; schema-3 workflows and project coordination require Python 3. `install.sh` installs
+ordinary schema-2 workflow still uses Bash and awk; schema-3/4 workflows and project coordination require Python 3. `install.sh` installs
 the executable, built-in instructions, and bundled JSONL decoder under
 `share/lemurs/`.
 
 ## Following Runs
 
 `lemurs follow` replays the active autonomous Mort run from its first event,
-follows Mort, Julien review, and any Maurice replan live, stays open for later runs, and
+follows Mort, Julien and Clover reviews, and any Maurice replan live, stays open for later runs, and
 supports multiple simultaneous followers:
 
 ```bash
@@ -417,23 +417,27 @@ Run an active plan through implementation and review:
 ```bash
 lemurs mort email-registration
 lemurs mort --latest --max-retries 5
-lemurs mort email-registration --one-task --no-commit
+lemurs mort email-registration --one-task
 ```
 
 Each pending task receives a fresh Mort session. An accepted `done` result stores the Mort report, moves the task to `review`, and starts a fresh independent Julien session before any automatic commit. Julien returns one structured outcome:
 
-- `approve` commits when enabled and marks the task `done`.
+- `approve` proceeds to Clover review for schema 4; both approvals are required to commit and mark the task `done`. Legacy schema-2/3 plans complete after Julien approval, with commits enabled unless `--no-commit` is selected.
 - `revise` returns the task to `pending` and supplies the retained review to fresh Mort.
 - `replan` starts fresh Maurice on the narrowest in-scope revision. Maurice may change unfinished work or add ordered tasks but cannot alter completed tasks. Fresh Julien reviews the candidate before Lemurs applies it.
 - `escalate` retains the evidence, blocks a task-level issue, and stops for a user decision through `lemurs maurice PLAN`.
 
-A new autonomous Mort `blocked` result also starts Julien review by default. Julien returns `revise` with concrete guidance under the existing task contract, `replan` for a narrow Maurice revision and independent Julien candidate review, or `escalate` with the exact user decision or action required. Blocker review rejects `approve` and cannot complete or commit a task. A recovery revision must return the blocked task to `pending`; fresh Mort must report `done` and pass normal Julien review before completion. Denied operations must escalate without repeating the denial or expanding permissions.
+A new autonomous Mort `blocked` result also starts Julien review by default. Julien returns `revise` with concrete guidance under the existing task contract, `replan` for a narrow Maurice revision and independent Julien candidate review, or `escalate` with the exact user decision or action required. Blocker review rejects `approve` and cannot complete or commit a task. A recovery revision must return the blocked task to `pending`; fresh Mort must report `done` and pass the normal code reviews before completion. Denied operations must escalate without repeating the denial or expanding permissions.
+
+For a started schema-4 delivery blocked on a missing prerequisite file, supply the new file and reopen `lemurs maurice PLAN`. Ask Maurice to inspect and explicitly include it as a revision input in the normal approval walkthrough; it may also be supplied during the meeting, and the task may already be pending. After approval, resume `lemurs mort PLAN`. Lemurs preserves completed tasks and retained work, archives the selected paths, modes, hashes, and old/new checkpoint fingerprints, and requires fresh code review. Extra files, existing-file edits, deletions, ignored files, unexpected branches or commits, and initial dirty checkouts remain unsupported. Interrupted application retains evidence and requires a fresh Maurice approval; never manually rewrite a checkpoint.
+
+For `zoar-prettify`, after installing the verified fix, reopen Maurice for the affected plan, explicitly approve the existing mockup as a revision input, then resume Mort. No manual checkpoint repair or project modification is part of this fix.
 
 Each blocker-review retry, guided Mort retry, or Maurice revision cycle consumes the same task retry budget. The initial blocker review runs even with `--max-retries 0`, but cannot launch corrective work. Malformed reviewer results consume bounded review retries; escalation, cancellation, integrity rejection, and exhausted recovery stop execution while retaining work and reports. Original Mort reports remain linked through blocker reviews and revision history. Recovery progress and report paths appear in lifecycle output and `lemurs follow`. Interactive Mort and tasks already blocked before invocation retain their existing Maurice recovery behavior.
 
-The `--max-retries` value bounds Mort retries and review/replanning feedback cycles; the default of five permits six total attempts. Interrupted `review` tasks resume with Julien rather than rerunning Mort. Retained uncommitted task work is allowed while review or requested rework is pending. `--one-task` stops after one task is approved, except that approval of the final task proceeds to the required goal review.
+The `--max-retries` value bounds Mort retries and review/replanning feedback cycles; the default of five permits six total attempts. Interrupted `review` tasks resume the required reviews rather than rerunning Mort. Retained uncommitted task work is allowed while review or requested rework is pending. `--one-task` stops after one task is approved, except that approval of the final task proceeds to the required goal review.
 
-After every task is done, Lemurs keeps the plan active and starts a fresh Julien review of the complete goal and acceptance criteria. Approval writes the completion checkpoint and marks the plan completed. A replan can add reviewed in-scope work before completion; escalation leaves the active plan and immutable review evidence resumable. Task, blocker, revision, and final-review reports live under `.lemurs/plans/PLAN/reviews/` and are included in lifecycle output, completion checkpoints, retrospectives, and restart archives.
+After every task is done, Lemurs keeps the plan active and starts a fresh Julien review of the complete goal and acceptance criteria. Schema 4 also requires Clover approval of the same snapshot. Required approvals write the completion checkpoint and mark the plan completed. A replan can add reviewed in-scope work before completion; escalation leaves the active plan and immutable review evidence resumable. Task, blocker, revision, and final-review reports live under `.lemurs/plans/PLAN/reviews/` and are included in lifecycle output, completion checkpoints, retrospectives, and restart archives.
 
 Without a plan argument, Maurice, Mort, `restart-plan`, and `delete-plan` show an interactive plan chooser. `maurice --follow-up` limits that chooser to completed parents, while `restart-plan` includes active and completed plans. In scripts and other non-terminal contexts, supply a plan name or `--latest`.
 
@@ -443,7 +447,7 @@ Lock contention is fail-fast. Normal Maurice planning locks only its target plan
 
 `list-plans` prints supported plans from newest to oldest by creation time as `NAME [STATUS]`, then prints unsupported plans alphabetically as `NAME [unsupported]`. Repeat `--status` to include any of several current statuses, such as `lemurs list-plans --status draft --status completed`; status filters apply only to supported plans.
 
-The underlying coding agent identifies itself as Maurice during planning and replanning, Mort during implementation, and Julien during review; Lemurs does not assign a role name or persona to the user. Maurice opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Maurice saves unfinished meetings as drafts and asks for approval inside the meeting. Once Maurice marks a plan or interactive revision active, Lemurs validates and applies it without a duplicate CLI approval prompt. Active-plan candidates use `revision.md`, retained candidates are normalized to draft, and completed task sections remain immutable. Mort treats each approved approach as binding for behavior, architecture, interfaces, and constraints, while adapting harmless repository drift in names, paths, or local mechanics and reporting that adaptation. Material divergence requiring a consequential decision is a blocker. Review-driven Maurice proposals remain drafts until Julien approves them. If you explicitly ask Maurice to delete the current plan, Lemurs retains the separate destructive confirmation. Mort accepts active plans only and never skips a blocked task.
+The underlying coding agent identifies itself as Maurice during planning and replanning, Mort during implementation, and Julien or Clover during review; Lemurs does not assign a role name or persona to the user. Maurice opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Maurice saves unfinished meetings as drafts and asks for approval inside the meeting. Once Maurice marks a plan or interactive revision active, Lemurs validates and applies it without a duplicate CLI approval prompt. Active-plan candidates use `revision.md`, retained candidates are normalized to draft, and completed task sections remain immutable. Mort treats each approved approach as binding for behavior, architecture, interfaces, and constraints, while adapting harmless repository drift in names, paths, or local mechanics and reporting that adaptation. Material divergence requiring a consequential decision is a blocker. Review-driven Maurice proposals remain drafts until Julien approves them. If you explicitly ask Maurice to delete the current plan, Lemurs retains the separate destructive confirmation. Mort accepts active plans only and never skips a blocked task.
 
 `delete-plan` removes a plan created in collaboration with Maurice. Explicit names may identify supported or unsupported plans, and its chooser exposes both; `delete-plan --latest` considers current-contract plans only. Deletion asks for confirmation before permanently removing the plan, its live data, and every archived execution; pass `--yes` (or `-y`) to skip confirmation in scripts. Follow-up plans remain independently named plans, so delete a lineage in the order you intend.
 
@@ -468,23 +472,7 @@ TEST_SHARD_INDEX=0 TEST_SHARD_COUNT=4 TEST_FILTER="Mort model" bash tests/run.sh
 Shard settings must be decimal integers without leading zeros, within the shell
 integer range; the count must be positive and the index smaller than the count.
 
-Run the full suite for the current committed branch in GitHub Actions:
-
-```bash
-bash tests/remote.sh
-```
-
-The command requires a clean working tree and a same-named branch on `origin`
-that already points to the current `HEAD`. To explicitly publish the branch
-with a normal, non-force push before testing, use:
-
-```bash
-bash tests/remote.sh --push
-```
-
-Remote tests cover only that clean committed snapshot. Wait for the helper to
-finish and return success before claiming full-suite verification; it prints
-and watches the exact dispatched run and shows failed-step logs on failure.
+For repository changes, push a descriptive feature branch and open a pull request against `master`. Its four CI shards provide full-suite verification; wait for that exact PR's checks before merging. Do not manually dispatch the full suite for this workflow.
 
 Run relevant focused checks manually in Windows Git Bash after installation
 changes or Windows-specific work. Linux compatibility is best-effort; no
@@ -531,3 +519,49 @@ Use the exact checkout ID from `config connections`. `spec` requires an approved
 Mort waits for valid unfinished prerequisites by default, including `--latest`: it polls every five seconds without a timeout, provider calls, or retry consumption. The consumer keeps its execution locks; source execution and messages remain independent. The affected unfinished task stays pending with its work and reports retained, then resumes its execution or review boundary automatically. Completed tasks stay done during final-completion waits. Ctrl-C cancels promptly, releases locks, and exits **130**. Use `--no-wait` for immediate exit **2** and lock release. Invalid contracts also exit **2**, with actionable diagnostics. Independent earlier tasks may run in existing file order. Checks repeat at task/review boundaries and final completion. A source restart invalidates its old implementation readiness; dependency cycles, stale identities, missing sources, malformed evidence, and superseded revisions produce diagnostics. Direct output and `lemurs follow` show each changed waiting reason and resumption. Changed readiness evidence during a Julien session invalidates that result and starts fresh review without consuming a retry. Users launch each project explicitly; Lemurs does not start another project's agents or infrastructure.
 
 Material corrections, including prerequisite changes with an unchanged API, supersede the handoff. Preserve old definitions and introduce a higher handoff revision through Maurice/Julien replanning; new consequential decisions require user approval. Completed tasks stay immutable. Add an approved corrective task when completed work needs a newer prerequisite; its later requirement for the same source handoff at the same or stronger readiness level governs final completion while the historical task and evidence remain available. Recipients verify applicability locally, and Maurice/Mort may retain verified durable local implications through their existing knowledge candidates. Reviewed implementation does not imply deployment or a running backend: those need explicit deliverables and verification.
+
+## Pull request delivery
+
+Release `3.0.0` provides the complete delivery workflow on `master`, published as the annotated tag `v3.0.0`. Development PRs target `master` and must pass their exact checks before merge.
+
+New v3 plans pin a GitHub repository, target branch, and starting commit:
+
+```bash
+lemurs config set default-base develop
+lemurs config --global set default-base main
+lemurs maurice --new feature --base develop
+lemurs pr feature
+```
+
+Use `--latest` instead of a plan name for the most recently updated supported v3 plan, including drafts, active plans, and completed plans with or without a PR. Timestamp ties use descending plan-name order. A linked correction selects its owning delivery; action prerequisites still apply to that delivery.
+
+```bash
+lemurs pr --latest
+lemurs pr --latest --fix
+lemurs pr --fix --interactive --latest
+lemurs pr --latest --handoff
+```
+
+Base precedence is explicit `--base`, project `default-base`, global `default-base`, then `master`. Missing branches fail before planning. Status is read-only, works while execution is active, and never migrates state. Schema-2/3 plans keep their legacy workflow; v2 rejects schema 4.
+
+`lemurs mort PLAN` now creates a dedicated execution branch from the pinned start, requires both reviewers, and automatically prepares an author draft. Planned focused checks run at each logical commit; Clover reviews the history, and publication requires exact final-tree equality. Task history and failed preparations remain available locally. Published history is never amended or force-pushed. Rerunning Mort resumes preparation or reconciles an interrupted push/PR creation. A schema-4 delivery requires commits and a clean starting tree; `--no-commit` remains a legacy option.
+
+`lemurs mort PLAN`, `pr PLAN --fix`, and `pr PLAN --handoff` automatically select a started delivery's recorded local branch, including interactive fixes, `--latest`, and resumed corrections. The selected branch stays checked out, even if later validation fails. Switching requires a clean index and working tree, including nonignored untracked files; ignored-file collisions also block checkout. Lemurs never stashes, forces checkout, or fetches a missing branch. Same-branch retained-work recovery and all source, approval, commit, and remote PR checks still apply. Plain `pr PLAN` status remains read-only.
+
+`lemurs pr PLAN --fix` reads submitted review bodies, inline comments, and ordinary PR comments across all pages. Author review processes the recorded author's feedback; colleague review also processes repository collaborators. Bots and unpublished reviews are excluded. Comment IDs and body hashes make unchanged reruns a no-op while edited feedback starts a new round. Maurice proposes a linked corrective plan, Julien reviews that plan, and Mort implements it with fresh Julien and Clover code approval. Original completed tasks stay immutable. To answer a paused feedback decision, submit clarification on the current PR and rerun `--fix`; a fresh planning round retains the superseded proposal. Changes beyond the approved scope require a separately approved plan. Corrections use new commits on the current PR branch; Lemurs does not reply to comments or resolve threads.
+
+Clear general lessons may update private `.lemurs/instructions.md` or verified facts in `.lemurs/knowledge.md`. Clover validates conventions and readability rules, Julien validates verification guidance, and Mort supplies repository evidence. One-off requests stay on their corrective tasks. Conflicts and consequential scope choices stop for a user decision. Publication retains the source comments and before/after evidence, detects concurrent edits, and runs between sessions. The controller then obtains fresh code approvals against the updated guidance. Checked-in team guidance and installed role instructions are never changed automatically.
+
+Use `lemurs pr PLAN --fix --interactive` to discuss submitted feedback with Maurice first (a terminal is required). Maurice records answers, decisions, and the draft proposal locally; no GitHub clarification comment is needed. After the session, answer “Yes” to continue autonomously through Julien's planning review, implementation, code reviews, and publication. “No” or EOF keeps the draft and releases locks. Resume with plain `lemurs pr PLAN --fix` at Julien review, or add `--interactive` to reopen the discussion. Unresolved questions or failed/invalid meetings require another interactive meeting or new PR clarification. Changed source or altered proposal evidence stops for attention. Already activated corrections resume with plain `--fix`; interactive mode does not reopen implementation.
+
+`lemurs pr PLAN --handoff` approves the current reviewed source snapshot. It rejects unfinished corrections, unexplained changes, and unprocessed feedback (run `--fix` to classify it first). Lemurs folds author corrections into a fresh colleague branch, verifies every intermediate logical commit and exact final-tree equality, and has Clover review the history. It creates a colleague draft, cross-links both PRs, and waits for checks on the exact colleague head. Failed preparation or CI preserves the author draft; rerunning resumes and reconciles operations. Lemurs marks the colleague PR ready so readiness-triggered workflows can start, then requires fresh, nonempty passing checks before closing the author draft **without merging**. It polls every 15 seconds; pending checks have no timeout. If checks remain absent for two continuous minutes, it exits with an error and retains the author draft and prepared delivery. Inspect CI on the PR, then resume with `pr PLAN --handoff`; each invocation gets a fresh two-minute absence window. Later `--fix` rounds add commits to the colleague PR. Final merge belongs to the user or repository automation.
+
+`lemurs follow` includes correction, preparation, and delivery events. Plain `pr PLAN` stays read-only and shows live GitHub checks when a PR exists. Guidance publication waits until other plan sessions finish; source work remains retained for a later resume. New unexplained edits are never silently included in a resumed delivery.
+
+### Resuming beta work after upgrading
+
+Install 3.0.0 from the release checkout using `bash install.sh` (or the same `--prefix DIR` used previously). Use `lemurs --version` to confirm `lemurs 3.0.0`; if you used a beta-only prefix or shell alias, point `lemurs` at the upgraded executable. Installation does not rewrite project state.
+
+Resume beta work in its existing project checkout with `lemurs mort PLAN`, `lemurs pr PLAN --fix`, or `lemurs pr PLAN --handoff` as appropriate. Preserve its `.lemurs/` directory and recorded local branches; do not copy plans, delivery records, connections, or execution locks into another checkout. No new `init` or state migration is required. Delivery format 1 and plan schema 4 are unchanged and independent of the software version. Unknown newer formats are rejected without mutation. Active v3 work is not supported by older binaries.
+
+Initial delivery requires a GitHub repository where the configured Git/`gh` identity can push branches to the target repository. Fork automation, migration of an existing delivery to another checkout, and arbitrary VCS platforms are unsupported. Additional review sessions increase execution time and provider cost. Logical commits improve review structure; they do not make an oversized feature small.

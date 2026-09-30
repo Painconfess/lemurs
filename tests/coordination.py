@@ -953,7 +953,7 @@ def compatibility():
     assert "T001 [blocked]" in planfile(source, "api").read_text()
     # The released baseline rejects schema 3 before any provider launch.
     old = BASE / "old-lemurs"
-    old.write_bytes(subprocess.check_output(["git", "show", "v2.0.4:bin/lemurs"], cwd=str(Path(BINARY).parent.parent)))
+    old.write_bytes(subprocess.check_output(["git", "show", "v2.0.4:bin/lemurs"], cwd=str(Path(__file__).resolve().parent.parent)))
     old.chmod(0o755)
     LOG.write_text("")
     result = subprocess.run([str(old), "mort", "api", "--no-commit"], cwd=str(source), env=ENV, capture_output=True, text=True)
