@@ -7831,7 +7831,7 @@ PYRETRY
 test_feedback_delivery() (
   local LEMURS=$SOURCE_LEMURS output
   if [ "${1:-4}" = 5 ]; then export MOCK_TDD_EXCEPTION=1; fi
-  new_repo feedback-delivery
+  new_repo "feedback-delivery-${1:-4}"
   local beta_prefix="$TEST_HOME/lemurs-beta" stable_prefix="$TEST_HOME/stable" stable_source="$TEST_HOME/stable-source"
   mkdir -p "$stable_source" || return 1
   git -C "$PROJECT_DIR" archive v2.1.2 >"$TEST_HOME/stable.tar" || return 1
