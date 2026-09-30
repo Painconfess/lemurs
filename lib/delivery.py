@@ -326,6 +326,23 @@ def gh_json(root, state, *args):
     return json.loads(gh(root, state, *args))
 
 
+def select_branch(root, plan):
+    _, state = delivery_state(root, plan)
+    if not state.get('started'):
+        return
+    branch = state['branches'][state.get('active_role', 'work')]
+    if git(root, 'branch', '--show-current') == branch:
+        return
+    try:
+        git(root, 'show-ref', '--verify', f'refs/heads/{branch}')
+        require(not git(root, 'status', '--porcelain', '--untracked-files=all'),
+                'switching requires a clean index and working tree, including untracked files')
+        git(root, 'switch', '--no-guess', '--no-overwrite-ignore', branch)
+    except Invalid as error:
+        raise Invalid(f'cannot select delivery branch {branch}: {error}') from error
+    print(f'Switched to delivery branch {branch}')
+
+
 def start_delivery(root, plan):
     parent, state = delivery_state(root, plan)
     require((state.get('pending') or {}).get('operation') != 'revision-inputs',
@@ -1239,6 +1256,8 @@ def main():
         delivery_status(root, plan)
     elif command == "start":
         start_delivery(root, plan)
+    elif command == "select-branch":
+        select_branch(root, plan)
     elif command == "task-commit":
         task_commit(root, plan, *args)
     elif command == "accept":
