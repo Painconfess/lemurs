@@ -1,0 +1,333 @@
+"""Feedback provenance, immutable corrective plans, and recoverable guidance publication."""
+import copy
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+import delivery as d
+
+
+def rejected(call, text):
+    try:
+        call()
+    except d.Invalid as error:
+        assert text in str(error), error
+        return
+    raise AssertionError('expected rejection: ' + text)
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary).resolve()
+    subprocess.run(['git', 'init', '-q', '-b', 'master', str(root)], check=True)
+    for key, value in [('user.name', 'Test'), ('user.email', 'test@example.invalid')]:
+        d.git(root, 'config', key, value)
+    plan = root / '.lemurs/plans/feature'
+    plan.mkdir(parents=True)
+    (root / '.gitignore').write_text('/.lemurs/\n')
+    for name in ('instructions.md', 'knowledge.md'):
+        d.atomic(root, f'.lemurs/{name}', b'Existing guidance.\n')
+    original = '''---
+lemurs: 4
+name: feature
+status: completed
+task_complexity: low
+created: 2026-09-28T00:00:00Z
+updated: 2026-09-28T00:00:00Z
+---
+# Feature
+
+## Goal
+Keep the feature readable.
+
+## Acceptance Criteria
+- Works.
+
+## Scope
+- Only this feature.
+
+## Decisions
+- Stay in scope.
+
+## Review Commits
+
+#### C001 Feature
+- Tasks: T001
+- Verify: test -f .gitignore
+
+## Tasks
+
+### T001 [done] Feature
+- Change: Feature.
+'''
+    (plan / 'plan.md').write_text(original)
+    d.git(root, 'add', '.gitignore')
+    d.git(root, 'commit', '-qm', 'baseline')
+    head = d.git(root, 'rev-parse', 'HEAD')
+    state = {'format': 1, 'checkout': str(root), 'repository': 'owner/repo', 'stage': 'author-review',
+             'base': 'master', 'start': head, 'author': 'author', 'active_role': 'draft',
+             'prs': {'draft': {'number': 1, 'headRefOid': head}, 'colleague': {'number': 2, 'headRefOid': head}},
+             'groups': d.groups(root, plan / 'plan.md'), 'commits': [], 'feedback': {}, 'rounds': [], 'pending': None}
+    d.store_delivery(root, plan, state)
+    guard = copy.deepcopy(state)
+    guard.update(started=True, active_role='work', branches={'work': 'master'}, accepted=None)
+    d.store_delivery(root, plan, guard)
+    d.work_checkpoint(root, plan, 'begin')
+    (root / 'implementation.txt').write_text('retained provider work')
+    d.work_checkpoint(root, plan, 'finish')
+    d.start_delivery(root, plan)
+    (root / 'unrelated.txt').write_text('unrelated user edit')
+    rejected(lambda: d.start_delivery(root, plan), 'unexplained source changes')
+    (root / 'unrelated.txt').unlink()
+    d.git(root, 'add', 'implementation.txt')
+    d.git(root, 'commit', '-qm', 'simulate interrupted controller commit')
+    d.start_delivery(root, plan)
+    (root / 'implementation.txt').write_text('unexplained later edit')
+    d.git(root, 'commit', '-qam', 'unexplained external commit')
+    rejected(lambda: d.start_delivery(root, plan), 'unexplained committed source changes')
+    # Restore only this disposable test fixture, never a user's checkout.
+    d.git(root, 'reset', '--hard', head)
+    d.store_delivery(root, plan, state)
+
+    def approve(selected):
+        snapshot = d.approval_begin(root, selected, 'final', 'goal', '')
+        for reviewer in d.REVIEWERS:
+            report = selected / f'{reviewer}.md'
+            report.write_text(f'# {reviewer.title()} final review\n- Plan: `{selected.name}`\n- Target: `goal`\n\n'
+                              '## Outcome\n\napprove\n\n## Feedback\n\nAccepted\n\n'
+                              '## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+            d.approval_record(root, selected, reviewer, str(report), snapshot, '')
+        return d.approval_seal(root, selected, '')
+
+    approval = approve(plan)
+    d.accept_delivery(root, plan, approval, '')
+    _, state = d.delivery_state(root, plan)
+    state['stage'] = 'author-review'
+    d.store_delivery(root, plan, state)
+    calls = []
+    def comment(id, user='author', **fields):
+        return {'id': id, 'body': 'Feedback ' + str(id), 'user': {'login': user, 'type': 'User'}, **fields}
+    pages = {'pulls/1/reviews': [[comment(1, submitted_at='now')], [comment(2)]],
+             'pulls/1/comments': [[comment(3, pull_request_review_id=1), comment(4, pull_request_review_id=2)]],
+             'issues/1/comments': [[comment(5, 'stranger')], [comment(6), {'id': 7, 'body': 'Bot feedback', 'user': {'login': 'bot', 'type': 'Bot'}}]],
+             'collaborators?affiliation=all': [[], [{'login': 'colleague'}]],
+             'pulls/2/reviews': [[comment(8, 'colleague', submitted_at='now')]],
+             'pulls/2/comments': [[]], 'issues/2/comments': [[comment(9, 'stranger'), comment(10, 'author')]]}
+    def api(root, state, endpoint, paginate=False):
+        assert paginate
+        calls.append(endpoint)
+        return [entry for page in pages[endpoint] for entry in page]
+    d.api = api
+    original_run = d.subprocess.run
+    try:
+        for status, expected in [('204', True), ('404', False)]:
+            d.subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=0 if status == '204' else 1, stdout=('HTTP/2.0 ' + status + '\r\n').encode(), stderr=b'')
+            assert d.is_collaborator(root, state, 'colleague') is expected
+        for response in (b'HTTP/2.0 403 Forbidden\r\n', b''):
+            d.subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=response, stderr=b'permission or transport failure')
+            rejected(lambda: d.is_collaborator(root, state, 'colleague'), 'cannot verify collaborator')
+    finally:
+        d.subprocess.run = original_run
+    d.is_collaborator = lambda root, state, username: username == 'colleague'
+    d.gh_json = lambda *args: {'state': 'OPEN', 'headRefOid': head}
+    entries = d.feedback(root, plan)
+    assert {x['id'] for x in entries} == {'1:review:1', '1:inline:3', '1:comment:6'}
+    assert len(calls) == 3
+    state['feedback'] = {x['id']: x['hash'] for x in entries}
+    d.store_delivery(root, plan, state)
+    pages['pulls/1/comments'][0][0]['line'] = None
+    assert not d.feedback(root, plan)
+    pages['issues/1/comments'][1][0]['body'] = 'Edited feedback'
+    assert [x['id'] for x in d.feedback(root, plan)] == ['1:comment:6']
+    state['active_role'] = 'colleague'
+    d.store_delivery(root, plan, state)
+    assert {x['id'] for x in d.feedback(root, plan)} == {'2:review:8', '2:comment:10'}
+    state['active_role'] = 'draft'
+    d.store_delivery(root, plan, state)
+    collision = root / '.lemurs/plans/feature-fix-001'
+    collision.mkdir()
+    (collision / 'plan.md').write_text('Unrelated existing plan')
+    rejected(lambda: d.feedback_begin(root, plan), 'name already exists')
+    assert not d.delivery_state(root, plan)[1]['rounds']
+    (collision / 'plan.md').unlink(); collision.rmdir()
+    child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
+    assert 'task_complexity: low' in (child / 'plan.md').read_text()
+    assert d.feedback_begin(root, plan) == child.name
+    d.feedback_meeting(root, child, 'start')
+    old_child = child
+    pages['issues/1/comments'][1][0]['body'] = 'Clarification after a paused planning decision'
+    child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
+    assert child != old_child and d.delivery_state(root, plan)[1]['rounds'][0]['status'] == 'superseded'
+    assert (old_child / 'feedback.json').is_file()
+    candidate = child / 'feedback-candidate/classification.json'
+    proposal = {'actionable': ['1:comment:6'], 'ignored': [], 'lessons': []}
+    d.atomic(root, candidate, d.canonical(proposal).encode())
+    assert d.classification(root, child, candidate) == 'proposed'
+    rejected(lambda: d.classification(root, child, child / 'feedback.json'), 'invalid feedback classification')
+    revision = child / 'feedback-candidate/revision.md'
+    revision.write_text(revision.read_text() + '\n- Feedback: 1:comment:6\n')
+    meeting_candidate = child / 'feedback-candidate'
+    assert d.feedback_meeting(root, child, 'status') == 'absent'
+    evidence = Path(d.feedback_meeting(root, child, 'start'))
+    assert d.feedback_meeting(root, child, 'status') == 'unresolved'
+    (meeting_candidate / 'summary.md').write_text('User chose the existing scope.\n')
+    result_file = meeting_candidate / 'result.txt'
+    result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\n')
+    assert d.feedback_meeting(root, child, 'save') == 'proposed'
+    d.feedback_meeting_ready(root, child)
+    assert d.feedback_meeting(root, child, 'status') == 'ready'
+    assert 'User chose the existing scope.' in d.feedback_meeting_context(root, child)
+    before = revision.read_text()
+    revision.write_text(before + '\nTampered proposal\n')
+    rejected(lambda: d.feedback_meeting(root, child, 'status'), 'evidence changed')
+    rejected(lambda: d.feedback_meeting(root, child, 'start'), 'evidence changed')
+    revision.write_text(before)
+    (root / 'unrelated.txt').write_text('new source')
+    rejected(lambda: d.feedback_meeting(root, child, 'status'), 'working tree changes')
+    (root / 'unrelated.txt').unlink()
+    d.git(root, 'commit', '--allow-empty', '-qm', 'external source snapshot')
+    rejected(lambda: d.feedback_meeting(root, child, 'status'), 'HEAD changed')
+    d.git(root, 'reset', '--hard', head)
+    d.feedback_meeting(root, child, 'start')
+    assert 'User chose the existing scope.' in d.feedback_meeting_context(root, child)
+    result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\nextra output\n')
+    rejected(lambda: d.feedback_meeting(root, child, 'save'), 'invalid interactive correction result')
+    assert d.feedback_meeting(root, child, 'status') == 'unresolved'
+    d.feedback_meeting(root, child, 'start')
+    result_file.unlink()
+    result_file.symlink_to(evidence / 'result.txt')
+    rejected(lambda: d.feedback_meeting(root, child, 'save'), 'symbolic links')
+    result_file.unlink()
+    result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\n')
+    d.feedback_meeting(root, child, 'start')
+    d.feedback_meeting(root, child, 'save')
+    d.feedback_meeting_ready(root, child)
+    revision.write_text(revision.read_text().replace('Inspect the submitted feedback', 'Honor the agreed decisions and inspect the submitted feedback'))
+    d.feedback_meeting_ready(root, child, 'proposed', 'revised after Julien review')
+    assert d.feedback_meeting(root, child, 'status') == 'ready'
+    context = d.feedback_meeting_context(root, child)
+    assert 'User chose the existing scope.' in context and 'Honor the agreed decisions' in context
+    report = child / 'planning.md'
+    report.write_text('# Julien feedback review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+    saved = revision.read_text()
+    revision.write_text(saved.replace('## Scope\n', '## Scope\nScope expansion.\n'))
+    rejected(lambda: d.feedback_approve(root, child, str(report), 'proposed'), 'cannot alter')
+    revision.write_text(saved)
+    proposal['lessons'] = [{'kind': 'convention', 'text': 'Use descriptive public names.', 'sources': ['1:comment:6'], 'evidence': 'feature API'},
+                           {'kind': 'fact', 'text': 'The feature lives at feature.py.', 'sources': ['1:comment:6'], 'evidence': 'feature.py'}]
+    d.atomic(root, candidate, d.canonical(proposal).encode())
+    d.classification(root, child, candidate)
+    original_atomic = d.atomic
+    def lost_activation(root, path, data, **kwargs):
+        original_atomic(root, path, data, **kwargs)
+        if path == child / 'history/activation.md':
+            raise OSError('lost activation response')
+    d.atomic = lost_activation
+    try:
+        d.feedback_approve(root, child, str(report), 'proposed')
+    except OSError:
+        pass
+    else:
+        raise AssertionError('missing activation interruption')
+    d.atomic = original_atomic
+    assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'activating'
+    rejected(lambda: d.feedback_begin(root, plan, interactive=True), 'already activated')
+    assert d.feedback_begin(root, plan) == child.name
+    assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'active'
+    assert (plan / 'plan.md').read_text() == original
+    approval = approve(child)
+    owner = str(os.getpid())
+    d.atomic(root, '.lemurs/.knowledge.lock/pid', (owner + '\n').encode())
+    (root / '.lemurs/.locks/plans').mkdir(parents=True)
+    d.atomic(root, '.lemurs/.locks/plans/another/pid', (str(os.getppid()) + '\n').encode())
+    rejected(lambda: d.lessons_publish(root, child, approval, '', owner), 'another plan session')
+    (root / '.lemurs/.locks/plans/another/pid').unlink()
+    before = d.read(root, '.lemurs/instructions.md')
+    d.atomic(root, '.lemurs/instructions.md', b'Human edit.\n')
+    rejected(lambda: d.lessons_publish(root, child, approval, '', owner), 'snapshot changed')
+    d.atomic(root, '.lemurs/instructions.md', before)
+    real_atomic = d.atomic
+    def interrupted(root, path, data, **kwargs):
+        real_atomic(root, path, data, **kwargs)
+        if str(path).endswith('.lemurs/instructions.md'):
+            raise OSError('lost publication response')
+    d.atomic = interrupted
+    try:
+        d.lessons_publish(root, child, approval, '', owner)
+    except OSError:
+        pass
+    else:
+        raise AssertionError('missing injected interruption')
+    d.atomic = real_atomic
+    assert d.load(root, child / 'guidance-publication.json')['status'] == 'pending'
+    assert d.lessons_publish(root, child, approval, '', owner)
+    assert not d.lessons_publish(root, child, approval, '', owner)
+    assert d.read(root, '.lemurs/instructions.md').count(b'Use descriptive public names.') == 1
+    assert (root / '.lemurs/instructions.md').stat().st_mode & 0o777 == 0o600
+    assert d.read(root, '.lemurs/.knowledge-publications').count(b'guidance-publication.json') == 1
+    rejected(lambda: d.approval_check(root, child, ''), 'snapshot changed')
+    approve(child)
+    d.approval_check(root, child, '')
+    approval = d.approval_seal(root, child, '')
+    d.accept_delivery(root, child, approval, '')
+    _, state = d.delivery_state(root, plan)
+    state['stage'] = 'colleague-preparation'
+    for role in ('draft', 'colleague'):
+        state['prs'][role]['url'] = 'https://example.invalid/' + role
+    d.store_delivery(root, plan, state)
+    prs = {str(pr['number']): {**pr, 'state': 'OPEN', 'isDraft': True, 'body': 'Compact description', 'statusCheckRollup': []} for pr in state['prs'].values()}
+    d.gh_json = lambda root, state, *args: copy.deepcopy(prs[args[2]])
+    calls = []
+    lose_close = True
+    def gh(root, state, *args):
+        global lose_close
+        calls.append(args)
+        pr = prs[args[2]]
+        if args[1] == 'edit':
+            pr['body'] = Path(args[4]).read_text()
+        elif args[1] == 'ready':
+            pr['isDraft'] = False
+        elif args[1] == 'close':
+            pr['state'] = 'CLOSED'
+            if lose_close:
+                lose_close = False
+                raise d.Invalid('lost close response')
+        else:
+            raise AssertionError('unexpected or merge operation: ' + str(args))
+    d.gh = gh
+    assert d.check_ci(root, state, 'colleague').startswith('absent:')
+    prs['2']['headRefOid'] = 'wrong'
+    rejected(lambda: d.handoff_finish(root, plan), 'head or state changed')
+    prs['2']['headRefOid'] = head
+    prs['2']['statusCheckRollup'] = [{'name': 'test', 'status': 'IN_PROGRESS', 'conclusion': ''}]
+    assert d.handoff_finish(root, plan) == 'pending'
+    assert not calls and prs['1']['state'] == 'OPEN'
+    prs['2']['statusCheckRollup'][0].update(status='COMPLETED', conclusion='FAILURE')
+    rejected(lambda: d.handoff_finish(root, plan), 'CI failed')
+    assert not calls and prs['1']['state'] == 'OPEN'
+    prs['2']['statusCheckRollup'][0]['conclusion'] = 'SUCCESS'
+    rejected(lambda: d.handoff_finish(root, plan), 'lost close response')
+    assert not prs['2']['isDraft'] and prs['1']['state'] == 'CLOSED'
+    assert d.handoff_finish(root, plan) == 'passed'
+    assert sum(args[1] == 'close' for args in calls) == 1
+    assert d.delivery_state(root, plan)[1]['stage'] == 'colleague-review'
+    _, state = d.delivery_state(root, plan)
+    state['active_role'] = 'colleague'
+    state['rounds'][-1]['status'] = 'completed'
+    d.store_delivery(root, plan, state)
+    noop = root / '.lemurs/plans' / d.feedback_begin(root, plan)
+    ids = [item['id'] for item in d.feedback(root, plan)]
+    candidate = noop / 'feedback-candidate/classification.json'
+    d.atomic(root, candidate, d.canonical({'actionable': [], 'ignored': ids, 'lessons': []}).encode())
+    assert d.classification(root, noop, candidate) == 'none'
+    report = noop / 'review.md'
+    report.write_text('# Julien feedback review\n\n## Outcome\n\napprove\n\n## Feedback\n\nNo action\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+    d.feedback_approve(root, noop, str(report), 'none')
+    assert not d.feedback(root, plan)
+    assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'noop'
+print('handoff exact-head CI and lost close recovery checks passed')
+print('feedback provenance and guidance recovery checks passed')

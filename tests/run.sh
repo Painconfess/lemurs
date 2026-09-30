@@ -18,7 +18,8 @@ fi
 TEST_GROUP_COUNT=0
 
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
-LEMURS="$PROJECT_DIR/bin/lemurs"
+SOURCE_LEMURS="$PROJECT_DIR/bin/lemurs"
+LEMURS="$SOURCE_LEMURS"
 REMOTE_RUNNER="$PROJECT_DIR/tests/remote.sh"
 REAL_GIT=$(command -v git)
 TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-tests.XXXXXX") || exit 1
@@ -40,6 +41,16 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 mkdir -p "$MOCK_BIN" "$REMOTE_MOCK_BIN"
+
+# Exercise existing schema-2/3 workflows with their historical draft factory.
+# Only this constant changes; dedicated v3 checks use SOURCE_LEMURS unchanged.
+mkdir -p "$TEST_TMP/legacy-source/bin"
+sed 's/^NEW_PLAN_SCHEMA=4$/NEW_PLAN_SCHEMA=3/' "$SOURCE_LEMURS" >"$TEST_TMP/legacy-source/bin/lemurs"
+chmod +x "$TEST_TMP/legacy-source/bin/lemurs"
+ln -s "$PROJECT_DIR/instructions" "$TEST_TMP/legacy-source/instructions"
+ln -s "$PROJECT_DIR/lib" "$TEST_TMP/legacy-source/lib"
+LEMURS="$TEST_TMP/legacy-source/bin/lemurs"
+
 
 cat >"$MOCK_BIN/provider-mock" <<'MOCK'
 #!/usr/bin/env bash
@@ -250,7 +261,7 @@ mutate_private_guidance() {
   [ -n "${MOCK_PRIVATE_FILE:-}" ] || return 0
   private_mock_role=mort
   case "$prompt" in
-    *"--- Julien prerequisite review ---"*|*"--- Julien blocker review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) private_mock_role=julien ;;
+    *"--- Julien prerequisite review ---"*|*"--- Julien feedback planning review ---"*|*"--- Julien blocker review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) private_mock_role=julien ;;
     *"--- Review-driven Maurice replan ---"*) private_mock_role=maurice-replan ;;
     *"--- Retrospective draft ---"*) private_mock_role=maurice-retrospective ;;
     *"--- Living plan ---"*) private_mock_role=maurice ;;
@@ -285,8 +296,47 @@ if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT
     --subject 'Scoped review finding' --body-file "$MOCK_MESSAGE_BODY" || exit 96
 fi
 
+if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
+  mock_pause feedback
+  candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Plan candidate: //p')
+  classification=$(printf '%s\n' "$prompt" | sed -n 's/^Classification candidate: //p')
+  python3 - "$candidate" "$classification" <<'PYFEEDBACK'
+import json, os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+comments = json.loads((p.parent.parent / 'feedback.json').read_text())
+ids = [c['id'] for c in comments]
+action = os.environ.get('MOCK_FEEDBACK_RESULT', 'proposed')
+lessons = [{'kind': 'convention', 'text': 'Use descriptive public names.', 'sources': ids, 'evidence': 'feature.txt'}] if os.environ.get('MOCK_FEEDBACK_LESSON') else []
+pathlib.Path(sys.argv[2]).write_text(json.dumps({'actionable': ids if action == 'proposed' else [], 'ignored': [] if action == 'proposed' else ids, 'lessons': lessons}))
+s = p.read_text()
+if '- Feedback:' not in s:
+    s += '\n- Feedback: ' + ' '.join(ids) + '\n'
+if os.environ.get('MOCK_FEEDBACK_SCOPE'):
+    s = s.replace('## Scope\n', '## Scope\n\nUnapproved new scope.\n')
+p.write_text(s)
+PYFEEDBACK
+  if [[ "$prompt" == *"--- Interactive feedback meeting ---"* ]]; then
+    result_file=$(printf '%s\n' "$prompt" | sed -n 's/^Write the two result fields above to this exact result file: //p')
+    summary_file=$(printf '%s\n' "$prompt" | sed -n 's/^Write the meeting summary and decisions to: //p')
+    printf 'LEMURS_CORRECTIONS: %s\nLEMURS_DETAILS: agreed locally\n' "${MOCK_FEEDBACK_RESULT:-proposed}" >"$result_file"
+    printf '%s\n' 'User agreed: preserve the feature contract.' >"$summary_file"
+    case "${MOCK_FEEDBACK_DEFECT:-}" in
+      signal) printf 'MOCK_FEEDBACK_INTERRUPT_READY\n'; sleep 60 ;;
+      malformed) printf '%s\n' 'terminal noise' >>"$result_file" ;;
+      symlink) mv "$result_file" "$result_file.real"; ln -s "$result_file.real" "$result_file" ;;
+      questions) printf '\n## Open Questions\n- Which behavior?\n' >>"$candidate" ;;
+      source) printf '%s\n' 'unauthorized' >>feature.txt ;;
+      control) printf '%s\n' 'unauthorized' >>.lemurs/plans/feature/plan.md ;;
+      guidance) printf '%s\n' 'unauthorized' >>.lemurs/instructions.md ;;
+    esac
+    printf 'LEMURS_CORRECTIONS: escalate\nLEMURS_DETAILS: misleading terminal output\n'
+    exit "${MOCK_FEEDBACK_EXIT:-0}"
+  fi
+  printf '{"type":"result","status":"success","result":"LEMURS_CORRECTIONS: %s\\nLEMURS_DETAILS: inspected submitted feedback"}\n' "${MOCK_FEEDBACK_RESULT:-proposed}"
+  exit 0
+fi
 case "$prompt" in
-  *"--- Julien "*" review ---"*)
+  *"--- Julien "*" review ---"*|*"--- Clover "*" review ---"*)
     if [ -n "${MOCK_JULIEN_FILE:-}" ] &&
        { [ -z "${MOCK_JULIEN_KIND:-}" ] || [[ "$prompt" == *"Review kind: $MOCK_JULIEN_KIND"* ]]; }; then
       case "${MOCK_JULIEN_ACTION:-append}" in
@@ -372,7 +422,7 @@ mutate_repository_knowledge() {
   [ -n "${MOCK_KNOWLEDGE_ACTION:-}" ] || return 0
   knowledge_mock_role=mort
   case "$prompt" in
-    *"--- Julien prerequisite review ---"*|*"--- Julien blocker review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) knowledge_mock_role=julien ;;
+    *"--- Julien prerequisite review ---"*|*"--- Julien feedback planning review ---"*|*"--- Julien blocker review ---"*|*"--- Julien task review ---"*|*"--- Julien final goal review ---"*|*"--- Julien plan revision review ---"*) knowledge_mock_role=julien ;;
     *"--- Review-driven Maurice replan ---"*) knowledge_mock_role=maurice-replan ;;
     *"--- Retrospective draft ---"*) knowledge_mock_role=maurice-retrospective ;;
     *"--- Living plan ---"*) knowledge_mock_role=maurice ;;
@@ -433,6 +483,15 @@ mock_review_output() {
 }
 
 case "$prompt" in
+  *"--- Clover "*" review ---"*)
+    {
+      printf 'LEMURS_REVIEW: %s\n' "$(sequence_value MOCK_CLOVER_SEQUENCE "${MOCK_CLOVER_REVIEW:-approve}")"
+      printf 'LEMURS_FEEDBACK: conventions and readability reviewed\n'
+      printf 'LEMURS_EVIDENCE: shared guidance and current diff\n'
+      printf 'LEMURS_USER_DECISION: none\n'
+    } | mock_review_output
+    exit "${MOCK_CLOVER_EXIT:-0}"
+    ;;
   *"--- Julien blocker review ---"*)
     mock_pause blocker-review
     blocker_review=$(sequence_value MOCK_BLOCKER_REVIEW_SEQUENCE "${MOCK_BLOCKER_REVIEW:-escalate}")
@@ -452,7 +511,7 @@ case "$prompt" in
     } | mock_review_output
     exit "${MOCK_BLOCKER_EXIT:-0}"
     ;;
-  *"--- Julien prerequisite review ---"*)
+  *"--- Julien prerequisite review ---"*|*"--- Julien feedback planning review ---"*)
     mock_pause prerequisites
     {
       printf 'LEMURS_REVIEW: %s\n' "${MOCK_PREREQUISITE_REVIEW:-approve}"
@@ -627,6 +686,20 @@ EOF
     revision_summary=$(printf '%s\n' "$prompt" | sed -n 's/^Maintain a concise change summary and rationale in: //p' | sed -n '1p')
     origin_candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Editable origin candidate: //p' | sed -n '1p')
     immutable_origin=$(printf '%s\n' "$prompt" | sed -n 's/^Immutable origin: //p' | sed -n '1p')
+    if [ -n "${MOCK_REVISION_INPUT:-}" ]; then
+      input_candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Optional supplied prerequisite inputs: //p')
+      input_revision=$(printf '%s\n' "$prompt" | sed -n 's/^Current revision identity: //p')
+      python3 - "$input_candidate" "$input_revision" "$MOCK_REVISION_INPUT" <<'PYINPUT'
+import hashlib, json, os, pathlib, sys
+candidate, revision, name = sys.argv[1:]
+p = pathlib.Path(name)
+if os.environ.get('MOCK_INPUT_DURING') == '1':
+    p.write_text('user supplied during meeting')
+pathlib.Path(candidate).write_text(json.dumps({'format': 1, 'revision': revision, 'files': [
+    {'path': name, 'mode': 'executable' if p.stat().st_mode & 0o111 else 'file',
+     'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}]}))
+PYINPUT
+    fi
     if [ -n "$revision_summary" ]; then
       cat >"$revision_summary" <<'EOF'
 ## Change summary
@@ -702,6 +775,17 @@ EOF
 - Verify: Run its focused tests.
 EOF
         fi
+        if [ "$supplied_schema" = 4 ]; then
+          python3 - "$plan_file" "${MOCK_GROUP_VERIFY:-true}" <<'PYGROUP'
+from pathlib import Path
+import re, sys
+p = Path(sys.argv[1])
+s = p.read_text()
+tasks = ' '.join(re.findall(r'^### (T\d{3}) \[', s, re.M))
+s = s.replace('## Tasks', f'## Review Commits\n\n#### C001 Deliver the feature\n- Tasks: {tasks}\n- Verify: {sys.argv[2]}\n\n## Tasks')
+p.write_text(s)
+PYGROUP
+        fi
         case "${MOCK_TASK_HEADER_DEFECT:-none}" in
           none) ;;
           stray)
@@ -746,7 +830,7 @@ EOF
         mv -f "$plan_file.tmp" "$plan_file"
         ;;
       unblock)
-        sed -e 's/^status: .*/status: active/' -e 's/### T001 \[blocked\]/### T001 [pending]/' "$plan_file" >"$plan_file.tmp"
+        sed -e 's/^status: .*/status: active/' -e 's/\[blocked\]/[pending]/g' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
         enrich_unfinished_approaches "$plan_file"
         ;;
@@ -811,6 +895,12 @@ EOF
           ;;
       esac
     fi
+    if [ -n "${MOCK_REVISION_INPUT:-}" ] && [ "${MOCK_ACTION:-}" = unblock ]; then
+      preflight=$(printf '%s\n' "$prompt" | awk '/^Once consequential questions are resolved,/{getline; print; exit}')
+      before_preflight=$(cat "${plan_file%/*}/delivery.json")
+      bash -c "$preflight" || exit 91
+      [ "$(cat "${plan_file%/*}/delivery.json")" = "$before_preflight" ] || exit 92
+    fi
     if [ -n "$immutable_origin" ] && [ "${MOCK_MUTATE_IMMUTABLE_ORIGIN:-0}" = 1 ]; then
       chmod 644 "$immutable_origin" 2>/dev/null || true
       printf '%s\n' 'unauthorized immutable origin change' >>"$immutable_origin"
@@ -846,7 +936,7 @@ if [ -n "$selected_task" ]; then
 fi
 
 if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
-  printf '%s\n' implemented >"$MOCK_IMPLEMENT_FILE"
+  printf '%s\n' "$(sequence_value MOCK_IMPLEMENT_SEQUENCE "${MOCK_IMPLEMENT_CONTENT:-implemented}")" >"$MOCK_IMPLEMENT_FILE"
 fi
 if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
   selected_plan=$(printf '%s\n' "$prompt" | awk '
@@ -1144,6 +1234,7 @@ MOCK_SLEEP
 ln -s "$MOCK_BIN/git" "$REMOTE_MOCK_BIN/git"
 chmod +x "$REMOTE_MOCK_BIN/gh" "$REMOTE_MOCK_BIN/sleep"
 
+ln -s "$PROJECT_DIR/tests/gh-mock.py" "$MOCK_BIN/gh"
 export PATH="$MOCK_BIN:$PATH"
 export MOCK_LOG REAL_GIT REMOTE_MOCK_LOG REMOTE_MOCK_STATE
 
@@ -1699,7 +1790,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/instructions/team-retro.md" || return 1
   assert_output_contains "$("$install_prefix/bin/lemurs" retro --help)" '/retry' || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 2.1.2" || return 1
+  assert_equals "$installed_version" "lemurs 3.0.0" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
@@ -7165,6 +7256,622 @@ test_team_retro_integrity() {
   [ ! -d .lemurs/.lock ]
 }
 
+setup_delivery_remote() {
+  git branch -M master || return 1
+  mkdir -p "$TEST_HOME/example" || return 1
+  git init -q --bare "$TEST_HOME/example/project.git" || return 1
+  git remote add origin "$TEST_HOME/example/project.git" || return 1
+  git push -q origin master || return 1
+}
+
+test_revision_inputs_recovery() (
+  local LEMURS=$SOURCE_LEMURS scenario output baseline first_head plan
+  for scenario in before during pending; do
+    new_repo "revision-inputs-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    setup_delivery_remote || return 1
+    activate_plan recovery 2 || return 1
+    plan="$TEST_REPO/.lemurs/plans/recovery"
+    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/first.txt" "$LEMURS" mort recovery --one-task >/dev/null 2>&1 || return 1
+    first_head=$(git rev-parse HEAD)
+    if HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_IMPLEMENT_FILE="$TEST_REPO/unfinished.txt" \
+      "$LEMURS" mort recovery >/dev/null 2>&1; then return 1; fi
+    assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+    assert_contains "$plan/plan.md" 'T002 [blocked]' || return 1
+    if [ "$scenario" = pending ]; then
+      HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice recovery >/dev/null || return 1
+    fi
+    baseline=$(cat "$plan/delivery.json")
+    if [ "$scenario" != during ]; then printf 'user supplied mockup\n' >mockup; fi
+    if [ "$scenario" = before ]; then
+      # Draft, cancellation, provider failure and lock contention cannot advance the checkpoint.
+      HOME="$TEST_HOME" MOCK_ACTION=save MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null || return 1
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      printf 'n\n' | HOME="$TEST_HOME" MOCK_ACTION=request_delete MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null || return 1
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_EXIT=7 MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      mkdir .lemurs/.lock
+      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
+      rmdir .lemurs/.lock
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+      printf 'unapproved\n' >extra
+      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
+      rm extra
+      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
+    fi
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup \
+      MOCK_INPUT_DURING="$([ "$scenario" = during ] && printf 1 || printf 0)" "$LEMURS" maurice recovery 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Revision approved: recovery' || return 1
+    assert_equals "$(git rev-parse HEAD)" "$first_head" || return 1
+    assert_file unfinished.txt || return 1
+    assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort recovery 2>&1) || { fail "$output"; return 1; }
+    assert_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+    assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+    assert_contains "$plan/plan.md" 'T002 [done]' || return 1
+    local task_head
+    task_head=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(next(c["head"] for c in s["commits"] if c["task"] == "T002"))' "$plan/delivery.json") || return 1
+    git cat-file -e "$task_head:mockup" || return 1
+    git cat-file -e "$task_head:unfinished.txt" || return 1
+    git cat-file -e HEAD:mockup || return 1
+    git cat-file -e HEAD:unfinished.txt || return 1
+    [ -z "$(git status --porcelain)" ] || return 1
+  done
+)
+
+test_schema4_approval_gate() (
+  local LEMURS=$SOURCE_LEMURS
+  for scenario in "$@"; do
+    new_repo "schema4-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    setup_delivery_remote || return 1
+    activate_plan "$scenario" || return 1
+    : >"$MOCK_LOG"
+    local output
+    case "$scenario" in
+      interrupted)
+        if output=$(env HOME="$TEST_HOME" MOCK_CLOVER_EXIT=130 MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" 2>&1); then
+          fail 'interrupted review unexpectedly completed'; return 1
+        fi
+        assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [review]' || return 1
+        : >"$MOCK_LOG"
+        output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
+        assert_output_contains "$output" 'Julien approval reused for T001:' || return 1
+        assert_not_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+        ;;
+      commit-failure)
+        if output=$(env HOME="$TEST_HOME" MOCK_GIT_FAIL_PHASE=commit MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" \
+            "$LEMURS" mort "$scenario" --max-retries 0 2>&1); then
+          fail 'failed commit completed schema-4 task'; return 1
+        fi
+        grep -rq 'Commit failed; task remains in review.' "$TEST_REPO/.lemurs/plans/$scenario/reviews" || { fail "$output"; return 1; }
+        assert_not_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [done]' || return 1
+        ;;
+      approve)
+        output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
+        assert_output_contains "$output" 'Clover session started:' || return 1
+        assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'status: completed' || return 1
+        ;;
+      disagree)
+        if output=$(env HOME="$TEST_HOME" MOCK_CLOVER_REVIEW=revise MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" --max-retries 0 2>&1); then
+          fail 'one reviewer completed the task'; return 1
+        fi
+        assert_output_contains "$output" 'Julien review outcome: approve' || return 1
+        assert_output_contains "$output" 'Clover review outcome: revise' || return 1
+        assert_not_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [done]' || return 1
+        ;;
+      replan)
+        # Autonomous replanning must not interpret a leftover interactive input candidate.
+        printf '%s\n' '{"format":1,"revision":"stale","files":[]}' >"$TEST_REPO/.lemurs/plans/$scenario/revision-inputs.json"
+        output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_STATE_DIR="$TEST_HOME/replan-state" MOCK_REVIEW_SEQUENCE=replan,approve \
+          "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
+        assert_equals "$(grep -Fc -- '--- Julien task review ---' "$MOCK_LOG")" 2 || return 1
+        assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'status: completed' || return 1
+        ;;
+    esac
+  done
+)
+
+test_draft_delivery_recovery() (
+  local LEMURS=$SOURCE_LEMURS output
+  new_repo draft-recovery
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  printf '%s\n' unrelated >unrelated.txt
+  if output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1); then
+    fail 'dirty delivery started'; return 1
+  fi
+  assert_output_contains "$output" 'new delivery requires a clean working tree' || return 1
+  assert_equals "$(git branch --show-current)" master || return 1
+  git diff --cached --quiet || return 1
+  rm unrelated.txt
+  if output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_GH_LOST_CREATE=1 "$LEMURS" mort feature 2>&1); then
+    fail 'lost response fixture unexpectedly succeeded'; return 1
+  fi
+  assert_output_contains "$output" 'lost create response' || return 1
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Author draft ready:' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Clover compact history review ---' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+  python3 - "$TEST_REPO" "$TEST_HOME" <<'PYDRAFT'
+import json, subprocess, sys
+from pathlib import Path
+root, home = map(Path, sys.argv[1:])
+state = json.loads((root / '.lemurs/plans/feature/delivery.json').read_text())
+remote = json.loads((home / 'mock-github.json').read_text())
+assert len(remote['prs']) == 1 and remote['prs'][0]['isDraft']
+assert state['stage'] == 'author-review'
+def git(*args): return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+assert git('branch', '--show-current') == state['branches']['draft']
+assert git('rev-parse', state['branches']['work'] + '^{tree}') == git('rev-parse', 'HEAD^{tree}') == state['accepted']['tree']
+assert git('rev-list', '--count', state['start'] + '..HEAD') == '1'
+assert 'Commit reading order:' in remote['prs'][0]['body']
+PYDRAFT
+)
+
+test_clover_role_foundation() (
+  new_repo clover
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  write_active_plan clover 2026-09-28T10:00:00Z
+  # Exercise the internal reviewer through the existing legacy controller entrypoint.
+  bash "$PROJECT_DIR/install.sh" --prefix "$TEST_HOME/beta" >/dev/null || return 1
+  local binary="$TEST_HOME/beta/bin/lemurs"
+  python3 - "$binary" <<'PYROLE'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text().replace('local REVIEWER_ID=julien REVIEWER_NAME=Julien',
+                          'local REVIEWER_ID=clover REVIEWER_NAME=Clover')
+p.write_text(s)
+PYROLE
+  local output
+  output=$(HOME="$TEST_HOME" "$binary" mort clover --no-commit 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Clover session started:' || return 1
+  assert_contains "$MOCK_LOG" 'Lemurs clover instructions' || return 1
+  assert_contains "$MOCK_LOG" 'Personal style preferences' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/clover/plan.md" 'status: completed' || return 1
+  grep -rq '# Clover task review' "$TEST_REPO/.lemurs/plans/clover/reviews" || return 1
+  write_active_plan clover-mutation 2026-09-28T10:00:00Z
+  if output=$(env HOME="$TEST_HOME" MOCK_JULIEN_FILE="$TEST_REPO/source.txt" \
+      "$binary" mort clover-mutation --no-commit 2>&1); then
+    fail 'Clover mutation was accepted'; return 1
+  fi
+  assert_output_contains "$output" 'Protected repository or Lemurs control state changed during Clover review' || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/clover-mutation/plan.md" 'status: completed'
+)
+
+feedback_terminal() {
+  python3 "$PROJECT_DIR/tests/feedback-terminal.py" "$@"
+}
+
+test_interactive_feedback() (
+  local LEMURS=$SOURCE_LEMURS provider scenario output status
+  for provider in codex claude; do
+    new_repo "interactive-feedback-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
+    local feedback_head feedback_branch
+    feedback_head=$(git rev-parse HEAD)
+    feedback_branch=$(git branch --show-current)
+    for arguments in '--interactive' '--handoff --interactive' '--fix --interactive'; do
+      if output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest $arguments </dev/null 2>&1); then fail "invalid nonterminal command accepted: $arguments"; return 1; fi
+    done
+    cp -R .lemurs "$TEST_HOME/baseline"
+    cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
+    for scenario in no eof yes reopen failure interrupt escalate none malformed symlink questions source control guidance; do
+      # Restore only this disposable fixture between independent conversations.
+      rm -rf .lemurs
+      cp -R "$TEST_HOME/baseline" .lemurs
+      cp "$TEST_HOME/github-baseline" "$TEST_HOME/mock-github.json"
+      git reset --hard -q "$feedback_head" || return 1
+      git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$feedback_branch" "$feedback_head" || return 1
+      python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Please clarify this behavior', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+      : >"$MOCK_LOG"
+      printf '  meeting: %s / %s\n' "$provider" "$scenario"
+      local reply=no outcome=proposed provider_exit=0 defect=""
+      case "$scenario" in
+        eof) reply=eof ;;
+        yes) reply=yes ;;
+        none) reply=yes; outcome=none ;;
+        failure) provider_exit=1 ;;
+        interrupt) defect=signal ;;
+        escalate) outcome=escalate ;;
+        malformed|symlink|questions|source|control|guidance) defect=$scenario ;;
+      esac
+      git switch -q master || return 1
+      status=0
+      output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
+      assert_equals "$(git branch --show-current)" "$feedback_branch" || return 1
+      [ ! -e .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || { fail "meeting leaked locks: $scenario"; return 1; }
+      case "$scenario" in
+        no|eof|reopen)
+          [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
+          assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          assert_contains .lemurs/plans/feature-fix-001/plan.md 'status: draft' || return 1
+          : >"$MOCK_LOG"
+          if [ "$scenario" = reopen ]; then
+            output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr --latest --fix --interactive 2>&1) || { fail "$output"; return 1; }
+            assert_contains "$MOCK_LOG" '--- Interactive feedback meeting ---' || return 1
+          elif [ "$scenario" = no ]; then
+            output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT=none MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+            assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
+            assert_contains "$MOCK_LOG" 'User agreed: preserve the feature contract.' || return 1
+          fi ;;
+        yes|none)
+          [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
+          assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          if [ "$scenario" = yes ]; then
+            assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+          else
+            assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+          fi ;;
+        *)
+          [ "$status" -ne 0 ] || { fail "$scenario unexpectedly succeeded: $output"; return 1; }
+          [ "$scenario" != interrupt ] || assert_equals "$status" 130 || return 1
+          assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          case "$output" in *'Continue autonomously'*) fail "$scenario offered continuation"; return 1 ;; esac
+          if [ "$scenario" = escalate ] || [ "$scenario" = failure ]; then
+            : >"$MOCK_LOG"
+            if HOME="$TEST_HOME" "$LEMURS" pr --latest --fix >/dev/null 2>&1; then fail 'unresolved meeting resumed autonomously'; return 1; fi
+            assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
+          fi ;;
+      esac
+    done
+  done
+)
+
+test_handoff_ci_wait() (
+  local LEMURS=$SOURCE_LEMURS output status scenario expected elapsed logs branch
+  new_repo handoff-ci
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
+  if HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/setup.out" 2>&1; then return 1; fi
+  branch=$(git branch --show-current)
+  cp -R .lemurs "$TEST_HOME/baseline"
+  cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
+  for scenario in transition absent deadline pending final-pending final-absent ready failure-first failure-last final-failure head state author-state reset interrupt; do
+    printf '  handoff: %s\n' "$scenario"
+    git switch -q "$branch" || return 1
+    rm -rf .lemurs
+    cp -R "$TEST_HOME/baseline" .lemurs
+    cp "$TEST_HOME/github-baseline" "$TEST_HOME/mock-github.json"
+    # Successful handoff removes its prepared worktree; restore the fixture registration too.
+    python3 - <<'PYPREP' || return 1
+import json, pathlib, shutil, subprocess
+prep = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())['preparation']
+directory = pathlib.Path(prep['path'])
+if not pathlib.Path((directory / '.git').read_text().strip().removeprefix('gitdir: ')).exists():
+    shutil.rmtree(directory)
+    subprocess.run(['git', 'worktree', 'add', '--quiet', '--detach', str(directory), prep['head']], check=True)
+PYPREP
+    setup_quota_clock
+    python3 - "$TEST_HOME/mock-github.json" "$scenario" <<'PYCI' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text()); case = sys.argv[2]
+passed = {'statusCheckRollup': [{'name': 'test', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}
+pending = {'statusCheckRollup': [{'name': 'test', 'status': 'IN_PROGRESS', 'conclusion': ''}]}
+failed = {'name': 'failed', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}
+absent = {'statusCheckRollup': []}
+s['prs'][1].update(passed)
+sequences = {
+    'transition': [absent, absent, pending, passed, passed],
+    'absent': [absent], 'deadline': [absent],
+    'pending': [pending] * 10 + [passed, passed],
+    'final-pending': [passed, pending, passed, passed],
+    'final-absent': [passed, absent, passed, passed],
+    'failure-first': [{'statusCheckRollup': [failed] + pending['statusCheckRollup']}],
+    'failure-last': [{'statusCheckRollup': pending['statusCheckRollup'] + [failed]}],
+    'final-failure': [passed, {'statusCheckRollup': [failed]}],
+    'head': [passed, dict(passed, headRefOid='changed')],
+    'state': [passed, dict(passed, state='MERGED')],
+    'reset': [absent] * 16 + [pending] + [absent] * 18,
+    'interrupt': [pending],
+}
+s['ci_sequence'] = sequences.get(case, [])
+if case == 'ready':
+    s['prs'][1].update(absent)
+    s['on_ready'] = passed
+if case == 'deadline': s['ci_after'] = {'seconds': 120, 'checks': passed['statusCheckRollup']}
+if case == 'author-state': s['prs'][0]['state'] = 'MERGED'
+p.write_text(json.dumps(s))
+PYCI
+    status=0
+    if [ "$scenario" = interrupt ]; then
+      (
+        for attempt in $(seq 1 400); do
+          if [ -e "$TEST_HOME/sleep-ready" ]; then
+            kill -INT "$(cat "$TEST_HOME/handoff-pid")"
+            exit
+          fi
+          /bin/sleep 0.05
+        done
+        kill -TERM "$(cat "$TEST_HOME/handoff-pid")"
+        exit 1
+      ) &
+      local signal_pid=$!
+      bash -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' signal-launcher "$TEST_HOME/handoff-pid" \
+        env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" QUOTA_SLEEP_READY="$TEST_HOME/sleep-ready" QUOTA_SLEEP_RELEASE="$TEST_HOME/sleep-release" \
+        "$LEMURS" pr feature --handoff >"$TEST_HOME/ci.out" 2>&1 || status=$?
+      wait "$signal_pid" || { fail 'handoff never slept'; return 1; }
+      local sleep_pid
+      sleep_pid=$(sed -n 's/^SLEEP_PID=//p' "$QUOTA_SLEEP_LOG")
+      ! kill -0 "$sleep_pid" 2>/dev/null || { fail 'handoff leaked sleep'; return 1; }
+    else
+      env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/ci.out" 2>&1 || status=$?
+    fi
+    output=$(cat "$TEST_HOME/ci.out")
+    expected=0; elapsed=0; logs=0
+    case "$scenario" in
+      transition) elapsed=30; logs=2 ;;
+      absent) expected=1; elapsed=120; logs=2 ;;
+      deadline) elapsed=120; logs=2 ;;
+      pending) elapsed=150; logs=3 ;;
+      final-pending|final-absent) elapsed=15; logs=1 ;;
+      failure-*|final-failure|head|state|author-state) expected=1 ;;
+      reset) expected=1; elapsed=255; logs=5 ;;
+      interrupt) expected=130; logs=1 ;;
+    esac
+    assert_equals "$status" "$expected" || { fail "$output"; return 1; }
+    assert_equals "$(cat "$QUOTA_CLOCK")" "$((1800000000 + elapsed))" || { fail "$output"; return 1; }
+    assert_equals "$(grep -c 'Waiting for CI (' "$TEST_HOME/ci.out" || true)" "$logs" || return 1
+    if [ "$scenario" != interrupt ]; then
+      assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG" || true)" "$((elapsed / 15))" || return 1
+    fi
+    ! grep '^SLEEP=' "$QUOTA_SLEEP_LOG" | grep -v '^SLEEP=15$' || return 1
+    [ ! -d .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature ] || { fail 'handoff leaked locks'; return 1; }
+    python3 - "$TEST_HOME/mock-github.json" "$expected" "$scenario" <<'PYASSERT' || return 1
+import json, pathlib, sys
+remote = json.loads(pathlib.Path(sys.argv[1]).read_text())
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert len(remote['prs']) == 2
+if sys.argv[2] == '0':
+    assert s['stage'] == 'colleague-review' and s['ci']['result'] == 'passed'
+    assert remote['prs'][0]['state'] == 'CLOSED'
+else:
+    assert s['stage'] == 'colleague-preparation'
+    assert remote['prs'][0]['state'] == ('MERGED' if sys.argv[3] == 'author-state' else 'OPEN')
+if 'failure' in sys.argv[3]: assert 'CI failed:' in s['ci']['result']
+if sys.argv[3] in ('head', 'state'): assert 'PR head or state changed' in s['ci']['result']
+for pr in remote['prs']: assert pr['body'].count('Related ') <= 1
+PYASSERT
+    if [ "$scenario" = absent ]; then
+      assert_output_contains "$output" 'pr feature --handoff' || return 1
+      # A retry starts a fresh absence window, then recovers without duplicate PRs.
+      status=0
+      HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/retry.out" 2>&1 || status=$?
+      assert_equals "$status" 1 && assert_equals "$(cat "$QUOTA_CLOCK")" 1800000240 || return 1
+      python3 - "$TEST_HOME/mock-github.json" <<'PYRETRY' || return 1
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1]); s=json.loads(p.read_text())
+s['prs'][1]['statusCheckRollup']=[{'name':'test','status':'COMPLETED','conclusion':'SUCCESS'}]
+p.write_text(json.dumps(s))
+PYRETRY
+      HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/retry.out" 2>&1 || return 1
+    fi
+  done
+)
+
+test_feedback_delivery() (
+  local LEMURS=$SOURCE_LEMURS output
+  new_repo feedback-delivery
+  local beta_prefix="$TEST_HOME/lemurs-beta" stable_prefix="$TEST_HOME/stable" stable_source="$TEST_HOME/stable-source"
+  mkdir -p "$stable_source" || return 1
+  git -C "$PROJECT_DIR" archive v2.1.2 >"$TEST_HOME/stable.tar" || return 1
+  tar -xf "$TEST_HOME/stable.tar" -C "$stable_source" || return 1
+  bash "$stable_source/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
+  cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
+  bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
+  LEMURS="$beta_prefix/bin/lemurs"
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.0.0' || return 1
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Stage: author-review' || return 1
+  [ ! -s "$MOCK_LOG" ] || { fail 'status launched a provider'; return 1; }
+  cp .lemurs/plans/feature/plan.md "$TEST_HOME/original-plan"
+  if output=$(HOME="$TEST_HOME" "$stable_prefix/bin/lemurs" validate-plan feature 2>&1); then
+    fail 'stable v2 accepted a schema-4 plan'; return 1
+  fi
+  assert_output_contains "$output" 'lemurs schema must be 2 or 3' || { fail "$output"; return 1; }
+  local round
+  for round in 1 2; do
+    python3 - "$TEST_HOME/mock-github.json" "$round" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/1/comments'] = [[], [{'id': 10, 'body': 'Correction round ' + sys.argv[2], 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+    assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+    cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'No new actionable feedback' || return 1
+    assert_equals "$(HOME="$TEST_HOME" "$LEMURS" pr --latest)" "$(HOME="$TEST_HOME" "$LEMURS" pr feature)" || return 1
+    if [ "$round" -eq 1 ]; then
+      cp .lemurs/plans/feature/delivery.json "$TEST_HOME/delivery-before-upgrade" || return 1
+      # Exercise replacement of a beta installation while persisted work is paused.
+      printf '%s\n' stale >"$beta_prefix/share/lemurs/instructions/clover.md"
+      bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
+      cmp -s .lemurs/plans/feature/delivery.json "$TEST_HOME/delivery-before-upgrade" || return 1
+      cmp -s "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
+    fi
+  done
+  python3 - <<'PYCHECK' || return 1
+import json, pathlib, subprocess
+s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert len(s['rounds']) == 2 and all(r['status']=='completed' for r in s['rounds'])
+assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip() == '3'
+assert s['stage'] == 'author-review'
+assert pathlib.Path('.lemurs/instructions.md').read_text().count('Use descriptive public names.') == 1
+assert sum(p.read_text().startswith('# Clover final review') for p in pathlib.Path('.lemurs/plans/feature-fix-001/reviews').glob('*.md')) == 2
+PYCHECK
+  git switch -q master || return 1
+  if output=$(HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr --latest --handoff 2>&1); then
+    fail 'failed CI completed handoff'; return 1
+  fi
+  assert_output_contains "$output" 'CI failed:' || return 1
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCI' || return 1
+import json, pathlib, sys
+p=pathlib.Path(sys.argv[1]); s=json.loads(p.read_text())
+assert len(s['prs']) == 2 and s['prs'][0]['state']=='OPEN' and s['prs'][1]['isDraft']
+s['prs'][1]['statusCheckRollup']=[{'name':'focused','status':'COMPLETED','conclusion':'SUCCESS'}]
+p.write_text(json.dumps(s))
+PYCI
+  if output=$(HOME="$TEST_HOME" MOCK_GH_LOST_CLOSE=1 "$LEMURS" pr --latest --handoff 2>&1); then
+    fail 'lost close response unexpectedly succeeded'; return 1
+  fi
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Colleague PR ready:' || return 1
+  python3 - "$TEST_HOME/mock-github.json" <<'PYHANDOFF' || return 1
+import json, pathlib, subprocess, sys
+p=pathlib.Path(sys.argv[1]); gh=json.loads(p.read_text())
+s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['stage']=='colleague-review' and s['ci']['result']=='passed'
+assert gh['prs'][0]['state']=='CLOSED' and gh['prs'][1]['state']=='OPEN' and not gh['prs'][1]['isDraft']
+assert s['author_approval']['tree']==subprocess.check_output(['git','rev-parse','HEAD^{tree}'],text=True).strip()
+assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='1'
+assert subprocess.check_output(['git','rev-parse',s['branches']['work']],text=True).strip()==s['commits'][0]['head']
+assert gh['prs'][0]['url'] in gh['prs'][1]['body'] and gh['prs'][1]['url'] in gh['prs'][0]['body']
+gh['feedback']['collaborators?affiliation=all']=[[],[{'login':'colleague'}]]
+gh['feedback']['issues/2/comments']=[[{'id':20,'body':'Colleague correction','user':{'login':'colleague','type':'User'}}]]
+p.write_text(json.dumps(gh))
+PYHANDOFF
+  git switch -q master || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+  cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
+  python3 - <<'PYFINAL' || return 1
+import json, pathlib, subprocess
+s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['stage']=='colleague-review' and len(s['rounds'])==3
+assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='2'
+PYFINAL
+)
+
+test_automatic_checkout() (
+  local LEMURS=$SOURCE_LEMURS output name branch_one branch_two head_one head_two lock
+  new_repo automatic-checkout
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  for name in plan-one plan-two; do
+    git switch -q master || return 1
+    activate_plan "$name" 2 || return 1
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="$name" "$LEMURS" mort "$name" --one-task 2>&1) || { fail "$output"; return 1; }
+    git switch -q master || return 1
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="$name" "$LEMURS" mort --latest 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Switched to delivery branch' || return 1
+  done
+  branch_two=$(git branch --show-current)
+  head_two=$(git rev-parse HEAD)
+  branch_one=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/plan-one/delivery.json"))["branches"]["draft"])')
+  head_one=$(git rev-parse "$branch_one")
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(git branch --show-current)" "$branch_two" || return 1
+  [ ! -s "$MOCK_LOG" ] || return 1
+  for lock in .lemurs/.lock .lemurs/.locks/plans/plan-one; do
+    mkdir -p "$lock"
+    echo "$$" >"$lock/pid"
+    if output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one --fix 2>&1); then fail 'lock allowed checkout'; return 1; fi
+    assert_equals "$(git branch --show-current)" "$branch_two" || return 1
+    rm -r "$lock"
+  done
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENTS' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+for number in (1, 2):
+    s['feedback'][f'issues/{number}/comments'] = [[{'id': number, 'body': 'Correct this plan', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENTS
+  for name in plan-one plan-two; do
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="$name-corrected" "$LEMURS" pr "$name" --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Switched to delivery branch' || return 1
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    assert_equals "$(cat feature.txt)" "$name-corrected" || return 1
+    if [ "$name" = plan-one ]; then
+      assert_equals "$(git rev-parse "$branch_two")" "$head_two" || return 1
+      head_one=$(git rev-parse HEAD)
+    else
+      assert_equals "$(git rev-parse "$branch_one")" "$head_one" || return 1
+    fi
+  done
+  python3 - "$TEST_HOME/mock-github.json" <<'PYHEADS' || return 1
+import json, pathlib, subprocess, sys
+s = json.loads(pathlib.Path(sys.argv[1]).read_text())
+for pr in s['prs']:
+    branch = pr['headRefName']
+    local = subprocess.check_output(['git', 'rev-parse', branch], text=True).strip()
+    remote = subprocess.check_output(['git', 'ls-remote', 'origin', 'refs/heads/' + branch], text=True).split()[0]
+    assert local == remote
+    assert subprocess.check_output(['git', 'show', branch + ':feature.txt'], text=True).strip() == ('plan-one' if pr['number'] == 1 else 'plan-two') + '-corrected'
+PYHEADS
+  # A linked completed correction selects its parent's branch before publication recovery.
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort plan-one-fix-001 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(git branch --show-current)" "$branch_one" || return 1
+  # Remote drift still blocks after selecting the correct local branch.
+  git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$branch_one" "$head_two" || return 1
+  git switch -q "$branch_two" || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one --fix 2>&1); then fail 'remote drift accepted'; return 1; fi
+  assert_output_contains "$output" 'review PR changed' || return 1
+  assert_equals "$(git branch --show-current)" "$branch_one" || return 1
+  git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$branch_one" "$head_one" || return 1
+  git commit --allow-empty -qm 'unexpected local commit' || return 1
+  git switch -q "$branch_two" || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one --fix 2>&1); then fail 'unexpected target commit accepted'; return 1; fi
+  assert_output_contains "$output" 'source HEAD changed since internal approval' || return 1
+  assert_equals "$(git branch --show-current)" "$branch_one" || return 1
+)
+
+test_preparation_corrections() (
+  local LEMURS=$SOURCE_LEMURS output
+  new_repo preparation-corrections
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/sequence" MOCK_CLOVER_SEQUENCE=approve,approve,replan,approve \
+    MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_SEQUENCE=initial,corrected "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Preparation found a code defect' || return 1
+  assert_output_contains "$output" 'Author draft ready:' || return 1
+  assert_equals "$(cat feature.txt)" corrected || return 1
+  python3 - <<'PYPREP' || return 1
+import json, pathlib
+s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['stage']=='author-review' and len(s['rounds'])==1 and s['rounds'][0]['internal']
+assert s['rounds'][0]['status']=='completed'
+assert pathlib.Path('.lemurs/plans/feature/plan.md').read_text().count('[done]')==1
+PYPREP
+)
+
 run_test() {
   test_name=$1
   shift
@@ -7188,6 +7895,23 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "schema-4 automatic checkout across plans" test_automatic_checkout
+run_test "schema-4 automatic checkout safety guards" python3 "$PROJECT_DIR/tests/checkout.py"
+run_test "schema-4 preparation defects return through reviewed corrective work" test_preparation_corrections
+run_test "interactive feedback meetings and autonomous resume" test_interactive_feedback
+run_test "schema-4 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
+run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
+run_test "schema-4 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
+run_test "schema-4 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
+run_test "schema-4 automatic draft recovers lost PR responses" test_draft_delivery_recovery
+run_test "schema-4 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$SOURCE_LEMURS"
+run_test "schema-4 revision inputs checkpoint guards" python3 "$PROJECT_DIR/tests/revision_inputs.py"
+run_test "schema-4 revision inputs interactive recovery" test_revision_inputs_recovery
+run_test "schema-4 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
+run_test "schema-4 requires both reviewers and replans cannot approve code" test_schema4_approval_gate approve disagree replan
+run_test "schema-4 interrupted review reuses only matching approval" test_schema4_approval_gate interrupted
+run_test "schema-4 commit failures prevent completion" test_schema4_approval_gate commit-failure
+run_test "Clover role inherits reviewer execution and rejects mutations" test_clover_role_foundation
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names
 run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase
 run_test "coordination activation prerequisite review" test_coordination activation

@@ -33,10 +33,10 @@ PLAN_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 IDENTITY = r"[0-9a-f]{32}"
 MESSAGE_ID = r"[0-9a-f]{64}"
 HANDOFF = NAME + r"@[1-9][0-9]*"
-ADDRESS = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/(maurice|mort|julien|all)"
+ADDRESS = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/(maurice|mort|julien|clover|all)"
 REQUIREMENT = rf"({NAME})/({IDENTITY})/({PLAN_NAME})/({HANDOFF}) (spec|reviewed)"
 TASK = re.compile(r"^### (T[0-9]{3}) \[(pending|review|done|blocked)\] .+$", re.M)
-ROLES = ("maurice", "mort", "julien", "all")
+ROLES = ("maurice", "mort", "julien", "clover", "all")
 FIELDS = ("Recipient", "Contract", "Prerequisites", "Pitfalls", "Environment", "Verification limits", "Evidence")
 LIMIT = 4 * 1024 * 1024
 
@@ -257,7 +257,7 @@ def plan(root, name, path=None):
         key, separator, value = line.partition(":")
         require(separator and key not in metadata, f"invalid plan metadata: {path}")
         metadata[key] = value.strip()
-    require(metadata.get("name") == name and metadata.get("lemurs") in ("2", "3"), f"unsupported plan: {path}")
+    require(metadata.get("name") == name and metadata.get("lemurs") in ("2", "3", "4"), f"unsupported plan: {path}")
     result = {"metadata": metadata, "handoffs": {}, "tasks": {}, "path": str(path)}
     body = parts[2]
     headings = list(TASK.finditer(body))
@@ -283,7 +283,7 @@ def plan(root, name, path=None):
             require(match(ADDRESS, data["Recipient"]), f"invalid recipient for {ref}; use alias/checkout-id/plan/role")
             result["handoffs"][ref] = data
     coordinated = sections or any(task["requires"] or task["produces"] for task in result["tasks"].values())
-    require(not coordinated or metadata["lemurs"] == "3", "coordination requires lemurs schema 3; approve a Maurice revision")
+    require(not coordinated or metadata["lemurs"] in ("3", "4"), "coordination requires lemurs schema 3; approve a Maurice revision")
     producers = set()
     for task in result["tasks"].values():
         for item in task["requires"]:
@@ -313,8 +313,9 @@ def approved(root, name, value):
 def revision_safety(root, original, candidate, autonomous=False):
     name = Path(original).parent.name
     before, after = plan(root, name, Path(original)), plan(root, name, Path(candidate))
+    require((before["metadata"]["lemurs"] == "4") == (after["metadata"]["lemurs"] == "4"), "schema-4 delivery requires a new plan; legacy plans cannot be converted")
     require(not autonomous or before["metadata"]["lemurs"] == after["metadata"]["lemurs"], "adding coordination requires interactive Maurice approval")
-    require(before["metadata"]["lemurs"] != "3" or after["metadata"]["lemurs"] == "3", "coordinated plans cannot downgrade schema")
+    require(int(after["metadata"]["lemurs"]) >= int(before["metadata"]["lemurs"]), "coordinated plans cannot downgrade schema")
     for ref, data in before["handoffs"].items():
         require(after["handoffs"].get(ref) == data, f"handoff {ref} is immutable; retain it and add a new revision for material corrections, including prerequisites")
 
@@ -463,7 +464,7 @@ def handoff_body(ref, definition):
 
 def publish_handoffs(root, name, task=None, review=None):
     value = plan(root, name)
-    if value["metadata"]["lemurs"] != "3":
+    if value["metadata"]["lemurs"] == "2":
         return
     snapshot = approved(root, name, value)
     refs = value["tasks"][task]["produces"] if task else value["handoffs"]
@@ -482,6 +483,9 @@ def publish_handoffs(root, name, task=None, review=None):
             if review:
                 review_text = read(root, review).decode()
                 require(value["tasks"][task]["state"] == "done" and outcome(review_text) == "approve", "implementation handoff needs a Julien-approved task")
+                if value["metadata"]["lemurs"] == "4":
+                    from delivery import validate_set_report
+                    paths += validate_set_report(root, review_text, task)
                 paths.append(review)
                 paths += list(safe(root, f".lemurs/plans/{name}/runs").glob(f"*-{task}*.md"))
                 paths += list(safe(root, f".lemurs/plans/{name}/messages").glob("*.md"))
@@ -622,6 +626,9 @@ def ready(root, name, requirement, trail=(), retain=True):
             require(review_path.parent == other / f".lemurs/plans/{source_name}/reviews", f"review is not from the live execution: {path}")
             review_text = read(other, review_path).decode()
             require(digest(review_text.encode()) == proof["review_hash"] and outcome(review_text) == "approve" and f"- Plan: `{source_name}`" in review_text and f"- Target: `{proof['task']}`" in review_text, f"invalid Julien readiness evidence: {path}")
+            if source["metadata"]["lemurs"] == "4":
+                from delivery import validate_set_report
+                validate_set_report(other, review_text, proof["task"])
         if retain:
             with mailbox(root):
                 atomic(root, f".lemurs/plans/{name}/messages/{path.name}", encoded(item), True)
@@ -632,7 +639,7 @@ def ready(root, name, requirement, trail=(), retain=True):
 
 def check(root, name, task):
     value = plan(root, name)
-    if value["metadata"]["lemurs"] != "3":
+    if value["metadata"]["lemurs"] == "2":
         return
     approved(root, name, value)
     requirements = selected_requirements(value, task)
@@ -768,7 +775,7 @@ def main():
         with mailbox(root):
             print(publish_record(root, record))
     elif action in ("inbox", "context"):
-        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|all]")
+        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|clover|all]")
         name, role = rest[0], rest[1] if len(rest) > 1 else "all"
         require(role in ROLES, "invalid recipient role")
         for path, item in collect(root, name):
