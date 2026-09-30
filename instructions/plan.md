@@ -1,10 +1,10 @@
-# Lemurs plan format contract (schemas 2, 3, and 4)
+# Lemurs plan format contract (schemas 2, 3, 4, and 5)
 
-Plans are concise Markdown with YAML-like frontmatter. New v3 plans, including follow-ups, use `lemurs: 4`. Existing schema-2/3 plans retain their approved workflows. Schema 2 remains supported for existing independent plans. Lemurs owns the schema number and normalizes schema-2 candidates with coordination to schema 3 during interactive planning. Applying that upgrade to an active plan requires approval of the complete revision. Schemas older than 2 are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
+Plans are concise Markdown with YAML-like frontmatter. New plans, including follow-ups, use `lemurs: 5`. Existing schema-2/3 plans retain their approved workflows. Schema 2 remains supported for existing independent plans. Lemurs owns the schema number and normalizes schema-2 candidates with coordination to schema 3 during interactive planning. Applying that upgrade to an active plan requires approval of the complete revision. Schemas older than 2 are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
 
 ```markdown
 ---
-lemurs: 3
+lemurs: 5
 name: email-registration
 status: active
 task_complexity: normal
@@ -28,20 +28,35 @@ Add the first account-creation path to the mobile application.
 ## Decisions
 - Reuse the existing authentication client.
 
+## Review Commits
+
+#### C001 Add the registration service operation
+- Tasks: T001 T002
+- Verify: npm test -- auth-service
+
 ## Tasks
 
-### T001 [pending] Add the registration service operation
+### T001 [pending] Specify registration service behavior
+- TDD: tests
+- Change: Cover successful registration and expected remote errors through the public client interface.
+- Approach:
+  - Add behavioral tests, plus the unimplemented client declaration needed to exercise the missing operation.
+- Done when: Assertions fail because registration behavior is missing, rather than because tooling or imports fail.
+- Verify: Run `npm test -- auth-service` and record the intended assertion failures.
+
+### T002 [pending] Add the registration service operation
+- TDD: implementation T001
 - Change: Add the service contract and expected error mapping.
 - Approach:
   - Extend the existing authentication client contract, then connect the registration service to its result types.
-  - Preserve sign-in behavior, map expected remote failures at the service boundary, and cover success and failure paths in the service tests.
+  - Preserve sign-in behavior, map expected remote failures at the service boundary, and make the approved success and failure tests pass.
 - Done when: Success and expected failures work through the service layer.
 - Verify: Run the authentication service tests.
 ```
 
-Persistent plan statuses are `draft`, `active`, and `completed`. During a Maurice meeting only, `delete-requested` is allowed as a transient control signal after the user explicitly asks to delete the current plan; Lemurs must never retain that status. Task statuses are `pending`, `review`, `done`, and `blocked`. Mort moves successful work to `review`; schema-4 tasks require Julien and Clover approval to move to `done`, while legacy schema-2/3 tasks require Julien approval. Drafts may contain `## Open Questions`; active plans may not.
+Persistent plan statuses are `draft`, `active`, and `completed`. During a Maurice meeting only, `delete-requested` is allowed as a transient control signal after the user explicitly asks to delete the current plan; Lemurs must never retain that status. Task statuses are `pending`, `review`, `done`, and `blocked`. Mort moves successful work to `review`; schema-4/5 tasks require Julien and Clover approval to move to `done`, while legacy schema-2/3 tasks require Julien approval. Drafts may contain `## Open Questions`; active plans may not.
 
-Lemurs creates task commits after the required code approvals, including new non-ignored files, and prepares schema-4 logical review commits for delivery. Task approaches must not instruct Mort to commit; a same-commit requirement is met by leaving all required changes together in the working tree. Task `Done when` and `Verify` requirements must allow Mort and Julien to check those changes before the commit exists; defer commit-history checks such as `git log` or `git show` until after the automatic commit. A plan instruction to commit is not a blocker or a new user decision. For legacy schema-2/3 plans only, `--no-commit` disables automatic commits and leaves committing to the user.
+Lemurs creates task commits after the required code approvals, including new non-ignored files, and prepares schema-4/5 logical review commits for delivery. Task approaches must not instruct Mort to commit; a same-commit requirement is met by leaving all required changes together in the working tree. Task `Done when` and `Verify` requirements must allow Mort and Julien to check those changes before the commit exists; defer commit-history checks such as `git log` or `git show` until after the automatic commit. A plan instruction to commit is not a blocker or a new user decision. For legacy schema-2/3 plans only, `--no-commit` disables automatic commits and leaves committing to the user.
 
 Every task header must use exactly `### TNNN [pending|review|done|blocked] Title`: `NNN` is exactly three digits and `Title` is non-empty. Task headers may appear only beneath `## Tasks` and must appear in execution order. Level-three headings are reserved for task headers, so every other `###` heading is invalid; express task detail with fields, nested bullets, or lower-level headings instead.
 
@@ -128,9 +143,9 @@ Lemurs checks prerequisites before each selected task, at implementation/review 
 
 ## Schema-4 code approval
 
-Schema-4 tasks and final acceptance require both Julien and Clover to approve the same source, requirements, shared guidance, and prerequisite snapshot. Planning revision approval never completes a task. Lemurs retains reviewer identity and immutable approval evidence; corrections invalidate approvals. Schema-2/3 plans retain their legacy workflow and are not automatically converted.
+Schema-4/5 tasks and final acceptance require both Julien and Clover to approve the same source, requirements, shared guidance, and prerequisite snapshot. Planning revision approval never completes a task. Lemurs retains reviewer identity and immutable approval evidence; corrections invalidate approvals. Schema-2/3 plans retain their legacy workflow and are not automatically converted.
 
-## Schema-4 delivery target and review commits
+## Schema-4/5 delivery target and review commits
 
 The controller resolves the GitHub repository, target branch, and starting commit before planning. Show the supplied pinned target in the approval walkthrough. Configuration changes affect future plans only. Never edit delivery records or convert an existing schema-2/3 plan to schema 4.
 
@@ -147,3 +162,15 @@ Before `## Tasks`, include an ordered outline like this. Map every task exactly 
 - Tasks: T003
 - Verify: bash tests/ui.sh
 ```
+
+## Reviewed tests-first development (schema 5)
+
+New standalone and follow-up plans use schema 5. PR-feedback plans inherit their parent's schema. Schemas 2–4 retain their approved workflows; older builds reject schema 5.
+
+Every task requires exactly one inline field: `TDD: tests`, `TDD: implementation T001`, `TDD: correction T002`, or `TDD: exception` (written as `- TDD: ...`). Pair every tests task with exactly one implementation referencing it. Keep the pair adjacent in execution order, except for corrections immediately before that implementation. Map tests, implementation, and all corrections to the same Review Commits group. Completed tasks, their grouping, and their pairing remain immutable.
+
+Tests and corrections specify concrete verification commands in Verify and the intended behavioral assertion failure in Done when. Tests may add only tests and explicitly planned declarations or unimplemented stubs required to exercise behavior. Exceptions need Maurice's rationale in Approach and concrete alternative verification. Each behavior runs tests → Julien and Clover → implementation → Julien and Clover. Initial test commits are reviewed red checkpoints; logical delivery commits combine them with implementation and pass the group's verification.
+
+Incorrect approved tests require a separate correction task inserted through an approved Maurice revision. The target must be a started, unfinished implementation. Preserve unfinished production work. Corrections cannot produce handoffs. Julien verifies corrections in the supplied detached checkout of the implementation's starting commit with only approved prior corrections and the current correction delta applied. Never import unfinished production code to resolve conflicts or prerequisites.
+
+Both reviewers must approve corrections. Lemurs then marks them done with a deferred-commit owner; it neither stages nor commits. Resume the owner with corrected tests and retained evidence. Its approved implementation commit includes all deferred corrections. Unresolved owners prevent publication. --one-task stops after correction completion as well. Corrections share the owner's five-retry recovery allowance, persisted across task switches and resumes. Explicit --max-retries increases can provide more allowance; a new execution resets counters.

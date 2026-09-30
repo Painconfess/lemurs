@@ -1,0 +1,188 @@
+"""Reviewed TDD contracts and dirty correction evidence; no provider judgment claim."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+import delivery as d
+
+
+def rejected(call):
+    try:
+        call()
+    except d.Invalid:
+        return
+    raise AssertionError('unsafe TDD operation accepted')
+
+
+def task(number, kind, state='pending'):
+    return f'''### {number} [{state}] Behavior
+- TDD: {kind}
+- Change: Observe behavior.
+- Approach:
+  - Verify behavior through the public interface.
+- Done when: Assertion fails because behavior is missing.
+- Verify: `python3 check.py`
+
+'''
+
+
+def document(tasks, mapping):
+    return ('---\nlemurs: 5\nname: example\nstatus: active\n---\n\n'
+            '## Review Commits\n\n#### C001 Behavior\n- Tasks: ' + mapping +
+            '\n- Verify: python3 check.py\n\n## Tasks\n\n' + tasks)
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary)
+    subprocess.run(['git', 'init', '-q', str(root)], check=True)
+    d.git(root, 'config', 'user.name', 'Test')
+    d.git(root, 'config', 'user.email', 'test@example.invalid')
+    plan = root / '.lemurs/plans/example'
+    plan.mkdir(parents=True)
+    for name in ('instructions.md', 'knowledge.md'):
+        (root / '.lemurs' / name).write_text('guidance\n')
+    (root / '.gitignore').write_text('/.lemurs/\n')
+    (root / 'source.py').write_text('answer = 0\n')
+    d.git(root, 'add', '-A')
+    d.git(root, 'commit', '-qm', 'base')
+    base = d.git(root, 'rev-parse', 'HEAD')
+    file = plan / 'plan.md'
+    paired = task('T001', 'tests') + task('T002', 'implementation T001')
+    file.write_text(document(paired, 'T001 T002'))
+    assert d.tdd_tasks(root, file)['T002']['owner'] == 'T002'
+    for invalid in (paired.replace('implementation T001', 'implementation T099'),
+                    task('T001', 'tests'),
+                    task('T002', 'implementation T001') + task('T001', 'tests'),
+                    paired.replace('- TDD: tests\n', ''),
+                    paired + task('T003', 'correction T001')):
+        file.write_text(document(invalid, ' '.join(re.findall(r'^### (T\d+)', invalid, re.M))))
+        rejected(lambda: d.tdd_tasks(root, file))
+    file.write_text(document(paired, 'T001 T002'))
+    d.tdd_enter(root, plan, 'T001')
+    rejected(lambda: d.tdd_enter(root, plan, 'T002'))
+    def approve(task):
+        snapshot = d.approval_begin(root, plan, 'task', task, '')
+        for reviewer in d.REVIEWERS:
+            report = plan / f'{task}-{reviewer}.md'
+            report.write_text(f'# {reviewer.title()} task review\n- Plan: `example`\n- Target: `{task}`\n\n'
+                              '## Outcome\n\napprove\n\n## Feedback\n\nVerified\n\n'
+                              '## Evidence\n\nReviewed red verification: python3 -B check.py; assertion failed as intended\n\n'
+                              '## User Decision\n\nnone\n')
+            d.approval_record(root, plan, reviewer, str(report), snapshot, '')
+        return d.approval_seal(root, plan, '')
+
+    # The reviewed red checkpoint precedes production work.
+    (root / 'check.py').write_text('from source import answer\nassert answer == 1\n')
+    (root / 'old-test.bin').write_bytes(b'\x00old')
+    d.tdd_review(root, plan, 'T001')
+    approval = approve('T001')
+    d.git(root, 'add', '-A')
+    d.git(root, 'commit', '-qm', 'Reviewed red tests')
+    tests_head = d.git(root, 'rev-parse', 'HEAD')
+    d.tdd_complete(root, plan, 'T001', approval, tests_head)
+    file.write_text(document(task('T001', 'tests', 'done') + task('T002', 'implementation T001'), 'T001 T002'))
+    d.tdd_enter(root, plan, 'T002')
+    (root / 'source.py').write_text('answer = 2\n')
+    before_revision = file.read_text()
+    file.write_text(document(task('T001', 'tests', 'done') + task('T003', 'correction T002') + task('T002', 'implementation T001'), 'T001 T003 T002'))
+    d.tdd_enter(root, plan, 'T003')
+    d.git(root, 'add', 'source.py')  # Preserve an already-staged production delta too.
+    index = (root / '.git/index').read_bytes()
+    refs = d.git(root, 'show-ref')
+    (root / 'check.py').write_text('from source import answer\nassert answer == 2\n')
+    (root / 'old-test.bin').unlink()
+    (root / 'new-test.bin').write_bytes(b'\x00\xffnew')
+    (root / 'check.py').chmod(0o755)
+    d.tdd_review(root, plan, 'T003')
+    state = d.tdd_state(root, plan)
+    correction = state['tasks']['T003']
+    red = Path(correction['red']['path'])
+    assert (red / 'source.py').read_text() == 'answer = 0\n'
+    assert (root / 'source.py').read_text() == 'answer = 2\n'
+    assert (red / 'new-test.bin').read_bytes() == b'\x00\xffnew'
+    assert not (red / 'old-test.bin').exists()
+    assert (red / 'check.py').stat().st_mode & 0o111
+    checked = subprocess.run(['python3', '-B', 'check.py'], cwd=red, capture_output=True)
+    assert checked.returncode == 1 and b'AssertionError' in checked.stderr
+    assert (root / '.git/index').read_bytes() == index
+    assert d.git(root, 'show-ref') == refs
+    assert d.git(root, 'rev-parse', 'HEAD') == tests_head
+    patch = Path(correction['patch']['path'])
+    content = patch.read_bytes()
+    assert b'answer = 2' not in content.split(b'diff --git a/check.py')[0]
+    patch.chmod(0o644)
+    patch.write_bytes(content + b'tampered')
+    rejected(lambda: d.tdd_evidence(root, plan))
+    patch.write_bytes(content)
+    (red / 'source.py').write_text('answer = 2\n')
+    rejected(lambda: d.tdd_evidence(root, plan))
+    (red / 'source.py').write_text('answer = 0\n')
+    approval = approve('T003')
+    d.tdd_complete(root, plan, 'T003', approval)
+    d.tdd_complete(root, plan, 'T003', approval)  # Interrupted completion is idempotent.
+    assert d.git(root, 'rev-parse', 'HEAD') == tests_head
+    assert (root / '.git/index').read_bytes() == index
+    file.write_text(file.read_text().replace('T003 [pending]', 'T003 [done]'))
+    original = plan / 'original.md'
+    original.write_text(file.read_text())
+    file.write_text(file.read_text().replace('implementation T001', 'exception'))
+    rejected(lambda: d.tdd_revision(root, original, file))
+    file.write_text(original.read_text())
+    assert d.tdd_budget(root, plan, 'T002', 'charge', '5') == 1
+    assert d.tdd_budget(root, plan, 'T003', 'get', '5') == 1
+    assert d.tdd_budget(root, plan, 'T003', 'charge', '5') == 2
+    assert d.tdd_budget(root, plan, 'T002', 'get', '10') == 2
+    # Repeated corrections retain their own entry delta and share ownership.
+    file.write_text(file.read_text().replace('T003 T002', 'T003 T004 T002').replace('### T002', task('T004', 'correction T002') + '### T002'))
+    d.tdd_enter(root, plan, 'T004')
+    (root / 'check.py').write_text('from source import answer\nassert answer == 2, "expected two"\n')
+    d.tdd_review(root, plan, 'T004')
+    (root / 'source.py').write_text('answer = 3\n')
+    d.tdd_review(root, plan, 'T004')
+    failed = d.tdd_state(root, plan)['tasks']['T004']
+    assert failed.get('red_error') and not failed.get('red')
+    assert (root / 'source.py').read_text() == 'answer = 3\n'
+    (root / 'source.py').write_text('answer = 2\n')
+    d.tdd_review(root, plan, 'T004')
+    approval = approve('T004')
+    d.tdd_complete(root, plan, 'T004', approval)
+    file.write_text(file.read_text().replace('T004 [pending]', 'T004 [done]'))
+    d.tdd_enter(root, plan, 'T002')
+    approval = approve('T002')
+    d.git(root, 'add', '-A')
+    d.git(root, 'commit', '-qm', 'Implement with reviewed corrections')
+    head = d.git(root, 'rev-parse', 'HEAD')
+    d.tdd_complete(root, plan, 'T002', approval, head)
+    state = d.tdd_state(root, plan)
+    assert state['tasks']['T002']['corrections'] == ['T003', 'T004']
+    assert all(state['tasks'][key]['covered_by'] == head for key in ('T003', 'T004'))
+    assert d.git(root, 'rev-list', '--count', f'{tests_head}..{head}') == '1'
+    def session(operation):
+        subprocess.run([sys.executable, '-B', str(Path(d.__file__)), str(root), 'tdd-session', 'example', 'T003', operation], check=True)
+    session('begin')
+    session('retry')  # Failure retained, crash before the ordinary retry charge.
+    session('recover')
+    assert d.tdd_budget(root, plan, 'T002', 'get', '5') == 3
+    session('recover')
+    assert d.tdd_budget(root, plan, 'T003', 'get', '10') == 3
+    session('begin')
+    session('finish')
+    session('recover')
+    assert d.tdd_budget(root, plan, 'T002', 'get', '5') == 3
+    session('begin-mort')  # Interrupted task session shares the same owner.
+    session('recover')
+    assert d.tdd_budget(root, plan, 'T002', 'get', '5') == 4
+    session('begin')
+    session('retry')
+    assert d.tdd_budget(root, plan, 'T002', 'charge', '5') == 5
+    session('recover')
+    assert d.tdd_budget(root, plan, 'T003', 'get', '10') == 5
+    # Immutable approvals pin the metadata as well as patch bytes.
+    state['tasks']['T003']['start'] = base
+    d.save(root, plan / 'tdd.json', state)
+    rejected(lambda: d.tdd_evidence(root, plan))
+print('reviewed TDD contracts, dirty corrections, evidence boundaries and recovery checks passed')

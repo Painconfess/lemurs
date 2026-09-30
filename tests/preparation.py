@@ -124,4 +124,56 @@ with tempfile.TemporaryDirectory() as temporary:
     d.push_head(root, plan, value, 'draft', third)
     assert len(pushes) == 1
     assert d.load(root, plan / 'delivery.json')['pending'] is None
-print('native preparation and push recovery checks passed')
+    # Schema-5 feedback appends green logical commits without replacing published ancestry.
+    d.run = real_run
+    value = reset()
+    child = root / '.lemurs/plans/example-fix-001'
+    child.mkdir()
+    d.save(root, child / 'delivery-link.json', {'format': 1, 'parent': plan.name})
+    for name in ('feedback.json', 'classification.json'):
+        d.save(root, child / name, {'format': 1})
+    (child / 'plan.md').write_text('lemurs: 5\nstatus: completed\n## Review Commits\n'
+        '#### C002 Finish the rename\n- Tasks: T001 T002\n- Verify: test "$(cat renamed.txt)" = final\n'
+        '## Tasks\n### T001 [done] Rename\n- TDD: exception\n'
+        '### T002 [done] Finish\n- TDD: exception\n')
+    snap = d.approval_begin(root, child, 'final', 'goal', '')
+    for reviewer in d.REVIEWERS:
+        report = child / f'{reviewer}.md'
+        report.write_text(f'# {reviewer.title()} final review\n- Plan: `{child.name}`\n- Target: `goal`\n\n'
+            '## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+        d.approval_record(root, child, reviewer, str(report), snap, '')
+    value['accepted'].update(plan=child.name, approval=d.approval_seal(root, child, ''))
+    value['prs'] = {'draft': {'headRefOid': first}}
+    value['branches'] = {'draft': 'execution'}
+    for item in value['commits'][1:]:
+        item['plan'] = child.name
+    value['commits'].append(dict(value['commits'][-1]))  # Replay a physical commit only once.
+    d.store_delivery(root, plan, value)
+    prepared = Path(d.prepare_history(root, child, 'draft'))
+    compact_head = d.git(prepared, 'rev-parse', 'HEAD')
+    assert d.git(prepared, 'rev-list', '--count', first + '..HEAD') == '1'
+    assert d.git(prepared, 'rev-parse', 'HEAD^{tree}') == value['accepted']['tree']
+    history = child / 'history-review.md'
+    history.write_text('# Clover history review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n'
+                       '## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+    d.preparation_review(root, child, str(history))
+    store = d.store_delivery
+    def lost_compact(root, plan, state):
+        if state['accepted']['head'] == compact_head and state['pending'] is None:
+            raise OSError('lost compaction checkpoint')
+        store(root, plan, state)
+    d.store_delivery = lost_compact
+    try:
+        d.compact_correction(root, child, 'draft')
+    except OSError:
+        pass
+    else:
+        raise AssertionError('missing compaction interruption')
+    d.store_delivery = store
+    assert d.git(root, 'rev-parse', 'HEAD') == compact_head
+    assert d.prepare_history(root, child, 'draft') == str(prepared)
+    d.compact_correction(root, child, 'draft')
+    assert d.git(root, 'rev-parse', f'refs/lemurs/delivery/{plan.name}/{child.name}') == third
+    assert d.delivery_state(root, child)[1]['accepted']['head'] == compact_head
+    assert d.git(root, 'rev-list', '--count', first + '..HEAD') == '1'
+print('native preparation, reviewed TDD append-only corrections, and recovery checks passed')
