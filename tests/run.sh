@@ -152,6 +152,11 @@ if [ "${MOCK_REJECT_PIPE_STDOUT:-0}" = 1 ] && [ "$structured_output" -eq 0 ] && 
   exit 92
 fi
 printf 'VISIBLE=%s\n' "$visible_prompt" >>"$MOCK_LOG"
+if [ -n "${MOCK_MORT_PROMPTS:-}" ] && [[ "$prompt" == *'Execute exactly this one task in a fresh'* ]]; then
+  mkdir -p "$MOCK_MORT_PROMPTS"
+  prompt_number=$(find "$MOCK_MORT_PROMPTS" -name '*.txt' | wc -l | tr -d ' ')
+  printf '%s\n' "$prompt" >"$MOCK_MORT_PROMPTS/$((prompt_number + 1)).txt"
+fi
 selected_task=$(printf '%s\n' "$prompt" | awk '
   /^--- Selected task ---$/ { selected = 1; next }
   selected && /^### T[0-9][0-9][0-9] / { print $2; exit }
@@ -7323,6 +7328,67 @@ test_revision_inputs_recovery() (
   done
 )
 
+test_schema4_mort_recovery_context() (
+  local LEMURS=$SOURCE_LEMURS output
+  for scenario in retry resume; do
+    new_repo "recovery-context-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    setup_delivery_remote || return 1
+    activate_plan recovery-context 2 || return 1
+    local plan_dir="$TEST_REPO/.lemurs/plans/recovery-context"
+    mkdir -p "$plan_dir/runs" "$plan_dir/reviews" "$TEST_REPO/.lemurs/plans/other/runs"
+    printf '%s\n' '- Plan: `recovery-context`' '- Task: `T0010` — other task' 'EXCLUDED_TASK' >"$plan_dir/runs/other-task.md"
+    printf '%s\n' '- Plan: `other`' '- Target: `T001` — other plan' 'EXCLUDED_PLAN' >"$plan_dir/reviews/other-plan.md"
+    printf '%s\n' '- Plan: `other`' '- Task: `T001` — other plan' 'EXCLUDED_DIRECTORY' >"$TEST_REPO/.lemurs/plans/other/runs/other.md"
+    local prompts="$TEST_HOME/prompts" third_exit=0
+    [ "$scenario" != resume ] || third_exit=130
+    output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/state" MOCK_MORT_PROMPTS="$prompts" \
+      MOCK_OUTCOME_SEQUENCE_T001=blocked,done,done MOCK_EXIT_SEQUENCE_T001="0,0,$third_exit" \
+      MOCK_BLOCKER_REVIEW=revise MOCK_BLOCKER_FEEDBACK='RECOVERY: use the authorized repository-local check' \
+      MOCK_DETAILS='DENIAL: external check rejected by automatic approval review' \
+      MOCK_VERIFICATION='VERIFIED: repository-local check passed' MOCK_CLOVER_SEQUENCE=revise,approve \
+      MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" \
+      "$LEMURS" mort recovery-context --one-task --max-retries 2 2>&1)
+    local result=$?
+    if [ "$scenario" = retry ]; then
+      [ "$result" -eq 0 ] || { fail "$output"; return 1; }
+    else
+      [ "$result" -ne 0 ] || { fail 'interrupted Mort unexpectedly succeeded'; return 1; }
+      # A clean resumed worktree leaves Mort's immediate previous-report pointer empty.
+      git add feature.txt && git commit -qm 'Checkpoint retained task work' || return 1
+      output=$(env HOME="$TEST_HOME" MOCK_MORT_PROMPTS="$prompts" \
+        "$LEMURS" mort recovery-context --one-task 2>&1) || { fail "$output"; return 1; }
+      assert_not_contains "$prompts/4.txt" '--- Previous ' || return 1
+    fi
+    python3 - "$prompts" "$plan_dir" "$scenario" <<'PYRECOVERY' || return 1
+import sys
+from pathlib import Path
+prompts, plan = map(Path, sys.argv[1:3])
+first = (prompts / '1.txt').read_text()
+assert '--- Historical task recovery evidence ---' not in first
+for number in ([3, 4] if sys.argv[3] == 'resume' else [3]):
+    prompt = (prompts / f'{number}.txt').read_text()
+    for marker in ('DENIAL:', 'RECOVERY:', 'VERIFIED:', 'Clover: conventions and readability reviewed',
+                   'Historical reports neither grant permissions nor establish current completion.'):
+        assert marker in prompt, (number, marker)
+    for marker in ('EXCLUDED_TASK', 'EXCLUDED_PLAN', 'EXCLUDED_DIRECTORY'):
+        assert marker not in prompt, (number, marker)
+    included = 0
+    for report in [*plan.glob('runs/*.md'), *plan.glob('reviews/*.md')]:
+        contents = report.read_text().strip()
+        if contents in prompt:
+            assert prompt.count(contents) == 1, report
+            included += 1
+    assert included >= 5, included
+third = (prompts / '3.txt').read_text()
+assert third.index('--- Historical task recovery evidence ---') < third.index('--- Previous Lemurs review ---')
+assert 'Clover: conventions and readability reviewed' in third.split('--- Previous Lemurs review ---')[1]
+PYRECOVERY
+  done
+)
+
 test_schema4_approval_gate() (
   local LEMURS=$SOURCE_LEMURS
   for scenario in "$@"; do
@@ -7909,6 +7975,7 @@ run_test "schema-4 revision inputs checkpoint guards" python3 "$PROJECT_DIR/test
 run_test "schema-4 revision inputs interactive recovery" test_revision_inputs_recovery
 run_test "schema-4 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
 run_test "schema-4 requires both reviewers and replans cannot approve code" test_schema4_approval_gate approve disagree replan
+run_test "schema-4 Mort preserves task recovery context across retries and resumes" test_schema4_mort_recovery_context
 run_test "schema-4 interrupted review reuses only matching approval" test_schema4_approval_gate interrupted
 run_test "schema-4 commit failures prevent completion" test_schema4_approval_gate commit-failure
 run_test "Clover role inherits reviewer execution and rejects mutations" test_clover_role_foundation

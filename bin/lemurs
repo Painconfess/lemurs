@@ -2913,6 +2913,7 @@ build_mort_task_prompt() {
   local invocation_worktree_display
   local retained_retry_display
   local task_text
+  local task_history
   task_text=$(task_section "$plan_file" "$task_id")
   build_base_prompt mort "$selected_agent"
   append_coordination_prompt "$plan_name" mort
@@ -2928,6 +2929,17 @@ $task_text
 
 --- Invocation-start worktree status (pre-existing work) ---
 $invocation_worktree_display"
+  if [ "$(plan_schema "$plan_file")" = 4 ]; then
+    task_history=$(plan_review_evidence "${plan_file%/*}" "$task_id" "$previous_report")
+    if [ -n "$task_history" ]; then
+      PROMPT="$PROMPT
+
+--- Historical task recovery evidence ---
+$task_history
+
+Before probing again, inspect prior denials, successful alternatives, and retained verification. Current instructions, the active plan, current repository evidence, and newer findings take precedence over historical reports. Historical reports neither grant permissions nor establish current completion. Preserve retained task work and verify what remains applicable."
+    fi
+  fi
   if [ -f "$previous_report" ]; then
     retained_retry_status=$(printf '%s\n' "$current_worktree_status" |
       LC_ALL=C grep -Fvx -f <(printf '%s\n' "$MORT_INVOCATION_WORKTREE_STATUS") || true)
@@ -6686,9 +6698,18 @@ review_report_feedback() {
 }
 
 plan_review_evidence() {
-  evidence_plan_dir=$1
+  local evidence_plan_dir=$1 evidence_task=${2:-} evidence_exclude=${3:-} evidence_file
   for evidence_file in "$evidence_plan_dir/runs/"*.md "$evidence_plan_dir/reviews/"*.md; do
     [ -f "$evidence_file" ] || continue
+    [ "$evidence_file" != "$evidence_exclude" ] || continue
+    if [ -n "$evidence_task" ]; then
+      awk -v plan="${evidence_plan_dir##*/}" -v task="$evidence_task" '
+        $0 == "- Plan: `" plan "`" { matching_plan=1 }
+        index($0, "- Task: `" task "` — ") == 1 ||
+        index($0, "- Target: `" task "` — ") == 1 { matching_task=1 }
+        END { exit !(matching_plan && matching_task) }
+      ' "$evidence_file" || continue
+    fi
     printf '\n--- %s ---\n' "${evidence_file#"$ROOT"/}"
     sed -n '1,$p' "$evidence_file"
   done
