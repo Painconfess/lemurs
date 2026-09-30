@@ -2318,7 +2318,7 @@ test_task_commit_ownership_and_path_probe_guidance() {
       MOCK_IMPLEMENT_FILE="$TEST_REPO/tracked.txt" MOCK_IMPLEMENT_DIR="$TEST_REPO/docs" \
       "$LEMURS" mort commit-guidance --autonomous --one-task >/dev/null || return 1
     assert_contains "$MOCK_LOG" 'Commit tracked.txt and docs/T001.txt together' || return 1
-    assert_contains "$MOCK_LOG" 'By default, Lemurs creates one commit per task with changes' || return 1
+    assert_contains "$MOCK_LOG" 'Lemurs creates task commits after the required code approvals' || return 1
     assert_contains "$MOCK_LOG" 'Do not block or request a user decision solely because the task instructs a commit.' || return 1
     assert_contains "$MOCK_LOG" "Task review precedes Lemurs' automatic commit." || return 1
     assert_contains "$MOCK_LOG" 'Defer commit-history checks until after Lemurs creates the commit' || return 1
