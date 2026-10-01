@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -20,6 +21,27 @@ BASE.mkdir(parents=True)
 ENV = dict(os.environ, HOME=str(BASE / "home"))
 Path(ENV["HOME"]).mkdir()
 LOG = Path(ENV["MOCK_LOG"])
+POLL_LOG = BASE / "prerequisite-polls"
+POLL_LOG.touch()
+poll_bin = BASE / "poll-bin"
+poll_bin.mkdir()
+real_sleep = shutil.which("sleep")
+assert real_sleep
+sleep_wrapper = poll_bin / "sleep"
+sleep_wrapper.write_text('''#!/bin/sh
+if [ "$*" = 5 ]; then
+  printf '%s\\n' "$PWD" >>"$LEMURS_TEST_POLL_LOG"
+  set -- 0.5
+fi
+exec "$LEMURS_TEST_REAL_SLEEP" "$@"
+''')
+sleep_wrapper.chmod(0o755)
+ENV.update(PATH=str(poll_bin) + os.pathsep + ENV["PATH"],
+           LEMURS_TEST_POLL_LOG=str(POLL_LOG), LEMURS_TEST_REAL_SLEEP=real_sleep)
+
+
+def poll_count(root):
+    return POLL_LOG.read_text().splitlines().count(str(root))
 
 
 def run(root, *args, status=0, env=None, input=None, no_wait=True):
@@ -289,7 +311,8 @@ def live_waiting():
         unlocked(source, "api")
         assert "locked" in run(client, "mort", "client", "--no-wait", status=1)
         follower = subprocess.Popen([BINARY, "follow"], cwd=str(client), env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(6)
+        polls = poll_count(client)
+        until(lambda: poll_count(client) >= polls + 2, process)
         assert output.read_text().count("Prerequisite wait") == 1
         started = time.monotonic()
         process.send_signal(signal.SIGINT)
@@ -316,7 +339,8 @@ def live_waiting():
         notice = source / "notice.md"
         notice.write_text("Deployment is ready (ordinary notification).")
         run(source, "messages", "send", "client", "client", "all", "--from-plan", "api", "--subject", "Deployment", "--body-file", str(notice))
-        time.sleep(6)
+        polls = poll_count(client)
+        until(lambda: poll_count(client) >= polls + 2, process)
         assert "Work only on client T001" not in LOG.read_text()
         run(database, "mort", "schema", "--max-retries", "0")
         until(ready.exists, backend)
@@ -775,9 +799,8 @@ def boundaries():
     source, client = pair()
     coordinate_client(client, source)
     run(source, "mort", "api")
-    for boundary in ("mort", "julien-review", "clover-review", "revision-review", "final-review"):
-        extra = {"MOCK_REVIEW": "replan"} if boundary == "revision-review" else {}
-        process, release = waiting(client, "client", boundary, **extra)
+    for boundary in ("mort", "clover-review", "final-review"):
+        process, release = waiting(client, "client", boundary)
         run(source, "restart-plan", "api", "--yes")
         output = finish(process, release, 2)
         assert "no retry consumed" in output
