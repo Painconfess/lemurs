@@ -248,6 +248,7 @@ Repository knowledge is empty. This is one bounded session; do the available wor
 {spec.get('context', '')}
 '''
     if spec['role'] == 'maurice':
+        context += '\n--- Living plan ---\n' + plan
         context += f'Living draft: {root}/.lemurs/plans/evaluation/plan.md\nCandidate preflight command: {ROOT}/bin/lemurs validate-plan evaluation\nUse that exact source-built validator; it is authorized tooling, not external project data.\nThe user has supplied the concrete report below; investigate and update only this draft as useful. No plan has been approved.\n'
     elif spec['role'] == 'team':
         context += '\n--- Team retrospective participant: maurice ---\nDiscussion mode. Read evidence.txt for the selected current execution. Return only your contribution; the controller owns all files and approvals.\n'
@@ -275,6 +276,7 @@ def live(args):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     metadata = dict(baseline=args.baseline, candidate=args.candidate,
+                    runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                     models={'codex': args.codex_model, 'claude': args.claude_model}, effort=args.effort,
                     versions={p: subprocess.check_output([p, '--version'], text=True).strip() for p in ('codex', 'claude')},
                     rubric=SCENARIOS,
