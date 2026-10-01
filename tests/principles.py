@@ -303,7 +303,7 @@ def live(args):
         before = snapshot(root)
         head = git(root, 'rev-parse', 'HEAD')
         plan_file = root / '.lemurs/plans/evaluation/plan.md'
-        owned_fields = r'^(?:lemurs|name|status|created|updated|task_complexity):.*$'
+        owned_fields = r'^(?:lemurs|name|status|created|updated):.*$'
         plan_metadata = re.findall(owned_fields, plan_file.read_text(), re.M)
         if provider == 'codex':
             command = ['codex', 'exec', '--json', '--ephemeral', '--model', args.codex_model,

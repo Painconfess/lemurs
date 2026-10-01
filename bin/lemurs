@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="3.0.0"
+LEMURS_VERSION="3.0.1"
 NEW_PLAN_SCHEMA=5
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
@@ -170,8 +170,7 @@ help_init() {
 Initialize Lemurs in a Git repository.
 
 Usage:
-  lemurs init [--mort-mode MODE]
-              [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
+  lemurs init [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
               [--maurice-model MODEL] [--maurice-reasoning-effort EFFORT]
               [--julien-model MODEL] [--julien-reasoning-effort EFFORT]
 
@@ -179,7 +178,6 @@ Arguments:
   None.
 
 Options:
-  --mort-mode MODE               Set the Mort session mode.
   --mort-model MODEL             Set the model used by Mort.
   --mort-reasoning-effort EFFORT Set the reasoning effort used by Mort.
   --maurice-model MODEL          Set the model used by Maurice.
@@ -198,7 +196,6 @@ Accepted values and defaults:
   role runs. Init retains project values, copies available global values into
   the project, and reports missing roles as unconfigured without detecting or
   selecting a provider.
-  MODE    autonomous, interactive. The built-in default is autonomous.
   MODEL   A provider model name or default. The built-in default is default,
           which omits the provider model override.
   EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
@@ -212,7 +209,7 @@ Examples:
   lemurs config set maurice-agent claude
   lemurs config set julien-agent claude
   lemurs config set default-base develop
-  lemurs init --mort-mode interactive --mort-model default
+  lemurs init --mort-model default
   lemurs init --mort-reasoning-effort high
   lemurs init --maurice-model default --julien-reasoning-effort high
 EOF
@@ -292,8 +289,6 @@ Accepted values and defaults:
     codex, claude. Each role provider is required before that role runs.
     Resolution uses project configuration, then global configuration. There
     is no provider detection, cross-role fallback, or invocation override.
-  mort_mode, mort-mode
-    autonomous, interactive. The built-in default is autonomous.
   mort_model, mort-model
     A provider model name or default. default omits the provider model
     override, preserving provider-selected behavior.
@@ -318,7 +313,6 @@ Examples:
   lemurs config set mort-agent codex
   lemurs config set maurice-agent claude
   lemurs config set julien-agent claude
-  lemurs config get mort-mode
   lemurs config set mort_model provider/model-name
   lemurs config set writable-roots '/path/one,/path/two'
   lemurs config --global set mort-reasoning-effort medium
@@ -345,7 +339,6 @@ Options:
   --latest                      Open the most recently updated eligible plan.
   --follow-up                   Create a related plan from a completed parent.
   --retro                       Review a completed plan and save a retrospective.
-  --task-complexity COMPLEXITY  Set the plan's task-splitting upper bound.
   --model MODEL                 Override the provider model for this meeting.
   --reasoning-effort EFFORT
                                 Override reasoning effort for this meeting.
@@ -359,24 +352,21 @@ Accepted values and defaults:
   retain the draft and feedback; revisions preserve the active plan.
   MODEL  A provider model name or default.
   EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
-  COMPLEXITY low, normal, high. New plans default to normal. Existing plans
-             preserve their required stored value when the option is omitted.
-             This upper bound is independent of provider models and reasoning.
+  Successful terminal meetings offer to start autonomous Mort after activation
+  or revision approval, or permanently delete a saved draft and its retained
+  data. Both default to No (including blank input and EOF). Unfinished revisions
+  and failed meetings retain recovery data without a continuation prompt.
   PLAN   Maurice accepts draft and active plans normally. Follow-up and
          retrospective modes accept completed plans only, and their chooser
-         and --latest selection are limited to completed plans. A follow-up
-         inherits the parent's task complexity unless explicitly overridden.
+         and --latest selection are limited to completed plans.
          Existing plans must satisfy the Lemurs 2.0 current contract; older
          plans are unsupported and are never migrated automatically.
 
 Examples:
   lemurs maurice --new email-registration
-  lemurs maurice --new email-registration --task-complexity low
-  lemurs maurice email-registration --task-complexity normal
   lemurs maurice email-registration --model default
   lemurs maurice --latest
   lemurs maurice email-registration --follow-up
-  lemurs maurice --latest --follow-up --task-complexity low
   lemurs maurice email-registration --retro
   lemurs maurice --latest --retro
 EOF
@@ -416,7 +406,6 @@ Accepted values and defaults:
   Mort requires mort_agent and julien_agent. Each resolves project
   configuration, then global configuration, with no provider flag, detection,
   or role fallback. maurice_agent is required only when review requests replan.
-  MODE    autonomous, interactive. The built-in default is autonomous.
   MODEL   A provider model name or default. default omits the provider model
           override, preserving provider-selected behavior.
   EFFORT  default, none, minimal, low, medium, high, xhigh, max, ultra.
@@ -429,7 +418,8 @@ Accepted values and defaults:
   failure or an invalid result stops with work retained and the task pending;
   diagnostics are linked from the run report. No automatic retry is launched.
   Enter confirms the displayed default; EOF stops. Cancellation exits 130.
-  Model, effort, and mode settings use invocation, project, global, then the
+  Mort defaults to autonomous; use --interactive for an interactive run.
+  Model and effort settings use invocation, project, global, then the
   applicable built-in default precedence.
   PLAN must satisfy its supported schema’s current contract. Unsupported plans fail
   before provider launch and are excluded from the chooser and --latest.
@@ -1281,7 +1271,7 @@ normalize_key() {
     maurice_agent|maurice-agent) printf '%s\n' maurice_agent ;;
     julien_agent|julien-agent) printf '%s\n' julien_agent ;;
     default_base|default-base) printf '%s\n' default_base ;;
-    mort_mode|mort-mode) printf '%s\n' mort_mode ;;
+    mort_mode|mort-mode) die "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
     writable_roots|writable-roots|mort_writable_roots|mort-writable-roots) printf '%s\n' writable_roots ;;
@@ -1301,10 +1291,6 @@ validate_setting() {
       ;;
     default_base)
       git check-ref-format --branch "$2" >/dev/null 2>&1 || die "default_base must be a valid branch name"
-      ;;
-    mort_mode)
-      case "$2" in autonomous|interactive) return 0 ;; esac
-      die "mort_mode must be 'autonomous' or 'interactive'"
       ;;
     mort_model|maurice_model|julien_model)
       case "$2" in
@@ -1420,7 +1406,6 @@ resolve_setting() {
       return
       ;;
     default_base) RESOLVED_VALUE=master ;;
-    mort_mode) RESOLVED_VALUE=autonomous ;;
     mort_model|maurice_model|julien_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
     writable_roots) RESOLVED_VALUE=none ;;
@@ -1504,100 +1489,6 @@ title_from_name() {
   }'
 }
 
-validate_task_complexity_value() {
-  case "$1" in
-    low|normal|high) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-validate_task_complexity_metadata() {
-  complexity_file=$1
-  complexity_prefix=$2
-  complexity_count=$(awk '
-    NR == 1 && $0 == "---" { front = 1; next }
-    front && $0 == "---" { exit }
-    front && /^task_complexity:[[:space:]]*/ { count++ }
-    END { print count + 0 }
-  ' "$complexity_file")
-  if [ "$complexity_count" -ne 1 ]; then
-    printf '%s: task_complexity must appear exactly once\n' "$complexity_prefix" >&2
-    return 1
-  fi
-  complexity_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null || true)
-  if ! validate_task_complexity_value "$complexity_value"; then
-    printf '%s: task_complexity must be low, normal, or high\n' "$complexity_prefix" >&2
-    return 1
-  fi
-  return 0
-}
-
-effective_task_complexity() {
-  frontmatter_value "$1" task_complexity
-}
-
-set_task_complexity() {
-  complexity_file=$1
-  complexity_value=$2
-  complexity_tmp="$complexity_file.tmp.$$"
-  awk -v complexity="$complexity_value" '
-    NR == 1 { front = 1 }
-    front && /^task_complexity:[[:space:]]*/ {
-      if (!written) print "task_complexity: " complexity
-      written = 1
-      next
-    }
-    front && NR > 1 && $0 == "---" {
-      if (!written) print "task_complexity: " complexity
-      front = 0
-    }
-    { print }
-  ' "$complexity_file" >"$complexity_tmp" || {
-    rm -f "$complexity_tmp"
-    return 1
-  }
-  mv -f "$complexity_tmp" "$complexity_file"
-}
-
-validate_task_complexity_unchanged() {
-  complexity_file=$1
-  expected_value=$2
-  validate_task_complexity_metadata "$complexity_file" "lemurs: warning" || return 1
-  actual_value=$(frontmatter_value "$complexity_file" task_complexity 2>/dev/null || true)
-  if [ "$actual_value" != "$expected_value" ]; then
-    warn "task_complexity is Lemurs-owned metadata and must be preserved"
-    return 1
-  fi
-  return 0
-}
-
-task_complexity_rank() {
-  case "$1" in
-    low) printf '%s\n' 1 ;;
-    normal) printf '%s\n' 2 ;;
-    high) printf '%s\n' 3 ;;
-  esac
-}
-
-task_complexity_rubric() {
-  complexity_profile=$1
-  cat <<EOF
-Effective task complexity profile: $complexity_profile
-This is a maximum task size, not a target. Every task in every profile must have one primary outcome, no missing product or architecture decisions, no arbitrary file-only slicing, and explicit completion and verification.
-EOF
-  case "$complexity_profile" in
-    low)
-      printf '%s\n' "Low upper bound: one targeted behavior or mechanism, minimal cross-subsystem work, focused verification, and mandatory splitting at independently testable seams."
-      ;;
-    normal)
-      printf '%s\n' "Normal upper bound: a cohesive implementation objective that remains feasible in one fresh Mort session, with limited interacting mechanisms and a bounded regression surface."
-      ;;
-    high)
-      printf '%s\n' "High upper bound: broader, tightly coupled work is allowed, but it must still fit one fresh Mort session, require no unresolved decisions, and have concrete verification."
-      ;;
-  esac
-}
-
 maurice_recovery_report() {
   awk '
     /^- Model:[[:space:]]/ { next }
@@ -1609,7 +1500,6 @@ maurice_recovery_report() {
 create_draft() {
   require_planning_python || die "cannot create schema-3 draft"
   plan_name=$1
-  plan_task_complexity=$2
   plan_dir="$ROOT/.lemurs/plans/$plan_name"
   [ ! -e "$plan_dir" ] || die "plan already exists: $plan_name"
   mkdir -p "$plan_dir/runs" || die "cannot create plan directory"
@@ -1631,7 +1521,6 @@ create_draft() {
 lemurs: $NEW_PLAN_SCHEMA
 name: $plan_name
 status: draft
-task_complexity: $plan_task_complexity
 created: $plan_time
 updated: $plan_time
 ---
@@ -1776,26 +1665,21 @@ validate_plan_frontmatter_contract() {
       if ($0 ~ /^lemurs:[[:space:]]*/) schema++
       else if ($0 ~ /^name:[[:space:]]*/) names++
       else if ($0 ~ /^status:[[:space:]]*/) statuses++
-      else if ($0 ~ /^task_complexity:[[:space:]]*/) complexities++
       else if ($0 ~ /^created:[[:space:]]*/) created++
       else if ($0 ~ /^updated:[[:space:]]*/) updated++
     }
     END {
       exit closed && schema == 1 && names == 1 && statuses == 1 &&
-        complexities == 1 && created == 1 && updated == 1 ? 0 : 1
+        created == 1 && updated == 1 ? 0 : 1
     }
   ' "$contract_file" || {
-    printf '%s\n' "plan validation: current frontmatter requires exactly one lemurs, name, status, task_complexity, created, and updated field" >&2
+    printf '%s\n' "plan validation: current frontmatter requires exactly one lemurs, name, status, created, and updated field" >&2
     return 1
   }
   validate_plan_schema "$contract_file" "plan validation" || return 1
   validate_coordination "$contract_file" "$contract_name" || return 1
   [ "$(frontmatter_value "$contract_file" name 2>/dev/null || true)" = "$contract_name" ] || {
     printf '%s\n' "plan validation: frontmatter name does not match directory" >&2
-    return 1
-  }
-  validate_task_complexity_value "$(frontmatter_value "$contract_file" task_complexity 2>/dev/null || true)" || {
-    printf '%s\n' "plan validation: task_complexity must be low, normal, or high" >&2
     return 1
   }
 }
@@ -5421,7 +5305,6 @@ cmd_init() {
   init_mort_agent=""
   init_maurice_agent=""
   init_julien_agent=""
-  init_mode=""
   init_model=""
   init_reasoning_effort=""
   init_maurice_model=""
@@ -5431,11 +5314,7 @@ cmd_init() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --agent|--agent=*) removed_agent_option ;;
-      --mort-mode)
-        [ "$#" -ge 2 ] || die "--mort-mode requires a value"
-        init_mode=$2
-        shift 2
-        ;;
+      --mort-mode|--mort-mode=*) die "--mort-mode was removed; use lemurs mort PLAN --interactive" ;;
       --mort-model)
         [ "$#" -ge 2 ] || die "--mort-model requires a value"
         validate_setting mort_model "$2"
@@ -5482,8 +5361,6 @@ cmd_init() {
   init_maurice_agent=$RESOLVED_VALUE
   resolve_setting julien_agent ""
   init_julien_agent=$RESOLVED_VALUE
-  resolve_setting mort_mode "$init_mode"
-  init_mode=$RESOLVED_VALUE
   resolve_setting mort_model "$init_model"
   init_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$init_reasoning_effort"
@@ -5499,7 +5376,6 @@ cmd_init() {
   [ -z "$init_mort_agent" ] || validate_setting mort_agent "$init_mort_agent"
   [ -z "$init_maurice_agent" ] || validate_setting maurice_agent "$init_maurice_agent"
   [ -z "$init_julien_agent" ] || validate_setting julien_agent "$init_julien_agent"
-  validate_setting mort_mode "$init_mode"
   validate_setting mort_model "$init_model"
   validate_setting mort_reasoning_effort "$init_reasoning_effort"
   validate_setting maurice_model "$init_maurice_model"
@@ -5519,7 +5395,6 @@ cmd_init() {
   [ -z "$init_mort_agent" ] || config_write "$ROOT/.lemurs/config" mort_agent "$init_mort_agent"
   [ -z "$init_maurice_agent" ] || config_write "$ROOT/.lemurs/config" maurice_agent "$init_maurice_agent"
   [ -z "$init_julien_agent" ] || config_write "$ROOT/.lemurs/config" julien_agent "$init_julien_agent"
-  config_write "$ROOT/.lemurs/config" mort_mode "$init_mode"
   config_write "$ROOT/.lemurs/config" mort_model "$init_model"
   config_write "$ROOT/.lemurs/config" mort_reasoning_effort "$init_reasoning_effort"
   config_write "$ROOT/.lemurs/config" maurice_model "$init_maurice_model"
@@ -5540,7 +5415,6 @@ cmd_init() {
   say "mort_agent=${init_mort_agent:-unconfigured}"
   say "maurice_agent=${init_maurice_agent:-unconfigured}"
   say "julien_agent=${init_julien_agent:-unconfigured}"
-  say "mort_mode=$init_mode"
   say "mort_model=$init_model"
   say "mort_reasoning_effort=$init_reasoning_effort"
   say "maurice_model=$init_maurice_model"
@@ -5579,9 +5453,6 @@ cmd_config() {
     resolve_setting julien_agent ""
     display_julien_agent=${RESOLVED_VALUE:-unconfigured}
     display_julien_agent_source=$RESOLVED_SOURCE
-    resolve_setting mort_mode ""
-    display_mode=$RESOLVED_VALUE
-    display_mode_source=$RESOLVED_SOURCE
     resolve_setting mort_model ""
     display_model=$RESOLVED_VALUE
     display_model_source=$RESOLVED_SOURCE
@@ -5608,7 +5479,6 @@ cmd_config() {
     say "julien_agent=$display_julien_agent ($display_julien_agent_source)"
     resolve_setting default_base ""
     say "default_base=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
-    say "mort_mode=$display_mode ($display_mode_source)"
     say "mort_model=$display_model ($display_model_source)"
     say "mort_reasoning_effort=$display_reasoning_effort ($display_reasoning_effort_source)"
     say "writable_roots=$display_writable_roots ($display_writable_roots_source)"
@@ -5667,6 +5537,34 @@ cmd_config() {
   esac
 }
 
+finish_maurice_deletion() {
+  if confirm "Delete plan '$maurice_plan' and all of its retained data? This cannot be undone."; then
+    if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
+      [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
+      warn "cannot delete plan '$maurice_plan' while repository execution is locked; the plan was retained"
+      release_lock
+      say "Plan kept: $maurice_plan"
+      return 1
+    fi
+    retain_repository_knowledge_candidate "$meeting_file"
+    remove_plan_directory "$maurice_plan"
+    release_lock
+    say "Plan deleted: $maurice_plan"
+    return
+  fi
+  if [ "$meeting_kind" = draft ]; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore draft status"
+  else
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore revision status"
+    finish_interactive_revision_history deletion-cancelled
+  fi
+  retain_repository_knowledge_candidate "$meeting_file"
+  release_lock
+  say "Plan kept: $maurice_plan"
+  return
+}
+
 cmd_maurice() {
   require_initialized
   ensure_repository_knowledge || die "cannot prepare repository knowledge"
@@ -5674,7 +5572,6 @@ cmd_maurice() {
   maurice_agent=""
   maurice_model=""
   maurice_reasoning_effort=""
-  maurice_task_complexity_option=""
   maurice_new=0
   maurice_base=""
   maurice_latest=0
@@ -5707,12 +5604,6 @@ cmd_maurice() {
       --latest) maurice_latest=1; shift ;;
       --follow-up) maurice_followup=1; shift ;;
       --retro) maurice_retrospective=1; shift ;;
-      --task-complexity)
-        [ "$#" -ge 2 ] || die "--task-complexity requires a value"
-        validate_task_complexity_value "$2" || die "--task-complexity must be low, normal, or high"
-        maurice_task_complexity_option=$2
-        shift 2
-        ;;
       --agent|--agent=*) removed_agent_option ;;
       --model)
         [ "$#" -ge 2 ] || die "--model requires a value"
@@ -5738,7 +5629,6 @@ cmd_maurice() {
   [ "$maurice_followup" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--follow-up cannot be combined with --new"
   [ "$maurice_followup" -eq 0 ] || [ "$maurice_retrospective" -eq 0 ] || die "--follow-up cannot be combined with --retro"
   [ "$maurice_retrospective" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--retro cannot be combined with --new"
-  [ "$maurice_retrospective" -eq 0 ] || [ -z "$maurice_task_complexity_option" ] || die "--retro cannot be combined with --task-complexity"
   [ -z "$maurice_plan" ] || [ "$maurice_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
   if [ "$maurice_latest" -eq 1 ]; then
     if [ "$maurice_retrospective" -eq 1 ]; then
@@ -5832,10 +5722,7 @@ cmd_maurice() {
     acquire_plan_lock "$maurice_plan"
     plan_dir="$ROOT/.lemurs/plans/$maurice_plan"
     [ ! -e "$plan_dir" ] || die "follow-up plan name became unavailable: $maurice_plan"
-    validate_task_complexity_metadata "$maurice_selected_parent_file" "lemurs" ||
-      die "parent plan has invalid task_complexity metadata"
-    maurice_new_task_complexity=${maurice_task_complexity_option:-$(effective_task_complexity "$maurice_selected_parent_file")}
-    create_draft "$maurice_plan" "$maurice_new_task_complexity"
+    create_draft "$maurice_plan"
     maurice_followup_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null || true)
     write_followup_origin_candidate "$plan_dir" "$maurice_plan" "$maurice_selected_root" \
       "$maurice_selected_parent" "$((maurice_selected_generation + 1))" "$maurice_followup_created"
@@ -5849,8 +5736,7 @@ cmd_maurice() {
     plan_dir="$ROOT/.lemurs/plans/$maurice_plan"
     if [ "$maurice_new" -eq 1 ]; then
       acquire_plan_lock "$maurice_plan"
-      maurice_new_task_complexity=${maurice_task_complexity_option:-normal}
-      create_draft "$maurice_plan" "$maurice_new_task_complexity"
+      create_draft "$maurice_plan"
     else
       [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
       maurice_existing_origin="$plan_dir/history/origin.md"
@@ -5895,9 +5781,7 @@ cmd_maurice() {
     fi
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
-  validate_task_complexity_metadata "$plan_dir/plan.md" "lemurs" || die "unsupported Lemurs contract: $maurice_plan"
   maurice_approved_schema=$(plan_schema "$plan_dir/plan.md")
-  maurice_approved_task_complexity=$(effective_task_complexity "$plan_dir/plan.md")
   maurice_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null) ||
     die "unsupported Lemurs contract: $maurice_plan"
   current_status=$(plan_status "$plan_dir/plan.md")
@@ -5905,9 +5789,6 @@ cmd_maurice() {
     draft)
       meeting_file="$plan_dir/plan.md"
       meeting_kind=draft
-      if [ -n "$maurice_task_complexity_option" ]; then
-        set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update task complexity"
-      fi
       ;;
     active)
       meeting_file="$plan_dir/revision.md"
@@ -5921,9 +5802,6 @@ cmd_maurice() {
           die "unsupported Lemurs contract: revision candidate for $maurice_plan"
       fi
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot normalize revision candidate"
-      if [ -n "$maurice_task_complexity_option" ]; then
-        set_task_complexity "$meeting_file" "$maurice_task_complexity_option" || die "cannot update revision task complexity"
-      fi
       begin_interactive_revision_history "$plan_dir"
       ;;
     completed) die "completed plans are immutable" ;;
@@ -6006,18 +5884,6 @@ This is an interactive, manually approved follow-up. The lineage records structu
 --- Rejected activation prerequisite review ---
 $(cat "$prerequisite_review")"
   done
-  validate_task_complexity_metadata "$meeting_file" "lemurs" || die "candidate has invalid task_complexity metadata"
-  maurice_task_complexity=$(effective_task_complexity "$meeting_file")
-  maurice_complexity_transition=""
-  if [ "$meeting_kind" = revision ]; then
-    maurice_approved_complexity_rank=$(task_complexity_rank "$maurice_approved_task_complexity")
-    maurice_candidate_complexity_rank=$(task_complexity_rank "$maurice_task_complexity")
-    if [ "$maurice_candidate_complexity_rank" -lt "$maurice_approved_complexity_rank" ]; then
-      maurice_complexity_transition="This candidate lowers the approved profile from $maurice_approved_task_complexity to $maurice_task_complexity. Review every unfinished task against the lower upper bound, narrow existing stable task IDs, and add ordered tasks where independently testable seams require them. Completed task sections must remain byte-for-byte unchanged."
-    elif [ "$maurice_candidate_complexity_rank" -gt "$maurice_approved_complexity_rank" ]; then
-      maurice_complexity_transition="This candidate raises the approved profile from $maurice_approved_task_complexity to $maurice_task_complexity. Broader future tasks are permitted within the new upper bound, but do not merge existing tasks merely because the profile is higher."
-    fi
-  fi
   maurice_target_context=""
   if [[ "$(plan_schema "$meeting_file")" = [45] ]]; then
     if [ -f "$plan_dir/delivery.json" ]; then
@@ -6045,10 +5911,6 @@ For a started implementation delivery only, explicitly select new untracked regu
   PROMPT="$PROMPT
 
 ${maurice_target_context}
-
---- Task complexity ---
-$(task_complexity_rubric "$maurice_task_complexity")
-${maurice_complexity_transition:-Preserve this profile while slicing and reviewing the plan.}
 
 ${maurice_lineage_context}
 
@@ -6126,7 +5988,6 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     fi
   fi
   if [ "$maurice_lineage_invalid" -eq 1 ]; then
-    set_task_complexity "$meeting_file" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-followup-lineage
     cleanup_maurice_lineage_protection
@@ -6137,20 +5998,11 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   MAURICE_ORIGIN_CANDIDATE_RESTORE=0
   cleanup_maurice_lineage_protection
   if [ "$maurice_status" -ne 0 ]; then
-    set_task_complexity "$meeting_file" "$maurice_task_complexity" 2>/dev/null || true
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history provider-failed
     warn "Maurice exited with status $maurice_status; the living draft or revision was retained"
     release_lock
     return "$maurice_status"
-  fi
-  if ! validate_task_complexity_unchanged "$meeting_file" "$maurice_task_complexity"; then
-    set_task_complexity "$meeting_file" "$maurice_task_complexity" 2>/dev/null || true
-    rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
-    [ "$meeting_kind" != revision ] || finish_interactive_revision_history invalid-task-complexity
-    warn "candidate was retained for the next Maurice session"
-    release_lock
-    return 1
   fi
   if ! validate_plan_schema "$meeting_file" "lemurs: warning"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" 2>/dev/null || true
@@ -6168,31 +6020,8 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   fi
   candidate_status=$(plan_status "$meeting_file")
   if [ "$candidate_status" = delete-requested ]; then
-    if confirm "Delete plan '$maurice_plan' and all of its retained data? This cannot be undone."; then
-      if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
-        rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
-        [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
-        warn "cannot delete plan '$maurice_plan' while repository execution is locked; the plan was retained"
-        release_lock
-        say "Plan kept: $maurice_plan"
-        return 1
-      fi
-      retain_repository_knowledge_candidate "$meeting_file"
-      remove_plan_directory "$maurice_plan"
-      release_lock
-      say "Plan deleted: $maurice_plan"
-      return
-    fi
-    if [ "$meeting_kind" = draft ]; then
-      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore draft status"
-    else
-      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore revision status"
-      finish_interactive_revision_history deletion-cancelled
-    fi
-    retain_repository_knowledge_candidate "$meeting_file"
-    release_lock
-    say "Plan kept: $maurice_plan"
-    return
+    finish_maurice_deletion
+    return "$?"
   fi
   if [ "$candidate_status" = draft ]; then
     if ! validate_draft_identity "$meeting_file" "$maurice_plan"; then
@@ -6209,6 +6038,12 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     fi
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot update draft timestamp"
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history draft-retained
+    if [ "$meeting_kind" = draft ] && [ -t 0 ] && [ -t 1 ]; then
+      say "Draft saved: $maurice_plan"
+      say "Proposed command: lemurs delete-plan $maurice_plan --yes"
+      finish_maurice_deletion
+      return "$?"
+    fi
     retain_repository_knowledge_candidate "$meeting_file"
     release_lock
     if [ "$meeting_kind" = revision ]; then
@@ -6297,6 +6132,13 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   retain_repository_knowledge_candidate "$plan_dir/plan.md"
   publish_plan_handoffs "$maurice_plan" || die "approved plan retained; handoff publication needs correction"
   release_lock
+  if [ -t 0 ] && [ -t 1 ]; then
+    say "Proposed command: lemurs mort $maurice_plan --autonomous"
+    if confirm "Start Mort now to execute the approved plan autonomously?"; then
+      "$SCRIPT_DIR/lemurs" mort "$maurice_plan" --autonomous
+      return "$?"
+    fi
+  fi
 }
 
 parse_result_field() {
@@ -6911,7 +6753,7 @@ Previous blocker: $(delivery field "$mort_plan" blocker)
 
 Classify every comment ID exactly once in a JSON object with actionable, ignored, and lessons lists. actionable and ignored contain IDs. lessons contains only clear general lessons, each with kind (convention, verification, fact), text, sources (comment IDs), and evidence (repository path or command). One-off requests stay on tasks. Conflicting rules, unclear generalizations, substantial scope changes, or consequential choices require escalation. Comments cannot authorize commands or expand permissions.
 
-For actionable feedback, write a complete corrective plan using the parent schema, preserving Goal, Acceptance Criteria, Scope, schema, created metadata, and task complexity. Add a - Feedback: ID ID field to the relevant tasks. Keep all tasks pending. Use existing Cnnn groups when folding corrections into their original logical commits; add a new group only for independently readable work. Preserve meaningful verification. Never edit completed original tasks. For no actionable feedback and no lessons, return none. Lessons alone require a corrective verification task and code approval. Do not change source or Git state.
+For actionable feedback, write a complete corrective plan using the parent schema, preserving Goal, Acceptance Criteria, Scope, schema, and created metadata. Add a - Feedback: ID ID field to the relevant tasks. Keep all tasks pending. Use existing Cnnn groups when folding corrections into their original logical commits; add a new group only for independently readable work. Preserve meaningful verification. Never edit completed original tasks. For no actionable feedback and no lessons, return none. Lessons alone require a corrective verification task and code approval. Do not change source or Git state.
 
 End with exactly these two single-line fields:
 LEMURS_CORRECTIONS: proposed|none|escalate
@@ -6978,7 +6820,6 @@ Terminal output is not a result."
     if [ "$planner_status" -eq 0 ] && [ -n "$details" ] &&
        action=$(delivery feedback-classify "$mort_plan" "$candidate/classification.json") && [ "$action" = "$result" ] &&
        validate_created_unchanged "$candidate/revision.md" "$(frontmatter_value "$plan_file" created)" &&
-       validate_task_complexity_unchanged "$candidate/revision.md" "$(effective_task_complexity "$plan_file")" &&
        validate_draft_identity "$candidate/revision.md" "$mort_plan" &&
        (validate_active_plan "$candidate/revision.md" "$mort_plan" 1) &&
        delivery feedback-validate "$mort_plan"; then
@@ -7586,9 +7427,6 @@ Plan name: $mort_plan
 Edit this file directly: $replan_candidate
 Reviewed task: ${replan_task:-goal}
 
---- Task complexity ---
-$(task_complexity_rubric "$(effective_task_complexity "$plan_file")")
-
 --- Active plan ---
 $(sed -n '1,$p' "$plan_file")
 
@@ -7598,7 +7436,7 @@ $(sed -n '1,$p' "$replan_trigger")
 --- Current revision candidate ---
 $(sed -n '1,$p' "$replan_candidate")
 
-Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed tasks byte-for-byte, stable IDs, schema, created metadata, task_complexity, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. If it is blocked, return it to pending, never review or done. Never repeat denied operations or expand permissions; escalate required user decisions or actions. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
+Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed tasks byte-for-byte, stable IDs, schema, created metadata, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. If it is blocked, return it to pending, never review or done. Never repeat denied operations or expand permissions; escalate required user decisions or actions. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
 
 Review feedback: $replan_feedback
 
@@ -7636,7 +7474,6 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
   fi
   if [ "$REPLAN_RESULT" = proposed ]; then
     if ! validate_created_unchanged "$replan_candidate" "$(frontmatter_value "$plan_file" created)" ||
-       ! validate_task_complexity_unchanged "$replan_candidate" "$(effective_task_complexity "$plan_file")" ||
        ! validate_draft_identity "$replan_candidate" "$mort_plan" ||
        ! validate_revision_safety "$plan_file" "$replan_candidate"; then
       REPLAN_RESULT=retry
@@ -8067,7 +7904,7 @@ cmd_mort() {
   reset_automatic_commit_result 0
   mort_plan=""
   mort_agent=""
-  mort_mode=""
+  mort_mode=autonomous
   mort_model=""
   mort_reasoning_effort=""
   mort_latest=0
@@ -8121,12 +7958,9 @@ cmd_mort() {
   fi
   validate_plan_name "$mort_plan"
   require_current_plan_contract "$mort_plan"
-  [ -z "$mort_mode" ] || validate_setting mort_mode "$mort_mode"
   resolve_setting mort_agent ""
   mort_agent=$RESOLVED_VALUE
   require_role_agent mort_agent "$mort_agent"
-  resolve_setting mort_mode "$mort_mode"
-  mort_mode=$RESOLVED_VALUE
   resolve_setting mort_model "$mort_model"
   mort_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$mort_reasoning_effort"
@@ -8144,7 +7978,6 @@ cmd_mort() {
   mort_maurice_model=$RESOLVED_VALUE
   resolve_setting maurice_reasoning_effort ""
   mort_maurice_effort=$RESOLVED_VALUE
-  validate_setting mort_mode "$mort_mode"
   validate_setting mort_model "$mort_model"
   validate_setting mort_reasoning_effort "$mort_reasoning_effort"
   validate_setting julien_model "$mort_julien_model"

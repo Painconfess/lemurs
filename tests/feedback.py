@@ -157,7 +157,7 @@ Keep the feature readable.
     assert not d.delivery_state(root, plan)[1]['rounds']
     (collision / 'plan.md').unlink(); collision.rmdir()
     child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
-    assert 'task_complexity: low' in (child / 'plan.md').read_text()
+    assert 'task_complexity:' not in (child / 'plan.md').read_text()
     assert ('lemurs: 5' if sys.argv[1:] == ['5'] else 'lemurs: 4') in (child / 'plan.md').read_text()
     assert d.feedback_begin(root, plan) == child.name
     d.feedback_meeting(root, child, 'start')

@@ -743,8 +743,8 @@ EOF
 lemurs: $supplied_schema
 name: $plan_name
 status: active
-$plan_task_complexity_line
-created: $plan_created
+${plan_task_complexity_line:+$plan_task_complexity_line
+}created: $plan_created
 updated: 2026-07-17T10:30:00Z
 ---
 
@@ -868,29 +868,6 @@ PYGROUP
       mutate_created)
         sed 's/^created: .*/created: 2000-01-01T00:00:00Z/' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
-        ;;
-      mutate_task_complexity)
-        sed 's/^task_complexity: .*/task_complexity: extreme/' "$plan_file" >"$plan_file.tmp"
-        mv -f "$plan_file.tmp" "$plan_file"
-        ;;
-      lower_profile)
-        sed -e 's/^status: .*/status: active/' \
-          -e 's/### T002 \[pending\] Finish remaining work/### T002 [pending] Finish the targeted mechanism/' \
-          -e 's/- Change: Implement remaining behavior\./- Change: Implement only the targeted mechanism./' \
-          -e 's/- Done when: Remaining behavior works\./- Done when: The targeted mechanism works./' \
-          -e 's/- Verify: Run focused tests\./- Verify: Run the mechanism-focused tests./' \
-          "$plan_file" >"$plan_file.tmp"
-        cat >>"$plan_file.tmp" <<'EOF'
-
-### T003 [pending] Verify the independent integration seam
-- Change: Cover the separately testable integration behavior.
-- Approach:
-  - Exercise the integration boundary independently while preserving the narrowed mechanism.
-- Done when: The integration seam behaves as specified.
-- Verify: Run the focused integration tests.
-EOF
-        mv -f "$plan_file.tmp" "$plan_file"
-        enrich_unfinished_approaches "$plan_file"
         ;;
       request_delete)
         sed 's/^status: .*/status: delete-requested/' "$plan_file" >"$plan_file.tmp"
@@ -1692,7 +1669,7 @@ test_command_specific_help() {
         ;;
       init)
         help_purpose="Initialize Lemurs in a Git repository."
-        help_usage="lemurs init [--mort-mode MODE]"
+        help_usage="lemurs init [--mort-model MODEL]"
         ;;
       config)
         help_purpose="Show, get, or set Lemurs configuration."
@@ -1790,8 +1767,8 @@ test_command_specific_help() {
   assert_output_contains "$config_help" "julien_agent, julien-agent" || return 1
   assert_output_contains "$config_help" "codex, claude" || return 1
   assert_output_contains "$config_help" "is no provider detection, cross-role fallback, or invocation override." || return 1
-  assert_output_contains "$config_help" "mort_mode, mort-mode" || return 1
-  assert_output_contains "$config_help" "autonomous, interactive" || return 1
+  assert_output_not_contains "$config_help" "mort_mode, mort-mode" || return 1
+  assert_output_not_contains "$config_help" "autonomous, interactive" || return 1
   assert_output_contains "$config_help" "mort_model, mort-model" || return 1
   assert_output_contains "$config_help" "provider model name or default" || return 1
   assert_output_contains "$config_help" "mort_reasoning_effort, mort-reasoning-effort" || return 1
@@ -1818,7 +1795,7 @@ test_install_and_upgrade() {
   assert_output_contains "$("$install_prefix/bin/lemurs" retro --help)" '/retry' || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.0.0" || return 1
+  assert_equals "$installed_version" "lemurs 3.0.1" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -1889,12 +1866,9 @@ test_init_and_config_precedence() {
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get julien-agent)" codex || return 1
   assert_contains "$TEST_REPO/.lemurs/config" "maurice_agent=claude" || return 1
   assert_contains "$TEST_REPO/.lemurs/config" "agent=codex" || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set mort-mode interactive >/dev/null || return 1
-  effective_mode=$(HOME="$TEST_HOME" "$LEMURS" config get mort_mode)
-  assert_equals "$effective_mode" interactive || return 1
   display=$(HOME="$TEST_HOME" "$LEMURS" config)
   case "$display" in
-    *"mort_agent=claude (project)"*"maurice_agent=claude (project)"*"julien_agent=codex (project)"*"mort_mode=interactive (project)"*) ;;
+    *"mort_agent=claude (project)"*"maurice_agent=claude (project)"*"julien_agent=codex (project)"*) ;;
     *) fail "effective role configuration did not report project sources"; return 1 ;;
   esac
 
@@ -3723,7 +3697,7 @@ test_current_contract_rejections_before_execution() {
     "$TEST_REPO/.lemurs/plans/schema-one-cutoff/plan.md"
   assert_unsupported_without_mutation_or_provider schema-one-cutoff maurice schema-one-cutoff || return 1
 
-  for metadata_field in created updated task_complexity; do
+  for metadata_field in created updated; do
     metadata_plan="missing-${metadata_field//_/-}"
     write_active_plan "$metadata_plan" 2026-07-17T11:00:00Z
     sed "/^$metadata_field:/d" "$TEST_REPO/.lemurs/plans/$metadata_plan/plan.md" \
@@ -4886,169 +4860,220 @@ test_created_metadata_is_immutable() {
   assert_contains "$immutable_file" "created: $immutable_created"
 }
 
-test_task_complexity_profiles_and_lifecycle() {
-  new_repo "task complexity profiles"
-  cd "$TEST_REPO" || return 1
-  init_repo || return 1
-
-  maurice_help=$(HOME="$TEST_HOME" "$LEMURS" maurice --help) || return 1
-  init_help=$(HOME="$TEST_HOME" "$LEMURS" init --help) || return 1
-  mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
-  assert_output_contains "$maurice_help" "--task-complexity COMPLEXITY" || return 1
-  assert_output_contains "$maurice_help" "--follow-up" || return 1
-  assert_output_contains "$maurice_help" "--retro" || return 1
-  assert_output_contains "$maurice_help" "completed plans only" || return 1
-  assert_output_contains "$maurice_help" "low, normal, high" || return 1
-  assert_output_contains "$maurice_help" "independent of provider models and reasoning" || return 1
-  assert_output_not_contains "$init_help" "--task-complexity" || return 1
-  assert_output_not_contains "$mort_help" "--task-complexity" || return 1
-
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --task-complexity low --new profile-low >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/profile-low/plan.md" "task_complexity: low" || return 1
-  assert_contains "$MOCK_LOG" "Effective task complexity profile: low" || return 1
-  assert_contains "$MOCK_LOG" "Low upper bound: one targeted behavior or mechanism" || return 1
-
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new profile-normal --task-complexity normal >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" "task_complexity: normal" || return 1
-  assert_contains "$MOCK_LOG" "Normal upper bound: a cohesive implementation objective" || return 1
-
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new profile-high --task-complexity high >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/profile-high/plan.md" "task_complexity: high" || return 1
-  assert_contains "$MOCK_LOG" "High upper bound: broader, tightly coupled work is allowed" || return 1
-
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new profile-default >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/profile-default/plan.md" "task_complexity: normal" || return 1
-
-  sed 's/^updated: .*/updated: 2099-01-01T00:00:00Z/' "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" >"$TEST_REPO/.lemurs/plans/profile-normal/plan.md.tmp" || return 1
-  mv -f "$TEST_REPO/.lemurs/plans/profile-normal/plan.md.tmp" "$TEST_REPO/.lemurs/plans/profile-normal/plan.md"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --task-complexity high >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/profile-normal/plan.md" "task_complexity: high" || return 1
-
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice profile-low >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/profile-low/plan.md" "task_complexity: low" || return 1
-
-  : >"$MOCK_LOG"
-  if env HOME="$TEST_HOME" "$LEMURS" maurice --new invalid-profile --task-complexity extreme >/dev/null 2>&1; then
-    fail "invalid task complexity created a plan"
-    return 1
-  fi
-  [ ! -e "$TEST_REPO/.lemurs/plans/invalid-profile" ] || fail "invalid task complexity mutated plan storage" || return 1
-  assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
-  cp "$TEST_REPO/.lemurs/plans/profile-default/plan.md" "$TEST_HOME/profile-default.before"
-  if env HOME="$TEST_HOME" "$LEMURS" maurice profile-default --task-complexity >/dev/null 2>&1; then
-    fail "missing task complexity value was accepted"
-    return 1
-  fi
-  cmp -s "$TEST_HOME/profile-default.before" "$TEST_REPO/.lemurs/plans/profile-default/plan.md" || fail "missing task complexity value changed an existing plan" || return 1
-  assert_not_contains "$MOCK_LOG" "PROVIDER=" || return 1
-
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice profile-low >/dev/null || return 1
-  profile_plan="$TEST_REPO/.lemurs/plans/profile-low/plan.md"
-  profile_revision="$TEST_REPO/.lemurs/plans/profile-low/revision.md"
-  assert_contains "$profile_plan" "status: active" || return 1
-  assert_contains "$profile_plan" "task_complexity: low" || return 1
-
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice profile-low --task-complexity normal >/dev/null || return 1
-  assert_contains "$profile_plan" "task_complexity: low" || return 1
-  assert_contains "$profile_revision" "task_complexity: normal" || return 1
-  if env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_EXIT=17 "$LEMURS" maurice --task-complexity high profile-low >/dev/null 2>&1; then
-    fail "failed Maurice profile revision unexpectedly succeeded"
-    return 1
-  fi
-  assert_contains "$profile_plan" "task_complexity: low" || return 1
-  assert_contains "$profile_revision" "task_complexity: high" || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice profile-low >/dev/null || return 1
-  assert_contains "$profile_revision" "task_complexity: high" || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice profile-low >/dev/null || return 1
-  assert_contains "$profile_plan" "task_complexity: high" || return 1
-  [ ! -e "$profile_revision" ] || fail "approved profile revision was retained" || return 1
-
-  if env HOME="$TEST_HOME" MOCK_ACTION=mutate_task_complexity "$LEMURS" maurice profile-low --task-complexity low >/dev/null 2>&1; then
-    fail "Maurice changed Lemurs-owned task complexity metadata"
-    return 1
-  fi
-  assert_contains "$profile_plan" "task_complexity: high" || return 1
-  assert_contains "$profile_revision" "task_complexity: low" || return 1
-  assert_not_contains "$profile_revision" "task_complexity: extreme" || return 1
-
-  write_active_plan invalid-active-complexity 2026-07-17T09:30:00Z
-  invalid_active="$TEST_REPO/.lemurs/plans/invalid-active-complexity/plan.md"
-  sed '/^status: active$/a\
-task_complexity: extreme' "$invalid_active" >"$invalid_active.tmp" || return 1
-  mv -f "$invalid_active.tmp" "$invalid_active"
-  if env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invalid-active-complexity --no-commit >/dev/null 2>&1; then
-    fail "Mort accepted invalid task complexity metadata"
-    return 1
-  fi
-  assert_contains "$invalid_active" "### T001 [pending]" || return 1
+maurice_terminal() {
+  TERMINAL_PROMPT='[y/N]' python3 "$PROJECT_DIR/tests/feedback-terminal.py" "$@"
 }
 
-test_task_complexity_lowering_preserves_completed_tasks() {
-  new_repo "task complexity lowering"
+test_maurice_terminal_continuations() (
+  local reply kind name output status expected count=0
+  new_repo "maurice-terminal"
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo || return 1
+  complete_plan parent || return 1
+  for kind in new resumed revision followup; do
+    for reply in yes no '' eof; do
+      count=$((count + 1))
+      name="continue-$count"
+      case "$kind" in
+        new) args=(--new "$name") ;;
+        resumed)
+          HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "$name" >/dev/null || return 1
+          args=("$name") ;;
+        revision) activate_plan "$name" || return 1; args=("$name") ;;
+        followup) name="parent-followup-$((count - 12))"; args=(parent --follow-up) ;;
+      esac
+      output=$(HOME="$TEST_HOME" MOCK_ACTION=activate TERMINAL_CHECK_MAURICE_RELEASE=1 \
+        maurice_terminal "$reply" "$LEMURS" maurice "${args[@]}" 2>&1) || { fail "$output"; return 1; }
+      assert_output_contains "$output" "Proposed command: lemurs mort $name --autonomous" || return 1
+      assert_file ".lemurs/plans/$name/history/activation.md" || return 1
+      expected=active
+      [ "$reply" != yes ] || expected=completed
+      assert_contains ".lemurs/plans/$name/plan.md" "status: $expected" || return 1
+      if [ "$kind" = revision ]; then
+        [ ! -e ".lemurs/plans/$name/revision.md" ] || return 1
+        [ -n "$(find ".lemurs/plans/$name/history" -name applied.md)" ] || return 1
+      fi
+      if [ "$kind" = followup ]; then
+        assert_file ".lemurs/plans/$name/history/origin.md" || return 1
+      fi
+    done
+  done
+
+  for kind in new resumed followup; do
+    for reply in yes no '' eof; do
+      count=$((count + 1))
+      name="draft-$count"
+      case "$kind" in
+        new) args=(--new "$name") ;;
+        resumed)
+          HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "$name" >/dev/null || return 1
+          args=("$name") ;;
+        followup)
+          # Deleting a draft makes its first-unused follow-up name reusable.
+          name="parent-followup-$((count - 21))"
+          [ "$reply" != yes ] || name=parent-followup-5
+          args=(parent --follow-up) ;;
+      esac
+      output=$(HOME="$TEST_HOME" MOCK_ACTION=save maurice_terminal "$reply" "$LEMURS" maurice "${args[@]}" 2>&1) || { fail "$output"; return 1; }
+      assert_output_contains "$output" 'Proposed command: lemurs delete-plan' || return 1
+      assert_output_contains "$output" 'all of its retained data? This cannot be undone. [y/N]' || return 1
+      if [ "$reply" = yes ]; then
+        [ ! -e ".lemurs/plans/$name" ] || { fail "draft was not deleted: $name"; return 1; }
+      else
+        assert_contains ".lemurs/plans/$name/plan.md" 'status: draft' || return 1
+      fi
+    done
+  done
+)
+
+test_maurice_terminal_schema5() (
+  local LEMURS=$TDD_LEMURS output
+  export MOCK_TDD_EXCEPTION=1
+  new_repo "maurice-terminal-schema5"
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=activate TERMINAL_CHECK_MAURICE_RELEASE=1 \
+    MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" maurice_terminal yes "$LEMURS" maurice --new current 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Proposed command: lemurs mort current --autonomous' || return 1
+  assert_contains .lemurs/plans/current/plan.md 'lemurs: 5' || return 1
+  assert_contains .lemurs/plans/current/plan.md 'status: completed' || return 1
+  assert_not_contains .lemurs/plans/current/plan.md 'task_complexity:' || return 1
+  assert_not_contains .lemurs/plans/current/history/activation.md 'task_complexity:' || return 1
+)
+
+test_maurice_terminal_recovery() (
+  local scenario output status name
+  new_repo "maurice-terminal-recovery"
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo || return 1
+  for scenario in revision failure interrupt invalid invalid-draft retrospective; do
+    name="retain-$scenario"
+    args=(MOCK_ACTION=save)
+    command=(--new "$name")
+    expected=0
+    case "$scenario" in
+      revision) activate_plan "$name" || return 1; command=("$name") ;;
+      failure) args=(MOCK_ACTION=activate MOCK_EXIT=17); expected=17 ;;
+      interrupt) args=(MOCK_ACTION=activate MOCK_EXIT=130); expected=130 ;;
+      invalid) activate_plan "$name" || return 1; command=("$name"); args=(MOCK_ACTION=approve_existing MOCK_APPROACH_DEFECT=missing); expected=1 ;;
+      invalid-draft) args=(MOCK_ACTION=mutate_created); expected=1 ;;
+      retrospective) complete_plan "$name" || return 1; command=("$name" --retro) ;;
+    esac
+    status=0
+    output=$(HOME="$TEST_HOME" maurice_terminal yes env "${args[@]}" "$LEMURS" maurice "${command[@]}" 2>&1) || status=$?
+    assert_equals "$status" "$expected" || { fail "$output"; return 1; }
+    assert_output_not_contains "$output" 'Proposed command:' || return 1
+    assert_file ".lemurs/plans/$name/plan.md" || return 1
+    if [ "$scenario" = revision ]; then
+      assert_contains ".lemurs/plans/$name/plan.md" 'status: active' || return 1
+      assert_contains ".lemurs/plans/$name/revision.md" 'status: draft' || return 1
+    fi
+  done
+  mkdir .lemurs/.lock || return 1
+  printf '%s\n' "$$" >.lemurs/.lock/pid
+  status=0
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=save maurice_terminal yes "$LEMURS" maurice --new locked-draft 2>&1) || status=$?
+  assert_equals "$status" 1 || return 1
+  assert_output_contains "$output" 'while repository execution is locked' || return 1
+  assert_contains .lemurs/plans/locked-draft/plan.md 'status: draft' || return 1
+  assert_equals "$(cat .lemurs/.lock/pid)" "$$" || return 1
+  rm .lemurs/.lock/pid && rmdir .lemurs/.lock || return 1
+
+  status=0
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_EXIT_T001=130 TERMINAL_CHECK_MAURICE_RELEASE=1 \
+    maurice_terminal yes "$LEMURS" maurice --new mort-failure 2>&1) || status=$?
+  assert_equals "$status" 1   || { fail "$output"; return 1; }
+  assert_contains .lemurs/plans/mort-failure/plan.md 'status: active' || return 1
+  assert_file .lemurs/plans/mort-failure/history/activation.md || return 1
+  [ ! -e .lemurs/.lock ] || return 1
+
+  for scenario in stdin stdout neither; do
+    status=0
+    case "$scenario" in
+      stdin) output=$(HOME="$TEST_HOME" MOCK_ACTION=activate maurice_terminal yes bash -c '"$@" >nonterminal-output; status=$?; cat nonterminal-output; exit "$status"' _ "$LEMURS" maurice --new "nonterminal-$scenario" 2>&1) || status=$? ;;
+      stdout) output=$(HOME="$TEST_HOME" MOCK_ACTION=activate maurice_terminal yes bash -c 'exec "$@" </dev/null' _ "$LEMURS" maurice --new "nonterminal-$scenario" 2>&1) || status=$? ;;
+      neither) output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "nonterminal-$scenario" </dev/null 2>&1) || status=$? ;;
+    esac
+    assert_equals "$status" 0 || { fail "$output"; return 1; }
+    assert_output_not_contains "$output" 'Proposed command:' || return 1
+    assert_file ".lemurs/plans/nonterminal-$scenario/plan.md" || return 1
+  done
+)
+
+test_removed_planning_configuration() (
+  local output option mode
+  new_repo "removed-planning-config"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  plan_dir="$TEST_REPO/.lemurs/plans/lower-complexity"
-  mkdir -p "$plan_dir/runs" "$plan_dir/history"
-  cat >"$plan_dir/plan.md" <<'EOF'
----
-lemurs: 2
-name: lower-complexity
-status: active
-task_complexity: normal
-created: 2026-07-17T10:00:00Z
-updated: 2026-07-17T10:00:00Z
----
+  assert_not_contains .lemurs/config 'mort_mode=' || return 1
+  mkdir -p "$TEST_HOME/.config/lemurs"
+  printf 'mort_mode=interactive\n' >>.lemurs/config
+  printf 'mort_mode=invalid-legacy-value\n' >"$TEST_HOME/.config/lemurs/config"
+  cp .lemurs/config "$TEST_HOME/project-before"
+  cp "$TEST_HOME/.config/lemurs/config" "$TEST_HOME/global-before"
+  output=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  assert_output_not_contains "$output" 'mort_mode=' || return 1
+  for option in 'init --mort-mode interactive' 'init --mort-mode=interactive' \
+      'config set mort-mode interactive' 'config get mort_mode' \
+      'config --global set mort_mode autonomous' 'config --global get mort-mode'; do
+    if output=$(HOME="$TEST_HOME" "$LEMURS" $option 2>&1); then fail "removed option accepted: $option"; return 1; fi
+    assert_output_contains "$output" 'use lemurs mort PLAN --interactive' || return 1
+  done
+  for mode in autonomous interactive; do
+    activate_plan "mode-$mode" || return 1
+    : >"$MOCK_LOG"
+    args=(--one-task --no-commit)
+    [ "$mode" != interactive ] || args+=(--interactive)
+    if [ "$mode" = interactive ]; then
+      output=$(send_interactive_confirmations 1 0 | HOME="$TEST_HOME" "$LEMURS" mort "mode-$mode" "${args[@]}" 2>&1) || { fail "$output"; return 1; }
+    else
+      output=$(HOME="$TEST_HOME" "$LEMURS" mort "mode-$mode" "${args[@]}" 2>&1) || { fail "$output"; return 1; }
+    fi
+    if [ "$mode" = autonomous ]; then
+      assert_contains "$MOCK_LOG" 'ARGS=exec ' || return 1
+    else
+      assert_output_contains "$output" 'interactive' || return 1
+    fi
+  done
+  cmp .lemurs/config "$TEST_HOME/project-before" || return 1
+  cmp "$TEST_HOME/.config/lemurs/config" "$TEST_HOME/global-before" || return 1
+  sed '/^mort_mode=/d' .lemurs/config >"$TEST_HOME/project-no-mode"
+  cp "$TEST_HOME/project-no-mode" .lemurs/config || return 1
+  activate_plan mode-global || return 1
+  HOME="$TEST_HOME" "$LEMURS" mort mode-global --no-commit >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  assert_not_contains .lemurs/config 'mort_mode=' || return 1
+  cmp "$TEST_HOME/.config/lemurs/config" "$TEST_HOME/global-before" || return 1
 
-# Lower complexity
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new plain-draft >/dev/null || return 1
+  assert_not_contains .lemurs/plans/plain-draft/plan.md 'task_complexity:' || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" maurice --new removed-profile --task-complexity low 2>&1); then return 1; fi
+  assert_output_contains "$output" 'unknown Maurice option: --task-complexity' || return 1
+  [ ! -e .lemurs/plans/removed-profile ] || return 1
+  assert_output_not_contains "$("$LEMURS" maurice --help)" '--task-complexity' || return 1
+)
 
-## Goal
-Finish work while preserving completed behavior.
-
-## Acceptance Criteria
-- Completed and remaining behavior is covered.
-
-## Scope
-- Includes: narrowing unfinished work.
-- Excludes: changing completed work.
-
-## Decisions
-- Preserve stable task history.
-
-## Tasks
-
-### T001 [done] Preserve immutable completed behavior
-- Change: Keep immutable completed behavior.
-- Approach:
-  - Preserve the completed behavior through the existing boundary and its focused tests.
-- Done when: Completed behavior remains.
-- Verify: Compare the completed task section.
-
-### T002 [pending] Finish remaining work
-- Change: Implement remaining behavior.
-- Approach:
-  - Narrow the remaining behavior at its independently testable mechanism.
-- Done when: Remaining behavior works.
-- Verify: Run focused tests.
-EOF
-  cp "$plan_dir/plan.md" "$plan_dir/history/activation.md" || return 1
-  awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$plan_dir/plan.md" >"$TEST_HOME/completed.before"
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=lower_profile "$LEMURS" maurice lower-complexity --task-complexity low >/dev/null || return 1
-  awk '/^### T001 / { capture=1 } /^### T002 / { exit } capture { print }' "$plan_dir/plan.md" >"$TEST_HOME/completed.after"
-  cmp -s "$TEST_HOME/completed.before" "$TEST_HOME/completed.after" || fail "lowering changed a completed task section" || return 1
-  assert_contains "$plan_dir/plan.md" "task_complexity: low" || return 1
-  assert_contains "$plan_dir/plan.md" "### T002 [pending] Finish the targeted mechanism" || return 1
-  assert_contains "$plan_dir/plan.md" "### T003 [pending] Verify the independent integration seam" || return 1
-  assert_contains "$MOCK_LOG" "Review every unfinished task against the lower upper bound" || return 1
-  assert_contains "$MOCK_LOG" "Completed task sections must remain byte-for-byte unchanged" || return 1
-
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice lower-complexity --task-complexity high >/dev/null || return 1
-  assert_contains "$plan_dir/revision.md" "task_complexity: high" || return 1
-  assert_contains "$MOCK_LOG" "do not merge existing tasks merely because the profile is higher" || return 1
-}
-
+test_legacy_complexity_is_ignored() (
+  new_repo "legacy-complexity-ignored"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan legacy 2026-07-17T10:00:00Z
+  # Legacy values have no operational meaning, including unrecognized values.
+  sed -e 's/lemurs: 2/lemurs: 3/' -e 's/task_complexity: normal/task_complexity: obsolete/' .lemurs/plans/legacy/plan.md >"$TEST_HOME/legacy"
+  cp "$TEST_HOME/legacy" .lemurs/plans/legacy/plan.md || return 1
+  chmod u+w .lemurs/plans/legacy/history/activation.md || return 1
+  cp "$TEST_HOME/legacy" .lemurs/plans/legacy/history/activation.md || return 1
+  chmod a-w .lemurs/plans/legacy/history/activation.md || return 1
+  HOME="$TEST_HOME" "$LEMURS" validate-plan legacy >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice legacy >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" validate-plan legacy --revision >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=unblock "$LEMURS" maurice legacy >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" mort legacy --no-commit >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice legacy --retro >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" restart-plan legacy --yes >/dev/null || return 1
+  assert_contains .lemurs/plans/legacy/plan.md 'task_complexity: obsolete' || return 1
+  assert_contains .lemurs/plans/legacy/plan.md 'status: active' || return 1
+)
 
 test_list_plans_order_filters_and_errors() {
   new_repo "list-plans"
@@ -6569,12 +6594,11 @@ test_retrospective_immutability_changes_and_locks() {
   [ ! -e "$TEST_REPO/.lemurs/.locks/plans/locked-retro" ] || fail "retrospective retained plan lock" || return 1
 }
 
-test_maurice_followup_selection_complexity_and_prompt() {
+test_maurice_followup_selection_and_prompt() {
   new_repo "maurice-followup-selection"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new follow-root \
-    --task-complexity high >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new follow-root >/dev/null || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort follow-root --autonomous --no-commit >/dev/null || return 1
   activate_plan active-parent || return 1
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new follow-root-followup-1 >/dev/null || return 1
@@ -6586,7 +6610,7 @@ test_maurice_followup_selection_complexity_and_prompt() {
   child_dir="$TEST_REPO/.lemurs/plans/follow-root-followup-2"
   assert_contains "$MOCK_LOG" 'validate-plan follow-root-followup-2' || return 1
   assert_contains "$child_dir/plan.md" 'status: draft' || return 1
-  assert_contains "$child_dir/plan.md" 'task_complexity: high' || return 1
+  assert_not_contains "$child_dir/plan.md" 'task_complexity:' || return 1
   assert_contains "$child_dir/history/origin-candidate.md" 'root_plan: follow-root' || return 1
   assert_contains "$child_dir/history/origin-candidate.md" 'parent_plan: follow-root' || return 1
   assert_contains "$child_dir/history/origin-candidate.md" 'generation: 1' || return 1
@@ -6615,9 +6639,8 @@ test_maurice_followup_selection_complexity_and_prompt() {
   sed 's/^updated: .*/updated: 2099-12-31T23:59:59Z/' "$TEST_REPO/.lemurs/plans/latest-parent/plan.md" \
     >"$TEST_REPO/.lemurs/plans/latest-parent/plan.md.tmp" || return 1
   mv -f "$TEST_REPO/.lemurs/plans/latest-parent/plan.md.tmp" "$TEST_REPO/.lemurs/plans/latest-parent/plan.md"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --follow-up \
-    --task-complexity low >/dev/null || return 1
-  assert_contains "$TEST_REPO/.lemurs/plans/latest-parent-followup-1/plan.md" 'task_complexity: low' || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --follow-up >/dev/null || return 1
+  assert_not_contains "$TEST_REPO/.lemurs/plans/latest-parent-followup-1/plan.md" 'task_complexity:' || return 1
 
   if command -v script >/dev/null 2>&1; then
     case "$(uname -s)" in
@@ -7846,7 +7869,7 @@ test_feedback_delivery() (
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
   LEMURS="$beta_prefix/bin/lemurs"
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.0.0' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.0.1' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   prepare_commit_repo || return 1
@@ -8102,6 +8125,11 @@ test_principles() (
   test_install_and_upgrade
 )
 
+run_test "Maurice terminal continuations default to No and execute confirmed actions" test_maurice_terminal_continuations
+run_test "Maurice terminal schema 5 continues through autonomous delivery" test_maurice_terminal_schema5
+run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
+run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration
+run_test "legacy task complexity is ignored throughout plan lifecycle" test_legacy_complexity_is_ignored
 run_test "principles installation ordering and every role prompt" test_principles
 run_test "reviewed TDD published feedback appends verified logical commits" test_feedback_delivery 5
 run_test "reviewed TDD feedback inherits the parent schema" python3 "$PROJECT_DIR/tests/feedback.py" 5
@@ -8202,8 +8230,6 @@ run_test "Mort resumes retained commit-enabled retry and blocker work" test_mort
 run_test "Mort automatic commits retain non-attempts and survive Git failures" test_mort_commit_nonattempts_and_failures
 run_test "--latest uses updated timestamps" test_latest_uses_updated_time
 run_test "created metadata is initialized and remains immutable" test_created_metadata_is_immutable
-run_test "Maurice task-complexity profiles validate and persist through the plan lifecycle" test_task_complexity_profiles_and_lifecycle
-run_test "lowering task complexity narrows unfinished work and preserves completed tasks" test_task_complexity_lowering_preserves_completed_tasks
 run_test "plan listing orders, filters, and validates arguments" test_list_plans_order_filters_and_errors
 run_test "blockers stop execution and Maurice recovers" test_blocker_and_maurice_recovery
 run_test "autonomous blocker recovery resumes guided and replanned work" test_autonomous_blocker_recovery
@@ -8230,7 +8256,7 @@ run_test "retrospectives inventory repository friction without crossing the sele
 run_test "Mort report consumers reject missing identity, outcome, telemetry, and learnings" test_mort_report_current_contract_rejections
 run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
 run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
-run_test "Maurice follow-up selects completed parents and inherits or overrides task complexity" test_maurice_followup_selection_complexity_and_prompt
+run_test "Maurice follow-up selects completed parents with standard task sizing" test_maurice_followup_selection_and_prompt
 run_test "Maurice follow-up records siblings and causal children and resumes drafts" test_maurice_followup_lineage_activation_and_resumption
 run_test "Maurice follow-up validates retrospective evidence and protects origin metadata" test_maurice_followup_source_and_origin_protection
 run_test "promoted follow-up lineage requires current retrospective bodies" test_followup_lineage_requires_current_retrospective_contract
