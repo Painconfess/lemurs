@@ -7,7 +7,6 @@ Plans are concise Markdown with YAML-like frontmatter. New plans, including foll
 lemurs: 5
 name: email-registration
 status: active
-task_complexity: normal
 created: 2026-07-17T10:00:00Z
 updated: 2026-07-17T10:30:00Z
 ---
@@ -60,7 +59,7 @@ Lemurs creates task commits after the required code approvals, including new non
 
 Every task header must use exactly `### TNNN [pending|review|done|blocked] Title`: `NNN` is exactly three digits and `Title` is non-empty. Task headers may appear only beneath `## Tasks` and must appear in execution order. Level-three headings are reserved for task headers, so every other `###` heading is invalid; express task detail with fields, nested bullets, or lower-level headings instead.
 
-`task_complexity` is required Lemurs-owned metadata with one of three values: `low`, `normal`, or `high`. It is a per-plan upper bound on implementation-task size and is independent of provider models and reasoning effort. New plans default to `normal`. Maurice and autonomous review-driven replanning must preserve the approved value unless Lemurs has already applied a user-requested profile change to the living candidate.
+Existing `task_complexity` fields are ignored. New plans omit them.
 
 For an active plan, `revision.md` is a candidate using the approved schema and normally remains in `draft` status. Interactive Maurice may set it to `active` only after user approval in the meeting. Autonomous Maurice leaves it as `draft`; a structured Julien approval authorizes Lemurs to activate, validate, and apply it.
 
@@ -70,7 +69,7 @@ Lemurs may restart an approved active or completed plan outside a Maurice meetin
 
 Acceptance criteria describe observable behavior or preserved engineering outcomes. Scope is brief and always includes both an `Includes` and an `Excludes` item. Decisions include rationale or a “do not” constraint only when it prevents likely drift.
 
-Tasks are cohesive objectives, not file inventories or arbitrary layer splits. Each task has non-empty `Change`, `Done when`, and `Verify` items. Each accepts inline text, nested bullets, or both, for example:
+Each task has one cohesive objective feasible in one fresh Mort session, with limited interacting mechanisms and a bounded regression surface. Avoid file inventories or arbitrary layer splits. Each task has non-empty `Change`, `Done when`, and `Verify` items. Each accepts inline text, nested bullets, or both, for example:
 
 ```markdown
 - Verify:

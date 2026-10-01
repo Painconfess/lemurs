@@ -45,7 +45,7 @@ Tests and implementation tasks each have five recovery retries by default. Corre
 
 ## Upgrading to 3.0
 
-New plans use schema 5 with reviewed tests-first development. Existing schema-2/3/4 plans preserve their approved workflows. Operational workflows require plans with valid `created`, `updated`, and `task_complexity` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
+New plans use schema 5 with reviewed tests-first development. Existing schema-2/3/4 plans preserve their approved workflows. Operational workflows require plans with valid `created` and `updated` metadata, an `Approach` on every task, an activation snapshot for active and completed plans, and a completion checkpoint for completed plans. Older plans and referenced artifacts are unsupported. Lemurs provides no migration command and never rewrites them automatically; recreate any work that must continue as a new current plan.
 
 Explicitly selecting an unsupported plan for Maurice, Mort, restart, or retrospective work fails before plan mutation or provider launch. `--latest` and operational choosers ignore unsupported plans. `list-plans` identifies them as `[unsupported]`, while an explicit `delete-plan PLAN` can still remove them.
 
@@ -53,16 +53,17 @@ Explicitly selecting an unsupported plan for Maurice, Mort, restart, or retrospe
 
 ```bash
 cd path/to/git-repository
-lemurs init --mort-mode autonomous \
-  --mort-model default --mort-reasoning-effort default
+lemurs init --mort-model default --mort-reasoning-effort default
 lemurs config set mort-agent codex
 lemurs config set maurice-agent claude
 lemurs config set julien-agent claude
-lemurs maurice --new email-registration --task-complexity normal
+lemurs maurice --new email-registration
 lemurs mort email-registration
 ```
 
 `init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. It creates empty mode-`600` `.lemurs/instructions.md` and `.lemurs/knowledge.md` files when absent and never replaces either existing file. Providers are required configuration rather than `init` or command options: `mort_agent`, `maurice_agent`, and `julien_agent` each accept `codex` or `claude`. Init retains existing project values, copies available global values into the project, and finishes successfully while reporting any missing roles as `unconfigured`; it never detects a provider or borrows another role's value.
+
+Mort defaults directly to autonomous execution; use `lemurs mort PLAN --interactive` for an interactive run. Legacy project/global `mort_mode` entries are ignored without rewriting configuration files. `mort_mode`/`mort-mode` configuration commands and `init --mort-mode` are no longer supported.
 
 Autonomous Mort uses `codex exec` or `claude -p`; interactive Mort starts each task separately and asks you to confirm its outcome before Julien review. Mort and review/replanning feedback retry five times after the initial attempt by default, for six total attempts; use `--max-retries N` in either mode to change the limit, including zero. Status 130 and blocked outcomes stop immediately. All roles share project-local tooling access. Configure extra writable directories with `lemurs config set writable-roots '/absolute/one,/absolute/two'`; every provider launch receives native `--add-dir` arguments. The comma-separated list accepts absolute paths containing spaces; `none` is the default and still permits workspace writes. Filesystem roots and relative paths are rejected, and the setting cannot be global. `mort_writable_roots` and `mort-writable-roots` remain compatibility aliases. Reads prefer stored `writable_roots`, then legacy `mort_writable_roots`, without rewriting configuration. Setting either spelling atomically writes the canonical key and removes the legacy entry. Maurice considers implementation and independent verification permissions, explains missing grants, and prints the complete replacement command without applying it. Use `lemurs mort PLAN --one-task` to retain the single-task workflow. By default, each role lets its selected provider choose its model. For reasoning effort, Codex uses the selected model's advertised default while Claude Code retains its provider-configured/default behavior.
 
@@ -79,15 +80,9 @@ Existing initialized projects need no migration or new `init` run. The next Mort
 
 An absent or empty private-instructions file adds nothing to role prompts. When it is non-empty, instruction precedence is Lemurs workflow and format contracts first, applicable checked-in `AGENTS.md` and `CLAUDE.md` repository instructions second, and private guidance last. The private file cannot override higher-priority rules. Lemurs never edits it automatically, including after a retrospective recommendation, and applies no size cap or size warning; the user owns its contents and lifecycle. Interactive Maurice may edit it only after an explicit user request. If the file changes, Lemurs displays the proposed diff after the session and asks `Keep changes to .lemurs/instructions.md? [y/N]`; accepting keeps creation, modification, or deletion and protects an existing file with mode `600`, while rejecting or reaching EOF restores the prior state without discarding otherwise valid planning or retrospective output. Autonomous roles always restore private-guidance changes without confirmation.
 
-Maurice stores a per-plan task-complexity upper bound that controls how aggressively implementation work is split. New plans default to `normal`; choose `low`, `normal`, or `high` for a new or existing draft or active plan:
+Each task has one cohesive objective feasible in a fresh Mort session, with explicit approach, completion criteria, and verification. Existing `task_complexity` fields are ignored; new plans omit them. `--task-complexity` is no longer supported.
 
-```bash
-lemurs maurice --new email-registration --task-complexity low
-lemurs maurice email-registration --task-complexity normal
-lemurs maurice --latest --task-complexity high
-```
-
-`low` limits tasks to one targeted behavior or mechanism and requires splitting at independently testable seams. `normal` permits a cohesive objective with limited interacting mechanisms that fits one fresh Mort session. `high` permits broader tightly coupled work, but every task must still fit one fresh session with settled decisions and concrete verification. The value is a maximum, not a target, and is independent of Mort, Maurice, or Julien provider models and reasoning effort. Every task, including a completed task, requires at least one nested `Approach` item regardless of profile. Existing current plans preserve their required profile when the option is omitted.
+After a successful terminal meeting, Lemurs offers `lemurs mort PLAN --autonomous` for activated plans and approved revisions. It finishes validation, history, knowledge handling, and handoff publication, then releases planning locks before starting Mort. A saved draft instead offers `lemurs delete-plan PLAN --yes`, permanently deleting the draft and all retained data. Both prompts default to **No**; blank input or EOF keeps the plan. Unfinished revisions and failed or invalid meetings retain their recovery data without either prompt. Nonterminal invocations and retrospectives receive no new prompt. Investigations that find nothing to fix may end as drafts without invented implementation tasks.
 
 New Maurice drafts, including follow-ups, use plan schema 5 and require Python 3. Standalone plans need no connections or coordination declarations. Lemurs owns the schema metadata; existing schema-2 plans retain their schema unless an approved interactive revision introduces coordination. Maurice inspects relevant code, tests, configuration, instructions, documentation, and focused non-mutating checks before interrupting the user only for consequential uncertainty. Each task approach captures stable implementation intent, meaningful component or interface anchors, sequencing, compatibility and failure constraints, and testing—not line numbers or an exhaustive file list. Shared architecture belongs under `Decisions`; task-specific implementation belongs under `Approach`. Before one final approval request, Maurice walks through scope, decisions, task order, approaches, risks, and verification.
 
@@ -105,7 +100,7 @@ lemurs maurice --latest --follow-up
 lemurs maurice --follow-up
 ```
 
-`--follow-up` cannot be combined with `--new` or `--retro`. It uses `maurice_agent`, retains the normal Maurice model and reasoning-effort options, and inherits the parent's effective task-complexity profile unless `--task-complexity` overrides it. Generated names use the first-unused `ROOT-followup-N` sequence. Selecting the root creates another first-generation sibling; selecting a completed follow-up creates a causal child whose name still uses the root.
+`--follow-up` cannot be combined with `--new` or `--retro`. It uses `maurice_agent`, retains the normal Maurice model and reasoning-effort options, and uses the same task sizing guidance as other plans. Generated names use the first-unused `ROOT-followup-N` sequence. Selecting the root creates another first-generation sibling; selecting a completed follow-up creates a causal child whose name still uses the root.
 
 Follow-up ancestry is structural, not a failure verdict. Interactive Maurice receives the validated root, completed immediate parent, lineage, and selected source retrospective, but the human may approve related work beyond the parent's acceptance criteria or the root's original scope. Bug fixes, enhancements, acceptance shortfalls, and other related work therefore use the same `--follow-up` workflow rather than a separate bug-fix mode.
 
@@ -120,7 +115,7 @@ lemurs maurice email-registration --retro
 lemurs maurice --latest --retro --model default --reasoning-effort high
 ```
 
-Retrospective selection is completed-only. This mode rejects `--new` and `--task-complexity`, holds both the repository execution lock and target plan lock, and uses `maurice_agent` plus the normal Maurice model and reasoning-effort configuration and override precedence.
+Retrospective selection is completed-only. This mode rejects `--new`, holds both the repository execution lock and target plan lock, and uses `maurice_agent` plus the normal Maurice model and reasoning-effort configuration and override precedence.
 
 Maurice inspects the plan history and implementation before opening with a provisional verdict. It focuses discussion on acceptance exceptions, consequential revisions, blockers, uncertain decisions, and evidence gaps; focused checks are run only when retained evidence is missing, stale, or contradictory. It distinguishes the completion checkpoint from later Git drift and asks for explicit approval before finalizing. A draft is resumable at `.lemurs/plans/PLAN/retrospective.md`. After approval, Lemurs validates it and archives a read-only, collision-safe timestamped report under `.lemurs/plans/PLAN/retrospectives/`. A later invocation starts an independent retrospective.
 
@@ -202,7 +197,7 @@ lemurs restart-plan --latest
 lemurs restart-plan email-registration --yes
 ```
 
-Restarting always resets every task to `pending`, changes the live plan to `active`, updates its `updated` timestamp, and creates a fresh activation snapshot. It preserves the plan schema, name, `created` timestamp, task-complexity profile, approved content, and stable task IDs. An outstanding `revision.md`, retrospective draft, or other unapplied candidate is archived and is never applied by restart.
+Restarting always resets every task to `pending`, changes the live plan to `active`, updates its `updated` timestamp, and creates a fresh activation snapshot. It preserves the plan schema, name, `created` timestamp, approved content, and stable task IDs. An outstanding `revision.md`, retrospective draft, or other unapplied candidate is archived and is never applied by restart.
 
 The replaced live execution is retained read-only under `.lemurs/plans/PLAN/executions/N/`. Restarts archive executions 1, 2, 3, and so on without nesting or overwriting earlier archives. Each archive keeps the prior plan, activation and revision history, Mort reports, Julien reviews, completion evidence, retrospectives, drafts, and their relative evidence links together. The new live execution contains only the reset plan, an empty run area, its fresh activation, immutable follow-up origin when applicable, and collision-safe restart records under `history/restarts/`.
 
@@ -567,7 +562,7 @@ Material corrections, including prerequisite changes with an unchanged API, supe
 
 ## Pull request delivery
 
-Release `3.0.0` provides the complete delivery workflow on `master`, published as the annotated tag `v3.0.0`. Development PRs target `master` and must pass their exact checks before merge.
+Release `3.0.1` adds Maurice continuation prompts and removes unused task-complexity profiles and Mort-mode configuration, published as the annotated tag `v3.0.1`. Development PRs target `master` and must pass their exact checks before merge.
 
 New v3 plans pin a GitHub repository, target branch, and starting commit:
 
@@ -605,7 +600,7 @@ Use `lemurs pr PLAN --fix --interactive` to discuss submitted feedback with Maur
 
 ### Resuming beta work after upgrading
 
-Install 3.0.0 from the release checkout using `bash install.sh` (or the same `--prefix DIR` used previously). Use `lemurs --version` to confirm `lemurs 3.0.0`; if you used a beta-only prefix or shell alias, point `lemurs` at the upgraded executable. Installation does not rewrite project state.
+Install 3.0.1 from the release checkout using `bash install.sh` (or the same `--prefix DIR` used previously). Use `lemurs --version` to confirm `lemurs 3.0.1`; if you used a beta-only prefix or shell alias, point `lemurs` at the upgraded executable. Installation does not rewrite project state.
 
 Resume beta work in its existing project checkout with `lemurs mort PLAN`, `lemurs pr PLAN --fix`, or `lemurs pr PLAN --handoff` as appropriate. Preserve its `.lemurs/` directory and recorded local branches; do not copy plans, delivery records, connections, or execution locks into another checkout. No new `init` or state migration is required. Delivery format 1 remains supported. Plan schema 5 adds reviewed TDD; existing schema-4 deliveries keep their approved workflow. Plan schemas are independent of the software version. Unknown newer formats are rejected without mutation. Active v3 work is not supported by older binaries.
 

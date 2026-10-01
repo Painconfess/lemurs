@@ -1098,9 +1098,8 @@ def feedback_materialize(root, parent):
             require(found, f'original plan is missing {section}')
             sections.append(f'## {section}\n' + found[1].strip())
         group = state['groups'][0]
-        complexity = re.search(r'^task_complexity: (.+)$', original, re.M)[1]
         schema = re.search(r"^lemurs: ([45])$", original, re.M)[1]
-        text = f"---\nlemurs: {schema}\nname: {child.name}\nstatus: draft\ntask_complexity: {complexity}\ncreated: {round['created']}\nupdated: {round['created']}\n---\n\n# Corrections for {parent.name}\n\n"
+        text = f"---\nlemurs: {schema}\nname: {child.name}\nstatus: draft\ncreated: {round['created']}\nupdated: {round['created']}\n---\n\n# Corrections for {parent.name}\n\n"
         text += '\n\n'.join(sections)
         text += f"\n\n## Review Commits\n\n#### {group['id']} {group['title']}\n- Tasks: T001\n- Verify: {group['verify']}\n\n## Tasks\n\n"
         text += '### T001 [pending] Address submitted review feedback\n- Change: Address actionable feedback within the original approved scope.\n- Approach:\n  - Inspect the submitted feedback and preserve original acceptance and completed tasks.\n- Done when: Actionable feedback is corrected and both reviewers approve.\n- Verify: Run relevant focused checks.\n'

@@ -2,12 +2,14 @@
 import errno
 import os
 import pty
+from pathlib import Path
 import select
 import signal
 import sys
 import time
 
 reply, *command = sys.argv[1:]
+prompt = os.environ.get('TERMINAL_PROMPT', 'Continue autonomously with review, implementation, and publishing corrections? [y/N]').encode()
 pid, fd = pty.fork()
 if pid == 0:
     os.execvpe(command[0], command, os.environ)
@@ -32,7 +34,10 @@ while True:
     os.write(1, data)
     if b'MOCK_FEEDBACK_INTERRUPT_READY' in data:
         os.write(fd, b'\x03')
-    if not answered and b'Continue autonomously with review, implementation, and publishing corrections? [y/N]' in output:
+    if not answered and prompt in output:
+        if os.environ.get('TERMINAL_CHECK_MAURICE_RELEASE'):
+            assert not Path('.lemurs/.lock').exists()
+            assert not any(Path('.lemurs/.locks/plans').iterdir())
         os.write(fd, b'\x04' if reply == 'eof' else (reply + '\n').encode())
         answered = True
 _, status = os.waitpid(pid, 0)
