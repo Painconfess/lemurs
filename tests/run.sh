@@ -7888,7 +7888,8 @@ test_feedback_delivery() (
   if output=$(HOME="$TEST_HOME" "$stable_prefix/bin/lemurs" validate-plan feature 2>&1); then
     fail 'stable v2 accepted a schema-4 plan'; return 1
   fi
-  assert_output_contains "$output" 'lemurs schema must be 2 or 3' || { fail "$output"; return 1; }
+  # Old builds require complexity metadata and reject before checking the schema.
+  assert_output_contains "$output" 'current frontmatter requires exactly one lemurs, name, status, task_complexity, created, and updated field' || { fail "$output"; return 1; }
   local round
   for round in 1 2; do
     python3 - "$TEST_HOME/mock-github.json" "$round" <<'PYCOMMENT' || return 1

@@ -951,13 +951,13 @@ def compatibility():
     run(source, "mort", "api", "--no-commit", "--max-retries", "0", status=1, env={"MOCK_REVIEW": "revise", "MOCK_REVIEW_FEEDBACK": "The client cannot use this handoff: missing verified seed command context."})
     assert not records(source, "reviewed")
     assert "T001 [blocked]" in planfile(source, "api").read_text()
-    # The released baseline rejects schema 3 before any provider launch.
+    # The released baseline rejects new plans without complexity before provider launch.
     old = BASE / "old-lemurs"
     old.write_bytes(subprocess.check_output(["git", "show", "v2.0.4:bin/lemurs"], cwd=str(Path(__file__).resolve().parent.parent)))
     old.chmod(0o755)
     LOG.write_text("")
     result = subprocess.run([str(old), "mort", "api", "--no-commit"], cwd=str(source), env=ENV, capture_output=True, text=True)
-    assert result.returncode == 1 and "schema must be 2" in result.stderr
+    assert result.returncode == 1 and "unsupported Lemurs contract" in result.stderr, result.stderr
     assert not LOG.read_text()
 
 
