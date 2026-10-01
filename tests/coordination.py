@@ -350,10 +350,10 @@ def live_boundaries():
     source, client = pair()
     coordinate_client(client, source)
     run(source, "mort", "api")
-    for boundary in ("mort", "julien-review", "revision-review", "final-review"):
+    for boundary in ("mort", "julien-review", "clover-review", "revision-review", "final-review"):
         if "status: completed" in planfile(client, "client").read_text():
             run(client, "restart-plan", "client", "--yes")
-        extra = {"MOCK_REVIEW": "replan"} if boundary == "revision-review" else {}
+        extra = {"MOCK_REVIEW_SEQUENCE": "replan,approve", "MOCK_STATE_DIR": str(BASE / "revision-state")} if boundary == "revision-review" else {}
         implementation = client / "implementation" / boundary
         delivery = json.loads((planfile(client, "client").parent / "delivery.json").read_text())
         before = (delivery['commits'][-1]['head'] if delivery['commits'] else delivery['start']).encode() + b"\n"
@@ -378,6 +378,9 @@ def live_boundaries():
             if boundary != "mort":
                 assert "Readiness evidence changed" in output
             assert "status: completed" in planfile(client, "client").read_text()
+            if boundary == "clover-review":
+                assert "restarting code approvals (no retry consumed)" in output
+                assert LOG.read_text().count("--- Julien task review ---") >= 2
             unlocked(client, "client")
             assert subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"]) != before
         finally:
@@ -707,6 +710,7 @@ def handoffs():
     assert "--- Julien task review ---" in prompt and "--- Julien final goal review ---" in prompt
     assert original in [path.read_bytes() for path in (planfile(client, "client").parent / "messages").glob("*.md")]
     assert "status: completed" in planfile(client, "client").read_text()
+    (source / "backend-setup.md").write_text(evidence["backend-setup.md"])
     run(source, "restart-plan", "api", "--yes")
     run(client, "restart-plan", "client", "--yes")
     run(client, "mort", "client", status=2)
@@ -771,7 +775,7 @@ def boundaries():
     source, client = pair()
     coordinate_client(client, source)
     run(source, "mort", "api")
-    for boundary in ("mort", "julien-review", "revision-review", "final-review"):
+    for boundary in ("mort", "julien-review", "clover-review", "revision-review", "final-review"):
         extra = {"MOCK_REVIEW": "replan"} if boundary == "revision-review" else {}
         process, release = waiting(client, "client", boundary, **extra)
         run(source, "restart-plan", "api", "--yes")

@@ -498,6 +498,7 @@ mock_review_output() {
 
 case "$prompt" in
   *"--- Clover "*" review ---"*)
+    mock_pause clover-review
     [ -z "${MOCK_CLOVER_FILE:-}" ] || printf "mutation\n" >>"$MOCK_CLOVER_FILE"
     {
       printf 'LEMURS_REVIEW: %s\n' "$(sequence_value MOCK_CLOVER_SEQUENCE "${MOCK_CLOVER_REVIEW:-approve}")"

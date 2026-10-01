@@ -7064,7 +7064,7 @@ run_code_reviews() {
   [ "$gate_kind" != final ] || gate_target=goal
   local REVIEWER_ID REVIEWER_NAME retained_report
   local gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none
-  local candidate_rank result_rank=0
+  local candidate_rank result_rank=0 gate_coordination
   local REVIEW_EXTRA_ROOT=${REVIEW_EXTRA_ROOT:-}
   coordination_boundary "${TASK_ID:-all}" || exit 2
   REVIEW_APPROVAL_SET=""
@@ -7072,38 +7072,48 @@ run_code_reviews() {
     delivery tdd-review "$mort_plan" "$gate_target" || die "cannot prepare TDD review evidence"
     REVIEW_EXTRA_ROOT=$(delivery tdd-red-path "$mort_plan" "$gate_target") || die "cannot locate TDD red checkout"
   fi
-  REVIEW_SNAPSHOT=$(delivery approval-begin "$mort_plan" "$gate_kind" "$gate_target" "$COORDINATION_EVIDENCE") || die "cannot begin approval set"
-  for REVIEWER_ID in julien clover; do
-    role_definition "$REVIEWER_ID"
-    REVIEWER_NAME=$ROLE_NAME
-    retained_report=$(delivery approval-report "$mort_plan" "$REVIEWER_ID") || die "cannot read retained approval"
-    if [ -n "$retained_report" ]; then
-      REVIEW_RESULT=approve
-      REVIEW_FEEDBACK=$(review_report_feedback "$retained_report")
-      REVIEW_EVIDENCE=$retained_report
-      REVIEW_USER_DECISION=none
-      run_lifecycle "$REVIEWER_NAME approval reused for $gate_target: $REVIEW_SNAPSHOT"
-    else
-      run_reviewer_review "$@"
-      reset_automatic_commit_result 0
-      write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
-      delivery approval-record "$mort_plan" "$REVIEWER_ID" "$LAST_REVIEW_REPORT" "$REVIEW_SNAPSHOT" "$COORDINATION_EVIDENCE" || die "review snapshot changed; retained work requires fresh approvals"
-      retained_report=$LAST_REVIEW_REPORT
-      [ "$review_status" -ne 130 ] || return 130
-    fi
-    gate_feedback="$gate_feedback $REVIEWER_NAME: $REVIEW_FEEDBACK"
-    gate_evidence="$gate_evidence $REVIEWER_NAME: $retained_report"
-    case "$REVIEW_RESULT" in
-      approve) candidate_rank=0 ;;
-      retry) candidate_rank=1 ;;
-      revise) candidate_rank=2 ;;
-      replan) candidate_rank=3 ;;
-      escalate) candidate_rank=4; gate_decision="$REVIEWER_NAME: $REVIEW_USER_DECISION" ;;
-    esac
-    if [ "$candidate_rank" -gt "$result_rank" ]; then
-      gate_result=$REVIEW_RESULT
-      result_rank=$candidate_rank
-    fi
+  while :; do
+    gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none result_rank=0
+    gate_coordination=$COORDINATION_EVIDENCE
+    REVIEW_SNAPSHOT=$(delivery approval-begin "$mort_plan" "$gate_kind" "$gate_target" "$COORDINATION_EVIDENCE") || die "cannot begin approval set"
+    for REVIEWER_ID in julien clover; do
+      role_definition "$REVIEWER_ID"
+      REVIEWER_NAME=$ROLE_NAME
+      retained_report=$(delivery approval-report "$mort_plan" "$REVIEWER_ID") || die "cannot read retained approval"
+      if [ -n "$retained_report" ]; then
+        REVIEW_RESULT=approve
+        REVIEW_FEEDBACK=$(review_report_feedback "$retained_report")
+        REVIEW_EVIDENCE=$retained_report
+        REVIEW_USER_DECISION=none
+        run_lifecycle "$REVIEWER_NAME approval reused for $gate_target: $REVIEW_SNAPSHOT"
+      else
+        run_reviewer_review "$@"
+        if [ "$gate_coordination" != "$COORDINATION_EVIDENCE" ]; then
+          [ "$review_status" -ne 130 ] || return 130
+          run_lifecycle "Readiness evidence changed; restarting code approvals (no retry consumed)."
+          continue 2
+        fi
+        reset_automatic_commit_result 0
+        write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
+        delivery approval-record "$mort_plan" "$REVIEWER_ID" "$LAST_REVIEW_REPORT" "$REVIEW_SNAPSHOT" "$COORDINATION_EVIDENCE" || die "review snapshot changed; retained work requires fresh approvals"
+        retained_report=$LAST_REVIEW_REPORT
+        [ "$review_status" -ne 130 ] || return 130
+      fi
+      gate_feedback="$gate_feedback $REVIEWER_NAME: $REVIEW_FEEDBACK"
+      gate_evidence="$gate_evidence $REVIEWER_NAME: $retained_report"
+      case "$REVIEW_RESULT" in
+        approve) candidate_rank=0 ;;
+        retry) candidate_rank=1 ;;
+        revise) candidate_rank=2 ;;
+        replan) candidate_rank=3 ;;
+        escalate) candidate_rank=4; gate_decision="$REVIEWER_NAME: $REVIEW_USER_DECISION" ;;
+      esac
+      if [ "$candidate_rank" -gt "$result_rank" ]; then
+        gate_result=$REVIEW_RESULT
+        result_rank=$candidate_rank
+      fi
+    done
+    break
   done
   REVIEW_RESULT=$gate_result
   REVIEW_FEEDBACK=$gate_feedback
