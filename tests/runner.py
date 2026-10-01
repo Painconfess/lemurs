@@ -39,17 +39,17 @@ with tempfile.TemporaryDirectory(prefix="lemurs-runner-") as directory:
 
     check(names)
     check(names, {"TEST_SHARD_INDEX": "0", "TEST_SHARD_COUNT": "1"})
-    check(names[::4], {"TEST_SHARD_COUNT": "4"})
+    check(names[::6], {"TEST_SHARD_COUNT": "6"})
     check(names, {"TEST_SHARD_INDEX": "0"})
     selected = []
-    for index in range(4):
-        settings = {"TEST_SHARD_INDEX": str(index), "TEST_SHARD_COUNT": "4"}
-        owned = names[index::4]
+    for index in range(6):
+        settings = {"TEST_SHARD_INDEX": str(index), "TEST_SHARD_COUNT": "6"}
+        owned = names[index::6]
         selected.extend(check(owned, settings))
         check([name for name in owned if "Mort" in name],
               dict(settings, TEST_FILTER="Mort"))
         check(owned, dict(settings, RUNNER_FAIL_NAME=owned[0]), failed=1)
-        check(owned, dict(settings, RUNNER_FAIL_NAME=names[(index + 1) % 4]))
+        check(owned, dict(settings, RUNNER_FAIL_NAME=names[(index + 1) % 6]))
     assert sorted(selected) == sorted(names)  # Exhaustive and non-overlapping.
     check([name for name in names if "Mort" in name], {"TEST_FILTER": "Mort"})
     check([], {"TEST_FILTER": "no such test group"})
@@ -69,8 +69,8 @@ with tempfile.TemporaryDirectory(prefix="lemurs-runner-") as directory:
     invalid += [
         {"TEST_SHARD_COUNT": "0"},
         {"TEST_SHARD_INDEX": "1"},
-        {"TEST_SHARD_INDEX": "4", "TEST_SHARD_COUNT": "4"},
-        {"TEST_SHARD_INDEX": "5", "TEST_SHARD_COUNT": "4"},
+        {"TEST_SHARD_INDEX": "6", "TEST_SHARD_COUNT": "6"},
+        {"TEST_SHARD_INDEX": "7", "TEST_SHARD_COUNT": "6"},
     ]
     for settings in invalid:
         result = subprocess.run(
@@ -83,4 +83,4 @@ with tempfile.TemporaryDirectory(prefix="lemurs-runner-") as directory:
         assert "TEST_SHARD" in result.stderr, (settings, result.stderr)
         assert not marker.exists(), settings
 
-print(f"Verified runner assignment and accounting for {len(names)} groups across four shards")
+print(f"Verified runner assignment and accounting for {len(names)} groups across six shards")
