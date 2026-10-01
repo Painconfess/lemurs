@@ -33,7 +33,7 @@ FAIL_COUNT=0
 
 # Keep per-test HOME directories authoritative even when the caller exports an
 # XDG configuration root. Tests that exercise XDG_CONFIG_HOME set it explicitly.
-unset XDG_CONFIG_HOME
+unset XDG_CONFIG_HOME CODEX_HOME
 
 cleanup() {
   rm -rf "$TEST_TMP"
@@ -47,6 +47,10 @@ cat >"$MOCK_BIN/provider-mock" <<'MOCK'
 set -u
 
 provider=$(basename -- "$0")
+if [ "$provider" = codex ] && [ "${1:-}" = --version ]; then
+  printf 'codex-cli %s\n' "${MOCK_CODEX_VERSION:-0.134.0}"
+  exit 0
+fi
 printf 'PROVIDER=%s\n' "$provider" >>"${MOCK_LOG:?}"
 printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
 
@@ -64,6 +68,7 @@ prompt=""
 visible_prompt=""
 hidden_prompt_next=0
 hidden_prompt_option=""
+prompt_file=""
 permission_mode_next=0
 structured_output=0
 for argument in "$@"; do
@@ -74,6 +79,12 @@ for argument in "$@"; do
   if [ "$hidden_prompt_next" -eq 1 ]; then
     if [ "$hidden_prompt_option" = --append-system-prompt ]; then
       prompt=$argument
+    elif [ "$hidden_prompt_option" = --append-system-prompt-file ]; then
+      prompt_file=$argument
+      prompt=$(cat "$prompt_file") || exit 96
+    elif [ "$hidden_prompt_option" = --profile ]; then
+      prompt_file="${CODEX_HOME:-$HOME/.codex}/$argument.config.toml"
+      prompt=$(python3 -c 'import json, sys; print(json.loads(open(sys.argv[1], encoding="utf-8").read().split(" = ", 1)[1]), end="")' "$prompt_file") || exit 96
     else
       case "$argument" in developer_instructions=*) prompt=${argument#developer_instructions=} ;; esac
     fi
@@ -83,7 +94,7 @@ for argument in "$@"; do
   fi
   case "$argument" in
     --permission-mode|--sandbox|--add-dir|--model|--effort) permission_mode_next=1; continue ;;
-    -c|--append-system-prompt)
+    -c|--append-system-prompt|--append-system-prompt-file|--profile)
       hidden_prompt_next=1
       hidden_prompt_option=$argument
       continue
@@ -95,11 +106,47 @@ for argument in "$@"; do
     *) visible_prompt=$argument ;;
   esac
 done
+if [ -n "$prompt_file" ]; then
+  case "$(ls -l "$prompt_file")" in -rw-------*) ;; *) exit 96 ;; esac
+  printf 'PROMPT_FILE=%s\n' "$prompt_file" >>"$MOCK_LOG"
+fi
+if [ "$provider" = codex ] && [[ " $* " == *' debug prompt-input '* ]]; then
+  [ "${MOCK_CODEX_INSPECTION:-}" != unavailable ] || exit 97
+  printf '%s' "$prompt" | python3 -c '
+import json, os, sys
+prompt = sys.stdin.read()
+mode = os.environ.get("MOCK_CODEX_INSPECTION", "")
+if mode == "invalid":
+    print("invalid JSON")
+    sys.exit()
+if mode == "truncated":
+    prompt = prompt[:-1]
+if os.path.exists(".codex/config.toml"):
+    prompt = "project override"
+print(json.dumps([{"type": "message", "role": "user" if mode == "user" else "developer", "content": [{"type": "input_text", "text": prompt}]}]))
+'
+  exit "$?"
+fi
 if [ "$structured_output" = 1 ] && { [ "$visible_prompt" = - ] || [ "$visible_prompt" = -p ]; }; then
   visible_prompt=$(cat)
   stdin_prompt=1
 fi
 [ -n "$prompt" ] || prompt=$visible_prompt
+if [ -n "${MOCK_EXPECT_FILE_PROMPT:-}" ] && [ "$structured_output" = 0 ]; then
+  [ -n "$prompt_file" ] && [ "${#prompt}" -gt 131072 ] || exit 96
+  for argument in "$@"; do [ "${#argument}" -lt 4096 ] || exit 96; done
+  printf '%s' "$prompt" | python3 -c '
+import os, sys
+assert open(sys.argv[1], encoding="utf-8").read().rstrip("\n") in sys.stdin.read()
+assert all(len(value.encode()) < 131072 for value in os.environ.values())
+assert "LEMURS_INTERACTIVE_PROMPT" not in os.environ
+' "$MOCK_EXPECT_FILE_PROMPT" || exit 96
+fi
+if [ -n "${MOCK_INTERACTIVE_INPUT:-}" ] && [ "$structured_output" = 0 ]; then
+  IFS= read -r terminal_input || exit 96
+  [ "$terminal_input" = "$MOCK_INTERACTIVE_INPUT" ] || exit 96
+  printf 'TERMINAL_INPUT=%s\n' "$terminal_input" >>"$MOCK_LOG"
+fi
 if [ "${MOCK_EXPECT_STDIN:-0}" = 1 ]; then
   [ "${stdin_prompt:-0}" = 1 ] && [ "${#prompt}" -gt 131072 ] || exit 96
   for argument in "$@"; do [ "${#argument}" -lt 131072 ] || exit 96; done
@@ -153,6 +200,7 @@ if [ "${MOCK_REJECT_PIPE_STDOUT:-0}" = 1 ] && [ "$structured_output" -eq 0 ] && 
   exit 92
 fi
 printf 'VISIBLE=%s\n' "$visible_prompt" >>"$MOCK_LOG"
+[ -z "$prompt_file" ] || printf 'PROMPT=%s\n' "$prompt" >>"$MOCK_LOG"
 if [ -n "${MOCK_MORT_PROMPTS:-}" ] && [[ "$prompt" == *'Execute exactly this one task in a fresh'* ]]; then
   mkdir -p "$MOCK_MORT_PROMPTS"
   prompt_number=$(find "$MOCK_MORT_PROMPTS" -name '*.txt' | wc -l | tr -d ' ')
@@ -2184,7 +2232,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --interactive --model openai/gpt-5.4 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model openai/gpt-5.4 -c" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model openai/gpt-5.4 --profile" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/codex-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `openai/gpt-5.4`' || return 1
@@ -2202,7 +2250,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --interactive --model anthropic/claude-sonnet-4-5 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt-file" || return 1
   assert_contains "$MOCK_LOG" "--permission-mode auto" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `anthropic/claude-sonnet-4-5`' || return 1
@@ -2819,7 +2867,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-reasoning --interactive --reasoning-effort max >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=max -c developer_instructions=" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=max --profile lemurs-interactive-" || return 1
 
   write_active_plan claude-autonomous-reasoning 2026-07-17T12:00:00Z
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
@@ -2832,7 +2880,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-reasoning --interactive --reasoning-effort xhigh >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--effort xhigh --append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--effort xhigh --append-system-prompt-file" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `xhigh`' || return 1
 
@@ -2860,14 +2908,14 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort interactive-model-default-reasoning --interactive >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=low -c developer_instructions=" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=low --profile lemurs-interactive-" || return 1
 
   write_active_plan selected-model-default-reasoning 2026-07-17T14:30:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort selected-model-default-reasoning --interactive --model mock-high-model >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model mock-high-model -c model_reasoning_effort=high -c developer_instructions=" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model mock-high-model -c model_reasoning_effort=high --profile lemurs-interactive-" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/selected-model-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `model default (high)`' || return 1
 
@@ -3245,7 +3293,7 @@ test_maurice_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "Supplemental CLAUDE.md (src)" || return 1
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (src)" || return 1
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Maurice received a synthetic visible prompt" || return 1
-  assert_contains "$MOCK_LOG" "developer_instructions=" || return 1
+  assert_contains "$MOCK_LOG" "--profile lemurs-interactive-" || return 1
   assert_contains "$MOCK_LOG" "validate-plan instructed" || return 1
   assert_contains "$MOCK_LOG" "Correct reported errors and rerun after any content changes" || return 1
   assert_contains "$MOCK_LOG" "plan name is only an identifier" || return 1
@@ -3803,7 +3851,7 @@ test_claude_starts_maurice_without_synthetic_prompt() {
   HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new claude-plan >/dev/null || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --append-system-prompt-file" || return 1
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Claude Maurice received a synthetic visible prompt"
 }
 
@@ -4317,6 +4365,14 @@ PYCONTEXT
   done
 }
 
+test_interactive_prompt_files() {
+  new_repo interactive-prompt-files
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan large-context 2026-07-17T10:00:00Z || return 1
+  HOME="$TEST_HOME" python3 "$PROJECT_DIR/tests/interactive_prompts.py" "$LEMURS" "$TEST_REPO" "$TEST_HOME"
+}
+
 test_autonomous_provider_idle_sleep_prevention() {
   new_repo "autonomous idle sleep"
   cd "$TEST_REPO" || return 1
@@ -4623,7 +4679,7 @@ test_mort_one_task_composes_with_execution_options() {
   assert_contains "$plan_file" "status: active" || return 1
   assert_contains "$plan_file" "### T001 [done]" || return 1
   assert_contains "$plan_file" "### T002 [pending]" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model sonnet --effort high --append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--model sonnet --effort high --append-system-prompt-file" || return 1
   assert_contains "$MOCK_LOG" "VISIBLE=Work only on single-step T001" || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/single-step/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 1 || return 1
@@ -6232,7 +6288,7 @@ test_retrospective_selection_options_and_prompt() {
   assert_file "$TEST_REPO/.lemurs/plans/completed-latest/retrospective.md" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" ] || fail "retrospective --latest selected the wrong completed plan" || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --model retrospective/model --effort high --append-system-prompt" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--permission-mode auto --model retrospective/model --effort high --append-system-prompt-file" || return 1
   assert_contains "$MOCK_LOG" 'Context compactions observed' || return 1
   assert_contains "$MOCK_LOG" 'Missing fields in older reports mean unknown, not zero' || return 1
   assert_contains "$MOCK_LOG" 'Compaction alone does not establish wasted work or poor planning' || return 1
@@ -6534,7 +6590,7 @@ test_maurice_followup_selection_and_prompt() {
   assert_contains "$child_dir/history/origin-candidate.md" 'source_retrospective: none' || return 1
   [ ! -e "$child_dir/history/origin.md" ] || fail "draft follow-up gained an authoritative origin" || return 1
   assert_contains "$MOCK_LOG" 'PROVIDER=claude' || return 1
-  assert_contains "$MOCK_LOG" 'ARGS=--permission-mode auto --model follow/model --effort high --append-system-prompt' || return 1
+  assert_contains "$MOCK_LOG" 'ARGS=--permission-mode auto --model follow/model --effort high --append-system-prompt-file' || return 1
   assert_contains "$MOCK_LOG" 'The lineage records structural ancestry only' || return 1
   assert_contains "$MOCK_LOG" "outside the immediate parent's criteria or the root's original scope" || return 1
   assert_contains "$MOCK_LOG" 'do not require a retrospective verdict' || return 1
@@ -8096,6 +8152,7 @@ run_test "compaction metadata reports and role isolation" test_compaction_metada
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "autonomous providers read large complete prompts through stdin" test_large_autonomous_prompts
+run_test "interactive Maurice and Mort use private complete prompt files and clean up failures" test_interactive_prompt_files
 run_test "autonomous providers prevent macOS idle sleep and launch directly elsewhere" test_autonomous_provider_idle_sleep_prevention
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion

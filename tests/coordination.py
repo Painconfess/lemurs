@@ -775,7 +775,7 @@ def boundaries():
     source, client = pair()
     coordinate_client(client, source)
     run(source, "mort", "api")
-    for boundary in ("mort", "julien-review", "revision-review", "final-review"):
+    for boundary in ("mort", "julien-review", "clover-review", "revision-review", "final-review"):
         extra = {"MOCK_REVIEW": "replan"} if boundary == "revision-review" else {}
         process, release = waiting(client, "client", boundary, **extra)
         run(source, "restart-plan", "api", "--yes")
