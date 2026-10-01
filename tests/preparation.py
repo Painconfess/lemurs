@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as temporary:
     (root / '.gitignore').write_text('/.lemurs/\n')
     plan = root / '.lemurs/plans/example'
     plan.mkdir(parents=True)
-    (plan / 'plan.md').write_text('# Example\n\n## Goal\nReadable commits\n')
+    (plan / 'plan.md').write_text('lemurs: 5\n# Example\n\n## Goal\nReadable commits\n## Review Commits\n#### C001 Data\n- Tasks: T001\n- Verify: test -f payload.bin\n#### C002 Finish\n- Tasks: T002 T003\n- Verify: test -f renamed.txt\n## Tasks\n' + ''.join(f'### T00{i} [done] Fixture\n- TDD: exception\n' for i in range(1, 4)))
     for name in ('instructions.md', 'knowledge.md'):
         (root / '.lemurs' / name).write_text('shared guidance\n')
 

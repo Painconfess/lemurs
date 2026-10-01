@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as temporary:
     for name in ('instructions.md', 'knowledge.md'):
         d.atomic(root, f'.lemurs/{name}', b'Existing guidance.\n')
     original = '''---
-lemurs: 4
+lemurs: 5
 name: feature
 status: completed
 task_complexity: low
@@ -62,10 +62,9 @@ Keep the feature readable.
 ## Tasks
 
 ### T001 [done] Feature
+- TDD: exception
 - Change: Feature.
 '''
-    if sys.argv[1:] == ['5']:
-        original = original.replace('lemurs: 4', 'lemurs: 5').replace('- Change: Feature.', '- TDD: exception\n- Change: Feature.')
     (plan / 'plan.md').write_text(original)
     d.git(root, 'add', '.gitignore')
     d.git(root, 'commit', '-qm', 'baseline')
@@ -158,7 +157,7 @@ Keep the feature readable.
     (collision / 'plan.md').unlink(); collision.rmdir()
     child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
     assert 'task_complexity:' not in (child / 'plan.md').read_text()
-    assert ('lemurs: 5' if sys.argv[1:] == ['5'] else 'lemurs: 4') in (child / 'plan.md').read_text()
+    assert 'lemurs: 5' in (child / 'plan.md').read_text()
     assert d.feedback_begin(root, plan) == child.name
     d.feedback_meeting(root, child, 'start')
     old_child = child

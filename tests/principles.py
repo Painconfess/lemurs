@@ -195,11 +195,11 @@ def fixture(directory, name, prompt):
         tasks = tests_task + '\n' + implementation
         selected = tests_task if name == 'tests' else implementation
     elif spec['role'] in ('julien', 'clover'):
-        # Legacy schema 4 is still supported; these reviews test evidence, not TDD pairing.
-        tasks = selected.replace('- TDD: exception\n', '').replace('[pending]', '[done]' if name == 'goal' else '[review]')
+        tasks = selected.replace('[pending]', '[done]' if name == 'goal' else '[review]')
         selected = tasks
     if name == 'goal':
         tasks = '''### T001 [done] Add promotional shipping
+- TDD: exception
 - Change: Implement the promotional shipping function.
 - Approach:
   - Add promotional=True behavior in pricing.py and test the function directly.
@@ -207,6 +207,7 @@ def fixture(directory, name, prompt):
 - Verify: python3 -B check.py
 
 ### T002 [done] Wire checkout CLI
+- TDD: exception
 - Change: Call the shipping function from app.py.
 - Approach:
   - Import shipping and run checkout for an ordinary 100-euro purchase.
@@ -214,7 +215,7 @@ def fixture(directory, name, prompt):
 - Verify: python3 -B app.py
 '''
     plan = f'''---
-lemurs: {4 if spec['role'] in ('julien', 'clover') else 5}
+lemurs: 5
 name: evaluation
 status: {'draft' if spec['role'] == 'maurice' else 'active'}
 created: 2026-10-01T00:00:00Z

@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as temporary:
     for name in ('instructions.md', 'knowledge.md'):
         (root / '.lemurs' / name).write_text('agreed guidance\n')
     planfile = plan / 'plan.md'
-    planfile.write_text('lemurs: 4\nstatus: active\nupdated: now\n### T001 [review] Feature\n- Verify: exact check\n')
+    planfile.write_text('lemurs: 5\nstatus: active\nupdated: now\n## Review Commits\n#### C001 Feature\n- Tasks: T001\n- Verify: test -f .gitignore\n## Tasks\n### T001 [review] Feature\n- TDD: exception\n- Verify: exact check\n')
     def commit():
         subprocess.run(['git', '-C', str(root), 'add', '-A'], check=True)
         subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
