@@ -350,16 +350,13 @@ def live_boundaries():
     source, client = pair()
     coordinate_client(client, source)
     run(source, "mort", "api")
-    for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid")):
-        subprocess.run(["git", "-C", str(client), "config", key, value], check=True)
-    subprocess.run(["git", "-C", str(client), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(client), "commit", "--allow-empty", "-qm", "Baseline"], check=True)
     for boundary in ("mort", "julien-review", "revision-review", "final-review"):
         if "status: completed" in planfile(client, "client").read_text():
             run(client, "restart-plan", "client", "--yes")
         extra = {"MOCK_REVIEW": "replan"} if boundary == "revision-review" else {}
         implementation = client / "implementation" / boundary
-        before = subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"])
+        delivery = json.loads((planfile(client, "client").parent / "delivery.json").read_text())
+        before = (delivery['commits'][-1]['head'] if delivery['commits'] else delivery['start']).encode() + b"\n"
         LOG.write_text("")
         process, release = waiting(client, "client", boundary, no_wait=False, retries="1" if boundary == "revision-review" else "0", MOCK_IMPLEMENT_DIR=str(implementation), **extra)
         try:
@@ -396,8 +393,7 @@ def final_replan_order():
     candidate = client / "goal-revision.md"
     text = planfile(client, "client").read_text().replace("status: active", "status: draft").replace("T001 [pending]", "T001 [done]")
     for task, title in (("T002", "Prepare the independent client check"), ("T003", "Check the delivered backend")):
-        text += f"""
-### {task} [pending] {title}
+        text += f"""### {task} [pending] {title}
 - TDD: exception
 - Change: {title}.
 - Approach:
@@ -413,7 +409,8 @@ def final_replan_order():
             env=dict(ENV, MOCK_COORDINATION_CANDIDATE=str(candidate), MOCK_FINAL_REVIEW_SEQUENCE="replan,approve", MOCK_STATE_DIR=str(BASE / "goal-review-state")),
             stdout=stream, stderr=subprocess.STDOUT, text=True)
     try:
-        until(lambda: "Prerequisite wait" in output.read_text(), process)
+        until(lambda: "Prerequisite wait" in output.read_text() or process.poll() is not None)
+        assert "Prerequisite wait" in output.read_text(), output.read_text()
         current = planfile(client, "client").read_text()
         assert "T002 [done]" in current and "T003 [pending]" in current, output.read_text()
         run(source, "mort", "api")
@@ -694,7 +691,8 @@ def handoffs():
     source_plan = planfile(source, "api").parent
     reports = list((source_plan / "runs").glob("*-T001*.md"))
     assert len(reports) == 2
-    reviews = list((source_plan / "reviews").glob("*-T001-review*.md"))
+    reviews = [path for path in (source_plan / "reviews").glob("*-T001-review*.md")
+               if path.read_text().startswith("# Lemurs task review")]
     assert len(reviews) == 2 and any("## Outcome\n\nrevise\n" in path.read_text() for path in reviews)
     assert "## Outcome\n\napprove\n" in evidence[reviewed["proof"]["review"]]
     retained = source_plan / "messages" / f"{incoming_id}.md"

@@ -2413,8 +2413,7 @@ validate_completion_checkpoint() {
 }
 
 validate_current_authoritative_plan() {
-  current_plan_dir=$1
-  current_plan=$2
+  local current_plan_dir=$1 current_plan=$2 current_plan_file current_status
   current_plan_file="$current_plan_dir/plan.md"
   [ -d "$current_plan_dir" ] && [ ! -L "$current_plan_dir" ] &&
     [ -f "$current_plan_file" ] && [ ! -L "$current_plan_file" ] || return 1
@@ -2436,8 +2435,7 @@ validate_current_authoritative_plan() {
 }
 
 validate_current_plan_contract() {
-  current_plan_dir=$1
-  current_plan=$2
+  local current_plan_dir=$1 current_plan=$2
   validate_current_authoritative_plan "$current_plan_dir" "$current_plan" || return 1
   validate_plan_references "$current_plan_dir" "$current_plan"
 }
@@ -4238,7 +4236,7 @@ run_structured_codex() {
   for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
     provider_args+=(--add-dir "$writable_root")
   done
-  run_autonomous_provider codex "${provider_args[@]}" "$PROMPT"
+  run_autonomous_provider codex "${provider_args[@]}" - <<<"$PROMPT"
 }
 
 run_structured_claude() {
@@ -4261,7 +4259,7 @@ run_structured_claude() {
       provider_args+=(--add-dir "$writable_root")
     done
   fi
-  run_autonomous_provider claude "${provider_args[@]}" -p "$PROMPT"
+  run_autonomous_provider claude "${provider_args[@]}" -p <<<"$PROMPT"
 }
 
 capture_reviewer_state() (
@@ -6516,6 +6514,9 @@ latest_task_review() {
   LATEST_TASK_REVIEW=""
   for review_candidate in "$review_dir/"*"-$review_target-review"*.md; do
     [ -f "$review_candidate" ] || continue
+    case "$(head -n 1 "$review_candidate")" in
+      '# Julien task review'|'# Clover task review') continue ;;
+    esac
     LATEST_TASK_REVIEW=$review_candidate
   done
   [ -n "$LATEST_TASK_REVIEW" ]
@@ -7078,7 +7079,7 @@ run_code_reviews() {
     retained_report=$(delivery approval-report "$mort_plan" "$REVIEWER_ID") || die "cannot read retained approval"
     if [ -n "$retained_report" ]; then
       REVIEW_RESULT=approve
-      REVIEW_FEEDBACK="Retained approval of the unchanged snapshot."
+      REVIEW_FEEDBACK=$(review_report_feedback "$retained_report")
       REVIEW_EVIDENCE=$retained_report
       REVIEW_USER_DECISION=none
       run_lifecycle "$REVIEWER_NAME approval reused for $gate_target: $REVIEW_SNAPSHOT"
