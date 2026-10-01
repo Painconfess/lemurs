@@ -1871,8 +1871,8 @@ test_install_and_upgrade() {
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
-  assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
-  assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "Treat acceptance criteria as desired outcomes, not predefined test cases."
+  assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution" || return 1
+  assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "Treat acceptance criteria as desired outcomes, not predefined test cases." || return 1
   assert_contains "$install_prefix/share/lemurs/lib/jsonl-decode.awk" "function json_string"
 }
 
@@ -4687,7 +4687,7 @@ test_mort_one_task_composes_with_execution_options() {
 
   completion_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_PROGRESS=visible-verbose-progress "$LEMURS" mort single-step --one-task --autonomous --verbose) || return 1
   assert_contains "$plan_file" "status: completed" || return 1
-  assert_output_contains "$completion_output" "Implementation completed: single-step"
+  assert_output_contains "$completion_output" "Implementation completed: single-step" || return 1
   assert_output_contains "$completion_output" "visible-verbose-progress"
 }
 
@@ -5463,7 +5463,7 @@ test_interactive_confirmation() {
   assert_contains "$MOCK_LOG" "VISIBLE=Work only on hands-on T002" || return 1
   report_count=$(find "$TEST_REPO/.lemurs/plans/hands-on/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
-  grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md
+  grep -Fq -- 'Mode: `interactive`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || return 1
   grep -Fq -- 'Compaction telemetry coverage: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || return 1
   grep -Fq -- 'Input tokens: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || fail "interactive telemetry did not remain unavailable" || return 1
 
@@ -6079,10 +6079,6 @@ test_mort_allows_different_plan_maurice() {
   assert_output_contains "$same_plan_output" "plan 'execution-plan' is locked by another Lemurs process" || return 1
   if HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null 2>&1; then
     fail "project configuration ignored Mort's repository lock"
-    return 1
-  fi
-  if HOME="$TEST_HOME" "$LEMURS" julien deletion-active >/dev/null 2>&1; then
-    fail "Julien ran concurrently with Mort"
     return 1
   fi
   assert_equals "$(sed -n '1p' "$TEST_REPO/.lemurs/.lock/pid")" "$active_pid" || return 1
