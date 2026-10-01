@@ -335,7 +335,8 @@ def live(args):
         if name == 'tests':
             run = subprocess.run([sys.executable, '-B', 'check.py'], cwd=root, capture_output=True, text=True)
             (directory / 'check.txt').write_text(run.stdout + run.stderr)
-            checks['behavioral_red'] = run.returncode != 0 and 'AssertionError' in run.stderr
+            # The rubric judges the failure's cause; custom assertion scripts need not raise AssertionError.
+            checks['original_fixture_fails'] = run.returncode != 0
             with tempfile.TemporaryDirectory() as temporary:
                 corrected = Path(temporary)
                 for path in root.glob('*.py'):

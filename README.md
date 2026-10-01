@@ -517,6 +517,8 @@ python3 tests/principles.py live \
 
 The matrix is eight fixed scenarios × two providers × two instruction versions × two repetitions (64 runs), in disposable repositories with no original project data or services. Four independent calls may run concurrently. Keep provider settings/customizations identical across each comparison. The manifest pins revisions, CLI versions, models, effort, prompt hashes, fixtures and rubrics. Raw prompts, tool events, artifacts, timing, available usage, deterministic checks and initially unscored judgment criteria remain local. Inspect recorded actions and artifacts against every rubric before recording judgment; a provider exit or a green automated check alone cannot establish acceptance. Investigate failures and record additional affected comparisons after correction. Commit only a sanitized summary, describe the evidence's limits, and report equally successful baseline behavior honestly. Live calls never run in normal CI.
 
+The [engineering principles comparison](tests/principles-results.md) records the evaluated revisions, outcomes, corrections, overhead and limitations.
+
 Run relevant focused checks manually in Windows Git Bash after installation
 changes or Windows-specific work. Linux compatibility is best-effort; no
 multi-platform CI matrix is maintained.
