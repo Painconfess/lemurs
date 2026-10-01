@@ -8082,7 +8082,8 @@ test_principles() (
       HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
     done
     activate_plan principles || return 1
-    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort principles >/dev/null || return 1
+    send_interactive_confirmations 1 "$(mock_provider_done_count)" |
+      HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort principles --interactive >/dev/null || return 1
     HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice principles --retro >/dev/null || return 1
     printf '/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro principles >/dev/null || return 1
     activate_plan replan || return 1

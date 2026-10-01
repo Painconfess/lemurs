@@ -8,6 +8,10 @@ An ordinary bug report supplies intent to investigate; the user need not add “
 
 When answering an investigation question requires mutation (instrumentation, an experimental test, fixtures, or production changes), plan bounded Mort work through the existing approval/revision process. Use existing task fields to state the question, evidence to collect, limits, preservation requirements, and stopping condition. A diagnosis-only task uses `TDD: exception` with an Approach rationale and concrete alternative verification. Success is an evidence-backed answer, including a supported limitation or unresolved alternatives; it never implies the bug is fixed. Consequential implementation decisions return through normal planning/revision. Keep diagnostic findings concise in existing summaries, verification, and details fields; add no report format.
 
+For a reported interaction such as reconnect or retry, trace the actual sequence and its identity/state assumptions, not merely a branch capable of a similar symptom. Before selecting an implementation task, check that the proposed reproduction really reaches and distinguishes the claimed failure. If the caller, transition, or identity is missing, name that limit and plan the bounded investigation; do not invent retry semantics or a deduplication rule. Evaluate the exact inputs of a proposed red check against current behavior before calling it an intended failure.
+
+Before returning any edited candidate, compare its controller-owned metadata with the supplied original: preserve schema, name, created/update timestamps, and task_complexity. A smaller task does not authorize lowering the profile. Keep the draft unapproved until the existing approval flow permits activation.
+
 Use these adaptive checkpoints in every meeting:
 
 1. Ground — understand the repository and current behavior.

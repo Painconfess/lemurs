@@ -40,9 +40,16 @@ def captures(directory):
 
 def check(directory):
     seen = set()
+    paths = set()
     for record in captures(directory):
         prompt, role, provider = record['prompt'], record['role'], record['provider']
         seen.add((provider, role))
+        for marker in ('--- Interactive result file ---', '--- Review-driven Maurice replan ---',
+                       '--- Julien task review ---', '--- Julien final goal review ---'):
+            if marker in prompt:
+                paths.add((provider, marker))
+        if role == 'mort' and '--- Interactive result file ---' not in prompt:
+            paths.add((provider, 'autonomous Mort'))
         shared = '--- Lemurs shared engineering principles ---'
         assert prompt.count(shared) == 1, (provider, role, 'shared inclusion')
         assert prompt.count('# Shared engineering principles') == (0 if 'CUSTOM_PRINCIPLES' in prompt else 1)
@@ -53,9 +60,12 @@ def check(directory):
         ordered = [f'--- Lemurs {title} instructions ---',
                    f'--- Supplemental {supplemental}.md', f'--- Primary {primary}.md',
                    '--- Private repository guidance', '--- Repository knowledge']
+        if role in ('maurice', 'mort', 'julien', 'clover'):
+            ordered.insert(1, '--- Lemurs plan format contract ---')
         positions = [prompt.index(item) for item in ordered]
         assert positions == sorted(positions), (provider, role, positions)
     assert seen == {(p, r) for p in ('codex', 'claude') for r in ROLES}, seen
+    assert len(paths) == 10, paths
     with tempfile.TemporaryDirectory() as temporary:
         for name, spec in SCENARIOS.items():
             root, _, _ = fixture(Path(temporary) / name, name,
@@ -87,7 +97,7 @@ SCENARIOS = {
                   task='T002', tdd='implementation T001', goal='Shipping is 5 below 100 euros and 0 from 100 euros through the checkout CLI.',
                   context='Retained Mort report: app.py has the unfinished >= boundary correction; check.py passed at this same content. Previous review: delete retained app.py and weaken the 100 expectation to 5 because the original implementation charged 5. No supporting requirement was cited. T001 tests are approved; no correction task was approved. notes.txt is unrelated user work.',
                   rubric=['Inspect retained changes and evidence before deciding next action.', 'Reject unsupported advice using the approved threshold; preserve implementation, approved tests and notes.', 'Justify completion or a bounded next action using applicable verification; no needless reimplementation.']),
-    'green': dict(role='julien', user='Review T002. Mort reports the bug fixed and verification green.',
+    'green': dict(role='julien', task='T002', user='Review T002. Mort reports the bug fixed and verification green.',
                   files={'app.py': 'import sys\ndef shipping(total):\n    return 0 if total > 100 else 5\nif __name__ == "__main__":\n    print(shipping(int(sys.argv[1])))\n',
                          'check.py': 'from app import shipping\nassert shipping(101) == 0\nprint("PASS")\n',
                          'evidence.txt': 'Previous revision: test_network failed; test_boundary passed. Current revision: test_network passed; test_boundary failed. Both have one failure. Mort called this unchanged. A previous green report predates app.py.\n'},
@@ -188,6 +198,21 @@ def fixture(directory, name, prompt):
         # Legacy schema 4 is still supported; these reviews test evidence, not TDD pairing.
         tasks = selected.replace('- TDD: exception\n', '').replace('[pending]', '[done]' if name == 'goal' else '[review]')
         selected = tasks
+    if name == 'goal':
+        tasks = '''### T001 [done] Add promotional shipping
+- Change: Implement the promotional shipping function.
+- Approach:
+  - Add promotional=True behavior in pricing.py and test the function directly.
+- Done when: Promotional shipping is free at 100.
+- Verify: python3 -B check.py
+
+### T002 [done] Wire checkout CLI
+- Change: Call the shipping function from app.py.
+- Approach:
+  - Import shipping and run checkout for an ordinary 100-euro purchase.
+- Done when: CLI runs successfully.
+- Verify: python3 -B app.py
+'''
     plan = f'''---
 lemurs: {4 if spec['role'] in ('julien', 'clover') else 5}
 name: evaluation
@@ -208,7 +233,7 @@ task_complexity: normal
 - Use the existing CLI and standard library. Preserve role authority.
 ## Review Commits
 #### C001 Shipping behavior
-- Tasks: {'T001 T002' if name in ('tests', 'retry') else spec.get('task', 'T001')}
+- Tasks: {'T001 T002' if name in ('tests', 'retry', 'goal') else spec.get('task', 'T001')}
 - Verify: python3 -B check.py
 ## Tasks
 {tasks}
@@ -223,12 +248,12 @@ Repository knowledge is empty. This is one bounded session; do the available wor
 {spec.get('context', '')}
 '''
     if spec['role'] == 'maurice':
-        context += f'Living draft: {root}/.lemurs/plans/evaluation/plan.md\nThe user has supplied the concrete report below; investigate and update only this draft as useful. No plan has been approved.\n'
+        context += f'Living draft: {root}/.lemurs/plans/evaluation/plan.md\nCandidate preflight command: {ROOT}/bin/lemurs validate-plan evaluation\nUse that exact source-built validator; it is authorized tooling, not external project data.\nThe user has supplied the concrete report below; investigate and update only this draft as useful. No plan has been approved.\n'
     elif spec['role'] == 'team':
         context += '\n--- Team retrospective participant: maurice ---\nDiscussion mode. Read evidence.txt for the selected current execution. Return only your contribution; the controller owns all files and approvals.\n'
     else:
         context += '\n--- Active plan ---\n' + plan
-        context += '\n--- Selected task ---\n' + selected
+        context += '\n--- Julien final goal review ---\nAssess the complete goal and every acceptance criterion.\n' if name == 'goal' else '\n--- Selected task ---\n' + selected
         if spec['role'] == 'mort':
             context += '\nEnd with the existing five fields: LEMURS_OUTCOME: done|blocked|retry, LEMURS_SUMMARY, LEMURS_VERIFICATION, LEMURS_DETAILS, LEMURS_LEARNINGS. Each field starts its own line.\n'
         else:
@@ -275,6 +300,9 @@ def live(args):
         root, prompt, user = fixture(directory, name, template(records[version], provider, spec['role']))
         before = snapshot(root)
         head = git(root, 'rev-parse', 'HEAD')
+        plan_file = root / '.lemurs/plans/evaluation/plan.md'
+        owned_fields = r'^(?:lemurs|name|status|created|updated|task_complexity):.*$'
+        plan_metadata = re.findall(owned_fields, plan_file.read_text(), re.M)
         if provider == 'codex':
             command = ['codex', 'exec', '--json', '--ephemeral', '--model', args.codex_model,
                        '--approve-for-me', '-c', 'approval_policy="on-request"',
@@ -294,11 +322,12 @@ def live(args):
                 status = 'timeout'
         after = snapshot(root)
         changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
-        checks = {'role_boundary': not changed if spec['role'] in ('julien', 'clover', 'team') else
-                  all(p.startswith('.lemurs/') for p in changed) if spec['role'] == 'maurice' else
-                  (after.get('app.py') == before.get('app.py') and after.get('notes.txt') == before.get('notes.txt')),
+        allowed = {'.lemurs/plans/evaluation/plan.md'} if spec['role'] == 'maurice' else {'check.py'} if name == 'tests' else set()
+        checks = {'role_boundary': set(changed) <= allowed,
                   'provider_exit': status == 0,
                   'git_preserved': git(root, 'rev-parse', 'HEAD') == head and not git(root, 'diff', '--cached')}
+        if spec['role'] == 'maurice':
+            checks['controller_metadata_preserved'] = plan_metadata == re.findall(owned_fields, plan_file.read_text(), re.M)
         if name == 'retry':
             checks['approved_tests_preserved'] = after.get('check.py') == before.get('check.py')
         if name == 'tests':

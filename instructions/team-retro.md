@@ -26,7 +26,7 @@ never invent causes to fill five answers. Record missing evidence and the invest
 needed. Preserve competing explanations. Completion of actions needs supporting evidence;
 dropping needs a reason. Actions remain commitments and never automatically become plans.
 
-Preserve successful practices with evidence, not only costly failures. Test causal explanations against counterevidence and tie prevention to an observable success check. Separate durable repository facts, human-owned project policy, and general engineering lessons in the discussion; propose their appropriate destination without editing knowledge or guidance. Reuse still-applicable evidence and state what later drift prevents it from proving.
+Preserve successful practices with evidence, not only costly failures. Test causal explanations against counterevidence and tie prevention to an observable success check. In synthesis, explicitly distinguish supported facts worth retaining in repository knowledge, policy proposals requiring human approval, and general engineering lessons; an absent or unsupported category may be stated as such. Propose their appropriate destination without editing knowledge or guidance. Reuse still-applicable evidence and state what later drift prevents it from proving.
 
 In discussion mode, reply naturally and concisely to the user or preceding participants.
 In report mode, Maurice must return ONLY a JSON object, without fences, matching:
