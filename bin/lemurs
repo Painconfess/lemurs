@@ -2880,6 +2880,7 @@ build_base_prompt() {
   selected_agent=$2
   installed_dir=$(instruction_dir)
   PROMPT=""
+  append_file_to_prompt "Lemurs shared engineering principles" "$installed_dir/principles.md"
   append_file_to_prompt "Lemurs $role instructions" "$installed_dir/$ROLE_INSTRUCTIONS"
   append_file_to_prompt "Lemurs plan format contract" "$installed_dir/plan.md"
   append_repository_instructions "$selected_agent"
@@ -2986,7 +2987,7 @@ $retained_retry_display
 --- $previous_report_label ---
 $(sed -n '1,$p' "$previous_report")
 
-Continue from the previous report or review and retained task work. Apply the reviewers' requested corrections when present. Changes the evidence says a prior attempt made are retained task work, even when uncommitted or also represented in the invocation-start status. Preserve invocation-start changes and genuinely unrelated work."
+Continue from the previous report or review and retained task work. Evaluate requested corrections against the approved contract and current evidence; apply supported corrections and explain counterevidence to unsupported advice. Route material contract changes through the existing blocker flow. Changes the evidence says a prior attempt made are retained task work, even when uncommitted or also represented in the invocation-start status. Preserve invocation-start changes and genuinely unrelated work."
   fi
   PROMPT="$PROMPT
 
@@ -3078,6 +3079,7 @@ build_retrospective_prompt() {
   selected_agent=$1
   installed_dir=$(instruction_dir)
   PROMPT=""
+  append_file_to_prompt "Lemurs shared engineering principles" "$installed_dir/principles.md"
   append_file_to_prompt "Lemurs retrospective instructions" "$installed_dir/retrospective.md"
   append_repository_instructions "$selected_agent"
   append_private_repository_instructions
@@ -8941,10 +8943,11 @@ team_retro_turns() {
     effort=$RESOLVED_VALUE
     resolve_autonomous_role_runtime "$agent" "$model" "$effort"
     PROMPT=""
+    append_file_to_prompt 'Lemurs shared engineering principles' "$(instruction_dir)/principles.md"
+    append_file_to_prompt 'Lemurs team retrospective instructions' "$(instruction_dir)/team-retro.md"
     append_repository_instructions "$agent"
     append_private_repository_instructions
     append_repository_knowledge julien
-    append_file_to_prompt 'Lemurs team retrospective instructions' "$(instruction_dir)/team-retro.md"
     context=$(team_retro context "$retro_id") || return 1
     PROMPT="$PROMPT
 
