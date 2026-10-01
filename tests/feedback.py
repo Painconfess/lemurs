@@ -64,6 +64,8 @@ Keep the feature readable.
 ### T001 [done] Feature
 - Change: Feature.
 '''
+    if sys.argv[1:] == ['5']:
+        original = original.replace('lemurs: 4', 'lemurs: 5').replace('- Change: Feature.', '- TDD: exception\n- Change: Feature.')
     (plan / 'plan.md').write_text(original)
     d.git(root, 'add', '.gitignore')
     d.git(root, 'commit', '-qm', 'baseline')
@@ -156,6 +158,7 @@ Keep the feature readable.
     (collision / 'plan.md').unlink(); collision.rmdir()
     child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
     assert 'task_complexity: low' in (child / 'plan.md').read_text()
+    assert ('lemurs: 5' if sys.argv[1:] == ['5'] else 'lemurs: 4') in (child / 'plan.md').read_text()
     assert d.feedback_begin(root, plan) == child.name
     d.feedback_meeting(root, child, 'start')
     old_child = child

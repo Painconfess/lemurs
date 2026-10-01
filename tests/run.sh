@@ -43,13 +43,21 @@ trap cleanup EXIT HUP INT TERM
 mkdir -p "$MOCK_BIN" "$REMOTE_MOCK_BIN"
 
 # Exercise existing schema-2/3 workflows with their historical draft factory.
-# Only this constant changes; dedicated v3 checks use SOURCE_LEMURS unchanged.
+# Only the draft-schema constant changes; execution and validation code stay current.
 mkdir -p "$TEST_TMP/legacy-source/bin"
-sed 's/^NEW_PLAN_SCHEMA=4$/NEW_PLAN_SCHEMA=3/' "$SOURCE_LEMURS" >"$TEST_TMP/legacy-source/bin/lemurs"
+sed 's/^NEW_PLAN_SCHEMA=5$/NEW_PLAN_SCHEMA=3/' "$SOURCE_LEMURS" >"$TEST_TMP/legacy-source/bin/lemurs"
 chmod +x "$TEST_TMP/legacy-source/bin/lemurs"
 ln -s "$PROJECT_DIR/instructions" "$TEST_TMP/legacy-source/instructions"
 ln -s "$PROJECT_DIR/lib" "$TEST_TMP/legacy-source/lib"
 LEMURS="$TEST_TMP/legacy-source/bin/lemurs"
+# Exercise schema-4 deliveries with their approved draft factory, using current code.
+TDD_LEMURS="$SOURCE_LEMURS"
+mkdir -p "$TEST_TMP/schema4-source/bin"
+sed 's/^NEW_PLAN_SCHEMA=5$/NEW_PLAN_SCHEMA=4/' "$SOURCE_LEMURS" >"$TEST_TMP/schema4-source/bin/lemurs"
+chmod +x "$TEST_TMP/schema4-source/bin/lemurs"
+ln -s "$PROJECT_DIR/instructions" "$TEST_TMP/schema4-source/instructions"
+ln -s "$PROJECT_DIR/lib" "$TEST_TMP/schema4-source/lib"
+SOURCE_LEMURS="$TEST_TMP/schema4-source/bin/lemurs"
 
 
 cat >"$MOCK_BIN/provider-mock" <<'MOCK'
@@ -295,6 +303,11 @@ mutate_private_guidance() {
 }
 
 mutate_private_guidance
+
+if [ -n "${MOCK_TDD:-}" ] && [[ "$prompt" != *'--- Living plan ---'* ]]; then
+  TDD_PROMPT="$prompt" python3 -B "$MOCK_TDD_PROVIDER"
+  exit $?
+fi
 
 if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT:-never}"* ]]; then
   "$MOCK_MESSAGE_BIN" messages send "$MOCK_MESSAGE_PEER" "$MOCK_MESSAGE_PLAN" "$MOCK_MESSAGE_ROLE" \
@@ -780,7 +793,7 @@ EOF
 - Verify: Run its focused tests.
 EOF
         fi
-        if [ "$supplied_schema" = 4 ]; then
+        if [[ "$supplied_schema" = [45] ]]; then
           python3 - "$plan_file" "${MOCK_GROUP_VERIFY:-true}" <<'PYGROUP'
 from pathlib import Path
 import re, sys
@@ -788,6 +801,12 @@ p = Path(sys.argv[1])
 s = p.read_text()
 tasks = ' '.join(re.findall(r'^### (T\d{3}) \[', s, re.M))
 s = s.replace('## Tasks', f'## Review Commits\n\n#### C001 Deliver the feature\n- Tasks: {tasks}\n- Verify: {sys.argv[2]}\n\n## Tasks')
+if __import__('os').environ.get('MOCK_TDD'):
+    s = s.replace('### T001 [pending] Implement the first objective', '### T001 [pending] Implement the first objective\n- TDD: tests')
+    s = s.replace('### T002 [pending] Implement the second objective', '### T002 [pending] Implement the second objective\n- TDD: implementation T001')
+elif __import__('os').environ.get('MOCK_TDD_EXCEPTION'):
+    s = re.sub(r'^(### T\d{3} .*?)$', r'\1\n- TDD: exception', s, flags=re.M)
+    s = s.replace('- Approach:\n', '- Approach:\n  - No executable behavior changes in this document fixture; verify the resulting text and focused group check.\n')
 p.write_text(s)
 PYGROUP
         fi
@@ -1755,7 +1774,7 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "default 5" || return 1
   assert_output_contains "$mort_help" "--no-commit" || return 1
   assert_output_not_contains "$mort_help" "--commit" || return 1
-  assert_output_contains "$mort_help" "task-title commit only after Julien approves" || return 1
+  assert_output_contains "$mort_help" "task-title commit after code approval (Julien and Clover" || return 1
   assert_output_contains "$mort_help" "executes every remaining task in order" || return 1
   assert_output_contains "$mort_help" "accepts a dirty worktree" || return 1
   assert_output_contains "$mort_help" "Existing changes may be included" || return 1
@@ -7389,6 +7408,78 @@ PYRECOVERY
   done
 )
 
+test_reviewed_tdd() (
+  local LEMURS=$TDD_LEMURS scenario output
+  export MOCK_TDD_PROVIDER="$PROJECT_DIR/tests/tdd-provider.py"
+  for scenario in "$@"; do
+    new_repo "tdd-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    prepare_commit_repo || return 1
+    printf 'answer = 0\n' >source.py
+    git add source.py && git commit -qm 'Original production' || return 1
+    setup_delivery_remote || return 1
+    export MOCK_TDD=$scenario MOCK_GROUP_VERIFY='python3 -B check.py'
+    activate_plan behavior 2 || return 1
+    local plan="$TEST_REPO/.lemurs/plans/behavior"
+    if [ "$scenario" != correction ]; then
+      if output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task --max-retries 0 2>&1); then
+        fail "unsafe TDD review completed: $scenario"; return 1
+      fi
+      assert_not_contains "$plan/plan.md" 'T001 [done]' || return 1
+      if [ "$scenario" = cancel ] || [ "$scenario" = malformed ]; then
+        if output=$(HOME="$TEST_HOME" MOCK_TDD=correction "$LEMURS" mort behavior --one-task --max-retries 0 2>&1); then
+          fail 'resume replenished the recovery allowance'; return 1
+        fi
+        assert_output_contains "$output" 'recovery allowance exhausted' || return 1
+        output=$(HOME="$TEST_HOME" MOCK_TDD=correction "$LEMURS" mort behavior --one-task --max-retries 1 2>&1) || { fail "$output"; return 1; }
+        assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+      fi
+      continue
+    fi
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task 2>&1) || { fail "$output"; return 1; }
+    assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+    local old_source="$TEST_HOME/pre-tdd-source"
+    mkdir -p "$old_source" || return 1
+    git -C "$PROJECT_DIR" archive v3.0.0 >"$TEST_HOME/pre-tdd.tar" || return 1
+    tar -xf "$TEST_HOME/pre-tdd.tar" -C "$old_source" || return 1
+    if HOME="$TEST_HOME" bash "$old_source/bin/lemurs" validate-plan behavior >/dev/null 2>&1; then
+      fail 'schema-4 build accepted schema 5'; return 1
+    fi
+    local checkpoint
+    checkpoint=$(git rev-parse HEAD)
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task 2>&1) || { fail "$output"; return 1; }
+    assert_contains "$plan/plan.md" 'T003 [done]' || return 1
+    assert_contains "$plan/plan.md" 'T002 [pending]' || return 1
+    assert_equals "$(git rev-parse HEAD)" "$checkpoint" || return 1
+    assert_equals "$(cat source.py)" 'answer = 2' || return 1
+    assert_equals "$(git diff --cached --name-only)" '' || return 1
+    assert_output_contains "$output" 'commit deferred' || return 1
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task 2>&1) || { fail "$output"; return 1; }
+    assert_contains "$plan/plan.md" 'status: completed' || return 1
+    python3 - "$plan" <<'PYTDD' || return 1
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+t = json.loads((p / 'tdd.json').read_text())
+assert t['tasks']['T003']['covered_by'] == t['tasks']['T002']['head']
+assert t['tasks']['T002']['corrections'] == ['T003']
+assert t['budgets']['T002'] == 1
+state = json.loads((p / 'delivery.json').read_text())
+assert [c['task'] for c in state['commits']] == ['T001', 'T002']
+assert state['preparations'][-1]['complete']
+assert state['prs']['draft']
+assert state['commits'][-1]['corrections'] == ['T003']
+PYTDD
+    HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice behavior --follow-up >/dev/null || return 1
+    assert_contains "$TEST_REPO/.lemurs/plans/behavior-followup-1/plan.md" 'lemurs: 5' || return 1
+    HOME="$TEST_HOME" "$LEMURS" restart-plan behavior --yes >/dev/null || return 1
+    [ ! -e "$plan/tdd.json" ] || { fail 'restart retained old recovery counters'; return 1; }
+    assert_file "$plan/executions/1/tdd.json" || return 1
+    HOME="$TEST_HOME" "$LEMURS" validate-plan behavior >/dev/null || return 1
+  done
+)
+
 test_schema4_approval_gate() (
   local LEMURS=$SOURCE_LEMURS
   for scenario in "$@"; do
@@ -7739,7 +7830,8 @@ PYRETRY
 
 test_feedback_delivery() (
   local LEMURS=$SOURCE_LEMURS output
-  new_repo feedback-delivery
+  if [ "${1:-4}" = 5 ]; then export MOCK_TDD_EXCEPTION=1; fi
+  new_repo "feedback-delivery-${1:-4}"
   local beta_prefix="$TEST_HOME/lemurs-beta" stable_prefix="$TEST_HOME/stable" stable_source="$TEST_HOME/stable-source"
   mkdir -p "$stable_source" || return 1
   git -C "$PROJECT_DIR" archive v2.1.2 >"$TEST_HOME/stable.tar" || return 1
@@ -7753,7 +7845,11 @@ test_feedback_delivery() (
   init_repo || return 1
   prepare_commit_repo || return 1
   setup_delivery_remote || return 1
-  activate_plan feature || return 1
+  if [ "${1:-4}" = 5 ]; then
+    activate_plan feature || return 1
+  else
+    LEMURS="$SOURCE_LEMURS" activate_plan feature || return 1
+  fi
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   : >"$MOCK_LOG"
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest 2>&1) || { fail "$output"; return 1; }
@@ -7961,6 +8057,11 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+run_test "reviewed TDD published feedback appends verified logical commits" test_feedback_delivery 5
+run_test "reviewed TDD feedback inherits the parent schema" python3 "$PROJECT_DIR/tests/feedback.py" 5
+run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"
+run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
+run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper
 run_test "schema-4 automatic checkout across plans" test_automatic_checkout
 run_test "schema-4 automatic checkout safety guards" python3 "$PROJECT_DIR/tests/checkout.py"
 run_test "schema-4 preparation defects return through reviewed corrective work" test_preparation_corrections
@@ -7968,7 +8069,7 @@ run_test "interactive feedback meetings and autonomous resume" test_interactive_
 run_test "schema-4 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "schema-4 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
-run_test "schema-4 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
+run_test "reviewed TDD and schema-4 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-4 automatic draft recovers lost PR responses" test_draft_delivery_recovery
 run_test "schema-4 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$SOURCE_LEMURS"
 run_test "schema-4 revision inputs checkpoint guards" python3 "$PROJECT_DIR/tests/revision_inputs.py"

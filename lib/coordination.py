@@ -257,7 +257,7 @@ def plan(root, name, path=None):
         key, separator, value = line.partition(":")
         require(separator and key not in metadata, f"invalid plan metadata: {path}")
         metadata[key] = value.strip()
-    require(metadata.get("name") == name and metadata.get("lemurs") in ("2", "3", "4"), f"unsupported plan: {path}")
+    require(metadata.get("name") == name and metadata.get("lemurs") in ("2", "3", "4", "5"), f"unsupported plan: {path}")
     result = {"metadata": metadata, "handoffs": {}, "tasks": {}, "path": str(path)}
     body = parts[2]
     headings = list(TASK.finditer(body))
@@ -283,7 +283,7 @@ def plan(root, name, path=None):
             require(match(ADDRESS, data["Recipient"]), f"invalid recipient for {ref}; use alias/checkout-id/plan/role")
             result["handoffs"][ref] = data
     coordinated = sections or any(task["requires"] or task["produces"] for task in result["tasks"].values())
-    require(not coordinated or metadata["lemurs"] in ("3", "4"), "coordination requires lemurs schema 3; approve a Maurice revision")
+    require(not coordinated or metadata["lemurs"] in ("3", "4", "5"), "coordination requires lemurs schema 3; approve a Maurice revision")
     producers = set()
     for task in result["tasks"].values():
         for item in task["requires"]:
@@ -313,7 +313,11 @@ def approved(root, name, value):
 def revision_safety(root, original, candidate, autonomous=False):
     name = Path(original).parent.name
     before, after = plan(root, name, Path(original)), plan(root, name, Path(candidate))
-    require((before["metadata"]["lemurs"] == "4") == (after["metadata"]["lemurs"] == "4"), "schema-4 delivery requires a new plan; legacy plans cannot be converted")
+    require((before["metadata"]["lemurs"] in ("4", "5")) == (after["metadata"]["lemurs"] in ("4", "5")), "schema-4 delivery requires a new plan; legacy plans cannot be converted")
+    if before["metadata"]["lemurs"] == "5" or after["metadata"]["lemurs"] == "5":
+        require(before["metadata"]["lemurs"] == after["metadata"]["lemurs"], "schema 5 requires a new plan")
+        from delivery import tdd_revision
+        tdd_revision(root, original, candidate)
     require(not autonomous or before["metadata"]["lemurs"] == after["metadata"]["lemurs"], "adding coordination requires interactive Maurice approval")
     require(int(after["metadata"]["lemurs"]) >= int(before["metadata"]["lemurs"]), "coordinated plans cannot downgrade schema")
     for ref, data in before["handoffs"].items():
@@ -483,7 +487,7 @@ def publish_handoffs(root, name, task=None, review=None):
             if review:
                 review_text = read(root, review).decode()
                 require(value["tasks"][task]["state"] == "done" and outcome(review_text) == "approve", "implementation handoff needs a Julien-approved task")
-                if value["metadata"]["lemurs"] == "4":
+                if value["metadata"]["lemurs"] in ("4", "5"):
                     from delivery import validate_set_report
                     paths += validate_set_report(root, review_text, task)
                 paths.append(review)
@@ -626,7 +630,7 @@ def ready(root, name, requirement, trail=(), retain=True):
             require(review_path.parent == other / f".lemurs/plans/{source_name}/reviews", f"review is not from the live execution: {path}")
             review_text = read(other, review_path).decode()
             require(digest(review_text.encode()) == proof["review_hash"] and outcome(review_text) == "approve" and f"- Plan: `{source_name}`" in review_text and f"- Target: `{proof['task']}`" in review_text, f"invalid Julien readiness evidence: {path}")
-            if source["metadata"]["lemurs"] == "4":
+            if source["metadata"]["lemurs"] in ("4", "5"):
                 from delivery import validate_set_report
                 validate_set_report(other, review_text, proof["task"])
         if retain:
