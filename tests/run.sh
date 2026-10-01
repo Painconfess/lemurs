@@ -114,6 +114,9 @@ for argument in "$@"; do
   esac
 done
 [ -n "$prompt" ] || prompt=$visible_prompt
+if [ -n "${PRINCIPLES_CAPTURE_DIR:-}" ]; then
+  printf '%s' "$prompt" | python3 "$PRINCIPLES_RUNNER" capture "$provider" "$PWD" || exit 96
+fi
 if [ "$provider" = codex ]; then
   mock_sandbox=0
   mock_auto_review=0
@@ -1813,11 +1816,14 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/retro.py" || return 1
   assert_file "$install_prefix/share/lemurs/instructions/team-retro.md" || return 1
   assert_output_contains "$("$install_prefix/bin/lemurs" retro --help)" '/retry' || return 1
+  cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
   assert_equals "$installed_version" "lemurs 3.0.0" || return 1
+  printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
   HOME="$TEST_TMP/install-home" bash "$PROJECT_DIR/install.sh" --prefix "$install_prefix" >/dev/null || return 1
+  cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution"
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "Treat acceptance criteria as desired outcomes, not predefined test cases."
   assert_contains "$install_prefix/share/lemurs/lib/jsonl-decode.awk" "function json_string"
@@ -8057,6 +8063,46 @@ test_coordination() {
   python3 "$PROJECT_DIR/tests/coordination.py" "$LEMURS" "$TEST_TMP/coordination-$1" "$1"
 }
 
+test_principles() (
+  local LEMURS=$TDD_LEMURS provider role
+  export PRINCIPLES_RUNNER="$PROJECT_DIR/tests/principles.py"
+  export PRINCIPLES_CAPTURE_DIR="${PRINCIPLES_CAPTURE_DIR:-$TEST_TMP/principles-capture}"
+  export MOCK_TDD_EXCEPTION=1
+  mkdir -p "$PRINCIPLES_CAPTURE_DIR"
+  for provider in codex claude; do
+    new_repo "principles-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+    printf 'CHECKED_GUIDANCE\n' >AGENTS.md
+    printf 'CHECKED_GUIDANCE\n' >CLAUDE.md
+    printf 'PRIVATE_GUIDANCE\n' >.lemurs/instructions.md
+    git add AGENTS.md CLAUDE.md && git commit -qm 'Synthetic guidance' || return 1
+    git push -q origin master || return 1
+    for role in maurice mort julien; do
+      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
+    done
+    activate_plan principles || return 1
+    send_interactive_confirmations 1 "$(mock_provider_done_count)" |
+      HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort principles --interactive >/dev/null || return 1
+    HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice principles --retro >/dev/null || return 1
+    printf '/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro principles >/dev/null || return 1
+    activate_plan replan || return 1
+    if HOME="$TEST_HOME" MOCK_REVIEW=replan MOCK_REPLAN_RESULT=escalate "$LEMURS" mort replan >/dev/null 2>&1; then
+      fail 'expected replan escalation'; return 1
+    fi
+    # Exercise instruction-directory selection without leaking default contents.
+    mkdir -p "$TEST_HOME/custom"
+    cp "$PROJECT_DIR"/instructions/*.md "$TEST_HOME/custom/"
+    printf '# Custom principles\nCUSTOM_PRINCIPLES\n' >"$TEST_HOME/custom/principles.md"
+    HOME="$TEST_HOME" LEMURS_INSTRUCTIONS_DIR="$TEST_HOME/custom" MOCK_ACTION=save \
+      "$LEMURS" maurice --new custom >/dev/null || return 1
+  done
+  [ "${PRINCIPLES_BASELINE:-0}" != 1 ] || return 0
+  python3 "$PRINCIPLES_RUNNER" check "$PRINCIPLES_CAPTURE_DIR" || return 1
+  test_install_and_upgrade
+)
+
+run_test "principles installation ordering and every role prompt" test_principles
 run_test "reviewed TDD published feedback appends verified logical commits" test_feedback_delivery 5
 run_test "reviewed TDD feedback inherits the parent schema" python3 "$PROJECT_DIR/tests/feedback.py" 5
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"

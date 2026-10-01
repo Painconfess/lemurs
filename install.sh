@@ -48,7 +48,7 @@ install_file() {
 }
 
 install_file "$SCRIPT_DIR/bin/lemurs" "$BIN_DIR/lemurs" 755
-for instruction_name in maurice.md mort.md julien.md clover.md team-retro.md retrospective.md plan.md; do
+for instruction_name in principles.md maurice.md mort.md julien.md clover.md team-retro.md retrospective.md plan.md; do
   [ -f "$SCRIPT_DIR/instructions/$instruction_name" ] || die "instructions/$instruction_name is missing"
   install_file "$SCRIPT_DIR/instructions/$instruction_name" "$INSTRUCTION_DIR/$instruction_name" 644
 done
