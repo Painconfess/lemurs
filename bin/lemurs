@@ -39,6 +39,9 @@ MORT_PARSED_LEARNINGS=""
 MORT_STRUCTURED_RESULT=0
 RUN_DIRECT_VERBOSE=0
 ROLE_OUTPUT_FILE=""
+INTERACTIVE_PROMPT_FILE=""
+INTERACTIVE_PROMPT_PROFILE=""
+INTERACTIVE_PROMPT_INSPECTION=""
 SESSION_STDERR_FILE=""
 SESSION_FINAL_RESPONSE=""
 SESSION_STATUS="unavailable"
@@ -1143,6 +1146,7 @@ render_run_events() {
 }
 
 signal_exit() {
+  cleanup_interactive_prompt
   cleanup_team_retro
   cleanup_meeting_schema
   cleanup_follow
@@ -1157,7 +1161,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'cleanup_team_retro; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'cleanup_interactive_prompt; cleanup_team_retro; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -2883,12 +2887,96 @@ run_maurice_agent() {
   return "$private_agent_status"
 }
 
+cleanup_interactive_prompt() {
+  [ -z "$INTERACTIVE_PROMPT_FILE" ] || rm -f "$INTERACTIVE_PROMPT_FILE"
+  [ -z "$INTERACTIVE_PROMPT_INSPECTION" ] || rm -f "$INTERACTIVE_PROMPT_INSPECTION"
+  INTERACTIVE_PROMPT_FILE=""
+  INTERACTIVE_PROMPT_PROFILE=""
+  INTERACTIVE_PROMPT_INSPECTION=""
+}
+
+prepare_interactive_prompt() {
+  local selected_agent=$1 selected_model=$2 selected_effort=$3 version writable_root
+  local -a inspection_args
+  cleanup_interactive_prompt
+  if [ "$selected_agent" = claude ]; then
+    INTERACTIVE_PROMPT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-interactive.XXXXXX") &&
+      printf '%s' "$PROMPT" >"$INTERACTIVE_PROMPT_FILE" || {
+        warn "cannot create private Claude interactive prompt file"
+        cleanup_interactive_prompt
+        return 1
+      }
+    return 0
+  fi
+  version=$(codex --version 2>/dev/null) || version=""
+  if ! python3 -c '
+import re, sys
+match = re.fullmatch(r"codex-cli (\d+)\.(\d+)\.(\d+)(?:[-+].*)?", sys.argv[1].strip())
+sys.exit(0 if match and tuple(map(int, match.groups())) >= (0, 134, 0) else 1)
+' "$version"; then
+    warn "interactive Codex requires Codex CLI 0.134.0 or later with file-based profiles"
+    return 1
+  fi
+  INTERACTIVE_PROMPT_FILE=$(printf '%s' "$PROMPT" | python3 -c '
+import json, os, sys, tempfile
+home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+os.makedirs(home, mode=0o700, exist_ok=True)
+fd, path = tempfile.mkstemp(prefix="lemurs-interactive-", suffix=".config.toml", dir=home)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write("developer_instructions = " + json.dumps(sys.stdin.read(), ensure_ascii=False) + "\n")
+except BaseException:
+    os.unlink(path)
+    raise
+print(os.path.abspath(path))
+') || {
+    warn "cannot create private Codex interactive profile in its configuration directory"
+    return 1
+  }
+  INTERACTIVE_PROMPT_PROFILE=${INTERACTIVE_PROMPT_FILE##*/}
+  INTERACTIVE_PROMPT_PROFILE=${INTERACTIVE_PROMPT_PROFILE%.config.toml}
+  INTERACTIVE_PROMPT_INSPECTION=$(mktemp "${TMPDIR:-/tmp}/lemurs-prompt-inspection.XXXXXX") || {
+    warn "cannot create private Codex prompt inspection file"
+    cleanup_interactive_prompt
+    return 1
+  }
+  inspection_args=(codex --profile "$INTERACTIVE_PROMPT_PROFILE" --sandbox workspace-write -c sandbox_workspace_write.network_access=true)
+  [ "$selected_model" = default ] || inspection_args+=(--model "$selected_model")
+  [ "$selected_effort" = default ] || inspection_args+=(-c "model_reasoning_effort=$selected_effort")
+  split_writable_roots "$ROLE_WRITABLE_ROOTS"
+  for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
+    inspection_args+=(--add-dir "$writable_root")
+  done
+  if ! "${inspection_args[@]}" debug prompt-input >"$INTERACTIVE_PROMPT_INSPECTION" 2>/dev/null; then
+    warn "cannot inspect Codex developer instructions with debug prompt-input; interactive session stopped"
+    cleanup_interactive_prompt
+    return 1
+  fi
+  if ! printf '%s' "$PROMPT" | python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    messages = json.load(stream)
+prompt = sys.stdin.read()
+sys.exit(0 if isinstance(messages, list) and any(
+    message.get("role") == "developer" and any(
+        part.get("type") == "input_text" and prompt in part.get("text", "")
+        for part in message.get("content", []) if isinstance(part, dict))
+    for message in messages if isinstance(message, dict)) else 1)
+' "$INTERACTIVE_PROMPT_INSPECTION" 2>/dev/null; then
+    warn "Codex developer message does not contain the complete Lemurs prompt; check project configuration overrides"
+    cleanup_interactive_prompt
+    return 1
+  fi
+  rm -f "$INTERACTIVE_PROMPT_INSPECTION"
+  INTERACTIVE_PROMPT_INSPECTION=""
+}
+
 run_maurice_agent_unprotected() {
   local selected_agent=$1
   local selected_model=$2
   local selected_reasoning_effort=$3
   local PROMPT=$PROMPT
-  local writable_root
+  local writable_root provider_status
   local -a provider_args
   append_launch_permissions Maurice "$selected_agent" interactive
   if [ "$selected_agent" = codex ]; then
@@ -2915,11 +3003,15 @@ run_maurice_agent_unprotected() {
   for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
     provider_args+=(--add-dir "$writable_root")
   done
+  prepare_interactive_prompt "$selected_agent" "$selected_model" "$selected_reasoning_effort" || return 1
   if [ "$selected_agent" = codex ]; then
-    "${provider_args[@]}" -c "developer_instructions=$PROMPT"
+    "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE"
   else
-    "${provider_args[@]}" --append-system-prompt "$PROMPT"
+    "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE"
   fi
+  provider_status=$?
+  cleanup_interactive_prompt
+  return "$provider_status"
 }
 
 build_retrospective_prompt() {
@@ -4565,7 +4657,7 @@ run_mort_agent() {
   local output_file=$3
   local selected_model=$4
   local selected_reasoning_effort=$5
-  local interactive_command
+  local interactive_command provider_status
   local PROMPT=$PROMPT
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
@@ -4582,6 +4674,7 @@ run_mort_agent() {
       printf '%s\n' "The script utility is required for interactive Mort result capture." >"$output_file"
       return 127
     }
+    prepare_interactive_prompt "$selected_agent" "$selected_model" "$selected_reasoning_effort" || return 1
     interactive_command='
       if [ "$LEMURS_INTERACTIVE_AGENT" = codex ]; then
         set -- codex --no-alt-screen
@@ -4599,7 +4692,7 @@ run_mort_agent() {
           esac
           set -- "$@" --add-dir "$writable_root"
         done
-        exec "$@" -c "developer_instructions=$LEMURS_INTERACTIVE_PROMPT" --sandbox workspace-write -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+        exec "$@" --profile "$LEMURS_INTERACTIVE_PROFILE" --sandbox workspace-write -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
       fi
       set -- claude
       if [ "$LEMURS_INTERACTIVE_MODEL" != default ]; then
@@ -4616,7 +4709,7 @@ run_mort_agent() {
         esac
         set -- "$@" --add-dir "$writable_root"
       done
-      exec "$@" --append-system-prompt "$LEMURS_INTERACTIVE_PROMPT" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
+      exec "$@" --append-system-prompt-file "$LEMURS_INTERACTIVE_PROMPT_FILE" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
     '
     case "$(uname -s 2>/dev/null)" in
       Darwin|FreeBSD)
@@ -4625,7 +4718,8 @@ run_mort_agent() {
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
           LEMURS_INTERACTIVE_WRITABLE_ROOTS="$ROLE_WRITABLE_ROOTS" \
-          LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
+          LEMURS_INTERACTIVE_PROFILE="$INTERACTIVE_PROMPT_PROFILE" \
+          LEMURS_INTERACTIVE_PROMPT_FILE="$INTERACTIVE_PROMPT_FILE" \
           LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
           script -q -e "$output_file" /bin/sh -c "$interactive_command"
         ;;
@@ -4635,12 +4729,15 @@ run_mort_agent() {
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
           LEMURS_INTERACTIVE_WRITABLE_ROOTS="$ROLE_WRITABLE_ROOTS" \
-          LEMURS_INTERACTIVE_PROMPT="$PROMPT" \
+          LEMURS_INTERACTIVE_PROFILE="$INTERACTIVE_PROMPT_PROFILE" \
+          LEMURS_INTERACTIVE_PROMPT_FILE="$INTERACTIVE_PROMPT_FILE" \
           LEMURS_INTERACTIVE_SESSION_PROMPT="$SESSION_PROMPT" \
           script -q -e -c "$interactive_command" "$output_file"
         ;;
     esac
-    return "$?"
+    provider_status=$?
+    cleanup_interactive_prompt
+    return "$provider_status"
   fi
   run_autonomous_role_agent Mort "" "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort"
 }
