@@ -68,7 +68,7 @@ else:
         state = json.loads((plan / 'delivery.json').read_text())
         assert state['base'] == expected and state['stage'] == 'implementation'
         assert state['start'] == git('rev-parse', expected)
-        assert 'lemurs: 4' in (plan / 'plan.md').read_text()
+        assert 'lemurs: 5' in (plan / 'plan.md').read_text()
         assert state['groups'][0]['tasks'] == ['T001']
         return plan
 
@@ -94,11 +94,11 @@ else:
     assert 'Mort requires an approved plan' in output, output
     output = run('pr', '--latest', '--handoff', status=1)
     assert 'Mort requires an approved plan' in output, output
-    for name, schema in [('legacy-two', 2), ('legacy-three', 3), ('unsupported', 999)]:
+    for name, schema in [('legacy-two', 2), ('legacy-three', 3), ('legacy-four', 4), ('unsupported', 999)]:
         path = root / '.lemurs/plans' / name
         shutil.copytree(root / '.lemurs/plans/draft', path)
         plan = path / 'plan.md'
-        plan.write_text(plan.read_text().replace('lemurs: 4', f'lemurs: {schema}').replace('name: draft', 'name: ' + name))
+        plan.write_text(plan.read_text().replace('lemurs: 5', f'lemurs: {schema}').replace('name: draft', 'name: ' + name))
         updated(name, '2099-01-01T00:00:00Z')
     assert 'Stage: planning' in run('pr', '--latest')
     for args, error in [

@@ -257,7 +257,7 @@ def plan(root, name, path=None):
         key, separator, value = line.partition(":")
         require(separator and key not in metadata, f"invalid plan metadata: {path}")
         metadata[key] = value.strip()
-    require(metadata.get("name") == name and metadata.get("lemurs") in ("2", "3", "4", "5"), f"unsupported plan: {path}")
+    require(metadata.get("name") == name and metadata.get("lemurs") == "5", f"unsupported plan: {path}; only lemurs: 5 is supported; ongoing work needs a new plan")
     result = {"metadata": metadata, "handoffs": {}, "tasks": {}, "path": str(path)}
     body = parts[2]
     headings = list(TASK.finditer(body))
@@ -282,8 +282,6 @@ def plan(root, name, path=None):
             require(set(data) == set(FIELDS) and all(data.values()), f"{ref} requires nonempty {', '.join(FIELDS)}")
             require(match(ADDRESS, data["Recipient"]), f"invalid recipient for {ref}; use alias/checkout-id/plan/role")
             result["handoffs"][ref] = data
-    coordinated = sections or any(task["requires"] or task["produces"] for task in result["tasks"].values())
-    require(not coordinated or metadata["lemurs"] in ("3", "4", "5"), "coordination requires lemurs schema 3; approve a Maurice revision")
     producers = set()
     for task in result["tasks"].values():
         for item in task["requires"]:
@@ -292,6 +290,25 @@ def plan(root, name, path=None):
             require(item in result["handoffs"] and item not in producers, f"missing or duplicate Produces definition: {item}")
             producers.add(item)
     return result
+
+
+def supported_sources(root, name, path=None, seen=None):
+    seen = set() if seen is None else seen
+    if (root, name) in seen:
+        return
+    seen.add((root, name))
+    value = plan(root, name, path)
+    for task in value["tasks"].values():
+        for requirement in task["requires"]:
+            alias, checkout, source, _, _ = re.fullmatch(REQUIREMENT, requirement).groups()
+            try:
+                other = peer(root, alias, checkout)
+            except Invalid:
+                # Unavailable connections are handled by the existing readiness gate.
+                continue
+            source_path = safe(other, f".lemurs/plans/{source}/plan.md")
+            if source_path.exists():
+                supported_sources(other, source, seen=seen)
 
 
 def contract(value):
@@ -313,13 +330,8 @@ def approved(root, name, value):
 def revision_safety(root, original, candidate, autonomous=False):
     name = Path(original).parent.name
     before, after = plan(root, name, Path(original)), plan(root, name, Path(candidate))
-    require((before["metadata"]["lemurs"] in ("4", "5")) == (after["metadata"]["lemurs"] in ("4", "5")), "schema-4 delivery requires a new plan; legacy plans cannot be converted")
-    if before["metadata"]["lemurs"] == "5" or after["metadata"]["lemurs"] == "5":
-        require(before["metadata"]["lemurs"] == after["metadata"]["lemurs"], "schema 5 requires a new plan")
-        from delivery import tdd_revision
-        tdd_revision(root, original, candidate)
-    require(not autonomous or before["metadata"]["lemurs"] == after["metadata"]["lemurs"], "adding coordination requires interactive Maurice approval")
-    require(int(after["metadata"]["lemurs"]) >= int(before["metadata"]["lemurs"]), "coordinated plans cannot downgrade schema")
+    from delivery import tdd_revision
+    tdd_revision(root, original, candidate)
     for ref, data in before["handoffs"].items():
         require(after["handoffs"].get(ref) == data, f"handoff {ref} is immutable; retain it and add a new revision for material corrections, including prerequisites")
 
@@ -468,8 +480,6 @@ def handoff_body(ref, definition):
 
 def publish_handoffs(root, name, task=None, review=None):
     value = plan(root, name)
-    if value["metadata"]["lemurs"] == "2":
-        return
     snapshot = approved(root, name, value)
     refs = value["tasks"][task]["produces"] if task else value["handoffs"]
     with mailbox(root):
@@ -487,9 +497,8 @@ def publish_handoffs(root, name, task=None, review=None):
             if review:
                 review_text = read(root, review).decode()
                 require(value["tasks"][task]["state"] == "done" and outcome(review_text) == "approve", "implementation handoff needs a Julien-approved task")
-                if value["metadata"]["lemurs"] in ("4", "5"):
-                    from delivery import validate_set_report
-                    paths += validate_set_report(root, review_text, task)
+                from delivery import validate_set_report
+                paths += validate_set_report(root, review_text, task)
                 paths.append(review)
                 paths += list(safe(root, f".lemurs/plans/{name}/runs").glob(f"*-{task}*.md"))
                 paths += list(safe(root, f".lemurs/plans/{name}/messages").glob("*.md"))
@@ -630,9 +639,8 @@ def ready(root, name, requirement, trail=(), retain=True):
             require(review_path.parent == other / f".lemurs/plans/{source_name}/reviews", f"review is not from the live execution: {path}")
             review_text = read(other, review_path).decode()
             require(digest(review_text.encode()) == proof["review_hash"] and outcome(review_text) == "approve" and f"- Plan: `{source_name}`" in review_text and f"- Target: `{proof['task']}`" in review_text, f"invalid Julien readiness evidence: {path}")
-            if source["metadata"]["lemurs"] in ("4", "5"):
-                from delivery import validate_set_report
-                validate_set_report(other, review_text, proof["task"])
+            from delivery import validate_set_report
+            validate_set_report(other, review_text, proof["task"])
         if retain:
             with mailbox(root):
                 atomic(root, f".lemurs/plans/{name}/messages/{path.name}", encoded(item), True)
@@ -643,8 +651,6 @@ def ready(root, name, requirement, trail=(), retain=True):
 
 def check(root, name, task):
     value = plan(root, name)
-    if value["metadata"]["lemurs"] == "2":
-        return
     approved(root, name, value)
     requirements = selected_requirements(value, task)
     evidence, pending = [], []
@@ -698,7 +704,9 @@ def main():
     root = args.root.resolve()
     action = args.action
     if action == "validate":
-        plan(root, rest[1], Path(rest[0]))
+        supported_sources(root, rest[1], Path(rest[0]))
+    elif action == "supported-sources":
+        supported_sources(root, rest[0], Path(rest[1]) if len(rest) > 1 else None)
     elif action == "revision-safety":
         revision_safety(root, rest[0], rest[1], len(rest) > 2 and rest[2] == "autonomous")
     elif action == "connect":

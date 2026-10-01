@@ -1,4 +1,4 @@
-"""Durable schema-4/5 review and delivery operations; provider execution stays in Bash."""
+"""Durable schema-5 review and delivery operations; provider execution stays in Bash."""
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -74,8 +74,7 @@ def snapshot(root, plan, evidence):
                       read(root, plan / 'feedback.json').decode(), read(root, plan / 'classification.json').decode(),
                       read(root, plan / 'lessons.json').decode() if safe(root, plan / 'lessons.json').exists() else '']
     values = [contents, text, guidance, evidence]
-    if re.search(r"^lemurs: 5$", text, re.M):
-        values.append(tdd_evidence(root, plan))
+    values.append(tdd_evidence(root, plan))
     return digest(canonical(values + ([correction] if correction else [])).encode())
 
 
@@ -83,8 +82,7 @@ def approval_begin(root, plan, kind, target, evidence):
     path = plan / "approval.json"
     current = {"format": FORMAT, "plan": plan.name, "snapshot": snapshot(root, plan, evidence),
                "kind": kind, "target": target, "required": REVIEWERS, "reports": {}}
-    if re.search(r"^lemurs: 5$", read(root, plan / "plan.md").decode(), re.M):
-        current["tdd"] = tdd_evidence(root, plan)
+    current["tdd"] = tdd_evidence(root, plan)
     if safe(root, path).exists():
         previous = load(root, path)
         if all(previous.get(key) == current[key] for key in ("plan", "snapshot", "kind", "target", "required")):
@@ -162,7 +160,7 @@ def approval_seal(root, plan, evidence):
 
 def validate_set_report(root, text, target):
     match = re.search(r"^- Approval set: `([^`]+)`$", text, re.M)
-    require(match, "schema-4 completion requires complete approval evidence")
+    require(match, "schema-5 completion requires complete approval evidence")
     value = load(root, match[1])
     require(safe(root, match[1]).parent == root / f".lemurs/plans/{value['plan']}/history/approvals", "approval is outside plan history")
     require(f"- Plan: `{value['plan']}`" in text, "approval plan mismatch")
@@ -186,8 +184,7 @@ def validate_set_report(root, text, target):
 
 def tdd_tasks(root, path):
     text = read(root, path).decode()
-    if not re.search(r'^lemurs: 5$', text, re.M):
-        return {}
+    require(re.search(r'^lemurs: 5$', text, re.M), 'only lemurs: 5 is supported; ongoing work needs a new plan')
     outline = groups(root, path)
     mapping = {task: g['id'] for g in outline for task in g['tasks']}
     headings = list(re.finditer(r'^### (T\d{3}) \[(pending|review|done|blocked)\] .+$', text, re.M))
@@ -279,8 +276,6 @@ def tdd_approved(root, record):
 
 def tdd_enter(root, plan, task):
     tasks = tdd_tasks(root, plan / 'plan.md')
-    if not tasks:
-        return
     state = tdd_state(root, plan)
     item = tasks[task]
     if item['kind'] == 'implementation':
@@ -310,8 +305,6 @@ def tdd_enter(root, plan, task):
 
 def tdd_review(root, plan, task):
     tasks = tdd_tasks(root, plan / 'plan.md')
-    if not tasks:
-        return
     state = tdd_state(root, plan)
     item, record = tasks[task], state['tasks'][task]
     if item['kind'] not in ('tests', 'correction'):
@@ -386,8 +379,6 @@ def tdd_remaining(state, owner):
 
 def tdd_context(root, plan, task):
     tasks = tdd_tasks(root, plan / 'plan.md')
-    if not tasks:
-        return ''
     state = tdd_state(root, plan)
     tdd_evidence(root, plan)
     item = tasks[task]
@@ -403,8 +394,6 @@ def tdd_context(root, plan, task):
 
 def tdd_complete(root, plan, task, approval, head=''):
     tasks = tdd_tasks(root, plan / 'plan.md')
-    if not tasks:
-        return
     state = tdd_state(root, plan)
     record = state['tasks'][task]
     sealed = load(root, approval)
@@ -460,6 +449,8 @@ def delivery_state(root, plan):
         parent = load(root, link)["parent"]
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", parent), "invalid parent delivery")
         plan = safe(root, f".lemurs/plans/{parent}")
+        require(re.search(r"^lemurs: 5$", read(root, plan / "plan.md").decode(), re.M),
+                "only lemurs: 5 is supported; ongoing work needs a new plan")
     state = load(root, plan / "delivery.json")
     require(state["checkout"] == str(root), "delivery belongs to another checkout; checkout migration is unsupported")
     return plan, state
@@ -585,9 +576,8 @@ def delivery_status(root, plan):
         except (Invalid, OSError, ValueError, KeyError) as error:
             checks = str(error)
     print(f'Checks: {checks}')
-    if re.search(r'^lemurs: 5$', text, re.M):
-        retained = tdd_state(root, plan)
-        print('Reviewed TDD: ' + canonical(retained))
+    retained = tdd_state(root, plan)
+    print('Reviewed TDD: ' + canonical(retained))
     print(f"Blocker: {state.get('blocker') or state.get('pending') or ('task blocked' if active and active[2] == 'blocked' else 'none recorded')}")
     actions = {'planning': 'approve the plan with Maurice', 'implementation': 'run mort', 'draft-preparation': 'rerun mort',
                'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
@@ -644,7 +634,7 @@ def start_delivery(root, plan):
     else:
         require(current == branch, f'delivery expects active branch {branch}; inspect checkout before resuming')
         inflight = {}
-        if safe(root, plan / 'tdd.json').exists() and re.search(r'^lemurs: 5$', read(root, plan / 'plan.md').decode(), re.M):
+        if safe(root, plan / 'tdd.json').exists():
             inflight = tdd_state(root, plan).get('inflight', {})
         if inflight.get('role') == 'mort':
             work_checkpoint(root, plan, 'finish')
@@ -673,7 +663,7 @@ def revision_inputs(root, plan, revision=None, *, applied=False):
     parent, state = delivery_state(root, plan)
     require(parent == plan and state['stage'] == 'implementation' and state.get('started'),
             'revision inputs require a started implementation delivery')
-    require(re.search(r'^lemurs: [45]$', read(root, plan / 'plan.md').decode(), re.M), 'revision inputs require schema 4')
+    require(re.search(r'^lemurs: 5$', read(root, plan / 'plan.md').decode(), re.M), 'revision inputs require schema 5')
     expected = state['commits'][-1]['head'] if state['commits'] else state['start']
     retained = state.get('working', {})
     require(git(root, 'branch', '--show-current') == state['branches']['work'], 'revision inputs require the delivery work branch')
@@ -757,8 +747,7 @@ def task_commit(root, plan, task, approval):
     require(git(root, 'rev-list', '--count', f'{previous}..{head}') in ('0', '1'), 'unexpected commits appeared during task execution')
     state['commits'].append({'plan': plan.name, 'task': task, 'group': group, 'head': head,
                              'empty': previous == head, 'approval': approval})
-    if tdd_tasks(root, plan / 'plan.md'):
-        state['commits'][-1]['corrections'] = [key for key, record in tdd_state(root, plan)['tasks'].items() if record.get('deferred') == task]
+    state['commits'][-1]['corrections'] = [key for key, record in tdd_state(root, plan)['tasks'].items() if record.get('deferred') == task]
     if parent != plan:
         state['correction_head'] = head
     store_delivery(root, parent, state)
@@ -769,7 +758,7 @@ def accept_delivery(root, plan, approval, evidence):
     parent, state = delivery_state(root, plan)
     require(not git(root, 'status', '--porcelain'), 'accepted delivery must be committed and clean')
     tasks = tdd_tasks(root, plan / 'plan.md')
-    retained = tdd_state(root, plan)['tasks'] if tasks else {}
+    retained = tdd_state(root, plan)['tasks']
     for task, item in tasks.items():
         if item['kind'] == 'correction':
             correction, owner = retained.get(task, {}), retained.get(item['owner'], {})
@@ -1098,13 +1087,12 @@ def feedback_materialize(root, parent):
             require(found, f'original plan is missing {section}')
             sections.append(f'## {section}\n' + found[1].strip())
         group = state['groups'][0]
-        schema = re.search(r"^lemurs: ([45])$", original, re.M)[1]
+        schema = re.search(r"^lemurs: (5)$", original, re.M)[1]
         text = f"---\nlemurs: {schema}\nname: {child.name}\nstatus: draft\ncreated: {round['created']}\nupdated: {round['created']}\n---\n\n# Corrections for {parent.name}\n\n"
         text += '\n\n'.join(sections)
         text += f"\n\n## Review Commits\n\n#### {group['id']} {group['title']}\n- Tasks: T001\n- Verify: {group['verify']}\n\n## Tasks\n\n"
         text += '### T001 [pending] Address submitted review feedback\n- Change: Address actionable feedback within the original approved scope.\n- Approach:\n  - Inspect the submitted feedback and preserve original acceptance and completed tasks.\n- Done when: Actionable feedback is corrected and both reviewers approve.\n- Verify: Run relevant focused checks.\n'
-        if schema == '5':
-            text += '- TDD: exception\n'
+        text += '- TDD: exception\n'
         atomic(root, child / 'plan.md', text.encode())
     if round['status'] == 'activating':
         require(round['candidate_hash'] == digest(read(root, child / 'feedback-candidate/revision.md')) and round['classification_hash'] == digest(read(root, child / 'classification.json')) and round['review_hash'] == digest(read(root, round['review'])), 'approved correction inputs changed during recovery')
@@ -1305,7 +1293,8 @@ def compact_correction(root, plan, role):
     """Replace only unpublished correction commits with verified append-only history."""
     parent, state = delivery_state(root, plan)
     prep = state['preparation']
-    require(parent != plan and tdd_tasks(root, plan / 'plan.md') and role in ('draft', 'colleague'), 'only schema-5 feedback can compact unpublished corrections')
+    tdd_tasks(root, plan / 'plan.md')
+    require(parent != plan and role in ('draft', 'colleague'), 'only feedback can compact unpublished corrections')
     require(prep['role'] == role and prep['complete'] and prep['review'], 'correction history needs verification and Clover approval')
     require(digest(read(root, prep['review']['path'])) == prep['review']['hash'], 'correction history approval changed')
     directory, head, raw = safe(root, prep['path']), prep['head'], prep['source_head']
@@ -1338,6 +1327,7 @@ def compact_correction(root, plan, role):
 
 
 def finish_correction(root, plan):
+    tdd_tasks(root, plan / 'plan.md')
     parent, state = delivery_state(root, plan)
     assert_accepted(root, state)
     round = state['rounds'][-1]
@@ -1352,7 +1342,7 @@ def finish_correction(root, plan):
     for entry in round['feedback']:
         state['feedback'][entry['id']] = entry['hash']
     round.update(status='completed', head=head, approval=state['accepted']['approval'])
-    if tdd_tasks(root, plan / 'plan.md') and state.get('preparation'):
+    if state.get('preparation'):
         state.setdefault('preparations', []).append(state['preparation'])
         state['preparation'] = None
     state.update(stage={'work': 'draft-preparation', 'draft': 'author-review', 'colleague': 'colleague-review'}[role], pending=None)

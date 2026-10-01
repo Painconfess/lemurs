@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as temporary:
     head = d.git(root, 'rev-parse', 'HEAD')
     plan = root / '.lemurs/plans/example'
     plan.mkdir(parents=True)
-    (plan / 'plan.md').write_text('lemurs: 4\n### T001 [done] Done\n### T002 [pending] Waiting\n')
+    (plan / 'plan.md').write_text('lemurs: 5\n### T001 [done] Done\n### T002 [pending] Waiting\n')
     for name in ('instructions.md', 'knowledge.md'):
         (root / '.lemurs' / name).write_text('guidance')
     state = {'format': 1, 'checkout': str(root), 'stage': 'implementation', 'started': True,

@@ -5,7 +5,6 @@
 set -u
 
 LEMURS_VERSION="3.0.1"
-NEW_PLAN_SCHEMA=5
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -155,7 +154,7 @@ Accepted values and defaults:
   PLAN uses ASCII letters, digits, and interior hyphens.
   Validate plan.md by default.
 Drafts are checked as prospective active plans; completed-plan checks remain.
-Preview Lemurs-owned schema normalization, including schema-2 coordination.
+Only lemurs: 5 is supported; ongoing older work needs a new plan.
 No locks or providers are used. Success does not approve or activate a plan;
 final activation, revision safety, lineage, and Julien checks remain authoritative.
 
@@ -376,11 +375,12 @@ help_mort() {
   cat <<'EOF'
 Execute remaining tasks in an active plan.
 
-Schema-4 delivery requires Julien and Clover approval of one snapshot. Start
+Schema-5 delivery requires Julien and Clover approval of one snapshot. Start
 with a clean working tree; commits are required. Final acceptance automatically
 prepares, verifies, and publishes a logical draft PR. Rerun the same command to
 resume interrupted preparation, including after implementation is completed.
-Schema-2/3 plans retain the legacy review and completion workflow below.
+Only lemurs: 5 is supported. Ongoing older work needs a new plan; include
+completed work in its pinned starting point and plan only the remaining work.
 
 Usage:
   lemurs mort [PLAN] [OPTIONS]
@@ -393,7 +393,6 @@ Options:
   --verbose                 In autonomous mode, include provider narration and tools.
   --latest                  Select the most recently updated active plan.
   --one-task                Execute only the first unfinished task.
-  --no-commit               Leave commits to the user (legacy schemas 2–3).
   --no-wait                 Exit 2 immediately when prerequisites are not ready.
   --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
@@ -421,18 +420,17 @@ Accepted values and defaults:
   Mort defaults to autonomous; use --interactive for an interactive run.
   Model and effort settings use invocation, project, global, then the
   applicable built-in default precedence.
-  PLAN must satisfy its supported schema’s current contract. Unsupported plans fail
+  PLAN must satisfy the schema-5 contract. Unsupported plans fail
   before provider launch and are excluded from the chooser and --latest.
   By default, Mort executes every remaining task in order, opening fresh Mort
   and independent review sessions, retaining separate reports, and creating a
-  task-title commit after code approval (Julien and Clover for schemas 4–5).
+  task-title commit after code approval (Julien and Clover for schema 5).
   Schema 5 uses reviewed tests-first pairs. Corrections keep production work
   and defer their commit to the implementation owner, sharing its persistent
   retry allowance. --one-task also stops after a deferred correction completes.
-  Mort accepts a dirty worktree and supplies its invocation-start state to each
-  task. Existing changes may be included in the next successful automatic
-  commit. When retained task evidence exists, Mort also supplies it for resume.
-  Schema-4/5 delivery automatically selects its recorded branch and leaves it
+  New delivery requires a clean worktree. Retained task work and evidence
+  are preserved for recovery and included in the approved task commit.
+  Schema-5 delivery automatically selects its recorded branch and leaves it
   checked out. Switching requires a clean index and worktree, including
   nonignored untracked files; same-branch retained-work recovery is unchanged.
   New autonomous blockers receive Julien review for guidance, bounded Maurice
@@ -444,17 +442,13 @@ Accepted values and defaults:
   or after 15 minutes without a valid future reset. Keep Lemurs running; Ctrl-C
   cancels the wait. Repeated limits keep waiting, including weekly limits.
   After every task is approved, the required reviewers assess the complete goal
-  before Lemurs writes the completion checkpoint. Schema-4/5 commit failures
-  leave the task in review. Legacy automatic commits are best effort: failures
-  retain changes for a possible later combined commit.
-  Commit-enabled reports record every result. With --no-commit, Mort preserves
-  a dirty worktree and does not create commits or add automatic-commit report
-  metadata.
+  before Lemurs writes the completion checkpoint. Commit failures retain work
+  for recovery; exhausted retries block the task. Reports retain every commit
+  result and diagnostic.
 
 Examples:
   lemurs mort email-registration
   lemurs mort email-registration --one-task
-  lemurs mort email-registration --no-commit
   lemurs mort email-registration --max-retries 5
   lemurs mort --latest --autonomous --model default
   lemurs mort email-registration --reasoning-effort high
@@ -1498,27 +1492,16 @@ maurice_recovery_report() {
 }
 
 create_draft() {
-  require_planning_python || die "cannot create schema-3 draft"
+  require_planning_python || die "cannot create schema-5 draft"
   plan_name=$1
   plan_dir="$ROOT/.lemurs/plans/$plan_name"
   [ ! -e "$plan_dir" ] || die "plan already exists: $plan_name"
   mkdir -p "$plan_dir/runs" || die "cannot create plan directory"
   plan_title=$(title_from_name "$plan_name")
   plan_time=$(utc_iso)
-  local tdd_outline="" tdd_field="" first_title="Define the first cohesive implementation objective"
-  if [ "$NEW_PLAN_SCHEMA" = 5 ]; then
-    first_title="Specify the first behavior with failing tests"
-    tdd_field="- TDD: tests"
-    tdd_outline="## Review Commits
-
-#### C001 Implement the first behavior
-- Tasks: T001 T002
-- Verify: State the concrete command that passes after implementation.
-"
-  fi
   cat >"$plan_dir/plan.md" <<EOF
 ---
-lemurs: $NEW_PLAN_SCHEMA
+lemurs: 5
 name: $plan_name
 status: draft
 created: $plan_time
@@ -1543,11 +1526,16 @@ Describe the user-visible or engineering outcome.
 ## Open Questions
 - Resolve product and architectural questions before activation.
 
-$tdd_outline
+## Review Commits
+
+#### C001 Implement the first behavior
+- Tasks: T001 T002
+- Verify: State the concrete command that passes after implementation.
+
 ## Tasks
 
-### T001 [pending] $first_title
-$tdd_field
+### T001 [pending] Specify the first behavior with failing tests
+- TDD: tests
 - Change: Describe the outcome, not merely a list of files.
 - Approach:
   - Identify the relevant components or interfaces and the implementation sequence.
@@ -1555,8 +1543,7 @@ $tdd_field
 - Done when: State the objective completion condition.
 - Verify: State the concrete verification method.
 EOF
-  if [ "$NEW_PLAN_SCHEMA" = 5 ]; then
-    cat >>"$plan_dir/plan.md" <<'EOF'
+  cat >>"$plan_dir/plan.md" <<'EOF'
 
 ### T002 [pending] Implement the reviewed behavior
 - TDD: implementation T001
@@ -1566,7 +1553,6 @@ EOF
 - Done when: The reviewed behavior and regression checks pass.
 - Verify: State the concrete verification command.
 EOF
-  fi
 }
 
 plan_schema() {
@@ -1574,7 +1560,7 @@ plan_schema() {
 }
 
 require_planning_python() {
-  command -v python3 >/dev/null 2>&1 || { warn "schema-3 planning requires Python 3"; return 1; }
+  command -v python3 >/dev/null 2>&1 || { warn "schema-5 planning requires Python 3"; return 1; }
 }
 
 has_coordination() {
@@ -1600,22 +1586,14 @@ normalize_meeting_schema() {
     warn "schema is Lemurs-owned metadata; provider changes are not authorized"
     return 1
   fi
-  local effective_schema=${maurice_approved_schema:-$supplied_schema}
-  if [[ "$effective_schema" != [45] ]] && has_coordination "$candidate"; then
-    effective_schema=3
-  fi
-  if [ "$effective_schema" != "$supplied_schema" ]; then
-    set_plan_schema "$candidate" "$effective_schema" || return 1
-    [ "$effective_schema" != 3 ] || require_planning_python || return 1
-  fi
 }
 
 validate_plan_schema() {
   schema_file=$1
   schema_context=$2
   actual_schema=$(plan_schema "$schema_file")
-  if [ "$actual_schema" != 2 ] && [ "$actual_schema" != 3 ] && [ "$actual_schema" != 4 ] && [ "$actual_schema" != 5 ]; then
-    printf '%s\n' "$schema_context: lemurs schema must be 2, 3, 4, or 5" >&2
+  if [ "$actual_schema" != 5 ]; then
+    printf '%s\n' "$schema_context: only lemurs: 5 is supported; ongoing work needs a new plan" >&2
     return 1
   fi
 }
@@ -1868,7 +1846,7 @@ normalized_task_section() {
   ' "$1"
 }
 
-validate_schema2_approaches() {
+validate_task_approaches() {
   approach_file=$1
   approach_context=$2
   awk -v context="$approach_context" '
@@ -2036,7 +2014,7 @@ validate_active_plan() {
     END {
       finish_task()
       if (!front_closed) problem("frontmatter is not closed")
-      if (schema != "2" && schema != "3" && schema != "4" && schema != "5") problem("lemurs schema must be 2, 3, 4, or 5")
+      if (schema != "5") problem("only lemurs: 5 is supported; ongoing work needs a new plan")
       if (plan_name != expected_name) problem("frontmatter name does not match directory")
       if (plan_status != "active" && plan_status != "completed" && !(allow_draft && plan_status == "draft")) problem("candidate status must be active or completed")
       if (updated == "") problem("updated timestamp is required")
@@ -2049,15 +2027,12 @@ validate_active_plan() {
       exit invalid ? 1 : 0
     }
   ' "$candidate" || return 1
-  if [[ "$(plan_schema "$candidate")" = [45] ]]; then
-    delivery groups "$expected_name" "$candidate" || return 1
-    delivery tdd-validate "$expected_name" "$candidate" || return 1
-  fi
+  delivery tdd-validate "$expected_name" "$candidate" || return 1
 }
 
 # Isolate preview metadata and temporary cleanup from the calling shell.
 cmd_validate_plan() (
-  local name="" selected=plan.md path component preview effective_schema
+  local name="" selected=plan.md path component preview
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --help|-h) help_validate_plan; return ;;
@@ -2074,17 +2049,12 @@ cmd_validate_plan() (
     [ ! -L "$component" ] || die "symlinked plan storage is not supported: $component"
   done
   [ -f "$path" ] || die "missing candidate: $path"
-  effective_schema=$(plan_schema "$path")
-  if [ "$effective_schema" = 2 ]; then
-    if has_coordination "$path"; then
-      effective_schema=3
-    elif [ "$selected" = revision.md ]; then
-      [ ! -L "$ROOT/.lemurs/plans/$name/plan.md" ] || die "symlinked plan storage is not supported: plan.md"
-      if [ -f "$ROOT/.lemurs/plans/$name/plan.md" ] &&
-         [ "$(plan_schema "$ROOT/.lemurs/plans/$name/plan.md")" = 3 ]; then
-        effective_schema=3
-      fi
-    fi
+  validate_plan_schema "$path" "plan validation" || return 1
+  coordination supported-sources "$name" "$path" || return 1
+  if [ "$selected" = revision.md ]; then
+    require_current_plan_contract "$name"
+  else
+    validate_plan_references "$ROOT/.lemurs/plans/$name" "$name" || return 1
   fi
   if [ "$selected" = revision.md ] && [ -e "${path%/*}/revision-inputs.json" ]; then
     delivery revision-inputs "$name" || return 1
@@ -2094,15 +2064,14 @@ cmd_validate_plan() (
   trap 'exit 130' HUP INT TERM
   # Coordination structural validation uses only this isolated candidate.
   ROOT=$(CDPATH= cd -- "$preview" && pwd -P)
-  awk -v schema="$effective_schema" '
+  awk '
     NR == 1 { front = ($0 == "---"); print; next }
     front && /^---$/ { front = 0 }
-    front && /^lemurs:/ { print "lemurs: " schema; next }
     front && /^status:[[:space:]]*draft$/ { print "status: active"; next }
     { print }
   ' "$path" >"$ROOT/$selected" || die "cannot prepare validation preview"
   validate_active_plan "$ROOT/$selected" "$name" || return 1
-  say "Plan validation passed: $name/$selected (prospective schema $effective_schema). No approval or activation performed."
+  say "Plan validation passed: $name/$selected (schema 5). No approval or activation performed."
 )
 
 append_plan_preflight_prompt() {
@@ -2138,11 +2107,11 @@ validate_draft_identity() {
   if awk 'NR == 1 && $0 == "---" { opened=1; next } opened && $0 == "---" { found=1; exit } END { exit found ? 0 : 1 }' "$draft_file"; then
     draft_frontmatter=1
   fi
-  if [ "$draft_frontmatter" -ne 1 ] || { [ "$draft_schema" != 2 ] && [ "$draft_schema" != 3 ] && [ "$draft_schema" != 4 ] && [ "$draft_schema" != 5 ]; } || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ]; then
-    warn "draft frontmatter must retain schema 2, 3, 4, or 5, its directory name, draft status, and current metadata"
+  if [ "$draft_frontmatter" -ne 1 ] || [ "$draft_schema" != 5 ] || [ "$draft_file_name" != "$draft_name" ] || [ "$draft_status" != draft ]; then
+    warn "draft frontmatter must retain schema 5, its directory name, draft status, and current metadata"
     return 1
   fi
-  validate_schema2_approaches "$draft_file" "lemurs: warning"
+  validate_task_approaches "$draft_file" "lemurs: warning"
 }
 
 validate_current_revision_candidate() {
@@ -2158,9 +2127,7 @@ validate_current_revision_candidate() {
 validate_revision_safety() {
   original=$1
   revised=$2
-  if [ "$(plan_schema "$original")" != 2 ] || [ "$(plan_schema "$revised")" != 2 ]; then
-    coordination revision-safety "$original" "$revised" || return 1
-  fi
+  coordination revision-safety "$original" "$revised" || return 1
   safety_dir="$ROOT/.lemurs/.safety.$$"
   mkdir "$safety_dir" || return 1
   awk '/^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / { state=$3; gsub(/[\[\]]/, "", state); print $2 " " state }' "$original" >"$safety_dir/original"
@@ -2266,10 +2233,6 @@ write_interactive_revision_record() {
   {
     printf '\n- Finished: `%s`\n' "$(utc_iso)"
     printf -- '- Outcome: `%s`\n' "$interactive_outcome"
-    if [ "$interactive_outcome" = applied ] &&
-       [ "$(plan_schema "$interactive_history_dir/before.md")" != "$(plan_schema "$interactive_history_dir/applied.md")" ]; then
-      printf -- '- Schema: 2 → 3 (Lemurs-owned coordination upgrade)\n'
-    fi
     if [ -f "$interactive_summary_file" ]; then
       printf '\n'
       sed -n '1,$p' "$interactive_summary_file"
@@ -2450,11 +2413,11 @@ validate_completion_checkpoint() {
 }
 
 validate_current_authoritative_plan() {
-  current_plan_dir=$1
-  current_plan=$2
+  local current_plan_dir=$1 current_plan=$2 current_plan_file current_status
   current_plan_file="$current_plan_dir/plan.md"
   [ -d "$current_plan_dir" ] && [ ! -L "$current_plan_dir" ] &&
     [ -f "$current_plan_file" ] && [ ! -L "$current_plan_file" ] || return 1
+  validate_plan_schema "$current_plan_file" "plan validation" || return 1
   current_status=$(plan_status "$current_plan_file")
   case "$current_status" in
     draft)
@@ -2472,9 +2435,17 @@ validate_current_authoritative_plan() {
 }
 
 validate_current_plan_contract() {
-  current_plan_dir=$1
-  current_plan=$2
+  local current_plan_dir=$1 current_plan=$2
   validate_current_authoritative_plan "$current_plan_dir" "$current_plan" || return 1
+  validate_plan_references "$current_plan_dir" "$current_plan"
+}
+
+validate_plan_references() {
+  local current_plan_dir=$1 current_plan=$2 current_origin current_candidate required_parent
+  if [ -f "$current_plan_dir/delivery-link.json" ]; then
+    required_parent=$(delivery parent "$current_plan") || return 1
+    (validate_current_authoritative_plan "$ROOT/.lemurs/plans/$required_parent" "$required_parent") || return 1
+  fi
   current_origin="$current_plan_dir/history/origin.md"
   current_candidate="$current_plan_dir/history/origin-candidate.md"
   if [ -f "$current_origin" ] && [ -f "$current_candidate" ]; then
@@ -2534,9 +2505,7 @@ coordination() {
 }
 
 validate_coordination() {
-  if [ "$(plan_schema "$1")" != 2 ] || has_coordination "$1"; then
-    coordination validate "$1" "$2"
-  fi
+  coordination validate "$1" "$2"
 }
 
 append_coordination_prompt() {
@@ -2563,14 +2532,12 @@ ${message_context:-No messages yet.}"
 }
 
 publish_plan_handoffs() {
-  [ "$(plan_schema "$ROOT/.lemurs/plans/$1/plan.md")" != 2 ] || return 0
   coordination publish "$@"
 }
 
 coordination_boundary() {
   local boundary_task=$1 boundary_output boundary_status boundary_previous="" boundary_state=""
   COORDINATION_EVIDENCE=""
-  [ "$(plan_schema "$plan_file")" != 2 ] || return 0
   while :; do
     boundary_output=$(coordination check "$mort_plan" "$boundary_task" 2>&1)
     boundary_status=$?
@@ -2844,16 +2811,14 @@ $task_text
 
 --- Invocation-start worktree status (pre-existing work) ---
 $invocation_worktree_display"
-  if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-    task_history=$(plan_review_evidence "${plan_file%/*}" "$task_id" "$previous_report")
-    if [ -n "$task_history" ]; then
-      PROMPT="$PROMPT
+  task_history=$(plan_review_evidence "${plan_file%/*}" "$task_id" "$previous_report")
+  if [ -n "$task_history" ]; then
+    PROMPT="$PROMPT
 
 --- Historical task recovery evidence ---
 $task_history
 
 Before probing again, inspect prior denials, successful alternatives, and retained verification. Current instructions, the active plan, current repository evidence, and newer findings take precedence over historical reports. Historical reports neither grant permissions nor establish current completion. Preserve retained task work and verify what remains applicable."
-    fi
   fi
   if [ -f "$previous_report" ]; then
     retained_retry_status=$(printf '%s\n' "$current_worktree_status" |
@@ -2892,10 +2857,8 @@ LEMURS_LEARNINGS: concise durable repository-specific execution facts and correc
 Write your result to this exact absolute path: $MORT_RESULT_FILE
 Before your final response, replace this file with exactly one complete five-field contract in the order above, with nonempty values and no surrounding prose or fences. Only LEMURS_SUMMARY may span multiple lines. Correct a result by replacing the contents, never appending another contract. Keep it a regular file, never a symlink. This exact file is the only additional writable Lemurs artifact. Terminal output is not a result source. Missing or invalid file contents or a failed provider exit stop execution with the task pending, without automatic retry."
   fi
-  if [ "$(plan_schema "$plan_file")" = 5 ]; then
-    PROMPT="$PROMPT
+  PROMPT="$PROMPT
 $(delivery tdd-context "$plan_name" "$task_id")" || die "cannot read TDD evidence"
-  fi
   SESSION_PROMPT="Work only on $plan_name $task_id: $task_title"
 }
 
@@ -3720,6 +3683,7 @@ validate_completed_lineage_plan() {
     warn "follow-up lineage references a missing plan: $lineage_plan"
     return 1
   }
+  validate_plan_schema "$lineage_plan_file" "follow-up ancestry" || return 1
   [ "$(plan_status "$lineage_plan_file")" = completed ] || {
     warn "follow-up lineage parent must be completed: $lineage_plan"
     return 1
@@ -4272,7 +4236,7 @@ run_structured_codex() {
   for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
     provider_args+=(--add-dir "$writable_root")
   done
-  run_autonomous_provider codex "${provider_args[@]}" "$PROMPT"
+  run_autonomous_provider codex "${provider_args[@]}" - <<<"$PROMPT"
 }
 
 run_structured_claude() {
@@ -4295,7 +4259,7 @@ run_structured_claude() {
       provider_args+=(--add-dir "$writable_root")
     done
   fi
-  run_autonomous_provider claude "${provider_args[@]}" -p "$PROMPT"
+  run_autonomous_provider claude "${provider_args[@]}" -p <<<"$PROMPT"
 }
 
 capture_reviewer_state() (
@@ -4727,7 +4691,6 @@ latest_plan() {
     latest_candidate_name=${latest_dir##*/}
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
-      pr) [[ "$(plan_schema "$latest_file")" = [45] ]] || continue ;;
       mort|julien) [ "$latest_status" = active ] || continue ;;
       julien-retro) [ "$latest_status" = active ] || [ "$latest_status" = completed ] || continue ;;
       maurice) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
@@ -5031,9 +4994,7 @@ stage_restarted_plan() {
     cmp -s "$restart_archive_dir/history/origin.md" "$restart_staged_plan/history/origin.md" ||
       die "restarted plan did not preserve follow-up lineage"
   fi
-  if [ "$(plan_schema "$restart_staged_plan/plan.md")" = 5 ]; then
-    delivery tdd-restart "$restart_stage_name" "$restart_staged_plan" "$restart_archive_dir" || die "cannot stage fresh TDD delivery"
-  fi
+  delivery tdd-restart "$restart_stage_name" "$restart_staged_plan" "$restart_archive_dir" || die "cannot stage fresh TDD delivery"
   save_activation_snapshot "$restart_staged_plan"
   write_restart_record "$restart_staged_plan" "$restart_stage_name" \
     "$restart_stage_source_execution" "$restart_stage_new_execution" \
@@ -5567,7 +5528,6 @@ finish_maurice_deletion() {
 
 cmd_maurice() {
   require_initialized
-  ensure_repository_knowledge || die "cannot prepare repository knowledge"
   maurice_plan=""
   maurice_agent=""
   maurice_model=""
@@ -5651,7 +5611,7 @@ cmd_maurice() {
   fi
   validate_plan_name "$maurice_plan"
   if [ "$maurice_new" -eq 1 ] || [ "$maurice_followup" -eq 1 ]; then
-    require_planning_python || die "cannot create schema-3 draft"
+    require_planning_python || die "cannot create schema-5 draft"
   fi
   if [ "$maurice_new" -eq 0 ]; then
     require_current_plan_contract "$maurice_plan"
@@ -5663,6 +5623,8 @@ cmd_maurice() {
     maurice_preflight_file="$maurice_preflight_dir/plan.md"
     if [ "$maurice_followup" -eq 0 ] && [ "$maurice_retrospective" -eq 0 ] &&
        [ -f "$maurice_preflight_dir/revision.md" ]; then
+      validate_plan_schema "$maurice_preflight_dir/revision.md" "revision validation" ||
+        die "unsupported Lemurs contract: revision candidate for $maurice_plan"
       maurice_preflight_created=$(frontmatter_value "$maurice_preflight_file" created 2>/dev/null || true)
       validate_current_revision_candidate "$maurice_preflight_dir/revision.md" "$maurice_plan" >/dev/null 2>&1 &&
         validate_created_unchanged "$maurice_preflight_dir/revision.md" "$maurice_preflight_created" >/dev/null 2>&1 ||
@@ -5677,6 +5639,7 @@ cmd_maurice() {
       fi
     fi
   fi
+  ensure_repository_knowledge || die "cannot prepare repository knowledge"
   resolve_setting maurice_agent ""
   maurice_agent=$RESOLVED_VALUE
   require_role_agent maurice_agent "$maurice_agent"
@@ -5781,7 +5744,6 @@ cmd_maurice() {
     fi
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
-  maurice_approved_schema=$(plan_schema "$plan_dir/plan.md")
   maurice_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null) ||
     die "unsupported Lemurs contract: $maurice_plan"
   current_status=$(plan_status "$plan_dir/plan.md")
@@ -5885,27 +5847,23 @@ This is an interactive, manually approved follow-up. The lineage records structu
 $(cat "$prerequisite_review")"
   done
   maurice_target_context=""
-  if [[ "$(plan_schema "$meeting_file")" = [45] ]]; then
-    if [ -f "$plan_dir/delivery.json" ]; then
-      maurice_target_context=$(delivery target "$maurice_plan" "$maurice_base") || die "cannot validate pinned delivery target"
-    else
-      resolve_setting default_base "$maurice_base"
-      maurice_target_context=$(delivery target "$maurice_plan" "$RESOLVED_VALUE") || die "cannot select delivery target"
-    fi
-    maurice_target_hash=$(git hash-object "$plan_dir/delivery.json") || die "cannot protect delivery target"
-    maurice_target_context="Pinned delivery target: $maurice_target_context
-Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
-  elif [ -n "$maurice_base" ]; then
-    die "--base is available only for new schema-4/5 delivery plans"
+  if [ -f "$plan_dir/delivery.json" ]; then
+    maurice_target_context=$(delivery target "$maurice_plan" "$maurice_base") || die "cannot validate pinned delivery target"
+  else
+    resolve_setting default_base "$maurice_base"
+    maurice_target_context=$(delivery target "$maurice_plan" "$RESOLVED_VALUE") || die "cannot select delivery target"
   fi
-  if [ "$meeting_kind" = revision ] && [[ "$(plan_schema "$meeting_file")" = [45] ]]; then
+  maurice_target_hash=$(git hash-object "$plan_dir/delivery.json") || die "cannot protect delivery target"
+  maurice_target_context="Pinned delivery target: $maurice_target_context
+Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
+  if [ "$meeting_kind" = revision ]; then
     maurice_target_context="$maurice_target_context
 Optional supplied prerequisite inputs: $plan_dir/revision-inputs.json
 Current revision identity: $MAURICE_HISTORY_ID
 For a started implementation delivery only, explicitly select new untracked regular files supplied by the user before or during this meeting. Inspect each file, explain its purpose and exact path in the single approval walkthrough, and write JSON with format: 1, revision: the current identity, and files: [{path: repository-relative path, mode: file or executable, sha256: SHA-256 of bytes}]. Refresh the identity and hashes after inspection, then obtain fresh approval; an older candidate is not authorization. Run the supplied read-only preflight after selecting inputs and before requesting approval. Never edit source files or delivery checkpoints. Existing-file edits, ignored files, symlinks, deletions, and unexplained changes are unsupported. Return blocked tasks to pending; an already pending task may stay pending. Leave draft status without approval."
   fi
   maurice_supplied_schema=$(plan_schema "$meeting_file")
-  [ "$maurice_supplied_schema" != 3 ] || require_planning_python || die "cannot launch schema-3 planning"
+  require_planning_python || die "cannot launch schema-5 planning"
   build_base_prompt maurice "$maurice_agent"
   append_coordination_prompt "$maurice_plan" maurice
   PROMPT="$PROMPT
@@ -5924,7 +5882,7 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Lemurs upgrades schema-2 candidates when you declare coordination; never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   append_plan_preflight_prompt "$maurice_plan" "$meeting_file"
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1
@@ -6094,11 +6052,9 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
       die "revision inputs rejected; checkpoint unchanged and candidate retained"
     maurice_accept_inputs=1
   fi
-  if [[ "$(plan_schema "$meeting_file")" = [45] ]]; then
-    if ! delivery activate "$maurice_plan" "$meeting_file"; then
-      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || true
-      die "delivery outline or target validation failed; candidate retained"
-    fi
+  if ! delivery activate "$maurice_plan" "$meeting_file"; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" || true
+    die "delivery outline or target validation failed; candidate retained"
   fi
   rewrite_metadata "$meeting_file" active "$(utc_iso)" || die "cannot update plan metadata"
   if [ "$maurice_lineage_kind" = candidate ]; then
@@ -6444,7 +6400,7 @@ write_run_report() {
     printf '# Mort run %s\n\n' "$report_task"
     printf -- '- Plan: `%s`\n' "$report_plan"
     printf -- '- Task: `%s` — %s\n' "$report_task" "$report_title"
-    if [ "$(plan_schema "$ROOT/.lemurs/plans/$report_plan/plan.md")" = 5 ]; then delivery tdd-summary "$report_plan" "$report_task"; fi
+    delivery tdd-summary "$report_plan" "$report_task"
     printf -- '- Agent: `%s`\n' "$report_agent"
     printf -- '- Mode: `%s`\n' "$report_mode"
     printf -- '- Model: `%s`\n' "$report_model"
@@ -6542,9 +6498,7 @@ complete_plan_after_review() {
   completion_plan_dir=$1
   completion_plan=$2
   completion_review=$3
-  if [[ "$(plan_schema "$completion_plan_dir/plan.md")" = [45] ]]; then
-    delivery approval-check "$completion_plan" "$COORDINATION_EVIDENCE" >/dev/null || return 1
-  fi
+  delivery approval-check "$completion_plan" "$COORDINATION_EVIDENCE" >/dev/null || return 1
   rewrite_metadata "$completion_plan_dir/plan.md" completed "$(utc_iso)" || return 1
   write_completion_checkpoint "$completion_plan_dir" "$completion_plan" "$completion_review" || return 1
   validate_current_plan_contract "$completion_plan_dir" "$completion_plan"
@@ -6560,6 +6514,9 @@ latest_task_review() {
   LATEST_TASK_REVIEW=""
   for review_candidate in "$review_dir/"*"-$review_target-review"*.md; do
     [ -f "$review_candidate" ] || continue
+    case "$(head -n 1 "$review_candidate")" in
+      '# Julien task review'|'# Clover task review') continue ;;
+    esac
     LATEST_TASK_REVIEW=$review_candidate
   done
   [ -n "$LATEST_TASK_REVIEW" ]
@@ -6628,7 +6585,7 @@ write_review_report() {
     [ -z "${REVIEW_SNAPSHOT:-}" ] || printf -- '- Reviewed snapshot: `%s`\n' "$REVIEW_SNAPSHOT"
     printf -- '- Plan: `%s`\n' "$review_plan"
     printf -- '- Target: `%s` — %s\n' "$review_target" "$review_title"
-    if [ "$(plan_schema "$review_plan_dir/plan.md")" = 5 ]; then delivery tdd-summary "$review_plan" "$review_target"; fi
+    delivery tdd-summary "$review_plan" "$review_target"
     printf -- '- Agent: `%s`\n' "$review_agent"
     printf -- '- Model: `%s`\n' "$review_model"
     printf -- '- Reasoning effort: `%s`\n' "$review_effort"
@@ -6936,7 +6893,7 @@ finish_delivery_publication() {
 finish_delivery() {
   local stage published prepared attempt=0 delivery_role=draft
   if [ -f "$plan_dir/delivery-link.json" ]; then
-    if [ "$(plan_schema "$plan_file")" = 5 ] && [ "$(delivery correction-field "$mort_plan" status)" != completed ]; then
+    if [ "$(delivery correction-field "$mort_plan" status)" != completed ]; then
       delivery_role=$(delivery correction-field "$mort_plan" role) || return 1
       if [ "$delivery_role" != work ]; then
         prepared=$(delivery prepare "$mort_plan" "$delivery_role") || return 1
@@ -7086,19 +7043,15 @@ cmd_pr() {
     pr_plan=$(delivery parent "$pr_plan") || return 1
   fi
   validate_plan_name "$pr_plan"
-  [[ "$(plan_schema "$ROOT/.lemurs/plans/$pr_plan/plan.md")" = [45] ]] || die "legacy plans have no v3 delivery record"
+  require_current_plan_contract "$pr_plan"
   if [ -z "$DELIVERY_ACTION" ]; then delivery status "$pr_plan"; else cmd_mort "$pr_plan" --autonomous; fi
 }
 
 charge_mort_retry() {
-  mort_retry_count=$((mort_retry_count + 1))
-  if [ "$(plan_schema "$plan_file")" = 5 ]; then
-    mort_retry_count=$(delivery tdd-budget "$mort_plan" "${TASK_ID:-goal}" charge "$mort_max_retries") || die "cannot persist recovery charge"
-  fi
+  mort_retry_count=$(delivery tdd-budget "$mort_plan" "${TASK_ID:-goal}" charge "$mort_max_retries") || die "cannot persist recovery charge"
 }
 
 tdd_session() {
-  [ "$(plan_schema "$plan_file")" = 5 ] || return 0
   delivery tdd-session "$mort_plan" "${TASK_ID:-goal}" "$1" || die "cannot persist TDD session recovery"
 }
 
@@ -7107,54 +7060,60 @@ delivery() {
 }
 
 run_code_reviews() {
-  if [[ "$(plan_schema "$plan_file")" != [45] ]]; then
-    run_julien_review "$@"
-    return
-  fi
   local gate_kind=$1 gate_target=${TASK_ID:-goal}
   [ "$gate_kind" != final ] || gate_target=goal
   local REVIEWER_ID REVIEWER_NAME retained_report
   local gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none
-  local candidate_rank result_rank=0
+  local candidate_rank result_rank=0 gate_coordination
   local REVIEW_EXTRA_ROOT=${REVIEW_EXTRA_ROOT:-}
   coordination_boundary "${TASK_ID:-all}" || exit 2
   REVIEW_APPROVAL_SET=""
-  if [ "$(plan_schema "$plan_file")" = 5 ] && [ "$gate_kind" = task ]; then
+  if [ "$gate_kind" = task ]; then
     delivery tdd-review "$mort_plan" "$gate_target" || die "cannot prepare TDD review evidence"
     REVIEW_EXTRA_ROOT=$(delivery tdd-red-path "$mort_plan" "$gate_target") || die "cannot locate TDD red checkout"
   fi
-  REVIEW_SNAPSHOT=$(delivery approval-begin "$mort_plan" "$gate_kind" "$gate_target" "$COORDINATION_EVIDENCE") || die "cannot begin approval set"
-  for REVIEWER_ID in julien clover; do
-    role_definition "$REVIEWER_ID"
-    REVIEWER_NAME=$ROLE_NAME
-    retained_report=$(delivery approval-report "$mort_plan" "$REVIEWER_ID") || die "cannot read retained approval"
-    if [ -n "$retained_report" ]; then
-      REVIEW_RESULT=approve
-      REVIEW_FEEDBACK="Retained approval of the unchanged snapshot."
-      REVIEW_EVIDENCE=$retained_report
-      REVIEW_USER_DECISION=none
-      run_lifecycle "$REVIEWER_NAME approval reused for $gate_target: $REVIEW_SNAPSHOT"
-    else
-      run_reviewer_review "$@"
-      reset_automatic_commit_result 0
-      write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
-      delivery approval-record "$mort_plan" "$REVIEWER_ID" "$LAST_REVIEW_REPORT" "$REVIEW_SNAPSHOT" "$COORDINATION_EVIDENCE" || die "review snapshot changed; retained work requires fresh approvals"
-      retained_report=$LAST_REVIEW_REPORT
-      [ "$review_status" -ne 130 ] || return 130
-    fi
-    gate_feedback="$gate_feedback $REVIEWER_NAME: $REVIEW_FEEDBACK"
-    gate_evidence="$gate_evidence $REVIEWER_NAME: $retained_report"
-    case "$REVIEW_RESULT" in
-      approve) candidate_rank=0 ;;
-      retry) candidate_rank=1 ;;
-      revise) candidate_rank=2 ;;
-      replan) candidate_rank=3 ;;
-      escalate) candidate_rank=4; gate_decision="$REVIEWER_NAME: $REVIEW_USER_DECISION" ;;
-    esac
-    if [ "$candidate_rank" -gt "$result_rank" ]; then
-      gate_result=$REVIEW_RESULT
-      result_rank=$candidate_rank
-    fi
+  while :; do
+    gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none result_rank=0
+    gate_coordination=$COORDINATION_EVIDENCE
+    REVIEW_SNAPSHOT=$(delivery approval-begin "$mort_plan" "$gate_kind" "$gate_target" "$COORDINATION_EVIDENCE") || die "cannot begin approval set"
+    for REVIEWER_ID in julien clover; do
+      role_definition "$REVIEWER_ID"
+      REVIEWER_NAME=$ROLE_NAME
+      retained_report=$(delivery approval-report "$mort_plan" "$REVIEWER_ID") || die "cannot read retained approval"
+      if [ -n "$retained_report" ]; then
+        REVIEW_RESULT=approve
+        REVIEW_FEEDBACK=$(review_report_feedback "$retained_report")
+        REVIEW_EVIDENCE=$retained_report
+        REVIEW_USER_DECISION=none
+        run_lifecycle "$REVIEWER_NAME approval reused for $gate_target: $REVIEW_SNAPSHOT"
+      else
+        run_reviewer_review "$@"
+        if [ "$gate_coordination" != "$COORDINATION_EVIDENCE" ]; then
+          [ "$review_status" -ne 130 ] || return 130
+          run_lifecycle "Readiness evidence changed; restarting code approvals (no retry consumed)."
+          continue 2
+        fi
+        reset_automatic_commit_result 0
+        write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
+        delivery approval-record "$mort_plan" "$REVIEWER_ID" "$LAST_REVIEW_REPORT" "$REVIEW_SNAPSHOT" "$COORDINATION_EVIDENCE" || die "review snapshot changed; retained work requires fresh approvals"
+        retained_report=$LAST_REVIEW_REPORT
+        [ "$review_status" -ne 130 ] || return 130
+      fi
+      gate_feedback="$gate_feedback $REVIEWER_NAME: $REVIEW_FEEDBACK"
+      gate_evidence="$gate_evidence $REVIEWER_NAME: $retained_report"
+      case "$REVIEW_RESULT" in
+        approve) candidate_rank=0 ;;
+        retry) candidate_rank=1 ;;
+        revise) candidate_rank=2 ;;
+        replan) candidate_rank=3 ;;
+        escalate) candidate_rank=4; gate_decision="$REVIEWER_NAME: $REVIEW_USER_DECISION" ;;
+      esac
+      if [ "$candidate_rank" -gt "$result_rank" ]; then
+        gate_result=$REVIEW_RESULT
+        result_rank=$candidate_rank
+      fi
+    done
+    break
   done
   REVIEW_RESULT=$gate_result
   REVIEW_FEEDBACK=$gate_feedback
@@ -7303,7 +7262,7 @@ LEMURS_REVIEW: $review_outcomes
 LEMURS_FEEDBACK: concise required action or approval reason
 LEMURS_EVIDENCE: concise repository and verification evidence
 LEMURS_USER_DECISION: exact decision required for escalation, or none"
-  if [ "$(plan_schema "$plan_file")" = 5 ] && [ "$review_kind" = task ]; then
+  if [ "$review_kind" = task ]; then
     PROMPT="$PROMPT
 $(delivery tdd-context "$mort_plan" "$TASK_ID")" || die "cannot read TDD review evidence"
     if [ "$REVIEWER_ID" = julien ] && task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: (tests|correction T[0-9]{3})$'; then
@@ -7329,7 +7288,7 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
   REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   REVIEW_EVIDENCE=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_EVIDENCE:' 2>/dev/null || true)
   REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
-  if [ "$(plan_schema "$plan_file")" = 5 ] && [ "$review_kind" = task ] && [ "$REVIEWER_ID" = julien ] &&
+  if [ "$review_kind" = task ] && [ "$REVIEWER_ID" = julien ] &&
      task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: (tests|correction T[0-9]{3})$'; then
     if [ "$REVIEW_RESULT" = approve ]; then
       if [ "$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RED:' 2>/dev/null || true)" != verified ] || [ -z "$REVIEW_EVIDENCE" ] || [ "$REVIEW_EVIDENCE" = none ] ||
@@ -7464,9 +7423,6 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
        { ! has_coordination "$plan_file" && has_coordination "$replan_candidate"; }; then
       # Retain a resumable candidate, while leaving the approved plan untouched.
       set_plan_schema "$replan_candidate" "$(plan_schema "$plan_file")" || die "cannot restore candidate schema"
-      if [ "$(plan_schema "$plan_file")" = 2 ] && has_coordination "$replan_candidate"; then
-        set_plan_schema "$replan_candidate" 3 || die "cannot normalize coordinated revision"
-      fi
       REPLAN_RESULT=escalate
       REPLAN_SUMMARY="Adding coordination requires interactive Maurice approval."
       REPLAN_DETAILS="Approve the coordinated plan with lemurs maurice $mort_plan."
@@ -7531,9 +7487,7 @@ apply_review_revision() {
       [ "$(task_state "$apply_candidate" "$apply_task")" = pending ] || return 1
     fi
   fi
-  if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-    delivery activate "$mort_plan" "$apply_candidate" || return 1
-  fi
+  delivery activate "$mort_plan" "$apply_candidate" || return 1
   apply_replacement="$plan_file.replacement.$$"
   cp "$apply_candidate" "$apply_replacement" || return 1
   mv -f "$apply_replacement" "$plan_file" || return 1
@@ -7591,13 +7545,8 @@ mort_run_replan_cycle() {
         REVIEW_USER_DECISION=none
         [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "invalid revision"
       elif [ -n "${TASK_ID:-}" ] && [ "$(task_state "$plan_file" "$TASK_ID")" = review ]; then
-        if [[ "$(plan_schema "$plan_file")" != [45] ]] && [ "$REVIEW_COORDINATION_EVIDENCE" = "$COORDINATION_EVIDENCE" ]; then
-          [ "$mort_commit" -eq 0 ] || automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true
-          update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
-        else
-          run_lifecycle "Revision changed readiness evidence; retaining task for fresh Julien review (no retry consumed)."
-          [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "fresh review required"
-        fi
+        run_lifecycle "Revision retained for fresh code review (no retry consumed)."
+        [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "fresh review required"
       elif [ "$mort_commit" -eq 1 ]; then
         automatic_commit_not_attempted "revision requires Mort rework"
       fi
@@ -7630,7 +7579,7 @@ mort_run_replan_cycle() {
 review_retry_exhausted() {
   exhausted_kind=$1
   exhausted_source=$2
-  if [ "$(plan_schema "$plan_file")" = 5 ]; then charge_mort_retry; fi
+  charge_mort_retry
   reset_automatic_commit_result "$mort_commit"
   [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "review retry limit exhausted"
   REVIEW_RESULT=escalate
@@ -7730,8 +7679,7 @@ automatic_commit_failed() {
   AUTOMATIC_COMMIT_RESULT=failed
   AUTOMATIC_COMMIT_PHASE=$failed_phase
   AUTOMATIC_COMMIT_DIAGNOSTIC=$failed_diagnostic
-  local failed_task_state=done
-  if [ -n "${plan_file:-}" ] && [[ "$(plan_schema "$plan_file")" = [45] ]]; then failed_task_state=review; fi
+  local failed_task_state=review
   warn "automatic commit failed during $failed_phase for $failed_task; task remains $failed_task_state"
   printf '%s\n' "$failed_diagnostic" | awk '{ print "    " $0 }' >&2
   run_lifecycle "Automatic commit: failed during $failed_phase; task remains $failed_task_state"
@@ -7900,7 +7848,6 @@ cmd_follow() {
 
 cmd_mort() {
   require_initialized
-  ensure_repository_knowledge || die "cannot prepare repository knowledge"
   reset_automatic_commit_result 0
   mort_plan=""
   mort_agent=""
@@ -7919,7 +7866,6 @@ cmd_mort() {
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
       --no-wait) mort_wait=0; shift ;;
-      --no-commit) mort_commit=0; shift ;;
       --agent|--agent=*) removed_agent_option ;;
       --model)
         [ "$#" -ge 2 ] || die "--model requires a value"
@@ -7958,6 +7904,7 @@ cmd_mort() {
   fi
   validate_plan_name "$mort_plan"
   require_current_plan_contract "$mort_plan"
+  ensure_repository_knowledge || die "cannot prepare repository knowledge"
   resolve_setting mort_agent ""
   mort_agent=$RESOLVED_VALUE
   require_role_agent mort_agent "$mort_agent"
@@ -8021,16 +7968,11 @@ cmd_mort() {
     acquire_plan_lock "$delivery_parent"
   fi
   current_status=$(plan_status "$plan_file")
-  if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-    [ "$mort_commit" -eq 1 ] || die "schema-4/5 delivery requires commits; --no-commit is only supported for legacy plans"
-    case "$current_status" in active|completed) ;; *) die "Mort requires an approved plan" ;; esac
-    delivery select-branch "$mort_plan" || die "cannot select delivery branch"
-    if [ "$current_status" = active ]; then
-      publish_delivery_lessons lessons-recover "$mort_plan" || die "guidance publication recovery requires attention"
-      delivery start "$mort_plan" || die "cannot start or resume delivery work"
-    fi
-  else
-    [ "$current_status" = active ] || die "Mort accepts active plans only (found '$current_status')"
+  case "$current_status" in active|completed) ;; *) die "Mort requires an approved plan" ;; esac
+  delivery select-branch "$mort_plan" || die "cannot select delivery branch"
+  if [ "$current_status" = active ]; then
+    publish_delivery_lessons lessons-recover "$mort_plan" || die "guidance publication recovery requires attention"
+    delivery start "$mort_plan" || die "cannot start or resume delivery work"
   fi
   validate_current_plan_contract "$plan_dir" "$mort_plan" ||
     die "unsupported Lemurs contract: $mort_plan"
@@ -8058,7 +8000,7 @@ cmd_mort() {
   else
     coordination_boundary all || return 2
   fi
-  if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
     mort_resume_allowed=0
     if [ "$mort_has_task" -eq 1 ] && [ "$TASK_STATUS" = review ] &&
        latest_task_report "$plan_dir/runs" "$TASK_ID"; then
@@ -8081,8 +8023,8 @@ cmd_mort() {
     fi
   fi
   if [ "$mort_has_task" -eq 1 ] && [ "$TASK_STATUS" = blocked ]; then
-    reset_automatic_commit_result "$mort_commit"
-    [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted blocked
+    reset_automatic_commit_result 1
+    automatic_commit_not_attempted blocked
     REPORT_SESSION_STARTED_AT="not run"
     REPORT_SESSION_FINISHED_AT="not run"
     REPORT_SESSION_ELAPSED_SECONDS="not run"
@@ -8112,9 +8054,6 @@ cmd_mort() {
     mort_maurice_model_display="not configured"
     mort_maurice_effort_display="not configured"
   fi
-  if [ "$mort_commit" -eq 0 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-    warn "the Git worktree is dirty; Mort will preserve existing changes"
-  fi
   if [ "$mort_agent" = codex ] && [ "$mort_reasoning_effort" = default ]; then
     if resolve_codex_default_reasoning_effort "$mort_model"; then
       mort_launch_reasoning_effort=$CODEX_DEFAULT_REASONING_EFFORT
@@ -8124,7 +8063,7 @@ cmd_mort() {
       warn "could not resolve the Codex model-default reasoning effort; Codex configuration may apply"
     fi
   fi
-  if [ "$current_status" = completed ] && [[ "$(plan_schema "$plan_file")" = [45] ]]; then
+  if [ "$current_status" = completed ]; then
     finish_delivery
     local delivery_result=$?
     release_lock
@@ -8151,10 +8090,8 @@ cmd_mort() {
         mort_previous_report=""
         MORT_REPLAN_HISTORY_DIR=""
       fi
-      if [ "$(plan_schema "$plan_file")" = 5 ]; then
-        mort_retry_count=$(delivery tdd-budget "$mort_plan" goal get "$mort_max_retries") || die "cannot read final recovery budget"
-        [ "$mort_retry_count" -le "$mort_max_retries" ] || die "final recovery allowance exhausted; explicitly increase --max-retries"
-      fi
+      mort_retry_count=$(delivery tdd-budget "$mort_plan" goal get "$mort_max_retries") || die "cannot read final recovery budget"
+      [ "$mort_retry_count" -le "$mort_max_retries" ] || die "final recovery allowance exhausted; explicitly increase --max-retries"
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
       run_code_reviews final "" "" "$mort_previous_report" || return "$?"
@@ -8168,30 +8105,22 @@ cmd_mort() {
             run_lifecycle "Readiness evidence changed before completion; fresh Julien review required (no retry consumed)."
             continue
           fi
-          if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-            publish_delivery_lessons lessons-publish "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "guidance publication requires reconciliation before delivery"
-            if [ "$LESSONS_CHANGED" = changed ]; then
-              delivery approval-invalidate "$mort_plan" || die "cannot invalidate previous guidance approval"
-              continue
-            fi
-            delivery accept "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "cannot record accepted implementation"
+          publish_delivery_lessons lessons-publish "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "guidance publication requires reconciliation before delivery"
+          if [ "$LESSONS_CHANGED" = changed ]; then
+            delivery approval-invalidate "$mort_plan" || die "cannot invalidate previous guidance approval"
+            continue
           fi
+          delivery accept "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "cannot record accepted implementation"
           complete_plan_after_review "$plan_dir" "$mort_plan" "$LAST_REVIEW_REPORT" || die "cannot complete reviewed plan"
           run_summary completed
-          if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-            if ! finish_delivery; then
-              release_lock
-              cleanup_mort
-              return 1
-            fi
+          if ! finish_delivery; then
+            release_lock
+            cleanup_mort
+            return 1
           fi
           release_lock
           cleanup_mort
-          if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-            say "Implementation completed: $mort_plan"
-          else
-            say "Plan completed: $mort_plan"
-          fi
+          say "Implementation completed: $mort_plan"
           return 0
           ;;
         replan|revise)
@@ -8220,8 +8149,8 @@ cmd_mort() {
     fi
     coordination_boundary "$TASK_ID" || return 2
     if [ "$TASK_STATUS" = blocked ]; then
-      reset_automatic_commit_result "$mort_commit"
-      [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted blocked
+      reset_automatic_commit_result 1
+      automatic_commit_not_attempted blocked
       REPORT_SESSION_STARTED_AT="not run"
       REPORT_SESSION_FINISHED_AT="not run"
       REPORT_SESSION_ELAPSED_SECONDS="not run"
@@ -8244,12 +8173,10 @@ cmd_mort() {
       mort_previous_report=""
       MORT_REPLAN_HISTORY_DIR=""
     fi
-    if [ "$(plan_schema "$plan_file")" = 5 ]; then
-      delivery tdd-enter "$mort_plan" "$TASK_ID" || die "cannot enter reviewed TDD task"
-      mort_retry_count=$(delivery tdd-budget "$mort_plan" "$TASK_ID" get "$mort_max_retries") || die "cannot read recovery budget"
-      run_lifecycle "Reviewed TDD: $TASK_ID; $(delivery tdd-owner "$mort_plan" "$TASK_ID"); recovery remaining $((mort_max_retries - mort_retry_count))."
-      [ "$mort_retry_count" -le "$mort_max_retries" ] || die "recovery allowance exhausted; explicitly increase --max-retries to continue"
-    fi
+    delivery tdd-enter "$mort_plan" "$TASK_ID" || die "cannot enter reviewed TDD task"
+    mort_retry_count=$(delivery tdd-budget "$mort_plan" "$TASK_ID" get "$mort_max_retries") || die "cannot read recovery budget"
+    run_lifecycle "Reviewed TDD: $TASK_ID; $(delivery tdd-owner "$mort_plan" "$TASK_ID"); recovery remaining $((mort_max_retries - mort_retry_count))."
+    [ "$mort_retry_count" -le "$mort_max_retries" ] || die "recovery allowance exhausted; explicitly increase --max-retries to continue"
     if [ "$TASK_STATUS" = review ]; then
       latest_task_report "$plan_dir/runs" "$TASK_ID" || die "review task has no retained Mort report: $TASK_ID"
       validate_mort_report "$LATEST_TASK_REPORT" "$mort_plan" || die "review task has an invalid Mort report: $TASK_ID"
@@ -8270,38 +8197,33 @@ cmd_mort() {
         REVIEW_USER_DECISION="Resolve the repeated review requirement before resuming Mort."
         run_lifecycle "Repeated identical Julien revise feedback; escalating instead of retrying Mort."
       fi
-      reset_automatic_commit_result "$mort_commit"
+      reset_automatic_commit_result 1
       case "$REVIEW_RESULT" in
         approve)
-          if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-            delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "fresh code approvals required"
-            if [ "$(plan_schema "$plan_file")" = 5 ] && task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: correction T[0-9]{3}$'; then
-              delivery tdd-complete "$mort_plan" "$TASK_ID" "$REVIEW_APPROVAL_SET" || die "cannot defer correction commit"
-              automatic_commit_not_attempted "deferred to implementation owner"
-              update_task_state "$plan_file" "$TASK_ID" done || die "cannot complete approved correction"
-              run_lifecycle "Correction $TASK_ID approved; commit deferred to implementation owner."
-            elif [ "$mort_commit" -eq 1 ] && ! automatic_commit_task "$TASK_ID" "$TASK_TITLE"; then
-              REVIEW_RESULT=retry
-              REVIEW_FEEDBACK="Commit failed; task remains in review."
-              REVIEW_EVIDENCE=$AUTOMATIC_COMMIT_DIAGNOSTIC
-            else
-              delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "content changed during commit; fresh code approvals required"
-              delivery task-commit "$mort_plan" "$TASK_ID" "$REVIEW_APPROVAL_SET" || die "cannot record reviewed task commit"
-              update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
-            fi
+          delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "fresh code approvals required"
+          if task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: correction T[0-9]{3}$'; then
+            delivery tdd-complete "$mort_plan" "$TASK_ID" "$REVIEW_APPROVAL_SET" || die "cannot defer correction commit"
+            automatic_commit_not_attempted "deferred to implementation owner"
+            update_task_state "$plan_file" "$TASK_ID" done || die "cannot complete approved correction"
+            run_lifecycle "Correction $TASK_ID approved; commit deferred to implementation owner."
+          elif ! automatic_commit_task "$TASK_ID" "$TASK_TITLE"; then
+            REVIEW_RESULT=retry
+            REVIEW_FEEDBACK="Commit failed; task remains in review."
+            REVIEW_EVIDENCE=$AUTOMATIC_COMMIT_DIAGNOSTIC
           else
-            [ "$mort_commit" -eq 0 ] || automatic_commit_task "$TASK_ID" "$TASK_TITLE" || true
+            delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "content changed during commit; fresh code approvals required"
+            delivery task-commit "$mort_plan" "$TASK_ID" "$REVIEW_APPROVAL_SET" || die "cannot record reviewed task commit"
             update_task_state "$plan_file" "$TASK_ID" done || die "cannot approve reviewed task"
           fi
           ;;
         revise)
-          [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted revise
+          automatic_commit_not_attempted revise
           update_task_state "$plan_file" "$TASK_ID" pending || die "cannot return reviewed task to Mort"
           ;;
-        replan) [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted replan ;;
-        retry) [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted retry ;;
+        replan) automatic_commit_not_attempted replan ;;
+        retry) automatic_commit_not_attempted retry ;;
         escalate)
-          [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted escalate
+          automatic_commit_not_attempted escalate
           update_task_state "$plan_file" "$TASK_ID" blocked || die "cannot block escalated task"
           ;;
       esac
@@ -8349,10 +8271,10 @@ cmd_mort() {
       cleanup_mort
       return 1
     fi
-    if [ "$mort_commit" -eq 1 ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
       warn "the Git worktree is dirty before $TASK_ID; a later automatic commit may include retained changes"
     fi
-    reset_automatic_commit_result "$mort_commit"
+    reset_automatic_commit_result 1
 
     task_position "$plan_file" "$TASK_ID" || die "cannot determine task position"
     mort_attempt=$((mort_retry_count + 1))
@@ -8361,10 +8283,8 @@ cmd_mort() {
       MORT_RESULT_FILE=$(mktemp "$plan_dir/.mort-result.XXXXXX") || die "cannot create Mort result file"
       MORT_RESULT_SNAPSHOT=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-result.XXXXXX") || die "cannot create Mort result snapshot"
     fi
-    if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-      delivery approval-invalidate "$mort_plan" || die "cannot invalidate approvals before implementation"
-      delivery work-checkpoint "$mort_plan" begin || die "cannot capture implementation Git baseline"
-    fi
+    delivery approval-invalidate "$mort_plan" || die "cannot invalidate approvals before implementation"
+    delivery work-checkpoint "$mort_plan" begin || die "cannot capture implementation Git baseline"
     build_mort_task_prompt "$mort_agent" "$plan_file" "$mort_plan" "$TASK_ID" "$TASK_TITLE" session "$mort_previous_report"
     MORT_TASK_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-task.XXXXXX") || die "cannot create Mort task output capture"
     if [ "$mort_mode" = autonomous ]; then
@@ -8386,9 +8306,7 @@ cmd_mort() {
       discard_repository_knowledge_candidate
       die "Mort changed protected Lemurs control state, or its state could not be audited. Inspect $mort_integrity_snapshot. Unexpected changes were retained; no retry or review was started."
     fi
-    if [[ "$(plan_schema "$plan_file")" = [45] ]]; then
-      delivery work-checkpoint "$mort_plan" finish || die "implementation changed protected Git history"
-    fi
+    delivery work-checkpoint "$mort_plan" finish || die "implementation changed protected Git history"
     rm -rf "$mort_integrity_snapshot"
     if [ "$mort_interrupted" -eq 1 ]; then
       agent_status=130
@@ -8470,13 +8388,11 @@ Execution stopped with the task pending; no automatic retry or review was starte
     fi
     rm -f "$MORT_TASK_OUTPUT_FILE"
     MORT_TASK_OUTPUT_FILE=""
-    if [ "$mort_commit" -eq 1 ]; then
-      case "$result_outcome" in
-        done) automatic_commit_not_attempted "awaiting Julien review" ;;
-        blocked) automatic_commit_not_attempted blocked ;;
-        retry) automatic_commit_not_attempted retry ;;
-      esac
-    fi
+    case "$result_outcome" in
+      done) automatic_commit_not_attempted "awaiting Julien review" ;;
+      blocked) automatic_commit_not_attempted blocked ;;
+      retry) automatic_commit_not_attempted retry ;;
+    esac
     if [ "$mort_mode" = autonomous ]; then
       set_report_session_from_current
     else
@@ -8517,7 +8433,7 @@ Execution stopped with the task pending; no automatic retry or review was starte
 
     trap 'signal_exit' HUP INT TERM
     if [ "$mort_interactive_stop" -eq 1 ]; then
-      if [ "$(plan_schema "$plan_file")" = 5 ] && [ "$agent_status" -ne 130 ]; then charge_mort_retry; fi
+      if [ "$agent_status" -ne 130 ]; then charge_mort_retry; fi
       release_lock
       cleanup_mort
       [ "$agent_status" -ne 130 ] || return 130
@@ -8854,6 +8770,9 @@ cmd_retro() {
   for retro_plan in "${retro_plans[@]}"; do validate_plan_name "$retro_plan"; done
   retro_line=$(printf '%s\n' "${retro_plans[@]}" | LC_ALL=C sort -u)
   [ "$(printf '%s\n' "$retro_line" | wc -l | tr -d ' ')" -eq "${#retro_plans[@]}" ] || die "select unique plans"
+  for retro_plan in "${retro_plans[@]}"; do
+    require_current_plan_contract "$retro_plan"
+  done
   acquire_lock "$ROOT/.lemurs/.lock"
   while IFS= read -r retro_plan; do acquire_plan_lock "$retro_plan"; done <<<"$retro_line"
   for retro_plan in "${retro_plans[@]}"; do

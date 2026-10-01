@@ -1,6 +1,6 @@
-# Lemurs plan format contract (schemas 2, 3, 4, and 5)
+# Lemurs plan format contract (schema 5)
 
-Plans are concise Markdown with YAML-like frontmatter. New plans, including follow-ups, use `lemurs: 5`. Existing schema-2/3 plans retain their approved workflows. Schema 2 remains supported for existing independent plans. Lemurs owns the schema number and normalizes schema-2 candidates with coordination to schema 3 during interactive planning. Applying that upgrade to an active plan requires approval of the complete revision. Schemas older than 2 are unsupported and are not migrated or rewritten automatically. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
+Plans are concise Markdown with YAML-like frontmatter. Only `lemurs: 5` is supported, including revisions, ancestors, and handoff sources. Lemurs owns the schema number. Unsupported plans are left untouched; ongoing work needs a new plan. Keep the old plan as reference, include completed work in the new plan’s pinned starting commit, and ask Maurice to plan only the remaining work; never relabel an old schema. The machine-readable field names, plan statuses, and task headers below override conflicting repository guidance.
 
 ```markdown
 ---
@@ -53,9 +53,9 @@ Add the first account-creation path to the mobile application.
 - Verify: Run the authentication service tests.
 ```
 
-Persistent plan statuses are `draft`, `active`, and `completed`. During a Maurice meeting only, `delete-requested` is allowed as a transient control signal after the user explicitly asks to delete the current plan; Lemurs must never retain that status. Task statuses are `pending`, `review`, `done`, and `blocked`. Mort moves successful work to `review`; schema-4/5 tasks require Julien and Clover approval to move to `done`, while legacy schema-2/3 tasks require Julien approval. Drafts may contain `## Open Questions`; active plans may not.
+Persistent plan statuses are `draft`, `active`, and `completed`. During a Maurice meeting only, `delete-requested` is allowed as a transient control signal after the user explicitly asks to delete the current plan; Lemurs must never retain that status. Task statuses are `pending`, `review`, `done`, and `blocked`. Mort moves successful work to `review`; tasks require Julien and Clover approval to move to `done`. Drafts may contain `## Open Questions`; active plans may not.
 
-Lemurs creates task commits after the required code approvals, including new non-ignored files, and prepares schema-4/5 logical review commits for delivery. Task approaches must not instruct Mort to commit; a same-commit requirement is met by leaving all required changes together in the working tree. Task `Done when` and `Verify` requirements must allow Mort and Julien to check those changes before the commit exists; defer commit-history checks such as `git log` or `git show` until after the automatic commit. A plan instruction to commit is not a blocker or a new user decision. For legacy schema-2/3 plans only, `--no-commit` disables automatic commits and leaves committing to the user.
+Lemurs creates task commits after the required code approvals, including new non-ignored files, and prepares schema-5 logical review commits for delivery. Task approaches must not instruct Mort to commit; a same-commit requirement is met by leaving all required changes together in the working tree. Task `Done when` and `Verify` requirements must allow Mort and Julien to check those changes before the commit exists; defer commit-history checks such as `git log` or `git show` until after the automatic commit. A plan instruction to commit is not a blocker or a new user decision.
 
 Every task header must use exactly `### TNNN [pending|review|done|blocked] Title`: `NNN` is exactly three digits and `Title` is non-empty. Task headers may appear only beneath `## Tasks` and must appear in execution order. Level-three headings are reserved for task headers, so every other `###` heading is invalid; express task detail with fields, nested bullets, or lower-level headings instead.
 
@@ -80,20 +80,20 @@ Each task has one cohesive objective feasible in one fresh Mort session, with li
 
 Whitespace and empty bullets do not count; content from another field, task, or section cannot satisfy a field. `Approach` still requires a non-empty nested bullet.
 
-Run `lemurs validate-plan PLAN` before approval, or `lemurs validate-plan PLAN --revision` to check exactly `revision.md`. This read-only structural preflight checks drafts as prospective active plans and previews Lemurs-owned schema normalization without changing files, status, or timestamps. Resolve questions and remove `Open Questions` first, retaining draft status. It uses no locks or providers and does not replace final activation, revision-safety, lineage, or Julien checks.
+Run `lemurs validate-plan PLAN` before approval, or `lemurs validate-plan PLAN --revision` to check exactly `revision.md`. This read-only structural preflight checks drafts as prospective active plans without changing files, status, or timestamps. Resolve questions and remove `Open Questions` first, retaining draft status. It uses no locks or providers and does not replace final activation, revision-safety, lineage, or Julien checks.
 
 Every task, including a completed task, also has an `Approach` field with at least one non-empty nested list item. The approach identifies relevant components or interfaces and the implementation sequence, and records material data-flow, failure, compatibility, preservation, and testing details. Keep it concise and concrete rather than producing an exhaustive file inventory or line-level edit script.
 
 Plan-level `Decisions` record choices shared across tasks. A task's `Approach` records how that specific objective will be implemented. File order is execution order. Task IDs remain stable, and completed task headers and bodies are immutable.
 
 
-## Project coordination (schema 3)
+## Project coordination
 
-Connections are explicit reciprocal local checkout relationships, discovered with `lemurs config connections` and `lemurs list-plans --connected PEER`. They do not grant filesystem permissions. Only use an exact checkout identity from this inventory. Older binaries reject schema 3. Adding coordination to an existing plan requires an interactive Maurice revision approved by the user; preserve completed tasks and history. Autonomous replanning preserves the schema.
+Connections are explicit reciprocal local checkout relationships, discovered with `lemurs config connections` and `lemurs list-plans --connected PEER`. They do not grant filesystem permissions. Only use an exact checkout identity from this inventory. Adding coordination to an existing plan requires an interactive Maurice revision approved by the user; preserve completed tasks and history. Autonomous replanning preserves the schema.
 
 After user approval, connected checkouts and coordinated candidates receive an independent Julien prerequisite review before activation or interactive revision application. Every explicit scheduling prerequisite must appear on every affected task with the right readiness condition. Deployment requires a reviewed handoff from the task that performs and verifies deployment. Referenced contracts must be valid, but their implementations may be unfinished. Rejected reviews retain the draft and feedback for Maurice; the current active plan remains intact.
 
-Without dependencies, omit Handoffs, Produces, and Requires; schema 3 needs no connection or project identity. Schema-3/4 workflows require Python 3; independent schema-2 workflows remain Python-free.
+Without dependencies, omit Handoffs, Produces, and Requires; standalone plans need no connection or project identity. All plan workflows require Python 3.
 
 Place handoff definitions in `## Handoffs`, before `## Tasks`, using level-four headings. Each definition has exactly these nonempty fields:
 
@@ -113,7 +113,8 @@ Place handoff definitions in `## Handoffs`, before `## Tasks`, using level-four 
 
 ## Tasks
 
-### T001 [pending] Implement the account endpoint
+### T002 [pending] Implement the account endpoint
+- TDD: implementation T001
 - Change: Implement the approved account contract.
 - Approach:
   - Apply the migration and verify account creation with the seeded tenant.
@@ -140,13 +141,13 @@ Recipients check applicability against their own plan, knowledge, environment, a
 
 Lemurs checks prerequisites before each selected task, at implementation/review boundaries, and before final completion. Valid unfinished handoffs wait by default, polling every five seconds without a timeout, provider calls, or retry consumption. Affected unfinished tasks stay pending, with work and reports retained; readiness resumes the saved execution or review boundary. Completed tasks remain done during final-completion waits. The consumer keeps its execution locks while source execution and message delivery remain independent. Ctrl-C releases locks and exits 130. Use `--no-wait` for immediate exit status 2 and lock release. Invalid, stale, corrected, cyclic, or superseded contracts and blocked producers exit 2 with actionable diagnostics. Earlier independent tasks may run in file order. Source restarts invalidate prior implementation readiness. Changed readiness evidence during Julien review requires a fresh review without consuming a retry. Direct output and `lemurs follow` show changed waiting reasons and resumption. Users launch each project explicitly; Lemurs never launches another project. Resolve material changes using existing Maurice/Julien replanning; new consequential decisions return to the user.
 
-## Schema-4 code approval
+## Code approval
 
-Schema-4/5 tasks and final acceptance require both Julien and Clover to approve the same source, requirements, shared guidance, and prerequisite snapshot. Planning revision approval never completes a task. Lemurs retains reviewer identity and immutable approval evidence; corrections invalidate approvals. Schema-2/3 plans retain their legacy workflow and are not automatically converted.
+Schema-5 tasks and final acceptance require both Julien and Clover to approve the same source, requirements, shared guidance, and prerequisite snapshot. Planning revision approval never completes a task. Lemurs retains reviewer identity and immutable approval evidence; corrections invalidate approvals.
 
-## Schema-4/5 delivery target and review commits
+## Delivery target and review commits
 
-The controller resolves the GitHub repository, target branch, and starting commit before planning. Show the supplied pinned target in the approval walkthrough. Configuration changes affect future plans only. Never edit delivery records or convert an existing schema-2/3 plan to schema 4.
+The controller resolves the GitHub repository, target branch, and starting commit before planning. Show the supplied pinned target in the approval walkthrough. Configuration changes affect future plans only. Never edit delivery records or change a plan’s schema.
 
 Before `## Tasks`, include an ordered outline like this. Map every task exactly once. Verification must be a concrete focused shell command meaningful at that intermediate commit, within approved permissions.
 
@@ -164,7 +165,7 @@ Before `## Tasks`, include an ordered outline like this. Map every task exactly 
 
 ## Reviewed tests-first development (schema 5)
 
-New standalone and follow-up plans use schema 5. PR-feedback plans inherit their parent's schema. Schemas 2–4 retain their approved workflows; older builds reject schema 5.
+Standalone, follow-up, and PR-feedback plans all use schema 5.
 
 Every task requires exactly one inline field: `TDD: tests`, `TDD: implementation T001`, `TDD: correction T002`, or `TDD: exception` (written as `- TDD: ...`). Pair every tests task with exactly one implementation referencing it. Keep the pair adjacent in execution order, except for corrections immediately before that implementation. Map tests, implementation, and all corrections to the same Review Commits group. Completed tasks, their grouping, and their pairing remain immutable.
 
