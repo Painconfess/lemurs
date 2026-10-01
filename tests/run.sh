@@ -2232,7 +2232,7 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --interactive --model openai/gpt-5.4 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model openai/gpt-5.4 -c" || return 1
+  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model openai/gpt-5.4 --profile" || return 1
   assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/codex-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `openai/gpt-5.4`' || return 1
