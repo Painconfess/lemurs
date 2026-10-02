@@ -7146,10 +7146,10 @@ test_team_retro_discussion() {
   HOME="$TEST_HOME" "$LEMURS" config set julien-model retro-model >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-reasoning-effort high >/dev/null || return 1
   : >"$MOCK_LOG"
-  printf 'ordinary message\n@mort implementation\n@julien verification\n@maurice synthesis\n@all compare\n/quit\n' |
+  printf 'ordinary message\n@mort implementation\n@julien verification\n@clover readability\n@maurice synthesis\n@all compare\n/quit\n' |
     HOME="$TEST_HOME" "$LEMURS" retro beta alpha >output || return 1
   retro_dir=$(find .lemurs/retrospectives -mindepth 1 -maxdepth 1 -type d)
-  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'mort julien maurice maurice mort julien maurice mort julien maurice ' || return 1
+  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'mort julien clover maurice maurice mort julien clover maurice mort julien clover maurice ' || return 1
   assert_contains "$MOCK_LOG" 'PROVIDER=claude' || return 1
   assert_contains "$MOCK_LOG" '--model retro-model --effort high' || return 1
   assert_contains "$MOCK_LOG" 'CURRENT_EVIDENCE' || return 1
@@ -7158,8 +7158,24 @@ test_team_retro_discussion() {
   assert_contains "$MOCK_LOG" 'mort contribution' || return 1
   assert_contains "$MOCK_LOG" 'Five Whys' || return 1
   assert_contains "$MOCK_LOG" 'never invent causes' || return 1
+  assert_contains "$MOCK_LOG" 'maintainability, and review friction' || return 1
   assert_contains "$retro_dir/discussion.md" 'ordinary message' || return 1
+  assert_contains "$retro_dir/discussion.md" 'clover contribution' || return 1
   assert_not_contains "$retro_dir/discussion.md" 'TOOL_SECRET' || return 1
+  python3 - "$MOCK_LOG" <<'PY' || return 1
+import re, sys
+for launch in re.split(r'^PROVIDER=', open(sys.argv[1]).read(), flags=re.M):
+    role = re.search(r'^TEAM_ROLE=(.*)$', launch, re.M)
+    if not role:
+        continue
+    discussion = launch.split('--- Saved discussion ---', 1)[1]
+    if role[1] == 'clover':
+        assert launch.startswith('claude\n')
+        assert '--model retro-model --effort high' in launch
+        assert 'julien: julien contribution' in discussion
+    if role[1] == 'maurice':
+        assert 'clover: clover contribution' in discussion
+PY
   [ ! -d .lemurs/.lock ] || return 1
   [ ! -d .lemurs/.locks/plans/alpha ] || return 1
   : >"$MOCK_LOG"
@@ -7185,8 +7201,13 @@ test_team_retro_retry_reports() {
   assert_not_contains "$retro_dir/discussion.md" 'FAILED_SECRET' || return 1
   assert_contains output 'julien failed' || return 1
   : >"$MOCK_LOG"
+  printf '/retry\n/quit\n' | HOME="$TEST_HOME" MOCK_TEAM_FAIL=clover "$LEMURS" retro --resume "$retro_id" >output 2>&1 || return 1
+  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'julien clover clover ' || return 1
+  assert_not_contains "$retro_dir/discussion.md" 'FAILED_SECRET' || return 1
+  assert_contains output 'clover failed' || return 1
+  : >"$MOCK_LOG"
   printf '/finish\nno\n/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >output || return 1
-  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'julien maurice maurice ' || return 1
+  assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'clover maurice maurice ' || return 1
   assert_contains "$retro_dir/state.json" '"status": "draft"' || return 1
   [ ! -f "$retro_dir/actions.json" ] || return 1
   printf '/finish\nyes\n' | HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >output || return 1

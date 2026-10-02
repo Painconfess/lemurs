@@ -121,7 +121,7 @@ Commands:
   init         Initialize Lemurs in a Git repository.
   config       Show, get, or set Lemurs configuration.
   messages     Exchange durable, role-addressed project messages.
-  retro        Discuss selected plans with Mort, Julien, and Maurice.
+  retro        Discuss selected plans with Mort, Julien, Clover, and Maurice.
   maurice      Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
   pr           Show status, correct feedback, or hand off a reviewed PR.
@@ -8756,10 +8756,11 @@ Usage: lemurs retro [PLAN...]
        lemurs retro --resume ID
 
 Discuss selected current draft, active, or completed plans with Mort, Julien,
-and Maurice. Without names, choose multiple plans by number. Blocked work is
-included. Each role uses its configured provider, model, and reasoning effort.
-Ordinary messages address Maurice; @mort, @julien, @maurice, and @all select
-participants. /retry continues an unfinished turn. /finish previews a report
+Clover, and Maurice. Without names, choose multiple plans by number. Blocked work is
+included. Clover shares Julien's provider, model, and reasoning effort.
+Ordinary messages address Maurice; @mort, @julien, @clover, @maurice, and @all
+select participants. Opening and @all order: Mort, Julien, Clover, Maurice.
+/retry continues an unfinished turn. /finish previews a report
 and asks for approval. /quit, EOF, or interruption retains a resumable draft.
 Approved commitments carry forward repository-wide; no plans are executed.
 Requires Python 3. Existing `lemurs maurice PLAN --retro` is unchanged.
@@ -8780,12 +8781,13 @@ team_retro_turns() {
   while :; do
     participant=$(team_retro next "$retro_id") || return 1
     [ -n "$participant" ] || return 0
-    resolve_setting "${participant}_agent" ""
+    role_definition "$participant"
+    resolve_setting "${ROLE_PROFILE}_agent" ""
     agent=$RESOLVED_VALUE
-    require_role_agent "${participant}_agent" "$agent"
-    resolve_setting "${participant}_model" ""
+    require_role_agent "${ROLE_PROFILE}_agent" "$agent"
+    resolve_setting "${ROLE_PROFILE}_model" ""
     model=$RESOLVED_VALUE
-    resolve_setting "${participant}_reasoning_effort" ""
+    resolve_setting "${ROLE_PROFILE}_reasoning_effort" ""
     effort=$RESOLVED_VALUE
     resolve_autonomous_role_runtime "$agent" "$model" "$effort"
     PROMPT=""
@@ -8887,7 +8889,7 @@ cmd_retro() {
     team_retro resume "$retro_id" || return 1
   fi
   say "Team retrospective: $retro_id"
-  say 'Use @mort, @julien, @maurice, @all; /finish, /retry, /quit.'
+  say 'Use @mort, @julien, @clover, @maurice, @all; /finish, /retry, /quit.'
   team_retro_turns || true
   while :; do
     retro_preview=$(team_retro proposal "$retro_id") || return 1

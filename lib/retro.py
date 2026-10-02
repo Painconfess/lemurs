@@ -11,7 +11,7 @@ import sys
 import uuid
 
 
-ROLES = ['mort', 'julien', 'maurice']
+ROLES = ['mort', 'julien', 'clover', 'maurice']
 
 
 def require(condition, message):
@@ -241,7 +241,7 @@ def main():
         require(not state['pending'], 'unfinished turn: use /retry first')
         message = sys.stdin.read().strip()
         require(message, 'empty message')
-        match = re.match(r'^@(mort|julien|maurice|all)(?:\s|$)', message)
+        match = re.match(r'^@(mort|julien|clover|maurice|all)(?:\s|$)', message)
         target = match[1] if match else 'maurice'
         state['pending'] = ROLES[:] if target == 'all' else [target]
         state['turns'].append({'role': 'user', 'text': message})
