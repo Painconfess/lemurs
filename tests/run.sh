@@ -8183,6 +8183,8 @@ run_test "coordination activation prerequisite review" test_coordination activat
 run_test "coordination default waiting resumes reviewed deployment chains" test_coordination live_waiting
 run_test "coordination final replans preserve independent task order" test_coordination final_replan_order
 run_test "coordination waiting survives restarts at every review boundary" test_coordination live_boundaries
+run_test "coordination waiting survives blocker recovery and stops after escalation" test_coordination blocker_recovery
+run_test "coordination blocker ownership validation and recovery races" test_coordination blocker_ownership
 run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
