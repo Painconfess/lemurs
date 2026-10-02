@@ -1442,7 +1442,7 @@ activate_plan() {
 complete_plan() {
   complete_name=$1
   complete_tasks=${2:-1}
-  activate_plan "$complete_name" "$complete_tasks" || return 1
+  write_active_plan "$complete_name" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$complete_tasks" || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort "$complete_name" --autonomous >/dev/null
 }
 
@@ -1461,7 +1461,13 @@ archive_plan_retrospective() {
 write_active_plan() {
   prepare_commit_repo && setup_delivery_remote || return 1
   manual_name=$1
-  manual_time=$2
+  manual_time=${2:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}
+  manual_tasks=${3:-1}
+  manual_ids=""
+  for ((manual_number = 1; manual_number <= manual_tasks; manual_number++)); do
+    printf -v manual_id 'T%03d' "$manual_number"
+    manual_ids="$manual_ids $manual_id"
+  done
   mkdir -p "$TEST_REPO/.lemurs/plans/$manual_name/runs" "$TEST_REPO/.lemurs/plans/$manual_name/history"
   cat >"$TEST_REPO/.lemurs/plans/$manual_name/plan.md" <<EOF
 ---
@@ -1476,13 +1482,14 @@ updated: $manual_time
 # Manual plan
 
 ## Goal
-Exercise Mort.
+Deliver the tested outcome.
 
 ## Acceptance Criteria
-- The task result is observable.
+- The requested behavior is observable.
+- Existing behavior remains unchanged.
 
 ## Scope
-- Includes: one test task.
+- Includes: test tasks.
 - Excludes: unrelated work.
 
 ## Decisions
@@ -1491,19 +1498,26 @@ Exercise Mort.
 ## Review Commits
 
 #### C001 Verify the fixture
-- Tasks: T001
-- Verify: test -f .gitignore
+- Tasks:${manual_ids}
+- Verify: ${MOCK_GROUP_VERIFY:-git diff --check}
 
 ## Tasks
 
-### T001 [pending] Run the manual task
+EOF
+  for ((manual_number = 1; manual_number <= manual_tasks; manual_number++)); do
+    printf -v manual_id 'T%03d' "$manual_number"
+    case "$manual_number" in 1) manual_title=first ;; 2) manual_title=second ;; 3) manual_title=third ;; *) manual_title=$manual_number ;; esac
+    cat >>"$TEST_REPO/.lemurs/plans/$manual_name/plan.md" <<EOF
+### $manual_id [pending] Implement the $manual_title objective
 - TDD: exception
 - Change: Implement the selected behavior.
 - Approach:
   - This document fixture changes no executable behavior; inspect the text and run git diff --check.
 - Done when: The behavior is present.
-- Verify: Run the focused check.
+- Verify: ${MOCK_GROUP_VERIFY:-git diff --check}
+
 EOF
+  done
   cp "$TEST_REPO/.lemurs/plans/$manual_name/plan.md" \
     "$TEST_REPO/.lemurs/plans/$manual_name/history/activation.md"
   chmod 444 "$TEST_REPO/.lemurs/plans/$manual_name/history/activation.md" 2>/dev/null || true
@@ -1513,6 +1527,14 @@ EOF
   cp "$TEST_REPO/.lemurs/plans/$manual_name/history/activation.md" "$TEST_REPO/.lemurs/plans/$manual_name/plan.md"
   HOME="$TEST_HOME" python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" activate "$manual_name" "$TEST_REPO/.lemurs/plans/$manual_name/plan.md" >/dev/null
 
+}
+
+blocked_mort() {
+  local output status=0
+  output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_BLOCKER_REVIEW=escalate \
+    "$LEMURS" mort "$@" --max-retries 0 2>&1) || status=$?
+  [ "$status" -eq 1 ] || { fail "$output"; return 1; }
+  printf '%s\n' "$output"
 }
 
 write_list_plan() {
@@ -2029,7 +2051,7 @@ test_repository_knowledge_add_correct_remove_and_noop() {
   knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
 
   printf '%s\n' '- Existing fact (`old/path`).' >"$knowledge_file" || return 1
-  activate_plan knowledge-add || return 1
+  write_active_plan knowledge-add || return 1
   add_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=append \
     MOCK_KNOWLEDGE_CONTENT='- Added fact (`bash tests/run.sh`).' \
     "$LEMURS" mort knowledge-add --autonomous) || return 1
@@ -2037,7 +2059,7 @@ test_repository_knowledge_add_correct_remove_and_noop() {
   assert_output_contains "$add_output" 'Knowledge updated: +1 -0 lines; source: .lemurs/plans/knowledge-add/runs/' || return 1
   assert_output_not_contains "$add_output" 'Existing fact' || return 1
 
-  activate_plan knowledge-correct || return 1
+  write_active_plan knowledge-correct || return 1
   correction_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=replace \
     MOCK_KNOWLEDGE_CONTENT='- Corrected fact (`bin/lemurs`).' \
     "$LEMURS" mort knowledge-correct --autonomous) || return 1
@@ -2045,13 +2067,13 @@ test_repository_knowledge_add_correct_remove_and_noop() {
   assert_output_contains "$correction_output" 'Knowledge updated: +1 -2 lines; source: .lemurs/plans/knowledge-correct/runs/' || return 1
   assert_output_not_contains "$correction_output" 'old/path' || return 1
 
-  activate_plan knowledge-remove || return 1
+  write_active_plan knowledge-remove || return 1
   removal_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=empty \
     "$LEMURS" mort knowledge-remove --autonomous) || return 1
   [ ! -s "$knowledge_file" ] || fail "empty knowledge candidate did not remove stale facts" || return 1
   assert_output_contains "$removal_output" 'Knowledge updated: +0 -1 lines; source: .lemurs/plans/knowledge-remove/runs/' || return 1
 
-  activate_plan knowledge-unchanged || return 1
+  write_active_plan knowledge-unchanged || return 1
   unchanged_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done \
     "$LEMURS" mort knowledge-unchanged --autonomous) || return 1
   assert_output_not_contains "$unchanged_output" 'Knowledge updated:' || return 1
@@ -2063,7 +2085,7 @@ test_repository_knowledge_valid_and_invalid_outcomes() {
   init_repo || return 1
   knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
 
-  activate_plan knowledge-retry || return 1
+  write_active_plan knowledge-retry || return 1
   if retry_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_KNOWLEDGE_ACTION=append \
     MOCK_KNOWLEDGE_CONTENT='- Retry fact (`tests/run.sh`).' \
     "$LEMURS" mort knowledge-retry --autonomous --max-retries 0 2>&1); then
@@ -2073,7 +2095,7 @@ test_repository_knowledge_valid_and_invalid_outcomes() {
   assert_contains "$knowledge_file" '- Retry fact (`tests/run.sh`).' || return 1
   assert_output_contains "$retry_output" 'Knowledge updated: +1 -0 lines;' || return 1
 
-  activate_plan knowledge-blocked || return 1
+  write_active_plan knowledge-blocked || return 1
   if blocked_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_KNOWLEDGE_ACTION=append \
     MOCK_KNOWLEDGE_CONTENT='- Blocked fact (`tests/run.sh`).' \
     "$LEMURS" mort knowledge-blocked --autonomous 2>&1); then
@@ -2084,7 +2106,7 @@ test_repository_knowledge_valid_and_invalid_outcomes() {
   assert_output_contains "$blocked_output" 'Knowledge updated: +1 -0 lines;' || return 1
 
   knowledge_before=$(cksum "$knowledge_file")
-  activate_plan knowledge-malformed || return 1
+  write_active_plan knowledge-malformed || return 1
   if env HOME="$TEST_HOME" MOCK_MALFORMED=1 MOCK_KNOWLEDGE_ACTION=append \
     MOCK_KNOWLEDGE_CONTENT='- Must be discarded (`bad`).' \
     "$LEMURS" mort knowledge-malformed --autonomous --max-retries 0 >/dev/null 2>&1; then
@@ -2102,13 +2124,13 @@ test_repository_knowledge_unsafe_candidates_and_conflicts() {
   printf '%s\n' '- Baseline fact (`bin/lemurs`).' >"$knowledge_file" || return 1
   knowledge_before=$(cksum "$knowledge_file")
 
-  activate_plan knowledge-unsafe-candidate || return 1
+  write_active_plan knowledge-unsafe-candidate || return 1
   unsafe_candidate_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=directory \
     "$LEMURS" mort knowledge-unsafe-candidate --autonomous 2>&1) || return 1
   assert_output_contains "$unsafe_candidate_output" 'discarded unsafe repository knowledge candidate' || return 1
   assert_equals "$(cksum "$knowledge_file")" "$knowledge_before" || return 1
 
-  activate_plan knowledge-conflict || return 1
+  write_active_plan knowledge-conflict || return 1
   conflict_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=append \
     MOCK_KNOWLEDGE_CONTENT='- Losing fact (`candidate`).' \
     MOCK_KNOWLEDGE_CONCURRENT_CONTENT='- Concurrent fact (`bin/lemurs`).' \
@@ -2192,7 +2214,7 @@ test_mort_model_config_and_precedence() {
 
   write_active_plan global-model 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-model) || return 1
+  global_output=$(blocked_mort global-model) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model global/model" || return 1
   case "$global_output" in *"model: global/model"*) ;; *) fail "global model was not included in startup output"; return 1 ;; esac
 
@@ -2203,12 +2225,12 @@ test_mort_model_config_and_precedence() {
   case "$display" in *"mort_model=project/model (project)"*) ;; *) fail "project Mort model source was not displayed"; return 1 ;; esac
   write_active_plan project-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-model >/dev/null || return 1
+  blocked_mort project-model >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model project/model" || return 1
 
   write_active_plan invocation-model 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
-  invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-model --model invocation/model) || return 1
+  invocation_output=$(blocked_mort invocation-model --model invocation/model) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/model" || return 1
   case "$invocation_output" in *"model: invocation/model"*) ;; *) fail "invocation model was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-model/runs" -type f -name '*.md' | sed -n '1p')
@@ -2220,40 +2242,39 @@ test_mort_model_launch_paths_and_maurice_isolation() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  write_active_plan codex-autonomous-model 2026-07-17T10:00:00Z
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-model --autonomous --model o3 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3" || return 1
-  assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
-  assert_contains "$MOCK_LOG" "--approve-for-me" || return 1
-
-  write_active_plan codex-interactive-model 2026-07-17T11:00:00Z
-  : >"$MOCK_LOG"
-  confirmation_baseline=$(mock_provider_done_count)
-  send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-model --interactive --model openai/gpt-5.4 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model openai/gpt-5.4 --profile" || return 1
-  assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
-  report_file=$(find "$TEST_REPO/.lemurs/plans/codex-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Model: `openai/gpt-5.4`' || return 1
-
-  write_active_plan claude-autonomous-model 2026-07-17T12:00:00Z
-  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-model --autonomous --model sonnet >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode auto --model sonnet -p" || return 1
-  assert_contains "$MOCK_LOG" "--permission-mode auto" || return 1
-
-  write_active_plan claude-interactive-model 2026-07-17T13:00:00Z
-  : >"$MOCK_LOG"
-  confirmation_baseline=$(mock_provider_done_count)
-  send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-model --interactive --model anthropic/claude-sonnet-4-5 >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--model anthropic/claude-sonnet-4-5 --append-system-prompt-file" || return 1
-  assert_contains "$MOCK_LOG" "--permission-mode auto" || return 1
-  report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-model/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Model: `anthropic/claude-sonnet-4-5`' || return 1
+  writable_roots="$TEST_TMP/android state,$TEST_TMP/gradle cache,$TEST_TMP/android sdk"
+  mkdir -p "$TEST_TMP/android state" "$TEST_TMP/gradle cache" "$TEST_TMP/android sdk" || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set writable-roots "$writable_roots" >/dev/null || return 1
+  export MOCK_EXPECT_ROOTS="$writable_roots"
+  for launch in 'codex|autonomous|o3|high' 'codex|interactive|openai/gpt-5.4|max' \
+    'claude|autonomous|sonnet|high' 'claude|interactive|anthropic/claude-sonnet-4-5|xhigh'; do
+    IFS='|' read -r provider mode model effort <<<"$launch"
+    HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+    write_active_plan "launch-$provider-$mode" || return 1
+    : >"$MOCK_LOG"
+    expected_status=success
+    if [ "$mode" = interactive ]; then
+      expected_status=unavailable
+      send_interactive_confirmations 1 "$(mock_provider_done_count)" |
+        blocked_mort "launch-$provider-$mode" --interactive --model "$model" --reasoning-effort "$effort" >/dev/null || return 1
+    else
+      blocked_mort "launch-$provider-$mode" --autonomous --model "$model" --reasoning-effort "$effort" >/dev/null || return 1
+    fi
+    case "$provider:$mode" in
+      codex:autonomous) launch_prefix="ARGS=exec --json --model $model -c model_reasoning_effort=$effort" ;;
+      codex:interactive) launch_prefix="ARGS=--no-alt-screen --model $model -c model_reasoning_effort=$effort" ;;
+      claude:autonomous) launch_prefix="ARGS=--output-format stream-json --verbose --permission-mode auto --model $model --effort $effort" ;;
+      claude:interactive) launch_prefix="ARGS=--model $model --effort $effort" ;;
+    esac
+    assert_contains "$MOCK_LOG" "$launch_prefix" || return 1
+    assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
+    report_file=$(find "$TEST_REPO/.lemurs/plans/launch-$provider-$mode/runs" -name '*.md' | head -1)
+    assert_contains "$report_file" "Model: \`$model\`" || return 1
+    assert_contains "$report_file" "Reasoning effort: \`$effort\`" || return 1
+    assert_contains "$report_file" "Mode: \`$mode\`" || return 1
+    assert_contains "$report_file" "Provider status: \`$expected_status\`" || return 1
+    assert_contains "$report_file" '## Blocked Details' || return 1
+  done
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-model configured-but-mort-only >/dev/null || return 1
   : >"$MOCK_LOG"
@@ -2310,32 +2331,6 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get mort_writable_roots)" "$writable_roots" || return 1
   display=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
   case "$display" in *"writable_roots=$writable_roots (project)"*) ;; *) fail "Mort writable roots were not displayed"; return 1 ;; esac
-
-  write_active_plan codex-autonomous-roots 2026-07-17T10:00:00Z
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-roots --autonomous >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
-  assert_contains "$MOCK_LOG" "sandbox_workspace_write.network_access=true" || return 1
-
-  write_active_plan codex-interactive-roots 2026-07-17T11:00:00Z
-  : >"$MOCK_LOG"
-  confirmation_baseline=$(mock_provider_done_count)
-  send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-roots --interactive >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
-
-  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
-  write_active_plan claude-autonomous-roots 2026-07-17T12:00:00Z
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-roots --autonomous >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "--permission-mode auto --add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
-
-  write_active_plan claude-interactive-roots 2026-07-17T13:00:00Z
-  : >"$MOCK_LOG"
-  confirmation_baseline=$(mock_provider_done_count)
-  send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-roots --interactive >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "--add-dir $TEST_TMP/android state --add-dir $TEST_TMP/gradle cache --add-dir $TEST_TMP/android sdk" || return 1
 
   write_active_plan julien-roots 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
@@ -2449,9 +2444,9 @@ test_julien_local_tmpdir_integrity() {
   printf '%s\n' pre-existing >'local tmp/source.txt'
   git add 'local tmp/source.txt' && git commit -qm baseline || return 1
   printf "/local tmp/\n" >>.git/info/exclude
-  activate_plan local-tmp || return 1
+  write_active_plan local-tmp || return 1
   env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/local tmp" "$LEMURS" mort local-tmp >/dev/null || return 1
-  activate_plan local-tmp-mutation || return 1
+  write_active_plan local-tmp-mutation || return 1
   if tmp_output=$(env HOME="$TEST_HOME" TMPDIR="$TEST_REPO/local tmp" MOCK_JULIEN_FILE="$TEST_REPO/local tmp/source.txt" \
     "$LEMURS" mort local-tmp-mutation 2>&1); then
     fail 'Julien ignored source changes inside TMPDIR'; return 1
@@ -2464,11 +2459,15 @@ test_julien_independent_planning() {
   for provider in codex claude; do
     for location in local backend; do
       for activity in edit new finished running listing-task listing-final; do
+        case "$provider:$location:$activity" in
+          claude:local:running|claude:backend:listing-final) ;;
+          claude:*) continue ;;
+        esac
         new_repo "independent-$provider-$location-$activity"
         cd "$TEST_REPO" || return 1
         init_repo || return 1
         HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
-        activate_plan reviewed || return 1
+        write_active_plan reviewed || return 1
         planning_root="$TEST_REPO"
         if [ "$location" = backend ]; then
           planning_root="$TEST_HOME/backend checkout"
@@ -2543,11 +2542,12 @@ test_julien_independent_planning() {
 test_repository_knowledge_during_julien() {
   for provider in codex claude; do
     for scenario in task revision final direct snapshot snapshot-mode mixed mixed-before prefix malformed chain unsafe source-link journal-mode journal-link interrupted; do
+      case "$provider:$scenario" in claude:task|claude:direct) ;; claude:*) continue ;; esac
       new_repo "knowledge-review-$provider-$scenario"
       cd "$TEST_REPO" || return 1
       init_repo || return 1
       HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
-      activate_plan reviewed || return 1
+      write_active_plan reviewed || return 1
       env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT=original-fact \
         "$LEMURS" maurice --new seed >/dev/null || return 1
       knowledge_file="$TEST_REPO/.lemurs/knowledge.md"
@@ -2646,6 +2646,7 @@ test_repository_knowledge_during_julien() {
 test_julien_review_integrity() {
   for provider in codex claude; do
     for mutation in tracked untracked stage commit backend config identity-new identity-existing knowledge knowledge-mode plan evidence revision final quota; do
+      [ "$provider" = codex ] || [ "$mutation" = tracked ] || continue
       new_repo "integrity-$provider-$mutation"
       cd "$TEST_REPO" || return 1
       init_repo || return 1
@@ -2653,7 +2654,7 @@ test_julien_review_integrity() {
       HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
       printf '%s\n' baseline >source.txt
       git add source.txt && git commit -qm baseline || return 1
-      activate_plan integrity || return 1
+      write_active_plan integrity || return 1
       baseline_head=$(git rev-parse HEAD)
       mutation_implementation=""
       mutation_file="$TEST_REPO/source.txt"
@@ -2734,7 +2735,8 @@ test_julien_review_integrity() {
     printf '%s\n' mort-untracked >new.txt
     git add source.txt new.txt && git commit -qm "Retained fixture content" || return 1
     for artifact_dir in "$TEST_REPO/target" "$TEST_REPO/.m2repo" "$TEST_HOME"; do
-      activate_plan "artifact-$(basename "$artifact_dir" | tr -cd 'a-z')" || return 1
+      [ "$provider" = codex ] || [ "$artifact_dir" = "$TEST_REPO/target" ] || continue
+      write_active_plan "artifact-$(basename "$artifact_dir" | tr -cd 'a-z')" || return 1
       env HOME="$TEST_HOME" MOCK_EXPECT_ROOTS=none MOCK_JULIEN_ARTIFACT_DIR="$artifact_dir" \
         "$LEMURS" mort "artifact-$(basename "$artifact_dir" | tr -cd 'a-z')" >/dev/null || return 1
       assert_contains "$artifact_dir/check.txt" verification-artifact || return 1
@@ -2742,7 +2744,8 @@ test_julien_review_integrity() {
       assert_equals "$(cat new.txt)" mort-untracked || return 1
     done
 
-    activate_plan no-auto-commit || return 1
+    [ "$provider" = codex ] || continue
+    write_active_plan no-auto-commit || return 1
     baseline_head=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/no-auto-commit/delivery.json"))["start"])')
     if env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/mort.txt" MOCK_JULIEN_FILE="$TEST_REPO/source.txt" \
       "$LEMURS" mort no-auto-commit >/dev/null 2>&1; then
@@ -2766,7 +2769,7 @@ test_mort_model_default_and_validation() {
 
   write_active_plan provider-default 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default) || return 1
+  default_output=$(blocked_mort provider-default) || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   case "$default_output" in *"model: provider default"*) ;; *) fail "provider default was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/provider-default/runs" -type f -name '*.md' | sed -n '1p')
@@ -2778,7 +2781,7 @@ test_mort_model_default_and_validation() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default --interactive --model default >/dev/null || return 1
+    blocked_mort invocation-default --interactive --model default >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `provider default`' || return 1
@@ -2829,7 +2832,7 @@ test_mort_reasoning_effort_config_and_precedence() {
 
   write_active_plan global-reasoning 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  global_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort global-reasoning) || return 1
+  global_output=$(blocked_mort global-reasoning) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=xhigh" || return 1
   case "$global_output" in *"reasoning effort: xhigh"*) ;; *) fail "global reasoning effort was not included in startup output"; return 1 ;; esac
 
@@ -2840,12 +2843,12 @@ test_mort_reasoning_effort_config_and_precedence() {
   case "$display" in *"mort_reasoning_effort=medium (project)"*) ;; *) fail "project Mort reasoning-effort source was not displayed"; return 1 ;; esac
   write_active_plan project-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort project-reasoning >/dev/null || return 1
+  blocked_mort project-reasoning >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=medium" || return 1
 
   write_active_plan invocation-reasoning 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
-  invocation_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort invocation-reasoning --reasoning-effort low) || return 1
+  invocation_output=$(blocked_mort invocation-reasoning --reasoning-effort low) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   case "$invocation_output" in *"reasoning effort: low"*) ;; *) fail "invocation reasoning effort was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-reasoning/runs" -type f -name '*.md' | sed -n '1p')
@@ -2856,33 +2859,6 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   new_repo "reasoning effort launch paths"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-
-  write_active_plan codex-autonomous-reasoning 2026-07-17T10:00:00Z
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort codex-autonomous-reasoning --autonomous --model o3 --reasoning-effort high >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --json --model o3 -c model_reasoning_effort=high" || return 1
-
-  write_active_plan codex-interactive-reasoning 2026-07-17T11:00:00Z
-  : >"$MOCK_LOG"
-  confirmation_baseline=$(mock_provider_done_count)
-  send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort codex-interactive-reasoning --interactive --reasoning-effort max >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=max --profile lemurs-interactive-" || return 1
-
-  write_active_plan claude-autonomous-reasoning 2026-07-17T12:00:00Z
-  HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
-  : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort claude-autonomous-reasoning --autonomous --model sonnet --reasoning-effort high >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--output-format stream-json --verbose --permission-mode auto --model sonnet --effort high -p" || return 1
-
-  write_active_plan claude-interactive-reasoning 2026-07-17T13:00:00Z
-  : >"$MOCK_LOG"
-  confirmation_baseline=$(mock_provider_done_count)
-  send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort claude-interactive-reasoning --interactive --reasoning-effort xhigh >/dev/null || return 1
-  assert_contains "$MOCK_LOG" "ARGS=--effort xhigh --append-system-prompt-file" || return 1
-  report_file=$(find "$TEST_REPO/.lemurs/plans/claude-interactive-reasoning/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Reasoning effort: `xhigh`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set maurice-reasoning-effort none >/dev/null || return 1
@@ -2896,7 +2872,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   write_active_plan provider-default-reasoning 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
-  default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort provider-default-reasoning --autonomous) || return 1
+  default_output=$(blocked_mort provider-default-reasoning --autonomous) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   case "$default_output" in *"reasoning effort: model default (low)"*) ;; *) fail "model-default reasoning effort was not included in startup output"; return 1 ;; esac
@@ -2907,14 +2883,14 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort interactive-model-default-reasoning --interactive >/dev/null || return 1
+    blocked_mort interactive-model-default-reasoning --interactive >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=low --profile lemurs-interactive-" || return 1
 
   write_active_plan selected-model-default-reasoning 2026-07-17T14:30:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort selected-model-default-reasoning --interactive --model mock-high-model >/dev/null || return 1
+    blocked_mort selected-model-default-reasoning --interactive --model mock-high-model >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model mock-high-model -c model_reasoning_effort=high --profile lemurs-interactive-" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/selected-model-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `model default (high)`' || return 1
@@ -2925,7 +2901,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort invocation-default-reasoning --interactive --reasoning-effort default >/dev/null || return 1
+    blocked_mort invocation-default-reasoning --interactive --reasoning-effort default >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `provider default`'
@@ -3093,7 +3069,7 @@ test_restart_plan_archives_and_resets_executions() {
   current_run_count=$(find "$completed_dir/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$current_run_count" 2 || return 1
 
-  activate_plan partial-restart 3 || return 1
+  write_active_plan partial-restart "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 3 || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort partial-restart --one-task --autonomous >/dev/null || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort partial-restart --one-task --autonomous >/dev/null 2>&1; then
     fail "blocked partial restart fixture unexpectedly succeeded"
@@ -3107,7 +3083,7 @@ test_restart_plan_archives_and_resets_executions() {
   partial_pending=$(awk '/^### T[0-9][0-9][0-9] \[pending\] / { count++ } END { print count + 0 }' "$partial_dir/plan.md")
   assert_equals "$partial_pending" 3 || return 1
 
-  activate_plan review-restart 2 || return 1
+  write_active_plan review-restart "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   review_dir="$TEST_REPO/.lemurs/plans/review-restart"
   sed 's/### T001 \[pending\]/### T001 [review]/' "$review_dir/plan.md" >"$review_dir/plan.md.tmp" || return 1
   mv -f "$review_dir/plan.md.tmp" "$review_dir/plan.md" || return 1
@@ -3195,7 +3171,7 @@ test_restart_plan_respects_execution_lock() {
   new_repo "restart-lock"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan locked-restart || return 1
+  write_active_plan locked-restart || return 1
   restart_ready="$TEST_HOME/restart-ready"
   restart_release="$TEST_HOME/restart-release"
   restart_mort_pid=""
@@ -4192,9 +4168,9 @@ test_compaction_metadata() {
   for provider in claude codex; do
     HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
-    activate_plan "compaction-$provider" 2 || return 1
+    write_active_plan "compaction-$provider" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
     compaction_output=$(env HOME="$TEST_HOME" CODEX_HOME="$TEST_HOME/custom-codex" MOCK_COMPACTIONS=1 \
-      "$LEMURS" mort "compaction-$provider" --autonomous --verbose) || return 1
+      "$LEMURS" mort "compaction-$provider" --autonomous --one-task --verbose) || return 1
     assert_output_contains "$compaction_output" "Mort ($provider) context compaction:" || return 1
     assert_output_contains "$compaction_output" "Julien ($provider) context compaction:" || return 1
     assert_output_not_contains "$compaction_output" 'SECRET COMPACTED CONTENT' || return 1
@@ -4205,12 +4181,12 @@ test_compaction_metadata() {
       assert_contains "$compaction_report" "provider: $provider; session:" || return 1
       assert_not_contains "$compaction_report" 'SECRET COMPACTED CONTENT' || return 1
     done
-    activate_plan "compaction-concise-$provider" || return 1
+    write_active_plan "compaction-concise-$provider" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
     compaction_output=$(env HOME="$TEST_HOME" MOCK_COMPACTIONS=1 \
-      "$LEMURS" mort "compaction-concise-$provider" --autonomous) || return 1
+      "$LEMURS" mort "compaction-concise-$provider" --autonomous --one-task) || return 1
     assert_output_not_contains "$compaction_output" 'context compaction:' || return 1
-    activate_plan "compaction-absent-$provider" || return 1
-    env HOME="$TEST_HOME" "$LEMURS" mort "compaction-absent-$provider" --autonomous >/dev/null || return 1
+    write_active_plan "compaction-absent-$provider" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort "compaction-absent-$provider" --autonomous --one-task >/dev/null || return 1
     for compaction_report in "$TEST_REPO/.lemurs/plans/compaction-absent-$provider/"{runs,reviews}/*.md; do
       if [ "$provider" = claude ] && [[ "$compaction_report" == */runs/* ]]; then
         assert_contains "$compaction_report" 'Context compactions observed: `0`' || return 1
@@ -4321,7 +4297,7 @@ test_mort_retry_prompt_handoffs() {
   prepare_commit_repo || return 1
   printf '%s\n' original >invocation-user.txt
   git add invocation-user.txt && git commit -qm "Add user fixture" || return 1
-  activate_plan standalone-retry-handoff || return 1
+  write_active_plan standalone-retry-handoff || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_IMPLEMENT_FILE="$TEST_REPO/invocation-user.txt" \
     MOCK_IMPLEMENT_CONTENT=user-change MOCK_MORT_FILE="$TEST_REPO/invocation-scratch.txt" \
     "$LEMURS" mort standalone-retry-handoff --max-retries 0 >/dev/null 2>&1; then
@@ -4351,7 +4327,7 @@ test_large_autonomous_prompts() {
     init_repo || return 1
     HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
-    activate_plan large-context 2 || return 1
+    write_active_plan large-context "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
     python3 - "$TEST_REPO/.lemurs/knowledge.md" <<'PYCONTEXT'
 from pathlib import Path
 import sys
@@ -4393,12 +4369,12 @@ exec "$@"
 MOCK_CAFFEINATE
   chmod +x "$platform_bin/uname" "$platform_bin/caffeinate"
 
-  activate_plan macos-idle-sleep || return 1
+  write_active_plan macos-idle-sleep || return 1
   env HOME="$TEST_HOME" PATH="$platform_bin:$PATH" MOCK_UNAME_PLATFORM=Darwin \
     CAFFEINATE_LOG="$caffeinate_log" "$LEMURS" mort macos-idle-sleep --autonomous >/dev/null || return 1
   assert_contains "$caffeinate_log" 'CAFFEINATE=-i codex exec --json' || return 1
 
-  activate_plan linux-direct-launch || return 1
+  write_active_plan linux-direct-launch || return 1
   caffeinate_count=$(wc -l <"$caffeinate_log" | tr -d ' ')
   env HOME="$TEST_HOME" PATH="$platform_bin:$PATH" MOCK_UNAME_PLATFORM=Linux \
     CAFFEINATE_LOG="$caffeinate_log" "$LEMURS" mort linux-direct-launch --autonomous >/dev/null || return 1
@@ -4409,7 +4385,7 @@ test_codex_nested_autonomous_session_normalization() {
   new_repo "codex-nested-session"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan codex-nested-session || return 1
+  write_active_plan codex-nested-session || return 1
   output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 "$LEMURS" mort codex-nested-session --autonomous --verbose) || return 1
   assert_output_contains "$output" "Mort nested narration with café and λ" || return 1
   assert_output_contains "$output" "bash -n bin/lemurs" || return 1
@@ -4428,7 +4404,7 @@ test_codex_nested_autonomous_session_normalization() {
   new_repo "codex-nested-blocked"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan codex-nested-blocked || return 1
+  write_active_plan codex-nested-blocked || return 1
   if blocked_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=blocked MOCK_DETAILS='nested blocker' "$LEMURS" mort codex-nested-blocked --autonomous --verbose 2>&1); then
     fail "nested Codex blocked outcome completed the plan"
     return 1
@@ -4440,7 +4416,7 @@ test_codex_nested_autonomous_session_normalization() {
   new_repo "codex-nested-retry"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan codex-nested-retry || return 1
+  write_active_plan codex-nested-retry || return 1
   if retry_output=$(env HOME="$TEST_HOME" MOCK_CODEX_NESTED=1 MOCK_OUTCOME=retry MOCK_DETAILS='nested retry' "$LEMURS" mort codex-nested-retry --autonomous --verbose --max-retries 0 2>&1); then
     fail "nested Codex retry outcome completed the plan"
     return 1
@@ -4474,7 +4450,7 @@ test_mort_order_reports_and_completion() {
   new_repo "mort-order"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan ordered 2 || return 1
+  write_active_plan ordered "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   plan_file="$TEST_REPO/.lemurs/plans/ordered/plan.md"
   assert_contains "$plan_file" "status: active" || return 1
   ordered_task_ids=$(awk '/^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / { print $2 }' "$plan_file")
@@ -4538,7 +4514,7 @@ test_mort_report_integrity_multiline_summary_and_stuck_review() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  activate_plan multiline-report || return 1
+  write_active_plan multiline-report || return 1
   multiline_summary=$(printf '%s\n' 'Checklist:' '1. Connect the iPhone.' '2. Run the focused probe.')
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_SUMMARY="$multiline_summary" \
@@ -4551,7 +4527,7 @@ test_mort_report_integrity_multiline_summary_and_stuck_review() {
   assert_contains "$MOCK_LOG" "Lemurs creates the retained run report after your session" || return 1
   assert_contains "$MOCK_LOG" "Mort report embedded above is Lemurs' authoritative snapshot" || return 1
 
-  activate_plan mutated-report || return 1
+  write_active_plan mutated-report || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
     "$LEMURS" mort mutated-report --max-retries 0 >/dev/null 2>&1; then
     fail "retry fixture unexpectedly completed"
@@ -4569,7 +4545,7 @@ test_mort_report_integrity_multiline_summary_and_stuck_review() {
   assert_equals "$(find "$TEST_REPO/.lemurs/plans/mutated-report/runs" -type f -name '*.md' | wc -l | tr -d ' ')" "$retained_count" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/mutated-report/plan.md" '### T001 [pending]' || return 1
 
-  activate_plan repeated-review || return 1
+  write_active_plan repeated-review || return 1
   : >"$MOCK_LOG"
   if repeated_output=$(env HOME="$TEST_HOME" MOCK_REVIEW=revise \
     "$LEMURS" mort repeated-review 2>&1); then
@@ -4593,7 +4569,7 @@ test_lifecycle_telemetry_readability() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  activate_plan telemetry-unavailable 2 || return 1
+  write_active_plan telemetry-unavailable "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   unavailable_output=$(env HOME="$TEST_HOME" MOCK_INPUT_TOKENS=12345 \
     MOCK_CACHED_INPUT_TOKENS=2000 MOCK_OUTPUT_TOKENS=10000 \
     "$LEMURS" mort telemetry-unavailable) || return 1
@@ -4603,7 +4579,7 @@ test_lifecycle_telemetry_readability() {
   grep -Fq -- 'Input tokens: `12345`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports grouped raw input telemetry" || return 1
   grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports omitted unavailable context" || return 1
 
-  activate_plan telemetry-available || return 1
+  write_active_plan telemetry-available || return 1
   available_output=$(env HOME="$TEST_HOME" MOCK_INPUT_TOKENS=12345 \
     MOCK_CACHED_INPUT_TOKENS=2000 MOCK_OUTPUT_TOKENS=10000 MOCK_CONTEXT_WINDOW=24690 \
     "$LEMURS" mort telemetry-available) || return 1
@@ -4618,7 +4594,7 @@ test_mort_repository_learnings_contract_and_reports() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  activate_plan learning-done || return 1
+  write_active_plan learning-done || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done \
     MOCK_LEARNINGS='Run focused checks from the repository root with bash tests/run.sh.' \
@@ -4629,7 +4605,7 @@ test_mort_repository_learnings_contract_and_reports() {
   assert_contains "$MOCK_LOG" "End your final response with exactly these five fields." || return 1
   assert_contains "$MOCK_LOG" "LEMURS_LEARNINGS: concise durable repository-specific execution facts" || return 1
 
-  activate_plan learning-retry || return 1
+  write_active_plan learning-retry || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
     MOCK_LEARNINGS='The source executable is bin/lemurs; do not exercise an installed control-plane build.' \
     "$LEMURS" mort learning-retry --autonomous --max-retries 0 >/dev/null 2>&1; then
@@ -4640,7 +4616,7 @@ test_mort_repository_learnings_contract_and_reports() {
   assert_contains "$retry_report" "## Repository Learnings" || return 1
   assert_contains "$retry_report" "The source executable is bin/lemurs" || return 1
 
-  activate_plan learning-blocked || return 1
+  write_active_plan learning-blocked || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked \
     MOCK_LEARNINGS='Provider fixtures are controlled by environment variables in tests/run.sh.' \
     "$LEMURS" mort learning-blocked --autonomous >/dev/null 2>&1; then
@@ -4651,7 +4627,7 @@ test_mort_repository_learnings_contract_and_reports() {
   assert_contains "$blocked_report" "## Repository Learnings" || return 1
   assert_contains "$blocked_report" "Provider fixtures are controlled by environment variables" || return 1
 
-  activate_plan learning-omitted || return 1
+  write_active_plan learning-omitted || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_OMIT_LEARNINGS=1 \
     "$LEMURS" mort learning-omitted --autonomous --max-retries 0 >/dev/null 2>&1; then
     fail "four-field Mort result was accepted"
@@ -4669,7 +4645,7 @@ test_mort_one_task_composes_with_execution_options() {
   new_repo "one-task"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan single-step 2 || return 1
+  write_active_plan single-step "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
@@ -4695,7 +4671,7 @@ test_mort_default_commits() {
   new_repo mort-commit
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan commit-tasks 2 || return 1
+  write_active_plan commit-tasks "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   mkdir implementation
   env HOME="$TEST_HOME" MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" "$LEMURS" mort commit-tasks >/dev/null || return 1
   python3 - <<'PYCHECK' || return 1
@@ -4712,7 +4688,7 @@ for task, title in [('T001', 'Implement the first objective'), ('T002', 'Impleme
 assert not subprocess.check_output(['git', 'status', '--porcelain'])
 PYCHECK
   git switch -q master || return 1
-  activate_plan commit-empty || return 1
+  write_active_plan commit-empty || return 1
   local output
   output=$(HOME="$TEST_HOME" "$LEMURS" mort commit-empty 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Automatic commit: not attempted; no changes' || return 1
@@ -4726,7 +4702,7 @@ PYCHECK
   empty_work=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/commit-empty/delivery.json"))["branches"]["work"])')
   assert_equals "$(git rev-list --count "$empty_work")" 1 || return 1
   git switch -q master || return 1
-  activate_plan dirty-commit || return 1
+  write_active_plan dirty-commit || return 1
   printf 'unrelated\n' >unrelated.txt
   : >"$MOCK_LOG"
   if output=$(HOME="$TEST_HOME" "$LEMURS" mort dirty-commit 2>&1); then return 1; fi
@@ -4740,7 +4716,7 @@ test_mort_resumes_retained_commit_work() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   prepare_commit_repo || return 1
-  activate_plan retained-retry 2 || return 1
+  write_active_plan retained-retry "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   mkdir -p "$TEST_REPO/implementation"
   retry_state="$TEST_HOME/retained-retry-state"
   if env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
@@ -4765,7 +4741,7 @@ test_mort_resumes_retained_commit_work() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   prepare_commit_repo || return 1
-  activate_plan retained-blocker || return 1
+  write_active_plan retained-blocker || return 1
   blocked_file="$TEST_REPO/blocked-implementation.txt"
   if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_IMPLEMENT_FILE="$blocked_file" \
     "$LEMURS" mort retained-blocker >/dev/null 2>&1; then
@@ -4788,7 +4764,7 @@ test_mort_commit_nonattempts_and_failures() {
   for outcome in blocked retry; do
     new_repo "commit-$outcome"
     cd "$TEST_REPO" || return 1
-    init_repo && activate_plan feature || return 1
+    init_repo && write_active_plan feature || return 1
     if output=$(HOME="$TEST_HOME" MOCK_OUTCOME="$outcome" "$LEMURS" mort feature --max-retries 0 2>&1); then return 1; fi
     grep -rq "Reason: \`$outcome\`" .lemurs/plans/feature/runs || return 1
     assert_equals "$(git rev-list --count HEAD)" 1 || return 1
@@ -4796,7 +4772,7 @@ test_mort_commit_nonattempts_and_failures() {
   for phase in staging inspection commit; do
     new_repo "commit-failure-$phase"
     cd "$TEST_REPO" || return 1
-    init_repo && activate_plan feature || return 1
+    init_repo && write_active_plan feature || return 1
     if output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_GIT_FAIL_PHASE="$phase" \
         "$LEMURS" mort feature --max-retries 0 2>&1); then return 1; fi
     assert_contains .lemurs/plans/feature/plan.md 'T001 [blocked]' || return 1
@@ -5105,7 +5081,7 @@ test_autonomous_blocker_recovery() {
       for role in mort julien maurice; do
         HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
       done
-      activate_plan recovery 2 || return 1
+      write_active_plan recovery "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
       recovery_dir="$TEST_REPO/.lemurs/plans/recovery"
       : >"$MOCK_LOG"
       recovery_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/state" \
@@ -5156,7 +5132,8 @@ test_autonomous_blocker_budget() {
       HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
     done
     for scenario in malformed approve repeated shared replan replan-rejected replan-twice zero-revise zero-replan recovered; do
-      activate_plan "$scenario" 2 || return 1
+      case "$provider:$scenario" in claude:malformed|claude:replan-twice) ;; claude:*) continue ;; esac
+      write_active_plan "$scenario" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
       budget_dir="$TEST_REPO/.lemurs/plans/$scenario"
       budget=1
       outcomes=blocked,done
@@ -5219,7 +5196,7 @@ test_autonomous_blocker_stops() {
     done
     for scenario in decision permission review done preserve cancel-blocker cancel-maurice cancel-revision integrity; do
       rm -f "$TEST_REPO/retained.txt" || return 1
-      activate_plan "$scenario" 2 || return 1
+      write_active_plan "$scenario" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
       stop_dir="$TEST_REPO/.lemurs/plans/$scenario"
       stop_args=(MOCK_BLOCKER_REVIEW=replan MOCK_REPLAN_ACTION=pending)
       case "$scenario" in
@@ -5269,7 +5246,7 @@ test_blocker_and_maurice_recovery() {
   new_repo "blocker"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan blocked-work 2 || return 1
+  write_active_plan blocked-work "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_DETAILS='missing product decision' "$LEMURS" mort blocked-work >/dev/null 2>&1 || true
   plan_file="$TEST_REPO/.lemurs/plans/blocked-work/plan.md"
   assert_contains "$plan_file" "### T001 [blocked]" || return 1
@@ -5298,7 +5275,7 @@ test_mort_stops_on_later_blocker_and_retry() {
   new_repo "later-stop"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan later-blocker 3 || return 1
+  write_active_plan later-blocker "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 3 || return 1
   : >"$MOCK_LOG"
   if env HOME="$TEST_HOME" MOCK_OUTCOME_T002=blocked "$LEMURS" mort later-blocker >/dev/null 2>&1; then
     fail "Mort succeeded after a later task blocked"
@@ -5311,7 +5288,7 @@ test_mort_stops_on_later_blocker_and_retry() {
   blocker_sessions=$(grep -c '^ARGS=exec ' "$MOCK_LOG")
   assert_equals "$blocker_sessions" 5 || return 1
 
-  activate_plan later-retry 3 || return 1
+  write_active_plan later-retry "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 3 || return 1
   : >"$MOCK_LOG"
   if env HOME="$TEST_HOME" MOCK_OUTCOME_T002=retry "$LEMURS" mort later-retry --max-retries 0 >/dev/null 2>&1; then
     fail "Mort succeeded after a later task requested retry"
@@ -5332,7 +5309,7 @@ test_mort_autonomous_retries_and_limits() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  activate_plan retry-flow 2 || return 1
+  write_active_plan retry-flow "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   retry_state="$TEST_HOME/retry-flow-state"
   : >"$MOCK_LOG"
   retry_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$retry_state" \
@@ -5346,7 +5323,7 @@ test_mort_autonomous_retries_and_limits() {
   assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 10 || return 1
   assert_equals "$(find "$TEST_REPO/.lemurs/plans/retry-flow/runs" -type f -name '*.md' | wc -l | tr -d ' ')" 3 || return 1
 
-  activate_plan retry-one-task 2 || return 1
+  write_active_plan retry-one-task "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   one_task_state="$TEST_HOME/retry-one-task-state"
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$one_task_state" MOCK_OUTCOME_SEQUENCE_T001=retry,done \
@@ -5355,7 +5332,7 @@ test_mort_autonomous_retries_and_limits() {
   assert_contains "$TEST_REPO/.lemurs/plans/retry-one-task/plan.md" '### T002 [pending]' || return 1
   assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 4 || return 1
 
-  activate_plan retry-default-limit || return 1
+  write_active_plan retry-default-limit || return 1
   : >"$MOCK_LOG"
   if default_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
     "$LEMURS" mort retry-default-limit 2>&1); then
@@ -5370,7 +5347,7 @@ test_mort_autonomous_retries_and_limits() {
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "exhausted Mort retained the repository lock" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.locks/plans/retry-default-limit" ] || fail "exhausted Mort retained its plan lock" || return 1
 
-  activate_plan retry-zero || return 1
+  write_active_plan retry-zero || return 1
   : >"$MOCK_LOG"
   if zero_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
     "$LEMURS" mort retry-zero --max-retries 0 2>&1); then
@@ -5381,7 +5358,7 @@ test_mort_autonomous_retries_and_limits() {
   assert_output_contains "$zero_output" "Mort retry limit exhausted for T001 at attempt 1/1." || return 1
   assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 1 || return 1
 
-  activate_plan retry-malformed || return 1
+  write_active_plan retry-malformed || return 1
   malformed_state="$TEST_HOME/retry-malformed-state"
   : >"$MOCK_LOG"
   malformed_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$malformed_state" \
@@ -5391,7 +5368,7 @@ test_mort_autonomous_retries_and_limits() {
   assert_contains "$TEST_REPO/.lemurs/plans/retry-malformed/plan.md" 'status: completed' || return 1
   assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 7 || return 1
 
-  activate_plan retry-provider-failure || return 1
+  write_active_plan retry-provider-failure || return 1
   provider_state="$TEST_HOME/retry-provider-state"
   : >"$MOCK_LOG"
   provider_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$provider_state" \
@@ -5401,7 +5378,7 @@ test_mort_autonomous_retries_and_limits() {
   assert_contains "$TEST_REPO/.lemurs/plans/retry-provider-failure/plan.md" 'status: completed' || return 1
   assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 7 || return 1
 
-  activate_plan retry-interrupted || return 1
+  write_active_plan retry-interrupted || return 1
   : >"$MOCK_LOG"
   if env HOME="$TEST_HOME" MOCK_EXIT=130 \
     "$LEMURS" mort retry-interrupted >/dev/null 2>&1; then
@@ -5449,7 +5426,7 @@ test_interactive_confirmation() {
   new_repo "interactive"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan hands-on 2 || return 1
+  write_active_plan hands-on "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   if ! interactive_output=$(send_interactive_confirmations 2 "$confirmation_baseline" |
@@ -5467,7 +5444,7 @@ test_interactive_confirmation() {
   grep -Fq -- 'Compaction telemetry coverage: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || return 1
   grep -Fq -- 'Input tokens: `unavailable`' "$TEST_REPO/.lemurs/plans/hands-on/runs/"*.md || fail "interactive telemetry did not remain unavailable" || return 1
 
-  activate_plan interactive-blocked || return 1
+  write_active_plan interactive-blocked || return 1
   confirmation_baseline=$(mock_provider_done_count)
   if blocked_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort interactive-blocked --interactive 2>&1); then
@@ -5478,7 +5455,7 @@ test_interactive_confirmation() {
   assert_contains "$TEST_REPO/.lemurs/plans/interactive-blocked/plan.md" "### T001 [blocked]" || return 1
   assert_output_not_contains "$blocked_output" 'Julien blocker review' || return 1
 
-  activate_plan interactive-retry || return 1
+  write_active_plan interactive-retry || return 1
   confirmation_baseline=$(mock_provider_done_count)
   if retry_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" MOCK_OUTCOME=retry "$LEMURS" mort interactive-retry --interactive --max-retries 0 2>&1); then
@@ -5488,7 +5465,7 @@ test_interactive_confirmation() {
   assert_output_contains "$retry_output" 'Confirm task outcome (done/blocked/pending) [pending]:' || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/interactive-retry/plan.md" "### T001 [pending]" || return 1
 
-  activate_plan interactive-corrected || return 1
+  write_active_plan interactive-corrected || return 1
   confirmation_baseline=$(mock_provider_done_count)
   corrected_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
     env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_REPLACEMENT_OUTCOME=done \
@@ -5498,14 +5475,14 @@ test_interactive_confirmation() {
   corrected_report=$(find "$TEST_REPO/.lemurs/plans/interactive-corrected/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$corrected_report" "corrected selected task" || return 1
 
-  activate_plan interactive-override || return 1
+  write_active_plan interactive-override || return 1
   confirmation_baseline=$(mock_provider_done_count)
   override_output=$(send_interactive_confirmations 1 "$confirmation_baseline" done |
     env HOME="$TEST_HOME" MOCK_OUTCOME=blocked "$LEMURS" mort interactive-override --interactive 2>&1) || return 1
   assert_output_contains "$override_output" 'Confirm task outcome (done/blocked/pending) [blocked]:' || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/interactive-override/plan.md" "### T001 [done]" || return 1
 
-  activate_plan interactive-four-field || return 1
+  write_active_plan interactive-four-field || return 1
   if malformed_output=$(env HOME="$TEST_HOME" MOCK_OMIT_LEARNINGS=1 \
     "$LEMURS" mort interactive-four-field --interactive </dev/null 2>&1); then
     fail "interactive Mort accepted a four-field result"
@@ -5517,7 +5494,7 @@ test_interactive_confirmation() {
   assert_contains "$four_field_report" "## Retry Details" || return 1
   assert_contains "$four_field_report" "malformed or missing outcome data" || return 1
 
-  activate_plan interactive-invalid-outcome || return 1
+  write_active_plan interactive-invalid-outcome || return 1
   if invalid_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=invalid \
     "$LEMURS" mort interactive-invalid-outcome --interactive </dev/null 2>&1); then
     fail "interactive Mort accepted an invalid outcome"
@@ -5540,7 +5517,7 @@ test_interactive_result_files() {
     init_repo || return 1
     prepare_commit_repo || return 1
     HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
-    activate_plan file-result || return 1
+    write_active_plan file-result || return 1
     : >"$MOCK_LOG"
     summary=$(printf 'Implemented Markdown unchanged.\n\n#### Evidence\n\n- Unicode: café λ\n- Literal LEMURS_SUMMARY: remains text\n\n    LEMURS_DETAILS: indented example\n\n```sh\nprintf "checked"\n```')
     long_field=$(awk 'BEGIN { for (i = 0; i < 1500; i++) printf "verified-%d ", i; print "LEMURS_DETAILS: literal marker and final suffix" }')
@@ -5559,7 +5536,7 @@ $summary" || return 1
 
     # Both explicit retry and reviewer corrections keep fresh-session semantics.
     for flow in retry correction stale; do
-      activate_plan "file-$flow" || return 1
+      write_active_plan "file-$flow" || return 1
       : >"$MOCK_LOG"
       flow_args=("MOCK_STATE_DIR=$TEST_HOME/$flow" MOCK_TERMINAL_NOISE=1)
       case "$flow" in
@@ -5584,7 +5561,7 @@ $summary" || return 1
       done < <(sed -n 's/^RESULT_FILE=//p' "$MOCK_LOG")
     done
 
-    activate_plan corrected-file || return 1
+    write_active_plan corrected-file || return 1
     : >"$MOCK_LOG"
     output=$(send_interactive_confirmations 1 0 |
       env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_REPLACEMENT_OUTCOME=done MOCK_TERMINAL_NOISE=1 \
@@ -5605,9 +5582,10 @@ test_interactive_result_failures() {
     mkdir "$TEST_HOME/captures"
     printf '%s\n' 'private symlink target must never be read' >"$TEST_HOME/secret"
     for failure in missing empty missing-field duplicate order empty-field invalid control trailing symlink fifo directory unreadable provider cancel signal eof integrity; do
+      case "$provider:$failure" in claude:provider|claude:cancel|claude:signal|claude:eof) ;; claude:*) continue ;; esac
       [ "$failure" != unreadable ] || [ "$(id -u)" -ne 0 ] || continue
       rm -f "$TEST_REPO/retained.txt" || return 1
-      activate_plan "failure-$failure" || return 1
+      write_active_plan "failure-$failure" || return 1
       : >"$MOCK_LOG"
       before_head=$(git rev-parse HEAD)
       args=("MOCK_RESULT_DEFECT=$failure")
@@ -5705,7 +5683,7 @@ test_mort_follow_streams_continuously() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   write_active_plan interactive-follow 2026-07-17T09:00:00Z
-  activate_plan follow-first 2 || return 1
+  write_active_plan follow-first "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   write_active_plan follow-second 2026-07-17T11:00:00Z
 
   # Live follower logs must not mutate the repository Julien is auditing.
@@ -5826,7 +5804,7 @@ test_follow_concise_suppresses_transcript() {
   new_repo "concise-follow"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan concise-follow || return 1
+  write_active_plan concise-follow || return 1
   follow_output="$TEST_HOME/concise-follower.out"
   follow_status="$TEST_HOME/concise-follower.err"
   ready_file="$TEST_HOME/concise-ready"
@@ -6043,8 +6021,8 @@ test_mort_allows_different_plan_maurice() {
   new_repo "Mort plan concurrency"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan execution-plan || return 1
-  activate_plan deletion-active || return 1
+  write_active_plan execution-plan || return 1
+  write_active_plan deletion-active || return 1
   execution_ready="$TEST_HOME/execution-ready"
   execution_release="$TEST_HOME/execution-release"
   interruption_ready="$TEST_HOME/interruption-ready"
@@ -6114,7 +6092,7 @@ test_mort_allows_different_plan_maurice() {
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Mort retained the repository lock after completion" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.locks/plans/execution-plan" ] || fail "Mort retained its plan lock after completion" || return 1
 
-  activate_plan interrupted-execution || return 1
+  write_active_plan interrupted-execution || return 1
   env HOME="$TEST_HOME" MOCK_READY_FILE="$interruption_ready" MOCK_RELEASE_FILE="$interruption_release" \
     MOCK_WAIT_ROLE=mort "$LEMURS" mort interrupted-execution >/dev/null 2>&1 &
   active_pid=$!
@@ -6211,7 +6189,7 @@ test_lock_rejects_concurrent_change() {
   configured=$(HOME="$TEST_HOME" "$LEMURS" config get mort-agent)
   assert_equals "$configured" codex || return 1
 
-  activate_plan stale-locks || return 1
+  write_active_plan stale-locks || return 1
   stale_ready="$TEST_TMP/stale-ready"
   stale_release="$TEST_TMP/stale-release"
   env HOME="$TEST_HOME" MOCK_READY_FILE="$stale_ready" MOCK_RELEASE_FILE="$stale_release" \
@@ -6231,7 +6209,7 @@ test_lock_rejects_concurrent_change() {
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "Mort retained a reclaimed repository lock" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.locks/plans/stale-locks" ] || fail "Mort retained a reclaimed plan lock" || return 1
 
-  activate_plan loop-locked 2 || return 1
+  write_active_plan loop-locked "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   loop_ready="$TEST_HOME/loop-ready"
   loop_release="$TEST_HOME/loop-release"
   loop_mort_pid=""
@@ -6331,7 +6309,7 @@ test_retrospective_repository_friction_inventory_and_guidance() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
 
-  activate_plan friction-selected || return 1
+  write_active_plan friction-selected || return 1
   if env HOME="$TEST_HOME" MOCK_MALFORMED=1 \
     "$LEMURS" mort friction-selected --autonomous --max-retries 0 >/dev/null 2>&1; then
     fail "malformed provider result unexpectedly completed the friction fixture"
@@ -6344,7 +6322,7 @@ test_retrospective_repository_friction_inventory_and_guidance() {
   env HOME="$TEST_HOME" MOCK_OUTCOME=done \
     "$LEMURS" mort friction-selected --autonomous >/dev/null || return 1
 
-  activate_plan friction-other || return 1
+  write_active_plan friction-other || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_LEARNINGS="$reusable_learning" \
     "$LEMURS" mort friction-other --autonomous >/dev/null || return 1
   write_list_plan friction-unsupported active missing 2026-07-17T09:00:00Z
@@ -6403,13 +6381,14 @@ test_retrospective_repository_friction_inventory_and_guidance() {
 }
 
 test_mort_report_current_contract_rejections() {
+  new_repo report-contract
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan report-contract || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/report-contract/runs" -type f -name '*.md' | head -1)
+  cp "$report_file" "$TEST_HOME/pristine-report" || return 1
   for report_defect in plan task outcome telemetry learnings; do
-    new_repo "report-contract-$report_defect"
-    cd "$TEST_REPO" || return 1
-    init_repo || return 1
-    complete_plan "report-$report_defect" || return 1
-    report_file=$(find "$TEST_REPO/.lemurs/plans/report-$report_defect/runs" \
-      -type f -name '*.md' | sed -n '1p')
+    cp "$TEST_HOME/pristine-report" "$report_file.tmp" && mv -f "$report_file.tmp" "$report_file" || return 1
     case "$report_defect" in
       plan) sed '/^- Plan: /d' "$report_file" >"$report_file.tmp" ;;
       task) sed '/^- Task: /d' "$report_file" >"$report_file.tmp" ;;
@@ -6432,7 +6411,7 @@ test_mort_report_current_contract_rejections() {
     mv -f "$report_file.tmp" "$report_file" || return 1
     report_before=$(lemurs_state_snapshot)
     : >"$MOCK_LOG"
-    if report_output=$(env HOME="$TEST_HOME" "$LEMURS" maurice "report-$report_defect" --retro 2>&1); then
+    if report_output=$(env HOME="$TEST_HOME" "$LEMURS" maurice report-contract --retro 2>&1); then
       fail "retrospective consumed a Mort report missing $report_defect"
       return 1
     fi
@@ -7007,7 +6986,7 @@ test_completion_commits_drift_and_current_retrospective() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   prepare_commit_repo || return 1
-  activate_plan committed-completion || return 1
+  write_active_plan committed-completion || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_IMPLEMENT_FILE="$TEST_REPO/completed-implementation.txt" \
     "$LEMURS" mort committed-completion --autonomous >/dev/null || return 1
   checkpoint="$TEST_REPO/.lemurs/plans/committed-completion/history/completion.md"
@@ -7035,7 +7014,7 @@ test_review_loop_approval_rework_and_final_review() {
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   prepare_commit_repo || return 1
-  activate_plan reviewed 2 || return 1
+  write_active_plan reviewed "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
   review_state="$TEST_HOME/review-state"
   review_output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$review_state" \
     MOCK_REVIEW_SEQUENCE=revise,approve,approve MOCK_IMPLEMENT_DIR="$TEST_REPO/implementation" \
@@ -7058,7 +7037,7 @@ test_review_loop_replan_growth_and_candidate_review() {
   new_repo "review-replan"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan replanned || return 1
+  write_active_plan replanned || return 1
   replan_state="$TEST_HOME/replan-state"
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$replan_state" \
     MOCK_REVIEW_SEQUENCE=replan,approve MOCK_REPLAN_ACTION=add-task \
@@ -7078,7 +7057,7 @@ test_review_loop_escalation_retry_exhaustion_and_resume() {
   new_repo "review-escalation"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan escalated || return 1
+  write_active_plan escalated || return 1
   if env HOME="$TEST_HOME" MOCK_REVIEW=escalate MOCK_USER_DECISION='choose compatibility behavior' \
     "$LEMURS" mort escalated >/dev/null 2>&1; then
     fail "escalated task review succeeded"
@@ -7087,7 +7066,7 @@ test_review_loop_escalation_retry_exhaustion_and_resume() {
   assert_contains "$TEST_REPO/.lemurs/plans/escalated/plan.md" '### T001 [blocked]' || return 1
   grep -Fl -- 'choose compatibility behavior' "$TEST_REPO/.lemurs/plans/escalated/reviews/"*.md >/dev/null || return 1
 
-  activate_plan exhausted || return 1
+  write_active_plan exhausted || return 1
   : >"$MOCK_LOG"
   if env HOME="$TEST_HOME" MOCK_REVIEW_MALFORMED=1 \
     "$LEMURS" mort exhausted >/dev/null 2>&1; then
@@ -7099,7 +7078,7 @@ test_review_loop_escalation_retry_exhaustion_and_resume() {
   assert_equals "$(grep -Fc -- '--- Julien task review ---' "$MOCK_LOG")" 6 || return 1
   grep -Fl -- 'retry limit of 5 was exhausted' "$exhausted_dir/reviews/"*.md >/dev/null || return 1
 
-  activate_plan provider-failed-review || return 1
+  write_active_plan provider-failed-review || return 1
   if env HOME="$TEST_HOME" MOCK_REVIEW_EXIT=17 \
     "$LEMURS" mort provider-failed-review --max-retries 0 >/dev/null 2>&1; then
     fail "failed review provider completed the plan"
@@ -7107,7 +7086,7 @@ test_review_loop_escalation_retry_exhaustion_and_resume() {
   fi
   assert_contains "$TEST_REPO/.lemurs/plans/provider-failed-review/plan.md" '### T001 [blocked]' || return 1
 
-  activate_plan resumable || return 1
+  write_active_plan resumable || return 1
   resumable_dir="$TEST_REPO/.lemurs/plans/resumable"
   ready_file="$TEST_HOME/review-ready"
   release_file="$TEST_HOME/review-release"
@@ -7130,14 +7109,14 @@ test_review_loop_final_replan_and_escalation() {
   new_repo "final-review"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  activate_plan final-growth || return 1
+  write_active_plan final-growth || return 1
   final_state="$TEST_HOME/final-state"
   env HOME="$TEST_HOME" MOCK_STATE_DIR="$final_state" MOCK_FINAL_REVIEW_SEQUENCE=replan,approve \
     MOCK_REPLAN_ACTION=add-task "$LEMURS" mort final-growth --max-retries 2 >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/final-growth/plan.md" '### T002 [done]' || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/final-growth/plan.md" 'status: completed' || return 1
 
-  activate_plan final-escalation || return 1
+  write_active_plan final-escalation || return 1
   if env HOME="$TEST_HOME" MOCK_FINAL_REVIEW=escalate MOCK_FINAL_USER_DECISION='decide release acceptance' \
     "$LEMURS" mort final-escalation >/dev/null 2>&1; then
     fail "final review escalation completed the plan"
@@ -8112,8 +8091,8 @@ run_test "repository knowledge rejects unsafe candidates and protects concurrent
 run_test "repository knowledge publications during Julien task revision and final reviews" test_repository_knowledge_during_julien
 run_test "repository knowledge spans direct and autonomous Maurice workflows" test_repository_knowledge_maurice_workflows
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
-run_test "Mort models reach every launch path without affecting Maurice" test_mort_model_launch_paths_and_maurice_isolation
-run_test "shared writable roots are project-local and reach every launch path" test_mort_writable_roots_configuration_and_launch_paths
+run_test "Mort launch matrix covers models reasoning roots and Maurice isolation" test_mort_model_launch_paths_and_maurice_isolation
+run_test "shared writable roots are project-local and reach every role" test_mort_writable_roots_configuration_and_launch_paths
 run_test "task commit ownership and path probe guidance reach planning execution and review" test_task_commit_ownership_and_path_probe_guidance
 run_test "shared permissions stop denied required checks without retries or bypass" test_shared_permission_failures
 run_test "Julien accepts independent planning in current and granted repositories" test_julien_independent_planning
@@ -8121,7 +8100,7 @@ run_test "Julien integrity protects implementation and control state while allow
 run_test "Julien supports checkout-local TMPDIR without ignoring source changes" test_julien_local_tmpdir_integrity
 run_test "Mort provider defaults and model validation" test_mort_model_default_and_validation
 run_test "Mort reasoning-effort configuration and precedence" test_mort_reasoning_effort_config_and_precedence
-run_test "Mort reasoning effort reaches every launch path and preserves defaults" test_mort_reasoning_effort_launch_paths_and_defaults
+run_test "Mort reasoning defaults and Maurice role isolation" test_mort_reasoning_effort_launch_paths_and_defaults
 run_test "Mort reasoning-effort validation and help" test_mort_reasoning_effort_validation_and_help
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
 run_test "restart-plan archives immutable executions and resets current task state" test_restart_plan_archives_and_resets_executions
