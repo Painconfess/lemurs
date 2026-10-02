@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 
 BINARY = str(Path(sys.argv[1]).resolve())
@@ -168,9 +169,9 @@ def waiting(root, name, role, no_wait=True, retries="0", **extra):
     return process, release
 
 
-def finish(process, release, status):
+def finish(process, release, status, timeout=120):
     release.touch()
-    stdout, stderr = process.communicate(timeout=120)
+    stdout, stderr = process.communicate(timeout=timeout)
     assert process.returncode == status, (process.returncode, stdout, stderr)
     return stdout + stderr
 
@@ -412,6 +413,207 @@ def live_boundaries():
             if process.poll() is None:
                 process.terminate()
                 process.communicate(timeout=10)
+
+
+def blocker_recovery():
+    source, client = pair(source_tasks=2)
+    coordinate_client(client, source)
+    scenarios = (
+        ("guided", "revise", "blocker-review", "1", "blocked,done", 0),
+        ("replanned", "replan", "revision-review", "1", "blocked,done", 0),
+        ("publication", "revise", "julien-review", "1", "blocked,done", 0),
+        ("escalated", "escalate", "blocker-review", "1", "blocked", 1),
+        ("exhausted", "revise", "blocker-review", "1", "blocked", 1),
+        ("zero-revise", "revise", "blocker-review", "0", "blocked,done", 1),
+    )
+    for index, (scenario, review, boundary, budget, outcomes, status) in enumerate(scenarios):
+        print(f"  blocker recovery: {scenario}", flush=True)
+        if index:
+            run(source, "restart-plan", "api", "--yes")
+            run(client, "restart-plan", "client", "--yes")
+        if scenario == "replanned":
+            # A blocker before the handoff's actual producer must also wait.
+            text = planfile(source, "api").read_text().replace("- Produces:\n  - api@1\n", "")
+            revision(source, "api", task_field(text, "T002", "Produces", "api@1"))
+        published = len(records(source, "reviewed"))
+        backend, release = waiting(source, "api", boundary, no_wait=False, retries=budget,
+            MOCK_STATE_DIR=str(BASE / scenario), MOCK_OUTCOME_SEQUENCE_T001=outcomes,
+            MOCK_BLOCKER_REVIEW=review, MOCK_REPLAN_ACTION="pending")
+        consumer = None
+        try:
+            assert backend.poll() is None
+            for lock in (".lemurs/.lock/pid", ".lemurs/.locks/plans/api/pid"):
+                assert (source / lock).read_text().strip() == str(backend.pid)
+            LOG.write_text("")
+            if scenario == "guided":
+                assert "still handling blocked work" in run(client, "mort", "client", status=2)
+                unlocked(client, "client")
+            consumer, output = start_mort(client, "client", "client")
+            polls = poll_count(client)
+            until(lambda: poll_count(client) >= polls + 3, consumer)
+            assert "no retry consumed" in output.read_text()
+            if boundary != "julien-review":
+                assert "still handling blocked work" in output.read_text()
+            assert not LOG.read_text(), "waiting launched provider work"
+            assert "T001 [pending]" in planfile(client, "client").read_text()
+            assert len(records(source, "reviewed")) == published
+            if scenario == "guided":
+                consumer.send_signal(signal.SIGINT)
+                assert consumer.wait(timeout=4) == 130
+                unlocked(client, "client")
+                consumer, output = start_mort(client, "client", "client")
+                until(lambda: "still handling blocked work" in output.read_text(), consumer)
+            backend_output = finish(backend, release, status, timeout=240)
+            assert consumer.wait(timeout=120) == (2 if status else 0), output.read_text()
+            unlocked(source, "api")
+            unlocked(client, "client")
+            if status:
+                assert "blocked producer work" in output.read_text()
+                assert "Work only on client T001" not in LOG.read_text()
+                assert "T001 [pending]" in planfile(client, "client").read_text()
+                assert len(records(source, "reviewed")) == published
+                if scenario != "escalated":
+                    assert "Review retry limit exhausted" in backend_output
+            else:
+                assert len(records(source, "reviewed")) == published + 1
+                assert "resuming client/T001" in output.read_text()
+                assert "status: completed" in planfile(client, "client").read_text()
+                if review == "replan":
+                    assert "Blocker recovery approved" in backend_output
+        finally:
+            release.touch()
+            for child in (backend, consumer):
+                if child and child.poll() is None:
+                    child.terminate()
+                    child.communicate(timeout=15)
+
+
+def blocker_ownership():
+    source, client = pair()
+    coordinate_client(client, source)
+    run(source, "mort", "api", status=1, env={"MOCK_OUTCOME": "blocked"})
+    spec = importlib.util.spec_from_file_location("coordination", Path(BINARY).parent.parent / "lib/coordination.py")
+    coordination = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(coordination)
+    sys.path.insert(0, str(Path(BINARY).parent.parent / "lib"))
+    os.environ["LEMURS_COORD_BIN"] = BINARY
+    locks = [source / relative for relative in (".lemurs/.lock/pid", ".lemurs/.locks/plans/api/pid")]
+    live = str(os.getpid())
+    dead = subprocess.Popen([real_sleep, "0"])
+    dead.wait()
+
+    def owners(repository_owner, plan_owner):
+        for path, owner in zip(locks, (repository_owner, plan_owner)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if owner is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(owner + "\n")
+
+    def check(expected, diagnostic):
+        try:
+            coordination.check(client, "client", "T001")
+        except coordination.Invalid as error:
+            assert type(error) is expected and diagnostic in str(error), str(error)
+        else:
+            raise AssertionError("blocked work became ready")
+
+    for repo_owner, plan_owner in ((None, None), (live, None), (None, live),
+                                  (str(dead.pid), str(dead.pid)), (live, str(dead.pid))):
+        owners(repo_owner, plan_owner)
+        check(coordination.Invalid, "blocked producer work")
+    # A repository lock plus an unrelated plan lock is not this source execution.
+    owners(live, None)
+    unrelated = source / ".lemurs/.locks/plans/unrelated/pid"
+    unrelated.parent.mkdir()
+    unrelated.write_text(live + "\n")
+    check(coordination.Invalid, "blocked producer work")
+    unrelated.unlink()
+    unrelated.parent.rmdir()
+    owners(live, live)
+    check(coordination.Pending, "still handling blocked work")
+    # A readable connected checkout may execute under another Unix user.
+    with patch.object(coordination.os, "kill", side_effect=PermissionError), \
+         patch.object(coordination.os, "getuid", return_value=os.getuid() + 1):
+        check(coordination.Pending, "still handling blocked work")
+    # Missing owners can change while the terminal decision is being made.
+    with patch.object(coordination, "source_execution", side_effect=[([None, None], False), ([os.getpid()] * 2, True)]):
+        check(coordination.Pending, "execution ownership changed")
+    # Every lock is validated even when its counterpart is missing.
+    for index in (0, 1):
+        owners(None, None)
+        lock = locks[index]
+        for malformed in ("", "0", "-1", "abc", live + "\n123", "2147483648", "9" * 40):
+            lock.write_text(malformed)
+            check(coordination.Invalid, "execution lock owner")
+        lock.unlink()
+        lock.symlink_to(planfile(source, "api"))
+        check(coordination.Invalid, "symbolic links")
+        lock.unlink()
+        lock.mkdir()
+        check(coordination.Invalid, "unsafe execution lock owner")
+        lock.rmdir()
+        os.mkfifo(lock)
+        check(coordination.Invalid, "unsafe execution lock owner")
+        lock.unlink()
+        lock.parent.rmdir()
+        lock.parent.symlink_to(planfile(source, "api").parent, target_is_directory=True)
+        check(coordination.Invalid, "symbolic links")
+        lock.parent.unlink()
+    owners(None, None)
+    for path in locks:
+        path.parent.rmdir()
+    # Compare the whole snapshot, including text outside coordination fields.
+    requirement = f"backend/{checkout(source)}/api/api@1 reviewed"
+    stale = coordination.source_contract(client, "client", requirement)
+    source_plan = planfile(source, "api")
+    original = source_plan.read_text()
+    source_plan.write_text(original.replace("T001 [blocked] ", "T001 [blocked] Updated "))
+    with patch.object(coordination, "source_contract", return_value=stale):
+        check(coordination.Pending, "source plan or execution ownership changed")
+    source_plan.write_text(original)
+
+    # Active recovery must not hide an invalid contract further up the chain.
+    database = repo("database")
+    active(database, "schema")
+    run(database, "config", "connect", str(source), "--as", "client", "--self-as", "database")
+    coordinate_source(database, source, name="schema", target_plan="api")
+    revision(source, "api", task_field(planfile(source, "api").read_text(), "T001", "Requires",
+        f"database/{checkout(database)}/schema/api@1 reviewed"))
+    owners(live, live)
+    db_plan = planfile(database, "schema")
+    original = db_plan.read_text()
+    db_plan.write_text(original.replace("POST /accounts", "GET /accounts"))
+    check(coordination.Invalid, "unapproved coordination changes")
+    db_plan.write_text(original)
+    owners(None, None)
+    for path in locks:
+        path.parent.rmdir()
+    # The same ownership rule applies to transitive blockers.
+    revision(source, "api", planfile(source, "api").read_text().replace("T001 [blocked]", "T001 [pending]"))
+    run(database, "mort", "schema", status=1, env={"MOCK_OUTCOME": "blocked"})
+    db_locks = [database / relative for relative in (".lemurs/.lock/pid", ".lemurs/.locks/plans/schema/pid")]
+    for path in db_locks:
+        path.parent.mkdir(parents=True)
+        path.write_text(live + "\n")
+    check(coordination.Pending, "database/schema/T001")
+    for path in db_locks:
+        path.unlink()
+        path.parent.rmdir()
+    check(coordination.Invalid, "blocked producer work database/schema/T001")
+    revision(database, "schema", db_plan.read_text().replace("T001 [blocked]", "T001 [pending]"))
+    run(database, "mort", "schema")
+    run(source, "mort", "api", status=1, env={"MOCK_OUTCOME": "blocked"})
+    requirement = f"backend/{checkout(source)}/api/api@1 reviewed"
+    stale = coordination.source_contract(client, "client", requirement)
+    revision(source, "api", planfile(source, "api").read_text().replace("T001 [blocked]", "T001 [pending]"))
+    run(source, "mort", "api")
+    # Recovery published and released its locks between the snapshot and ownership reads.
+    current_contract = coordination.source_contract
+    with patch.object(coordination, "source_contract", side_effect=lambda root, name, item:
+                      stale if root == client else current_contract(root, name, item)):
+        check(coordination.Pending, "source plan or execution ownership changed")
+    assert coordination.check(client, "client", "T001")
 
 
 def final_replan_order():

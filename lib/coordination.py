@@ -258,7 +258,7 @@ def plan(root, name, path=None):
         require(separator and key not in metadata, f"invalid plan metadata: {path}")
         metadata[key] = value.strip()
     require(metadata.get("name") == name and metadata.get("lemurs") == "5", f"unsupported plan: {path}; only lemurs: 5 is supported; ongoing work needs a new plan")
-    result = {"metadata": metadata, "handoffs": {}, "tasks": {}, "path": str(path)}
+    result = {"metadata": metadata, "handoffs": {}, "tasks": {}, "path": str(path), "sha256": digest(text.encode("utf-8"))}
     body = parts[2]
     headings = list(TASK.finditer(body))
     for index, heading in enumerate(headings):
@@ -592,6 +592,37 @@ def prerequisite_context(root, name, path):
     return canonical({"connections": peers, "candidate": read(root, path).decode("utf-8"), "sources": sources, "messages": messages})
 
 
+def source_execution(root, name):
+    owners = []
+    for relative in (".lemurs/.lock/pid", f".lemurs/.locks/plans/{name}/pid"):
+        path = safe(root, relative)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            owners.append(None)
+            continue
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_size <= 32,
+                    f"unsafe execution lock owner: {path}")
+            value = os.read(fd, 33)
+        finally:
+            os.close(fd)
+        require(re.fullmatch(rb"[0-9]+\n?", value), f"invalid execution lock owner: {path}")
+        pid = int(value)
+        require(0 < pid <= 2147483647, f"invalid execution lock owner: {path}")
+        owners.append(pid)
+    active = owners[0] is not None and owners[0] == owners[1]
+    if active:
+        try:
+            os.kill(owners[0], 0)
+        except ProcessLookupError:
+            active = False
+        except PermissionError:
+            pass
+    return owners, active
+
+
 def ready(root, name, requirement, trail=(), retain=True):
     other, source, definition = source_contract(root, name, requirement)
     alias, checkout, source_name, ref, level = re.fullmatch(REQUIREMENT, requirement).groups()
@@ -603,7 +634,18 @@ def ready(root, name, requirement, trail=(), retain=True):
     dependencies, pending = [], []
     if level == "reviewed":
         for task_id, task in source["tasks"].items():
-            require(task["state"] != "blocked", f"blocked producer work {alias}/{source_name}/{task_id} for {requirement}; resolve with Maurice")
+            if task["state"] == "blocked":
+                ownership = source_execution(other, source_name)
+                if ownership[1]:
+                    pending.append(f"source execution is still handling blocked work {alias}/{source_name}/{task_id}")
+                else:
+                    # Recovery can finish and release its locks after source_contract read the plan.
+                    refreshed = plan(other, source_name)
+                    refreshed_ownership = source_execution(other, source_name)
+                    if refreshed != source or refreshed_ownership != ownership:
+                        pending.append(f"source plan or execution ownership changed for {alias}/{source_name}; rechecking blocked work")
+                    else:
+                        raise Invalid(f"blocked producer work {alias}/{source_name}/{task_id} for {requirement}; resolve with Maurice")
             if task["state"] != "done" or ref in task["produces"]:
                 for prerequisite in task["requires"]:
                     try:
