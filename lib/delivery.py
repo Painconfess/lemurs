@@ -837,11 +837,13 @@ def prepare_history(root, plan, role):
                 continue
             verification = next(g for g in state['groups'] if g['id'] == original['id']) if incremental else original
             for command in verification.get('checks', [verification['verify']]):
-                checked = subprocess.run(['bash', '-lc', command], cwd=directory, capture_output=True)
+                checked = subprocess.run(['bash', '-c', command], cwd=directory, capture_output=True)
                 output += ('$ ' + command + '\n').encode() + checked.stdout + checked.stderr
                 if checked.returncode:
                     atomic(root, evidence, output, immutable=True)
-                    raise Invalid(f'intermediate verification failed; retained {directory}, evidence {evidence}')
+                    prep['failure'] = {'command': command, 'exit_status': checked.returncode, 'evidence': str(evidence)}
+                    store_delivery(root, parent, state)
+                    raise Invalid(f'intermediate verification failed (exit status {checked.returncode}): {command}; retained {directory}, evidence {evidence}')
         atomic(root, evidence, output, immutable=True)
         require(git(directory, 'write-tree') == expected_tree and not git(directory, 'diff', '--name-only') and not git(directory, 'ls-files', '--others', '--exclude-standard'), 'verification changed source content')
         git(directory, 'commit', '--allow-empty', '-m', group['title'])
@@ -974,6 +976,10 @@ def apply_grouping(root, plan):
         require(isinstance(item['sources'], list) and item['sources'], 'logical commits must include planned groups')
         sources += item['sources']
     require(sorted(sources) == sorted(g['id'] for g in state['groups']), 'grouping must preserve every planned group and its verification exactly once')
+    if not (state.get('preparation') or {}).get('complete'):
+        current = state.get('grouping') or [{'sources': [g['id']]} for g in state['groups']]
+        require([sorted(g['sources']) for g in proposed] != [sorted(g['sources']) for g in current],
+                'failed preparation requires a change to group membership or order; title-only or unchanged grouping cannot repair it')
     if state.get('preparation'):
         state.setdefault('preparations', []).append(state['preparation'])
     atomic(root, parent / 'history/groupings' / f'{uuid.uuid4().hex}.json', (canonical(proposed) + '\n').encode(), immutable=True)

@@ -6732,7 +6732,7 @@ write_review_report() {
 }
 
 run_mort_grouping() {
-  local candidate captures grouping_status grouping_result
+  local feedback=$1 candidate captures grouping_status grouping_result
   PREPARATION_CODE_ISSUE=""
   candidate=$(delivery grouping-candidate "$mort_plan") || return 1
   captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-grouping.XXXXXX") || return 1
@@ -6742,11 +6742,12 @@ run_mort_grouping() {
 --- Logical commit grouping adjustment ---
 Edit only: $candidate
 Current preparation: $(delivery preparation-context "$mort_plan")
-Review feedback: ${REVIEW_FEEDBACK:-Native replay or intermediate verification failed.}
-Preserve every planned source group exactly once. You may combine or reorder source groups and improve titles. Lemurs retains every original verification command. Do not change implementation, plans, Git state, or delivery records. If a code defect prevents preparation, report blocked with concrete corrective work; never hide a code change inside compaction.
+Preparation feedback: $feedback
+Preserve every planned source group exactly once. You may combine or reorder source groups and improve titles. After failed preparation, change group membership or commit order; title-only changes and reordering sources inside one commit cannot repair it. After successful preparation, title adjustments requested by the history reviewer are allowed. Lemurs retains every original verification command. Do not change implementation, plans, Git state, or delivery records.
+Inspect the retained failure evidence. For missing tools, credentials, services, or other environment blockers, report escalate with the required intervention. For a concrete code defect, report blocked with corrective work for the existing reviewed correction path; never hide a code change inside compaction.
 
 Return two single-line fields:
-LEMURS_GROUPING: proposed|blocked
+LEMURS_GROUPING: proposed|blocked|escalate
 LEMURS_DETAILS: concise rationale or blocker"
   capture_autonomous_planning_worktree_state "$captures/source-before"
   capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
@@ -6764,6 +6765,10 @@ LEMURS_DETAILS: concise rationale or blocker"
   discard_repository_knowledge_candidate
   ROLE_OUTPUT_FILE=""
   [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = proposed ] || {
+    if [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = escalate ]; then
+      run_lifecycle "Preparation needs environment intervention: $REVIEW_FEEDBACK (evidence: $captures)"
+      return 1
+    fi
     run_lifecycle "Preparation blocked: $REVIEW_FEEDBACK (evidence: $captures)"
     if [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = blocked ]; then
       PREPARATION_CODE_ISSUE="$plan_dir/preparation/code-issue-$(utc_stamp)-$$.md"
@@ -6988,7 +6993,7 @@ finish_delivery_publication() {
 }
 
 finish_delivery() {
-  local stage published prepared attempt=0 delivery_role=draft
+  local stage published prepared preparation_feedback attempt=0 delivery_role=draft
   if [ -f "$plan_dir/delivery-link.json" ]; then
     if [ "$(delivery correction-field "$mort_plan" status)" != completed ]; then
       delivery_role=$(delivery correction-field "$mort_plan" role) || return 1
@@ -7053,7 +7058,7 @@ finish_delivery() {
   REVIEW_APPROVAL_SET=""
   while [ "$attempt" -le "$mort_max_retries" ]; do
     run_lifecycle "Preparing logical $delivery_role commits (attempt $((attempt + 1)))."
-    if prepared=$(delivery prepare "$mort_plan" "$delivery_role"); then
+    if prepared=$(delivery prepare "$mort_plan" "$delivery_role" 2>&1); then
       if [ "$(delivery field "$mort_plan" preparation review path)" != null ]; then
         finish_delivery_publication
         return "$?"
@@ -7073,9 +7078,13 @@ finish_delivery() {
         correct_preparation_issue "$LAST_REVIEW_REPORT"
         return "$?"
       fi
+      preparation_feedback=$REVIEW_FEEDBACK
+    else
+      preparation_feedback=$prepared
+      printf '%s\n' "$prepared" >&2
     fi
     [ "$attempt" -lt "$mort_max_retries" ] || break
-    if ! run_mort_grouping; then
+    if ! run_mort_grouping "$preparation_feedback"; then
       [ -n "$PREPARATION_CODE_ISSUE" ] || return 1
       correct_preparation_issue "$PREPARATION_CODE_ISSUE"
       return "$?"

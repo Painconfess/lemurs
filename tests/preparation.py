@@ -83,11 +83,32 @@ with tempfile.TemporaryDirectory() as temporary:
     _, failed = d.delivery_state(root, plan)
     retained = Path(failed['preparation']['path'])
     assert retained.exists() and failed['pending']['operation'] == 'compact'
+    failure = failed['preparation']['failure']
+    assert failure['command'] == 'false' and failure['exit_status'] == 1
+    assert Path(failure['evidence']).read_text() == '$ false\n'
+    assert d.load(root, plan / 'delivery.json')['preparation']['failure'] == failure
+    candidate = Path(d.grouping_candidate(root, plan))
+    unchanged = candidate.read_text()
+    rejected(lambda: d.apply_grouping(root, plan), 'group membership or order')
+    candidate.write_text(unchanged.replace('Add the data', 'A clearer data title'))
+    rejected(lambda: d.apply_grouping(root, plan), 'group membership or order')
+    assert d.delivery_state(root, plan)[1] == failed
+    # Older incomplete records have no failure metadata and remain resumable.
+    failed['preparation'].pop('failure')
     failed['groups'] = original['groups']
     d.store_delivery(root, plan, failed)
     recovered = Path(d.prepare_history(root, plan, 'draft'))
     assert recovered != retained and retained.exists()
     assert d.git(recovered, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
+    assert 'failure' not in d.delivery_state(root, plan)[1]['preparations'][-1]
+
+    # Successful preparation still permits history-review title adjustments.
+    candidate = Path(d.grouping_candidate(root, plan))
+    candidate.write_text(candidate.read_text().replace('Add the data', 'A clearer data title'))
+    d.apply_grouping(root, plan)
+    renamed = Path(d.prepare_history(root, plan, 'draft'))
+    assert d.git(renamed, 'log', '--reverse', '--format=%s', start + '..HEAD').splitlines()[0] == 'A clearer data title'
+    assert d.git(renamed, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
 
     value = reset()
     value['commits'].pop()
@@ -105,6 +126,14 @@ with tempfile.TemporaryDirectory() as temporary:
     recovered = Path(d.prepare_history(root, plan, 'draft'))
     assert d.git(recovered, 'rev-list', '--count', start + '..HEAD') == '1'
     assert d.git(recovered, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
+
+    # Reordering source IDs inside an already combined commit does not change replay.
+    _, combined = d.delivery_state(root, plan)
+    combined['preparation']['complete'] = False
+    d.store_delivery(root, plan, combined)
+    candidate = Path(d.grouping_candidate(root, plan))
+    candidate.write_text(d.canonical([{'title': 'Another title', 'sources': ['C002', 'C001']}]))
+    rejected(lambda: d.apply_grouping(root, plan), 'group membership or order')
 
     value = reset()
     remote = Path(temporary) / 'remote.git'

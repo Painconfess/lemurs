@@ -357,6 +357,21 @@ if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT
     --subject 'Scoped review finding' --body-file "$MOCK_MESSAGE_BODY" || exit 96
 fi
 
+if [[ "$prompt" == *"--- Logical commit grouping adjustment ---"* ]]; then
+  printf '%s\n' "$prompt" >"$HOME/grouping-prompt"
+  candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Edit only: //p')
+  if [ "${MOCK_GROUPING_ACTION:-}" = title ]; then
+    python3 - "$candidate" <<'PYGROUPING'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); groups = json.loads(p.read_text())
+groups[0]['title'] = 'Clarify the delivered behavior'
+p.write_text(json.dumps(groups))
+PYGROUPING
+  fi
+  printf 'LEMURS_GROUPING: %s\nLEMURS_DETAILS: %s\n' "${MOCK_GROUPING_RESULT:-proposed}" "${MOCK_GROUPING_DETAILS:-Adjusted logical commits}"
+  exit 0
+fi
+
 if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
   mock_pause feedback
   candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Plan candidate: //p')
@@ -7996,6 +8011,79 @@ assert pathlib.Path('.lemurs/plans/feature/plan.md').read_text().count('[done]')
 PYPREP
 )
 
+test_preparation_recovery() (
+  local scenario=$1 output status=0 command='printf "preparation diagnostic\n" >&2; exit 23'
+  new_repo "preparation-$scenario"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  export TEST_HOME MOCK_STATE_DIR="$TEST_HOME/sequence"
+  case "$scenario" in
+    inherited)
+      mkdir -p "$TEST_HOME/bin"
+      cat >"$TEST_HOME/bin/preparation-check" <<'CHECK'
+#!/bin/bash
+[ "$PREPARATION_TOKEN" = inherited ] || exit 41
+case "$PWD" in */.lemurs/.delivery-worktrees/*) ;; *) exit 42 ;; esac
+test -f feature.txt
+CHECK
+      chmod +x "$TEST_HOME/bin/preparation-check"
+      printf 'export PREPARATION_TOKEN=login-shell\ncd /\n' >"$TEST_HOME/.bash_profile"
+      export PATH="$TEST_HOME/bin:$PATH" PREPARATION_TOKEN=inherited
+      command=preparation-check ;;
+    history)
+      command='git diff --check'
+      export MOCK_CLOVER_SEQUENCE=approve,approve,revise,approve MOCK_GROUPING_ACTION=title ;;
+    title) export MOCK_GROUPING_ACTION=title ;;
+    escalate)
+      export MOCK_GROUPING_RESULT=escalate MOCK_GROUPING_DETAILS='Required toolchain unavailable; restore the environment' ;;
+    blocked)
+      command='test "$(cat feature.txt)" = corrected'
+      export MOCK_GROUPING_RESULT=blocked MOCK_GROUPING_DETAILS='Concrete code defect: feature.txt must contain corrected'
+      export MOCK_IMPLEMENT_SEQUENCE=initial,corrected ;;
+  esac
+  MOCK_GROUP_VERIFY="$command" activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
+  case "$scenario" in
+    inherited|history|blocked)
+      [ "$status" -eq 0 ] || { fail "$output"; return 1; }
+      assert_output_contains "$output" 'Author draft ready:' || return 1
+      if [ "$scenario" = history ]; then
+        assert_equals "$(git log -1 --format=%s)" 'Clarify the delivered behavior' || return 1
+        assert_contains "$TEST_HOME/grouping-prompt" 'Preparation feedback: conventions and readability reviewed' || return 1
+      elif [ "$scenario" = blocked ]; then
+        assert_output_contains "$output" 'Preparation found a code defect' || return 1
+        assert_equals "$(cat feature.txt)" corrected || return 1
+      fi ;;
+    *)
+      [ "$status" -ne 0 ] || { fail 'failed preparation published'; return 1; }
+      assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
+      assert_equals "$(printf '%s\n' "$output" | grep -c 'Preparing logical draft commits')" 1 || return 1
+      if [ "$scenario" = evidence ]; then
+        assert_contains "$TEST_HOME/grouping-prompt" 'Preparation feedback: lemurs: delivery: intermediate verification failed' || return 1
+        assert_contains "$TEST_HOME/grouping-prompt" 'exit status 23' || return 1
+        assert_not_contains "$TEST_HOME/grouping-prompt" 'Review feedback: task implementation' || return 1
+      elif [ "$scenario" = escalate ]; then
+        assert_contains "$TEST_HOME/grouping-prompt" 'LEMURS_GROUPING: proposed|blocked|escalate' || return 1
+        assert_output_contains "$output" 'Required toolchain unavailable' || return 1
+        [ ! -d .lemurs/plans/feature-fix-001 ] || return 1
+      else
+        assert_output_contains "$output" 'group membership or order' || return 1
+      fi
+      python3 - <<'PYPREPARATION' || return 1
+import json, pathlib, subprocess
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+p = s['preparation']; failure = p['failure']
+assert not p['complete'] and pathlib.Path(p['path']).is_dir()
+assert failure['exit_status'] == 23 and 'exit 23' in failure['command']
+assert 'preparation diagnostic' in pathlib.Path(failure['evidence']).read_text()
+assert s['stage'] == 'draft-preparation' and not s['rounds'] and not s['prs']
+assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == s['accepted']['head']
+assert not subprocess.check_output(['git', 'status', '--porcelain'], text=True).strip()
+PYPREPARATION
+      ;;
+  esac
+)
+
 run_test() {
   test_name=$1
   shift
@@ -8067,6 +8155,13 @@ run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test
 run_test "schema-5 automatic checkout across plans" test_automatic_checkout
 run_test "schema-5 automatic checkout safety guards" python3 "$PROJECT_DIR/tests/checkout.py"
 run_test "schema-5 preparation defects return through reviewed corrective work" test_preparation_corrections
+run_test "preparation inherits executable environment and working directory" test_preparation_recovery inherited
+run_test "preparation failure evidence reaches Mort" test_preparation_recovery evidence
+run_test "preparation unchanged grouping stops before retry" test_preparation_recovery unchanged
+run_test "preparation title-only grouping stops before retry" test_preparation_recovery title
+run_test "preparation history review may adjust titles" test_preparation_recovery history
+run_test "preparation environment escalation retains evidence" test_preparation_recovery escalate
+run_test "preparation grouping code defects use reviewed corrections" test_preparation_recovery blocked
 run_test "interactive feedback meetings and autonomous resume" test_interactive_feedback
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
