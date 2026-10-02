@@ -152,12 +152,15 @@ lemurs retro --list
 lemurs retro --resume 20260923T120000Z-a1b2c3d4
 ```
 
-Mort opens with execution friction, Julien challenges evidence and verification, and Maurice
-synthesizes and facilitates. Each uses its configured provider, model, and reasoning effort
-in a fresh session with the saved discussion. Ordinary messages address Maurice; `@mort`,
-`@julien`, `@maurice`, and `@all` address specific participants. `@all` runs Mort → Julien →
-Maurice, sharing each preceding reply. `/retry` continues an unfinished turn without
-repeating successful contributions. Provider errors identify the participant and retain the draft.
+Mort opens with execution friction, Julien challenges evidence and verification and owns
+correctness and acceptance, Clover examines agreed conventions, readability, maintainability,
+and review friction, and Maurice synthesizes and facilitates. Each uses its configured provider,
+model, and reasoning effort; Clover inherits Julien's configuration. Each runs in a fresh session
+with the saved discussion. Ordinary messages address Maurice; `@mort`, `@julien`, `@clover`,
+`@maurice`, and `@all` address specific participants. Opening and `@all` turns run
+Mort → Julien → Clover → Maurice, sharing each preceding reply. `/retry` continues an unfinished
+turn without repeating successful contributions. Provider errors identify the participant and
+retain the draft.
 
 The agenda reviews prior commitments, successes, delivery problems, Five Whys investigations,
 and a small prioritized set of prevention actions. Findings distinguish repository evidence,
@@ -179,6 +182,8 @@ includes current plan, history, run and review reports, and current-execution re
 restarted executions and unselected-plan friction are excluded. Git HEAD and worktree state
 are recorded. Resume keeps the original evidence, identifies later drift, and refreshes
 commitments from the latest approved report; stale proposals must be regenerated.
+Older drafts keep their saved discussion and pending turns without replaying contributions;
+subsequent `@all` turns include Clover, and `@clover` is available when resumed.
 
 The controller holds the repository execution lock and selected plan locks throughout an
 invocation. Every participant receives read-only instructions and the existing integrity
