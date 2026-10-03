@@ -408,9 +408,14 @@ compaction alone does not show wasted work or poor planning.
 
 Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable repository-specific execution facts and corrected setup or verification paths discovered after avoidable detours. Generic advice and task-specific implementation details do not belong there; `none` is valid. All five Mort result fields are required in autonomous and interactive execution, so omitting `LEMURS_LEARNINGS` invalidates the result. Autonomous Mort retries malformed results; interactive Mort stops with the task pending. Every new run report contains `## Repository Learnings` for `done`, `retry`, and `blocked` outcomes. Reports missing this or any other required identity, outcome, telemetry, summary, or verification field are unsupported when consumed.
 
-TTY decoration is conservative. Capable UTF-8 terminals may receive restrained
-color and status symbols; `NO_COLOR`, redirected output, `TERM=dumb`, and
-non-UTF-8 locales use deterministic ASCII with no ANSI control sequences. The
+Terminal colors are restrained: bold plan/task headings, cyan Mort, blue Julien,
+magenta Clover, and bold Maurice in the default foreground. Success is green;
+waits, retries, and warnings are yellow; blocked outcomes, failures, and escalation
+are red. Prerequisite waits stay yellow even when their explanation mentions
+blocked work. Narration, tool text, telemetry, and paths keep the normal foreground.
+Colors require a terminal, a nonempty `TERM` other than `dumb`, and an empty or
+unset `NO_COLOR`; stdout and stderr are checked independently. Redirected output,
+stored events, and reports remain plain. No locale or UTF-8 check is required. The
 workflow uses Bash, awk, and Python 3. `install.sh` installs
 the executable, built-in instructions, and bundled JSONL decoder under
 `share/lemurs/`.

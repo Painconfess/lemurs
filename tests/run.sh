@@ -8250,6 +8250,7 @@ run_test "autonomous providers prevent macOS idle sleep and launch directly else
 run_test "Maurice hands explicit plan deletion requests back to Lemurs" test_maurice_plan_deletion_request
 run_test "Mort task ordering, retained reports, and completion" test_mort_order_reports_and_completion
 run_test "Mort reports are immutable multiline snapshots and identical reviews short-circuit" test_mort_report_integrity_multiline_summary_and_stuck_review
+run_test "restrained terminal colors and replay" env LEMURS="$LEMURS" python3 "$PROJECT_DIR/tests/colors.py"
 run_test "lifecycle telemetry groups numbers and omits only unavailable context" test_lifecycle_telemetry_readability
 run_test "Mort repository learnings are required and persist across reviewed outcomes" test_mort_repository_learnings_contract_and_reports
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options

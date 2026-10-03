@@ -99,16 +99,89 @@ KNOWLEDGE_CANDIDATE_FILE=""
 KNOWLEDGE_LOCK_DIR=""
 KNOWLEDGE_WRITABLE=0
 
+# Capture the destination before follower pipes and replay files redirect it.
+STDOUT_COLOR=0
+STDERR_COLOR=0
+if [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && [ -z "${NO_COLOR:-}" ]; then
+  [ ! -t 1 ] || STDOUT_COLOR=1
+  [ ! -t 2 ] || STDERR_COLOR=1
+fi
+
+terminal_text() {
+  if [ "$1" -eq 1 ] && [ -n "$2" ]; then
+    printf '\033[%sm%s\033[0m' "$2" "$3"
+  else
+    printf '%s' "$3"
+  fi
+}
+
+format_lifecycle() {
+  local text="$*" role="" role_style="" prefix="" value="" style=""
+  case "$text" in
+    Mort\ *) role=Mort; role_style=36 ;;
+    Julien\ *) role=Julien; role_style=34 ;;
+    Clover\ *) role=Clover; role_style=35 ;;
+    Maurice\ *) role=Maurice; role_style=1 ;;
+  esac
+  if [ -n "$role" ]; then
+    terminal_text "$STDOUT_COLOR" "$role_style" "$role"
+    text=${text#"$role"}
+  fi
+  case "$text" in
+    'Plan: '*|'Task: '*|' attempt '*for\ task*) style=1 ;;
+    ' outcome: '*|' review outcome: '*|' replan outcome: '*) prefix=${text%%: *}': ' ;;
+    ' session finished: status '*) prefix=' session finished: status ' ;;
+    'Run summary: '*) prefix='Run summary: ' ;;
+    'Automatic commit: '*) prefix='Automatic commit: ' ;;
+    'Colleague PR checks: '*) prefix='Colleague PR checks: ' ;;
+    'Prerequisite wait (no retry consumed): '*) prefix='Prerequisite wait (no retry consumed)'; style=33 ;;
+    'Prerequisites ready;'*) prefix='Prerequisites ready'; style=32 ;;
+    'Next: retry '*) style=33; prefix='Next: retry' ;;
+    'Waiting for CI '*) style=33; prefix='Waiting for CI' ;;
+    'Readiness evidence changed'*) style=33; prefix='Readiness evidence changed' ;;
+    'Revision retained for fresh code review'*) style=33; prefix='Revision retained for fresh code review' ;;
+    ' retry limit exhausted'*) style=31; prefix=' retry limit exhausted' ;;
+    'Review retry limit exhausted'*) style=31; prefix='Review retry limit exhausted' ;;
+    'Preparation blocked:'*|'Preparation needs environment intervention:'*|\
+    'User action required:'*|'Feedback requires a user decision:'*) style=31; prefix=${text%%:*} ;;
+    'Preparation remains blocked;'*) style=31; prefix='Preparation remains blocked' ;;
+    'Repeated identical Julien revise feedback;'*) style=31; prefix=${text%%;*} ;;
+    'Blocker recovery approved:'*|'Blocker recovery guidance:'*) style=32; prefix=${text%%:*} ;;
+    ' ('*') usage limit; waiting until '*) style=33; prefix=${text%%;*} ;;
+    ' ('*') resuming after usage limit.'*) style=33 ;;
+  esac
+  if [ -n "$prefix" ] && [ -z "$style" ]; then
+    printf '%s' "$prefix"
+    text=${text#"$prefix"}
+    value=${text%%[ ,;]*}
+    case "$value" in
+      done|success|completed|approve|approved|ready|created|passed) style=32 ;;
+      retry|revise|replan|proposed|waiting|pending|usage_limit|not) style=33 ;;
+      blocked|failed|failure|error|escalate|escalated|cancelled) style=31 ;;
+    esac
+    terminal_text "$STDOUT_COLOR" "$style" "$value"
+    printf '%s\n' "${text#"$value"}"
+  elif [ -n "$prefix" ]; then
+    terminal_text "$STDOUT_COLOR" "$style" "$prefix"
+    printf '%s\n' "${text#"$prefix"}"
+  else
+    terminal_text "$STDOUT_COLOR" "$style" "$text"
+    printf '\n'
+  fi
+}
+
 say() {
   printf '%s\n' "$*"
 }
 
 warn() {
-  printf '%s: warning: %s\n' "$PROGRAM_NAME" "$*" >&2
+  terminal_text "$STDERR_COLOR" 33 "$PROGRAM_NAME: warning:" >&2
+  printf ' %s\n' "$*" >&2
 }
 
 die() {
-  printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+  terminal_text "$STDERR_COLOR" 31 "$PROGRAM_NAME:" >&2
+  printf ' %s\n' "$*" >&2
   exit 1
 }
 
@@ -1134,15 +1207,19 @@ run_event_emit() {
 
 run_lifecycle() {
   run_event_emit lifecycle "$*"
-  say "$*"
+  format_lifecycle "$*"
 }
 
 render_run_events() {
-  render_verbose=$1
-  awk -F'	' -v verbose="$render_verbose" '
-    $1 == "lifecycle" { print substr($0, index($0, "\t") + 1); fflush(); next }
-    $1 == "transcript" && verbose == 1 { print substr($0, index($0, "\t") + 1); fflush(); next }
-  '
+  local render_verbose=$1 event_line event_kind event_text
+  while IFS= read -r event_line; do
+    event_kind=${event_line%%$'\t'*}
+    event_text=${event_line#*$'\t'}
+    case "$event_kind" in
+      lifecycle) format_lifecycle "$event_text" ;;
+      transcript) [ "$render_verbose" -ne 1 ] || printf '%s\n' "$event_text" ;;
+    esac
+  done
 }
 
 signal_exit() {
@@ -7919,7 +7996,8 @@ follow_capture() {
     tail -c "+$((followed_bytes + 1))" "$follow_rendered_snapshot"
   fi
   rm -f "$follow_fifo" "$follow_seen" "$follow_snapshot" "$follow_rendered_snapshot"
-  printf '%s: autonomous run finished; waiting for the next run...\n' "$PROGRAM_NAME" >&2
+  terminal_text "$STDERR_COLOR" 33 "$PROGRAM_NAME: autonomous run finished; waiting for the next run..." >&2
+  printf '\n' >&2
 }
 
 cmd_follow() {
@@ -7932,7 +8010,8 @@ cmd_follow() {
     esac
   done
   FOLLOW_TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-follow.XXXXXX") || die "cannot create Mort follower directory"
-  printf '%s: waiting for autonomous runs in %s...\n' "$PROGRAM_NAME" "$ROOT" >&2
+  terminal_text "$STDERR_COLOR" 33 "$PROGRAM_NAME: waiting for autonomous runs" >&2
+  printf ' in %s...\n' "$ROOT" >&2
   while :; do
     follow_owner=""
     if [ -f "$ROOT/.lemurs/.lock/pid" ]; then
