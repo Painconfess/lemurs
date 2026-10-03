@@ -498,6 +498,14 @@ integer range; the count must be positive and the index smaller than the count.
 
 For repository changes, push a descriptive feature branch and open a pull request against `master`. Its six CI shards provide full-suite verification; wait for that exact PR's checks before merging. Do not manually dispatch the full suite for this workflow.
 
+Keep local checks focused unless GitHub explicitly reports that its Actions minute quota is exhausted. In that case, run the full suite locally on the clean, exact PR head commit:
+
+```bash
+env -u TEST_FILTER -u TEST_SHARD_INDEX -u TEST_SHARD_COUNT bash tests/run.sh
+```
+
+Record the quota evidence, tested commit SHA, command, and result in the PR. Rerun the full suite after subsequent changes. A passing local fallback permits merging when no other checks fail and branch protection allows it; report any protection blocker without bypassing it. Ordinary test failures and other CI errors do not qualify. State whether full-suite verification came from CI or the local quota fallback.
+
 ### Shared engineering methodology
 
 [Shared principles](instructions/principles.md) connect intent, investigation, simple complete solutions, meaningful verification, evidence-led review, recovery, and precise claims. Ordinary role prompts and both retrospective workflows load them once, before role and repository guidance, using the existing instruction-directory selection. They do not grant permissions or change plan schemas, approval flows, result fields, or controller ownership.
