@@ -414,6 +414,8 @@ action = os.environ.get('MOCK_FEEDBACK_RESULT', 'proposed')
 lessons = [{'kind': 'convention', 'text': 'Use descriptive public names.', 'sources': ids, 'evidence': 'feature.txt'}] if os.environ.get('MOCK_FEEDBACK_LESSON') else []
 pathlib.Path(sys.argv[2]).write_text(json.dumps({'actionable': ids if action == 'proposed' else [], 'ignored': [] if action == 'proposed' else ids, 'lessons': lessons}))
 s = p.read_text()
+title = 'Correct feature behavior for ' + p.parent.parent.name
+s = s.replace('Describe this group’s requested fixes', title).replace('Address submitted review feedback', title)
 if '- Feedback:' not in s:
     s += '\n- Feedback: ' + ' '.join(ids) + '\n'
 if os.environ.get('MOCK_FEEDBACK_SCOPE'):
@@ -7918,6 +7920,8 @@ PYCOMMENT
       fi
       assert_equals "$(git branch --show-current)" "$feedback_branch" || return 1
       assert_contains "$MOCK_LOG" "validate-plan feature-fix-001 --feedback" || return 1
+      assert_contains "$MOCK_LOG" 'Group identity is separate from commit wording.' || return 1
+      assert_contains "$MOCK_LOG" 'For one task, reuse its accurate task title; for multiple tasks, summarize their combined changes.' || return 1
       [ -n "$(find .lemurs/plans/feature-fix-001/messages -name '*.md' -print)" ] || return 1
       [ ! -e .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || { fail "meeting leaked locks: $scenario"; return 1; }
       case "$scenario" in
@@ -8114,8 +8118,9 @@ test_feedback_delivery() (
   assert_output_contains "$output" 'Stage: author-review' || return 1
   [ ! -s "$MOCK_LOG" ] || { fail 'status launched a provider'; return 1; }
   cp .lemurs/plans/feature/plan.md "$TEST_HOME/original-plan"
-  local round
+  local round published_head
   for round in 1 2; do
+    published_head=$(git rev-parse HEAD)
     python3 - "$TEST_HOME/mock-github.json" "$round" <<'PYCOMMENT' || return 1
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
@@ -8124,11 +8129,14 @@ p.write_text(json.dumps(s))
 PYCOMMENT
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+    git merge-base --is-ancestor "$published_head" HEAD || return 1
     assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
     assert_output_contains "$output" 'Preparing logical draft commits.' || return 1
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
     assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
     assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+    assert_contains "$MOCK_LOG" 'Reject provisional headings and misleading inherited feature titles' || return 1
+    assert_contains "$MOCK_LOG" 'Compare each prepared commit title with its actual diff; a mismatch is blocking' || return 1
     cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
     output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'No new actionable feedback' || return 1
@@ -8147,6 +8155,9 @@ import json, pathlib, subprocess
 s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
 assert len(s['rounds']) == 2 and all(r['status']=='completed' for r in s['rounds'])
 assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip() == '3'
+subjects = subprocess.check_output(['git','log','--reverse','--format=%s',s['start']+'..HEAD'],text=True).splitlines()
+assert subjects == [s['groups'][0]['title'], 'Correct feature behavior for feature-fix-001', 'Correct feature behavior for feature-fix-002'], subjects
+assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip() == s['prs']['draft']['headRefOid']
 assert s['stage'] == 'author-review'
 assert pathlib.Path('.lemurs/instructions.md').read_text().count('Use descriptive public names.') == 1
 assert sum(p.read_text().startswith('# Clover final review') for p in pathlib.Path('.lemurs/plans/feature-fix-001/reviews').glob('*.md')) == 2
@@ -8183,9 +8194,11 @@ gh['feedback']['collaborators?affiliation=all']=[[],[{'login':'colleague'}]]
 gh['feedback']['issues/2/comments']=[[{'id':20,'body':'Colleague correction','user':{'login':'colleague','type':'User'}}]]
 p.write_text(json.dumps(gh))
 PYHANDOFF
+  published_head=$(git rev-parse HEAD)
   git switch -q master || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
   assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
+  git merge-base --is-ancestor "$published_head" HEAD || return 1
   assert_output_contains "$output" 'Preparing logical colleague commits.' || return 1
   assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
   cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
@@ -8199,6 +8212,9 @@ for report in pathlib.Path('.lemurs/plans').glob('*/reviews/*.md'):
         assert '- Model: `clover-feedback`' in body, report
         assert '- Reasoning effort: `medium`' in body, report
 assert s['stage']=='colleague-review' and len(s['rounds'])==3
+subjects = subprocess.check_output(['git','log','--reverse','--format=%s',s['start']+'..HEAD'],text=True).splitlines()
+assert subjects == [s['groups'][0]['title'], 'Correct feature behavior for feature-fix-003'], subjects
+assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip() == s['prs']['colleague']['headRefOid']
 assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='2'
 PYFINAL
 )

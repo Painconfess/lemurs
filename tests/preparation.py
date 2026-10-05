@@ -210,6 +210,9 @@ with tempfile.TemporaryDirectory() as temporary:
     prepared = Path(d.prepare_history(root, child, 'draft'))
     compact_head = d.git(prepared, 'rev-parse', 'HEAD')
     assert d.git(prepared, 'rev-list', '--count', first + '..HEAD') == '1'
+    assert d.git(prepared, 'log', '-1', '--format=%s') == 'Finish the rename'
+    assert d.git(prepared, 'rev-parse', 'HEAD^') == first
+    assert d.delivery_state(root, plan)[1]['groups'] == original['groups']
     assert d.git(prepared, 'rev-parse', 'HEAD^{tree}') == value['accepted']['tree']
     history = child / 'history-review.md'
     history.write_text('# Clover history review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n'
