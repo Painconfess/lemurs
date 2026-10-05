@@ -2602,7 +2602,7 @@ test_julien_independent_planning() {
 
 test_repository_knowledge_during_julien() {
   for provider in codex claude; do
-    for scenario in task revision final direct snapshot snapshot-mode mixed mixed-before prefix malformed chain unsafe source-link journal-mode journal-link interrupted; do
+    for scenario in task clover revision final direct snapshot snapshot-mode mixed mixed-before prefix malformed chain unsafe source-link journal-mode journal-link interrupted; do
       case "$provider:$scenario" in claude:task|claude:direct) ;; claude:*) continue ;; esac
       new_repo "knowledge-review-$provider-$scenario"
       cd "$TEST_REPO" || return 1
@@ -2625,6 +2625,7 @@ test_repository_knowledge_during_julien() {
       wait_role=julien-review
       review_sequence=approve
       case "$scenario" in
+        clover) wait_role=clover-review ;;
         revision) wait_role=revision-review; review_sequence=replan,approve ;;
         final) wait_role=final-review ;;
       esac
@@ -2637,7 +2638,10 @@ test_repository_knowledge_during_julien() {
       snapshot=$(sed -n 's/^Repository knowledge file (read-only during this session): //p' "$MOCK_LOG" | tail -1)
       [ "$snapshot" != "$knowledge_file" ] || fail "Julien received live knowledge" || return 1
       assert_equals "$(cat "$snapshot")" original-fact || return 1
-      assert_equals "$(file_mode "$snapshot")" 400 || return 1
+      case "$scenario" in
+        revision) assert_equals "$(file_mode "$snapshot")" 400 || return 1 ;;
+        *) assert_equals "$(file_mode "$snapshot")" 444 || return 1 ;;
+      esac
       cp "$journal" "$TEST_HOME/journal-before" || return 1
       if [ "$scenario" = mixed-before ]; then
         chmod 600 "$knowledge_file"
@@ -2680,15 +2684,17 @@ test_repository_knowledge_during_julien() {
       wait "$review_pid" || review_status=$?
       review_pid=""
       case "$scenario" in
-        task|revision|final)
+        task|clover|revision|final)
+          [ "$review_status" -eq 0 ] || { cat "$TEST_HOME/review-output"; return 1; }
           if [ "$scenario" != revision ]; then
-            [ "$review_status" -ne 0 ] || fail 'approval survived changed repository knowledge' || return 1
-            assert_contains "$TEST_HOME/review-output" 'fresh approvals' || return 1
-            : >"$MOCK_LOG"
-            HOME="$TEST_HOME" "$LEMURS" mort reviewed >/dev/null || return 1
-            assert_contains "$MOCK_LOG" published-fact || return 1
-          else
-            [ "$review_status" -eq 0 ] || { cat "$TEST_HOME/review-output"; return 1; }
+            python3 - "$TEST_REPO" "$snapshot" <<'PYCONTEXT' || return 1
+import json, pathlib, sys
+plan = pathlib.Path(sys.argv[1]) / '.lemurs/plans/reviewed'
+context = pathlib.Path(sys.argv[2])
+sets = [json.loads(p.read_text()) for p in (plan / 'history/approvals').glob('*.json')]
+assert any(v['knowledge']['path'] == str(context) and len(v['reports']) == 2 for v in sets)
+assert context.read_text().strip() == 'original-fact'
+PYCONTEXT
           fi
           assert_contains "$TEST_REPO/.lemurs/plans/reviewed/plan.md" 'status: completed' || return 1
           assert_equals "$(cat "$knowledge_file")" published-fact || return 1
@@ -2698,7 +2704,11 @@ test_repository_knowledge_during_julien() {
           assert_contains "$TEST_HOME/review-output" 'Protected repository or Lemurs control state changed during Julien review' || return 1
           ;;
       esac
-      [ ! -e "$snapshot" ] || fail "knowledge snapshot was not cleaned up" || return 1
+      if [ "$scenario" = revision ]; then
+        [ ! -e "$snapshot" ] || fail "session knowledge snapshot was not cleaned up" || return 1
+      else
+        [ -f "$snapshot" ] || fail "approval knowledge snapshot was removed" || return 1
+      fi
       [ ! -d "$TEST_REPO/.lemurs/.knowledge.lock" ] || fail "publication lock was not released" || return 1
       trap - EXIT
     done
@@ -7586,6 +7596,12 @@ test_schema5_approval_gate() (
         local retained retained_hash
         retained=$(grep -l '^# Julien task review' "$TEST_REPO/.lemurs/plans/$scenario/reviews/"*.md)
         retained_hash=$(cksum "$retained")
+        local context
+        context=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/interrupted/approval.json"))["knowledge"]["path"])')
+        for publication in 1 2; do
+          env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT="recovery-$publication" \
+            "$LEMURS" maurice --new "publisher-$publication" >/dev/null || return 1
+        done
         HOME="$TEST_HOME" "$LEMURS" config set julien-model subsequent-julien >/dev/null || return 1
         HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
         HOME="$TEST_HOME" "$LEMURS" config set clover-model subsequent-clover >/dev/null || return 1
@@ -7594,6 +7610,8 @@ test_schema5_approval_gate() (
         output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
         assert_output_contains "$output" 'Julien approval reused for T001:' || return 1
         assert_not_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+        assert_contains "$MOCK_LOG" "Repository knowledge file (read-only during this session): $context" || return 1
+        assert_contains "$MOCK_LOG" 'recovery-2' || return 1
         assert_equals "$(cksum "$retained")" "$retained_hash" || return 1
         assert_output_contains "$output" 'Clover session started: claude (model: subsequent-clover, reasoning effort: medium)' || return 1
         ;;
@@ -8121,6 +8139,10 @@ test_feedback_delivery() (
   local round published_head
   for round in 1 2; do
     published_head=$(git rev-parse HEAD)
+    for publication in 1 2; do
+      env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT="fix-$round-$publication" \
+        "$LEMURS" maurice --new "publisher-$round-$publication" >/dev/null || return 1
+    done
     python3 - "$TEST_HOME/mock-github.json" "$round" <<'PYCOMMENT' || return 1
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
@@ -8128,7 +8150,7 @@ s['feedback']['issues/1/comments'] = [[], [{'id': 10, 'body': 'Correction round 
 p.write_text(json.dumps(s))
 PYCOMMENT
     : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     git merge-base --is-ancestor "$published_head" HEAD || return 1
     assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
     assert_output_contains "$output" 'Preparing logical draft commits.' || return 1
@@ -8138,9 +8160,8 @@ PYCOMMENT
     assert_contains "$MOCK_LOG" 'Reject provisional headings and misleading inherited feature titles' || return 1
     assert_contains "$MOCK_LOG" 'Compare each prepared commit title with its actual diff; a mismatch is blocking' || return 1
     cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
-    output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'No new actionable feedback' || return 1
-    assert_equals "$(HOME="$TEST_HOME" "$LEMURS" pr --latest)" "$(HOME="$TEST_HOME" "$LEMURS" pr feature)" || return 1
     if [ "$round" -eq 1 ]; then
       cp .lemurs/plans/feature/delivery.json "$TEST_HOME/delivery-before-upgrade" || return 1
       # Exercise replacement of a beta installation while persisted work is paused.
@@ -8162,8 +8183,12 @@ assert s['stage'] == 'author-review'
 assert pathlib.Path('.lemurs/instructions.md').read_text().count('Use descriptive public names.') == 1
 assert sum(p.read_text().startswith('# Clover final review') for p in pathlib.Path('.lemurs/plans/feature-fix-001/reviews').glob('*.md')) == 2
 PYCHECK
+  for publication in 1 2; do
+    env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT="handoff-$publication" \
+      "$LEMURS" maurice --new "handoff-publisher-$publication" >/dev/null || return 1
+  done
   git switch -q master || return 1
-  if output=$(HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr --latest --handoff 2>&1); then
+  if output=$(HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr feature --handoff 2>&1); then
     fail 'failed CI completed handoff'; return 1
   fi
   assert_output_contains "$output" 'CI failed:' || return 1
@@ -8174,10 +8199,10 @@ assert len(s['prs']) == 2 and s['prs'][0]['state']=='OPEN' and s['prs'][1]['isDr
 s['prs'][1]['statusCheckRollup']=[{'name':'focused','status':'COMPLETED','conclusion':'SUCCESS'}]
 p.write_text(json.dumps(s))
 PYCI
-  if output=$(HOME="$TEST_HOME" MOCK_GH_LOST_CLOSE=1 "$LEMURS" pr --latest --handoff 2>&1); then
+  if output=$(HOME="$TEST_HOME" MOCK_GH_LOST_CLOSE=1 "$LEMURS" pr feature --handoff 2>&1); then
     fail 'lost close response unexpectedly succeeded'; return 1
   fi
-  output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --handoff 2>&1) || { fail "$output"; return 1; }
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
   assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
   assert_output_contains "$output" 'Colleague PR ready:' || return 1
   python3 - "$TEST_HOME/mock-github.json" <<'PYHANDOFF' || return 1
@@ -8196,7 +8221,7 @@ p.write_text(json.dumps(gh))
 PYHANDOFF
   published_head=$(git rev-parse HEAD)
   git switch -q master || return 1
-  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
   assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
   git merge-base --is-ancestor "$published_head" HEAD || return 1
   assert_output_contains "$output" 'Preparing logical colleague commits.' || return 1

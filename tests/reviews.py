@@ -40,7 +40,10 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.snapshot(root, plan, 'ready') == before_commit
     source = root / 'renamed.bin'
     snapshot = d.approval_begin(root, plan, 'task', 'T001', 'ready')
+    knowledge = root / '.lemurs/knowledge.md'
+    context = d.load(root, plan / 'approval.json')['knowledge']
     for reviewer in d.REVIEWERS:
+        knowledge.write_text('published during ' + reviewer)
         report = plan / f'{reviewer}.md'
         report.write_text(f'# {reviewer.title()} task review\n- Plan: `example`\n- Target: `T001`\n\n'
                           '## Outcome\n\napprove\n\n## Feedback\n\nLooks correct\n\n'
@@ -60,11 +63,16 @@ with tempfile.TemporaryDirectory() as temporary:
     planfile.write_text(planfile.read_text().replace('[review]', '[done]').replace('updated: now', 'updated: later'))
     assert d.approval_check(root, plan, 'ready') == snapshot
     rejected(lambda: d.approval_check(root, plan, 'different prerequisite'))
-    for path in (source, planfile, root / '.lemurs/instructions.md', root / '.lemurs/knowledge.md'):
+    for path in (source, planfile, root / '.lemurs/instructions.md', Path(context['path'])):
         before = path.read_bytes()
+        mode = path.stat().st_mode & 0o777
+        path.chmod(0o600)
         path.write_bytes(before + b'changed')
+        path.chmod(mode)
         rejected(lambda: d.approval_check(root, plan, 'ready'))
+        path.chmod(0o600)
         path.write_bytes(before)
+        path.chmod(mode)
     value = d.load(root, plan / 'approval.json')
     value['required'] = ['julien']
     d.save(root, plan / 'approval.json', value)
@@ -72,6 +80,64 @@ with tempfile.TemporaryDirectory() as temporary:
     d.approval_begin(root, plan, 'task', 'T001', 'ready')
     assert not d.approval_report(root, plan, 'julien')
     assert list((plan / 'history/approvals').glob('*.json'))
+    assert d.load(root, plan / 'approval.json')['knowledge']['hash'] == d.digest(knowledge.read_bytes())
+    # Legacy unfinished records are adopted only while their original inputs match.
+    d.approval_record(root, plan, 'julien', str(plan / 'julien.md'), d.load(root, plan / 'approval.json')['snapshot'], 'ready')
+    value = d.load(root, plan / 'approval.json')
+    value.pop('knowledge')
+    d.save(root, plan / 'approval.json', value)
+    assert d.approval_begin(root, plan, 'task', 'T001', 'ready') == value['snapshot']
+    assert d.approval_report(root, plan, 'julien') == str(plan / 'julien.md')
+    value = d.load(root, plan / 'approval.json')
+    value.pop('knowledge')
+    d.save(root, plan / 'approval.json', value)
+    knowledge.write_text('new legacy context')
+    assert d.approval_begin(root, plan, 'task', 'T001', 'ready') != value['snapshot']
+    assert not d.load(root, plan / 'approval.json')['reports']
+    # Final review survives publication before acceptance and repeated updates afterwards.
+    final = d.approval_begin(root, plan, 'final', 'goal', '')
+    for reviewer in d.REVIEWERS:
+        report = plan / f'final-{reviewer}.md'
+        report.write_text((plan / f'{reviewer}.md').read_text().replace('task review', 'final review').replace('`T001`', '`goal`'))
+        d.approval_record(root, plan, reviewer, str(report), final, '')
+    sealed = d.approval_seal(root, plan, '')
+    sealed_bytes = Path(sealed).read_bytes()
+    knowledge.write_text('published before acceptance')
+    d.save(root, plan / 'delivery.json', {'format': 1, 'checkout': str(root)})
+    d.accept_delivery(root, plan, sealed, '')
+    state = d.load(root, plan / 'delivery.json')
+    for number in range(3):
+        knowledge.write_text(f'publication {number}')
+        d.assert_accepted(root, state)
+    assert Path(sealed).read_bytes() == sealed_bytes
+    for path in (source, planfile, root / '.lemurs/instructions.md', plan / 'final-julien.md'):
+        before = path.read_bytes()
+        mode = path.stat().st_mode & 0o777
+        path.chmod(0o600)
+        path.write_bytes(before + b'changed')
+        path.chmod(mode)
+        rejected(lambda: d.assert_accepted(root, state))
+        path.chmod(0o600)
+        path.write_bytes(before)
+        path.chmod(mode)
+    # A pre-upgrade acceptance has only its historical hash, never rewritten evidence.
+    legacy = d.load(root, sealed)
+    legacy.pop('knowledge')
+    legacy_path = plan / 'history/approvals/legacy.json'
+    d.save(root, legacy_path, legacy)
+    state['accepted']['approval'] = str(legacy_path)
+    legacy_bytes = legacy_path.read_bytes()
+    d.assert_accepted(root, state)
+    assert legacy_path.read_bytes() == legacy_bytes
+    state['accepted']['guidance']['knowledge.md'] = d.digest(knowledge.read_bytes())
+    rejected(lambda: d.assert_accepted(root, state))
+    value = d.load(root, plan / 'approval.json')
+    context = Path(value['knowledge']['path'])
+    context.chmod(0o644)
+    rejected(lambda: d.approval_begin(root, plan, 'final', 'goal', ''))
+    context.chmod(0o444)
+    outside = dict(value, knowledge={'path': str(knowledge), 'hash': d.digest(knowledge.read_bytes())})
+    rejected(lambda: d.approval_knowledge(root, plan, outside))
     value['format'] = 999
     d.save(root, plan / 'approval.json', value)
     before = (plan / 'approval.json').read_bytes()
