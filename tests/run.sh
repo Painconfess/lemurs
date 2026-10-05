@@ -3994,7 +3994,7 @@ test_quota_mort_waits() {
     assert_equals "$(sed -n 's/^SLEEP=//p' "$QUOTA_SLEEP_LOG" | tr '\n' ',')" '180,604860,900,900,900,900,' || return 1
     assert_output_contains "$quota_output" "Mort ($provider) usage limit; waiting until" || return 1
     assert_output_contains "$quota_output" "Mort ($provider) resuming after usage limit" || return 1
-    assert_output_contains "$quota_output" 'sessions: 11;' || return 1
+    assert_output_contains "$quota_output" 'sessions: 12;' || return 1
     assert_equals "$(grep -c 'Mort session finished:' <<<"$quota_output")" 7 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 7 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=TASK:' "$MOCK_LOG")" 1 || return 1
@@ -4042,7 +4042,7 @@ test_quota_reviews_and_replan() {
     quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
       MOCK_COMPACTIONS=1 MOCK_STATE_DIR="$TEST_HOME/review-state-$provider" MOCK_QUOTA_TASK=known,none MOCK_QUOTA_FINAL=fallback,none \
       "$LEMURS" mort "review-quota-$provider" --max-retries 0) || return 1
-    assert_output_contains "$quota_output" 'sessions: 7;' || return 1
+    assert_output_contains "$quota_output" 'sessions: 8;' || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
     for review in "$TEST_REPO/.lemurs/plans/review-quota-$provider/reviews/"*.md; do
       grep -Eq '^# Julien (task|final) review' "$review" || continue
@@ -4057,7 +4057,7 @@ test_quota_reviews_and_replan() {
       MOCK_STATE_DIR="$TEST_HOME/replan-state-$provider" MOCK_REVIEW_SEQUENCE=replan,approve MOCK_QUOTA_MAURICE=known,none \
       MOCK_QUOTA_REVISION=weekly,none MOCK_QUOTA_RETAIN_REVISION=1 \
       "$LEMURS" mort "replan-quota-$provider" --max-retries 1) || return 1
-    assert_output_contains "$quota_output" 'sessions: 11;' || return 1
+    assert_output_contains "$quota_output" 'sessions: 12;' || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MAURICE:' "$MOCK_LOG")" 2 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=REVISION:' "$MOCK_LOG")" 2 || return 1
@@ -4103,7 +4103,7 @@ test_quota_failure_boundaries() {
       grep -Fq -- 'Context compactions observed: `2`' "$TEST_REPO/.lemurs/plans/quota-error-$retries/runs/"*.md || return 1
       grep -Fq -- 'Context compactions observed: `1`' "$TEST_REPO/.lemurs/plans/quota-error-$retries/runs/"*.md || return 1
       assert_output_contains "$quota_output" 'Mort attempt 2/2' || return 1
-      assert_output_contains "$quota_output" 'sessions: 7;' || return 1
+      assert_output_contains "$quota_output" 'sessions: 8;' || return 1
     fi
   done
   for scenario in recovered warning; do
@@ -4542,13 +4542,13 @@ test_mort_order_reports_and_completion() {
   report_count=$(find "$TEST_REPO/.lemurs/plans/ordered/runs" -type f -name '*.md' | wc -l | tr -d ' ')
   assert_equals "$report_count" 2 || return 1
   assert_output_contains "$mort_output" "Mort outcome: done" || return 1
-  assert_output_contains "$mort_output" "Implementation completed: ordered" || return 1
+  assert_output_contains "$mort_output" "Implementation approved; preparing delivery." || return 1
   assert_output_contains "$mort_output" "Plan: ordered" || return 1
   assert_output_contains "$mort_output" "Mort attempt 1/6 for task 1/2: T001 - Implement the first objective" || return 1
   assert_output_contains "$mort_output" "Mort attempt 1/6 for task 2/2: T002 - Implement the second objective" || return 1
   assert_output_contains "$mort_output" "Mort session finished: status success, elapsed" || return 1
   assert_output_contains "$mort_output" "Run summary: completed in" || return 1
-  assert_output_contains "$mort_output" "sessions: 8; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  assert_output_contains "$mort_output" "sessions: 9; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
   assert_output_not_contains "$mort_output" "context remaining unavailable" || return 1
   grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous input tokens were not retained exactly" || return 1
   grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous cached tokens were not retained exactly" || return 1
@@ -4640,7 +4640,7 @@ test_lifecycle_telemetry_readability() {
     MOCK_CACHED_INPUT_TOKENS=2000 MOCK_OUTPUT_TOKENS=10000 \
     "$LEMURS" mort telemetry-unavailable) || return 1
   assert_output_contains "$unavailable_output" "input 12 345, cached 2 000, output 10 000" || return 1
-  assert_output_contains "$unavailable_output" "sessions: 8; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  assert_output_contains "$unavailable_output" "sessions: 9; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
   assert_output_not_contains "$unavailable_output" "context remaining unavailable" || return 1
   grep -Fq -- 'Input tokens: `12345`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports grouped raw input telemetry" || return 1
   grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports omitted unavailable context" || return 1
@@ -7648,9 +7648,11 @@ test_draft_delivery_recovery() (
     fail 'lost response fixture unexpectedly succeeded'; return 1
   fi
   assert_output_contains "$output" 'lost create response' || return 1
+  case "$output" in *'Run summary: completed'*) fail 'premature completion'; return 1 ;; esac
   : >"$MOCK_LOG"
   output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Author draft ready:' || return 1
+  assert_delivery_completion "$output" || return 1
   assert_not_contains "$MOCK_LOG" '--- Clover compact history review ---' || return 1
   assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
   python3 - "$TEST_REPO" "$TEST_HOME" <<'PYDRAFT'
@@ -8122,6 +8124,8 @@ p.write_text(json.dumps(s))
 PYCOMMENT
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+    assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
+    assert_output_contains "$output" 'Preparing logical draft commits.' || return 1
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
     assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
     assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
@@ -8163,6 +8167,7 @@ PYCI
     fail 'lost close response unexpectedly succeeded'; return 1
   fi
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
   assert_output_contains "$output" 'Colleague PR ready:' || return 1
   python3 - "$TEST_HOME/mock-github.json" <<'PYHANDOFF' || return 1
 import json, pathlib, subprocess, sys
@@ -8180,6 +8185,8 @@ p.write_text(json.dumps(gh))
 PYHANDOFF
   git switch -q master || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
+  assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
+  assert_output_contains "$output" 'Preparing logical colleague commits.' || return 1
   assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
   cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
   python3 - <<'PYFINAL' || return 1
@@ -8270,6 +8277,26 @@ PYHEADS
   assert_equals "$(git branch --show-current)" "$branch_one" || return 1
 )
 
+assert_delivery_completion() {
+  python3 - "$1" "${2:-Author draft ready:}" <<'PYCOMPLETION'
+import re, sys
+output = sys.argv[1]
+summaries = re.findall(r'Run summary: completed in ([\d,]+)s; sessions: ([\d,]+);', output)
+assert len(summaries) == 1, output
+assert int(summaries[0][1].replace(',', '')) == output.count(' session finished:'), output
+assert output.index(sys.argv[2]) < output.index('Run summary: completed'), output
+PYCOMPLETION
+}
+
+test_delivery_live_progress() (
+  new_repo delivery-live-progress
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  export TEST_HOME
+  MOCK_GROUP_VERIFY='printf "stdout ready\n"; printf "stderr ready\n" >&2; echo $$ > "$TEST_HOME/check.pid"; while [ ! -f "$TEST_HOME/release-check" ]; do sleep 0.1; done' activate_plan feature || return 1
+  python3 "$PROJECT_DIR/tests/delivery_progress.py" "$LEMURS" || return 1
+)
+
 test_preparation_corrections() (
   local output
   new_repo preparation-corrections
@@ -8280,6 +8307,7 @@ test_preparation_corrections() (
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/sequence" MOCK_CLOVER_SEQUENCE=approve,approve,replan,approve \
     MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_SEQUENCE=initial,corrected "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_delivery_completion "$output" || return 1
   assert_output_contains "$output" 'Preparation found a code defect' || return 1
   assert_output_contains "$output" 'Author draft ready:' || return 1
   assert_equals "$(cat feature.txt)" corrected || return 1
@@ -8327,6 +8355,7 @@ CHECK
   case "$scenario" in
     inherited|history|blocked)
       [ "$status" -eq 0 ] || { fail "$output"; return 1; }
+      assert_delivery_completion "$output" || return 1
       assert_output_contains "$output" 'Author draft ready:' || return 1
       if [ "$scenario" = history ]; then
         assert_equals "$(git log -1 --format=%s)" 'Clarify the delivered behavior' || return 1
@@ -8337,6 +8366,7 @@ CHECK
       fi ;;
     *)
       [ "$status" -ne 0 ] || { fail 'failed preparation published'; return 1; }
+      case "$output" in *'Run summary: completed'*) fail 'premature completion'; return 1 ;; esac
       assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
       assert_equals "$(printf '%s\n' "$output" | grep -c 'Preparing logical draft commits')" 1 || return 1
       if [ "$scenario" = evidence ]; then
@@ -8435,6 +8465,7 @@ run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" t
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper
 run_test "schema-5 automatic checkout across plans" test_automatic_checkout
 run_test "schema-5 automatic checkout safety guards" python3 "$PROJECT_DIR/tests/checkout.py"
+run_test "delivery preparation live progress cancellation and resumed completion" test_delivery_live_progress
 run_test "schema-5 preparation defects return through reviewed corrective work" test_preparation_corrections
 run_test "preparation inherits executable environment and working directory" test_preparation_recovery inherited
 run_test "preparation failure evidence reaches Mort" test_preparation_recovery evidence
