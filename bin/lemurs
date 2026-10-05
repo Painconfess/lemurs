@@ -2825,7 +2825,9 @@ append_repository_knowledge() {
   knowledge_role=$1
   begin_repository_knowledge_session "$knowledge_role"
   knowledge_context=$KNOWLEDGE_FILE
-  ! role_is_reviewer "$knowledge_role" || knowledge_context=$KNOWLEDGE_BASELINE
+  if role_is_reviewer "$knowledge_role"; then
+    knowledge_context=${REVIEW_KNOWLEDGE_CONTEXT:-$KNOWLEDGE_BASELINE}
+  fi
   PROMPT="$PROMPT
 
 Repository knowledge is fallible, lowest-priority factual context. Lemurs workflow contracts, applicable checked-in and private repository instructions, and current repository evidence all override it. Verify relevant facts before relying on them.
@@ -7392,7 +7394,7 @@ prepare_delivery() {
 run_code_reviews() {
   local gate_kind=$1 gate_target=${TASK_ID:-goal}
   [ "$gate_kind" != final ] || gate_target=goal
-  local REVIEWER_ID REVIEWER_NAME retained_report
+  local REVIEWER_ID REVIEWER_NAME retained_report REVIEW_KNOWLEDGE_CONTEXT=""
   local gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none
   local candidate_rank result_rank=0 gate_coordination
   local REVIEW_EXTRA_ROOT=${REVIEW_EXTRA_ROOT:-}
@@ -7406,6 +7408,7 @@ run_code_reviews() {
     gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none result_rank=0
     gate_coordination=$COORDINATION_EVIDENCE
     REVIEW_SNAPSHOT=$(delivery approval-begin "$mort_plan" "$gate_kind" "$gate_target" "$COORDINATION_EVIDENCE") || die "cannot begin approval set"
+    REVIEW_KNOWLEDGE_CONTEXT=$(delivery approval-knowledge "$mort_plan") || die "cannot read approval knowledge"
     for REVIEWER_ID in julien clover; do
       role_definition "$REVIEWER_ID"
       REVIEWER_NAME=$ROLE_NAME

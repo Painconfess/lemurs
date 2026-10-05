@@ -62,12 +62,13 @@ def source_content(root):
     return contents
 
 
-def snapshot(root, plan, evidence):
+def snapshot(root, plan, evidence, knowledge_hash=None):
     contents = source_content(root)
     text = read(root, plan / "plan.md").decode()
     text = re.sub(r"^(status|updated):.*$", "", text, flags=re.M)
     text = re.sub(r"^(### T\d{3}) \[(pending|review|done|blocked)\]", r"\1", text, flags=re.M)
-    guidance = [(name, digest(read(root, f".lemurs/{name}")))
+    guidance = [(name, knowledge_hash if name == "knowledge.md" and knowledge_hash is not None
+                 else digest(read(root, f".lemurs/{name}")))
                 for name in ("instructions.md", "knowledge.md")]
     correction = []
     if safe(root, plan / 'delivery-link.json').exists():
@@ -80,18 +81,38 @@ def snapshot(root, plan, evidence):
     return digest(canonical(values + ([correction] if correction else [])).encode())
 
 
+def approval_knowledge(root, plan, value):
+    context = value.get('knowledge')
+    if context is None:
+        return None
+    path = safe(root, context['path'])
+    require(path.parent == plan / 'history/approvals', 'knowledge snapshot is outside approval history')
+    require(digest(read(root, path)) == context['hash'] and path.stat().st_mode & 0o777 == 0o444,
+            'approval knowledge snapshot was modified')
+    return context['hash']
+
+
 def approval_begin(root, plan, kind, target, evidence):
     path = plan / "approval.json"
-    current = {"format": FORMAT, "plan": plan.name, "snapshot": snapshot(root, plan, evidence),
+    knowledge = read(root, '.lemurs/knowledge.md')
+    knowledge_hash = digest(knowledge)
+    current = {"format": FORMAT, "plan": plan.name,
                "kind": kind, "target": target, "required": REVIEWERS, "reports": {}}
-    current["tdd"] = tdd_evidence(root, plan)
     if safe(root, path).exists():
         previous = load(root, path)
-        if all(previous.get(key) == current[key] for key in ("plan", "snapshot", "kind", "target", "required")):
+        previous_hash = approval_knowledge(root, plan, previous) or knowledge_hash
+        if (all(previous.get(key) == current[key] for key in ("plan", "kind", "target", "required")) and
+                previous['snapshot'] == snapshot(root, plan, evidence, previous_hash)):
             current = previous
         else:
             atomic(root, plan / "history" / "approvals" / f"{uuid.uuid4().hex}.json",
                    (canonical(previous) + "\n").encode(), immutable=True)
+    if 'knowledge' not in current:
+        retained = plan / 'history/approvals' / f'knowledge-{knowledge_hash}.md'
+        atomic(root, retained, knowledge, immutable=True)
+        current['knowledge'] = {'path': str(retained), 'hash': knowledge_hash}
+        current['snapshot'] = snapshot(root, plan, evidence, knowledge_hash)
+        current['tdd'] = tdd_evidence(root, plan)
     save(root, path, current)
     return current["snapshot"]
 
@@ -118,7 +139,7 @@ def report_fields(root, report):
 def approval_record(root, plan, reviewer, report, expected, evidence):
     value = load(root, plan / "approval.json")
     require(reviewer in value["required"] == REVIEWERS, "unexpected reviewer set")
-    require(value["snapshot"] == expected == snapshot(root, plan, evidence),
+    require(value["snapshot"] == expected == snapshot(root, plan, evidence, approval_knowledge(root, plan, value)),
             "reviewed content or guidance changed; fresh approvals required")
     fields = report_fields(root, report)
     text = read(root, report).decode()
@@ -146,7 +167,7 @@ def approval_report(root, plan, reviewer):
 
 def approval_check(root, plan, evidence):
     value = load(root, plan / "approval.json")
-    require(value["snapshot"] == snapshot(root, plan, evidence), "approval snapshot changed")
+    require(value["snapshot"] == snapshot(root, plan, evidence, approval_knowledge(root, plan, value)), "approval snapshot changed")
     require(value["required"] == REVIEWERS and all(approval_report(root, plan, r) for r in REVIEWERS),
             "complete approval set required")
     return value["snapshot"]
@@ -169,6 +190,7 @@ def validate_set_report(root, text, target):
     require(value["required"] == REVIEWERS and value["target"] == target and value["kind"] == "task",
             "approval identity mismatch")
     require(f"- Reviewed snapshot: `{value['snapshot']}`" in text, "approval snapshot mismatch")
+    approval_knowledge(root, root / f".lemurs/plans/{value['plan']}", value)
     paths = [match[1]]
     for reviewer in REVIEWERS:
         report = value["reports"][reviewer]
@@ -267,6 +289,7 @@ def tdd_patch(root, before, after):
 
 def tdd_approved(root, record):
     value = json.loads(tdd_read(root, record['approval']))
+    approval_knowledge(root, root / f".lemurs/plans/{value['plan']}", value)
     require(value['required'] == REVIEWERS and value['kind'] == 'task', 'TDD checkpoint requires both task reviewers')
     require(value.get('tdd', {}).get(value['target']) == {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}, 'approved TDD evidence changed')
     for reviewer in REVIEWERS:
@@ -767,9 +790,10 @@ def accept_delivery(root, plan, approval, evidence):
             correction, owner = retained.get(task, {}), retained.get(item['owner'], {})
             require(item['state'] == 'done' and correction.get('approval') and owner.get('head') and correction.get('covered_by') == owner['head'], 'unresolved deferred corrections prevent publication')
     sealed = load(root, approval)
-    require(sealed['snapshot'] == snapshot(root, plan, evidence) and sealed['kind'] == 'final', 'final approval does not match accepted content')
+    knowledge_hash = approval_knowledge(root, plan, sealed) or digest(read(root, '.lemurs/knowledge.md'))
+    require(sealed['snapshot'] == snapshot(root, plan, evidence, knowledge_hash) and sealed['kind'] == 'final', 'final approval does not match accepted content')
     state['accepted'] = {'plan': plan.name, 'prerequisites': evidence, 'head': git(root, 'rev-parse', 'HEAD'), 'tree': git(root, 'rev-parse', 'HEAD^{tree}'), 'approval': approval,
-                         'guidance': {f: digest(read(root, f'.lemurs/{f}')) for f in ('instructions.md', 'knowledge.md')}}
+                         'guidance': {'instructions.md': digest(read(root, '.lemurs/instructions.md')), 'knowledge.md': knowledge_hash}}
     state['stage'] = 'corrections' if parent != plan else 'draft-preparation'
     store_delivery(root, parent, state)
 
@@ -786,12 +810,16 @@ def assert_accepted(root, state):
         from coordination import check
         evidence = canonical(check(root, accepted['plan'], 'all'))
     reviewed_plan = safe(root, f".lemurs/plans/{accepted['plan']}")
-    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence), 'reviewed requirements, guidance, or prerequisites changed')
+    knowledge_hash = approval_knowledge(root, reviewed_plan, sealed) or accepted['guidance']['knowledge.md']
+    require(knowledge_hash == accepted['guidance']['knowledge.md'], 'accepted knowledge context changed')
+    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence, knowledge_hash), 'reviewed requirements, guidance, or prerequisites changed')
     require(sealed['required'] == REVIEWERS and sealed['kind'] == 'final' and sealed['plan'] == accepted['plan'], 'final approval identity mismatch')
     for reviewer in REVIEWERS:
         report = sealed['reports'][reviewer]
         require(report['outcome'] == 'approve' and digest(read(root, report['path'])) == report['hash'], 'accepted review evidence changed')
     for name, expected in state['accepted']['guidance'].items():
+        if name == 'knowledge.md':
+            continue
         require(digest(read(root, f'.lemurs/{name}')) == expected, 'guidance changed; fresh code approval required')
 
 
@@ -1765,6 +1793,10 @@ def main():
         print(snapshot(root, plan, args[0]))
     elif command == "approval-begin":
         print(approval_begin(root, plan, *args))
+    elif command == "approval-knowledge":
+        value = load(root, plan / 'approval.json')
+        require(approval_knowledge(root, plan, value), 'approval knowledge snapshot is missing')
+        print(value['knowledge']['path'])
     elif command == "approval-invalidate":
         approval_invalidate(root, plan)
     elif command == "approval-record":
