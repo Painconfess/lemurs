@@ -581,7 +581,8 @@ def delivery_status(root, plan):
     print(f"Blocker: {state.get('blocker') or state.get('pending') or ('task blocked' if active and active[2] == 'blocked' else 'none recorded')}")
     actions = {'planning': 'approve the plan with Maurice', 'implementation': 'run mort', 'draft-preparation': 'rerun mort',
                'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
-               'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge'}
+               'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge',
+               'no-changes': 'No changes to publish.'}
     print(f"Next: {actions[state['stage']]}")
 
 
@@ -846,10 +847,12 @@ def prepare_history(root, plan, role):
                     raise Invalid(f'intermediate verification failed (exit status {checked.returncode}): {command}; retained {directory}, evidence {evidence}')
         atomic(root, evidence, output, immutable=True)
         require(git(directory, 'write-tree') == expected_tree and not git(directory, 'diff', '--name-only') and not git(directory, 'ls-files', '--others', '--exclude-standard'), 'verification changed source content')
-        git(directory, 'commit', '--allow-empty', '-m', group['title'])
+        empty = expected_tree == git(directory, 'rev-parse', 'HEAD^{tree}')
+        if not empty:
+            git(directory, 'commit', '-m', group['title'])
         require(git(directory, 'rev-parse', 'HEAD^{tree}') == expected_tree, 'commit hook changed verified content')
         prep['head'] = git(directory, 'rev-parse', 'HEAD')
-        prep['verified'].append({'group': group_id, 'title': group['title'], 'head': prep['head'], 'evidence': str(evidence), 'hash': digest(read(root, evidence))})
+        prep['verified'].append({'group': group_id, 'title': group['title'], 'head': prep['head'], 'empty': empty, 'evidence': str(evidence), 'hash': digest(read(root, evidence))})
         store_delivery(root, parent, state)
     require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compaction changed accepted content; publication blocked')
     prep['complete'] = True
@@ -892,6 +895,10 @@ def publish_pr(root, plan, role):
     directory, head = Path(prep['path']), prep['head']
     require(git(directory, 'rev-parse', 'HEAD') == head and not git(directory, 'status', '--porcelain'), 'prepared history changed')
     require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'prepared tree mismatch')
+    if head == prep['base']:
+        state.update(stage='no-changes', pending=None)
+        store_delivery(root, parent, state)
+        return 'No changes to publish.'
     branch = state['branches'][role]
     exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], cwd=root).returncode == 0
     if exists:
@@ -947,11 +954,11 @@ def describe_pr(root, plan, state):
     def section(name):
         found = re.search(rf'^## {name}\n(.*?)(?=^## |\Z)', text, re.M | re.S)
         return found[1].strip() if found else ''
-    order = '\n'.join(f"{i + 1}. {item['title']}" for i, item in enumerate(state['preparation']['verified']))
+    order = '\n'.join(f"{i + 1}. {item['title']}" for i, item in enumerate(item for item in state['preparation']['verified'] if not item.get('empty', False)))
     checks = '\n'.join(f'- `{command}`' for item in state['groups'] for command in item.get('checks', [item['verify']]))
     body = section('Goal') + '\n\n' + section('Acceptance Criteria')
     body += '\n\nCommit reading order:\n\n' + order
-    body += '\n\nValidation (passed at the corresponding intermediate commits):\n\n' + checks
+    body += '\n\nValidation (passed for every logical group, including groups with no changes):\n\n' + checks
     body += '\n\nThe final tree matches the internally accepted implementation. CI results are reported separately by GitHub.'
     if section('Limitations'):
         body += '\n\nLimitations:\n\n' + section('Limitations')

@@ -76,6 +76,35 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.prepare_history(root, plan, 'draft') == str(directory)
     assert (directory / 'payload.bin').read_bytes() == b'\0\xff\x00\x01'
 
+    # Empty groups still verify, including physical changes that cancel out.
+    d.git(root, 'switch', '--detach', third)
+    (root / 'temporary.txt').write_text('temporary')
+    added = commit('temporary addition')
+    (root / 'temporary.txt').unlink()
+    removed = commit('temporary removal')
+    d.git(root, 'switch', '--detach', third)
+    mixed = copy.deepcopy(original)
+    mixed['groups'].insert(0, {'id': 'C003', 'title': 'Already satisfied', 'tasks': [], 'verify': 'test ! -f temporary.txt'})
+    mixed['groups'].append({'id': 'C004', 'title': 'Cancel temporary changes', 'tasks': [], 'verify': 'test ! -f temporary.txt'})
+    mixed['commits'] += [{'plan': 'example', 'task': 'T004', 'group': 'C004', 'head': sha, 'empty': False} for sha in (added, removed)]
+    for role in ('draft', 'colleague'):
+        d.store_delivery(root, plan, copy.deepcopy(mixed))
+        directory = Path(d.prepare_history(root, plan, role))
+        state = d.delivery_state(root, plan)[1]
+        verified = state['preparation']['verified']
+        assert [item['empty'] for item in verified] == [True, False, False, True]
+        assert all(Path(item['evidence']).read_text().startswith('$ ') for item in verified)
+        assert d.git(directory, 'rev-list', '--count', start + '..HEAD') == '2'
+        assert d.git(directory, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
+        d.describe_pr(root, plan, state)
+        body = (plan / 'pr-description.md').read_text()
+        assert '1. Add the data\n2. Rename and finish' in body
+        assert 'Already satisfied' not in body and 'Cancel temporary changes' not in body
+    mixed['groups'][0]['verify'] = 'false'
+    d.store_delivery(root, plan, mixed)
+    rejected(lambda: d.prepare_history(root, plan, 'draft'), 'intermediate verification failed')
+    d.git(root, 'switch', 'execution')
+
     value = reset()
     value['groups'][0]['verify'] = 'false'
     d.store_delivery(root, plan, value)
@@ -205,4 +234,33 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(root, 'rev-parse', f'refs/lemurs/delivery/{plan.name}/{child.name}') == third
     assert d.delivery_state(root, child)[1]['accepted']['head'] == compact_head
     assert d.git(root, 'rev-list', '--count', first + '..HEAD') == '1'
+    # An empty correction retains the published head and consumes its feedback.
+    value = d.delivery_state(root, child)[1]
+    value['preparation'] = None
+    d.git(root, 'update-ref', '-d', f'refs/lemurs/delivery/{plan.name}/{child.name}')
+    value['prs']['draft'] = {'headRefOid': compact_head, 'number': 1, 'url': 'https://example.invalid/pr/1'}
+    value['commits'] = [item for item in value['commits'] if item['plan'] != child.name]
+    value['rounds'] = [{'plan': child.name, 'role': 'draft', 'status': 'active',
+                        'feedback': [{'id': 'comment', 'hash': 'processed'}]}]
+    value['feedback'] = {}
+    d.store_delivery(root, plan, value)
+    prepared = Path(d.prepare_history(root, child, 'draft'))
+    assert d.git(prepared, 'rev-parse', 'HEAD') == compact_head
+    d.preparation_review(root, child, str(history))
+    d.compact_correction(root, child, 'draft')
+    value = d.delivery_state(root, child)[1]
+    value['remote'] = str(remote)
+    d.store_delivery(root, plan, value)
+    d.git(root, 'push', 'origin', compact_head + ':refs/heads/execution')
+    def no_push(root, *args, **kwargs):
+        assert args[:2] != ('git', 'push'), 'empty correction attempted a push'
+        return real_run(root, *args, **kwargs)
+    d.run = no_push
+    d.gh_json = lambda *args: {'state': 'OPEN', 'headRefOid': compact_head}
+    d.finish_correction(root, child)
+    state = d.delivery_state(root, child)[1]
+    assert state['rounds'][-1]['status'] == 'completed'
+    assert state['feedback'] == {'comment': 'processed'}
+    assert state['prs']['draft']['headRefOid'] == compact_head
+    assert state['preparations'][-1]['verified'][0]['empty']
 print('native preparation, reviewed TDD append-only corrections, and recovery checks passed')

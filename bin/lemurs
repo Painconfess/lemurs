@@ -7033,6 +7033,10 @@ correct_preparation_issue() {
 finish_delivery_publication() {
   local published outcome started now absent_since="" previous="" last_log=0
   published=$(delivery publish "$mort_plan" "$delivery_role") || return 1
+  if [ "$(delivery field "$mort_plan" stage)" = no-changes ]; then
+    run_lifecycle "$published"
+    return 0
+  fi
   if [ "$delivery_role" = colleague ]; then
     started=$(date +%s)
     while :; do
@@ -7099,6 +7103,10 @@ finish_delivery() {
       cmd_mort "$parent_plan" --autonomous
       return "$?"
     fi
+    return 0
+  fi
+  if [ "$(delivery field "$mort_plan" stage)" = no-changes ]; then
+    run_lifecycle "No changes to publish."
     return 0
   fi
   if [ "${DELIVERY_ACTION:-}" = fix ] || [ "$(delivery field "$mort_plan" stage)" = corrections ]; then

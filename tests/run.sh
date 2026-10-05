@@ -4707,6 +4707,27 @@ PYCHECK
   local output
   output=$(HOME="$TEST_HOME" "$LEMURS" mort commit-empty 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Automatic commit: not attempted; no changes' || return 1
+  assert_output_contains "$output" 'No changes to publish.' || return 1
+  local empty_state remote_heads
+  empty_state=$(cat .lemurs/plans/commit-empty/delivery.json)
+  remote_heads=$(git ls-remote --heads origin)
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort commit-empty 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'No changes to publish.' || return 1
+  assert_equals "$(cat .lemurs/plans/commit-empty/delivery.json)" "$empty_state" || return 1
+  assert_equals "$(git ls-remote --heads origin)" "$remote_heads" || return 1
+  assert_not_contains "$MOCK_LOG" "--- Clover compact history review ---" || return 1
+  assert_not_contains "$MOCK_LOG" "--- Selected task ---" || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr commit-empty 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Stage: no-changes' || return 1
+  python3 - <<'PYEMPTY' || return 1
+import json, pathlib, subprocess
+s = json.loads(pathlib.Path('.lemurs/plans/commit-empty/delivery.json').read_text())
+assert not s['prs'] and s['pending'] is None
+assert s['preparation']['review'] and s['preparation']['complete']
+assert all(item['empty'] and pathlib.Path(item['evidence']).exists() for item in s['preparation']['verified'])
+assert not subprocess.check_output(['git', 'ls-remote', '--heads', 'origin', s['branches']['draft']])
+PYEMPTY
   local empty_report
   empty_report=$(grep -Fl '# Lemurs task review' .lemurs/plans/commit-empty/reviews/*.md)
   assert_contains "$empty_report" 'Reason: `no changes`' || return 1
