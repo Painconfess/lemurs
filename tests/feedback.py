@@ -1,6 +1,7 @@
 """Feedback provenance, immutable corrective plans, and recoverable guidance publication."""
 import copy
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -48,7 +49,8 @@ Keep the feature readable.
 - Works.
 
 ## Scope
-- Only this feature.
+- Includes: Only this feature.
+- Excludes: Other features.
 
 ## Decisions
 - Stay in scope.
@@ -172,6 +174,81 @@ Keep the feature readable.
     rejected(lambda: d.classification(root, child, child / 'feedback.json'), 'invalid feedback classification')
     revision = child / 'feedback-candidate/revision.md'
     revision.write_text(revision.read_text() + '\n- Feedback: 1:comment:6\n')
+    if '--preflight' in sys.argv:
+        binary = Path(__file__).resolve().parents[1] / 'bin/lemurs'
+        subprocess.run([str(binary), 'init'], cwd=root, check=True, capture_output=True)
+        valid = revision.read_text()
+        sibling = child / 'revision.md'
+        sibling.write_text(valid)
+        classification_text = candidate.read_text()
+
+        def snapshot():
+            return {str(p.relative_to(root)): (p.lstat().st_mode, p.lstat().st_mtime_ns, p.readlink().as_posix() if p.is_symlink() else p.read_bytes() if p.is_file() else None)
+                    for p in root.rglob('*')}
+
+        def preflight(ok=True, selectors=('--feedback',), diagnostic=''):
+            before = snapshot()
+            log = Path(os.environ['MOCK_LOG'])
+            activity = log.read_bytes() if log.exists() else b''
+            result = subprocess.run([str(binary), 'validate-plan', child.name, *selectors], cwd=root, capture_output=True, text=True)
+            assert (result.returncode == 0) == ok, result.stdout + result.stderr
+            assert diagnostic in result.stdout + result.stderr, result.stderr
+            assert snapshot() == before, 'preflight changed repository state'
+            assert (log.read_bytes() if log.exists() else b'') == activity, 'preflight launched a provider'
+
+        preflight()
+        for selectors in [('--feedback', '--feedback'), ('--feedback', '--revision'), ('--revision', '--feedback')]:
+            preflight(False, selectors, 'cannot be combined or repeated')
+        for bad in [dict(proposal, actionable=[]), dict(proposal, ignored=proposal['actionable']),
+                    dict(proposal, actionable=[{}]), dict(proposal, lessons=[None]),
+                    dict(proposal, lessons=[dict(kind='fact', text='Fact', sources=['unknown'], evidence='file')])]:
+            candidate.write_text(d.canonical(bad))
+            preflight(False)
+        for good in [dict(proposal, actionable=[], ignored=proposal['actionable']),
+                     dict(proposal, lessons=[dict(kind='fact', text='Verified fact', sources=proposal['actionable'], evidence='feature.py')])]:
+            candidate.write_text(d.canonical(good))
+            preflight()
+        candidate.unlink()
+        preflight(False, diagnostic='missing source')
+        candidate.write_text(classification_text)
+        for changed in [valid.replace('- Feedback: 1:comment:6', ''),
+                        valid.replace('- Feedback: 1:comment:6', '') + '\n## Notes\n- Feedback: 1:comment:6\n',
+                        valid + '\n## Open Questions\n- Which behavior?\n',
+                        valid.replace('lemurs: 5', 'lemurs: 4'),
+                        re.sub(r'^created: .+$', 'created: 2000-01-01T00:00:00Z', valid, flags=re.M),
+                        valid.replace('status: draft', 'status: active'),
+                        valid.replace('- Tasks: T001', '- Tasks: T002'),
+                        valid.replace('- TDD: exception', '- TDD: implementation T002')]:
+            revision.write_text(changed)
+            preflight(False)
+        for section in ('Goal', 'Acceptance Criteria', 'Scope'):
+            revision.write_text(valid.replace('## ' + section + '\n', '## ' + section + '\nChanged.\n'))
+            preflight(False, diagnostic='cannot alter')
+        for task_state in ('done', 'review', 'blocked', 'unknown'):
+            revision.write_text(valid.replace('[pending]', '[' + task_state + ']'))
+            preflight(False)
+        revision.write_text(valid)
+        revision.unlink()
+        preflight(False, diagnostic='missing candidate')
+        revision.symlink_to(sibling)
+        preflight(False, diagnostic='symlinked')
+        revision.unlink()
+        revision.write_text(valid)
+        candidate.unlink()
+        candidate.symlink_to(child / 'classification.json')
+        preflight(False, diagnostic='symbolic links')
+        candidate.unlink()
+        candidate.write_text(classification_text)
+        directory = revision.parent
+        moved = child / 'saved-candidate'
+        directory.rename(moved)
+        directory.symlink_to(moved, target_is_directory=True)
+        preflight(False, diagnostic='symlinked')
+        directory.unlink()
+        moved.rename(directory)
+        preflight()
+        print('feedback candidate preflight is exact, read-only, and delivery-aware')
+        sys.exit(0)
     meeting_candidate = child / 'feedback-candidate'
     assert d.feedback_meeting(root, child, 'status') == 'absent'
     evidence = Path(d.feedback_meeting(root, child, 'start'))
