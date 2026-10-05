@@ -1466,6 +1466,7 @@ init_repo() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set maurice-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
   prepare_commit_repo && setup_delivery_remote
 }
 
@@ -1951,8 +1952,10 @@ test_init_and_config_precedence() {
   assert_output_contains "$init_output" "mort_agent=claude" || return 1
   assert_output_contains "$init_output" "maurice_agent=unconfigured" || return 1
   assert_output_contains "$init_output" "julien_agent=unconfigured" || return 1
+  assert_output_contains "$init_output" "clover_agent=unconfigured" || return 1
   assert_output_contains "$init_output" "lemurs config set maurice-agent claude" || return 1
   assert_output_contains "$init_output" "lemurs config set julien-agent claude" || return 1
+  assert_output_contains "$init_output" "lemurs config set clover-agent claude" || return 1
   assert_contains "$TEST_REPO/.lemurs/config" "mort_agent=claude" || return 1
   assert_not_contains "$TEST_REPO/.lemurs/config" "maurice_agent=" || return 1
   assert_not_contains "$TEST_REPO/.lemurs/config" "julien_agent=" || return 1
@@ -1969,6 +1972,12 @@ test_init_and_config_precedence() {
   fi
   assert_output_contains "$missing_reviewer_output" "julien_agent is not configured" || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  if missing_reviewer_output=$(HOME="$TEST_HOME" "$LEMURS" mort mort-only 2>&1); then
+    fail "Mort ran without clover_agent"; return 1
+  fi
+  assert_output_contains "$missing_reviewer_output" "clover_agent is not configured" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "preflight launched a provider" || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort mort-only >/dev/null || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
   : >"$MOCK_LOG"
@@ -1990,6 +1999,7 @@ test_init_and_config_precedence() {
   printf '%s\n' 'agent=codex' >>"$TEST_REPO/.lemurs/config"
   HOME="$TEST_HOME" "$LEMURS" config --global set maurice_agent claude >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config --global set mort_agent codex >/dev/null || return 1
   reinit_output=$(HOME="$TEST_HOME" "$LEMURS" init) || return 1
   private_announced="$(CDPATH= cd -- "$TEST_REPO/.lemurs" && pwd -P)/instructions.md"
@@ -2009,7 +2019,7 @@ test_init_and_config_precedence() {
     *) fail "effective role configuration did not report project sources"; return 1 ;;
   esac
 
-  for invalid_role in mort-agent maurice_agent julien-agent; do
+  for invalid_role in mort-agent maurice_agent julien-agent clover-agent; do
     if HOME="$TEST_HOME" "$LEMURS" config set "$invalid_role" other >/dev/null 2>&1; then
       fail "invalid role provider was accepted: $invalid_role"
       return 1
@@ -2054,6 +2064,7 @@ test_repository_knowledge_initialization_and_lazy_creation() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set maurice-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
   prepare_commit_repo && setup_delivery_remote || return 1
   rm -f "$knowledge_file" || return 1
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new lazy-maurice >/dev/null || return 1
@@ -2245,6 +2256,7 @@ test_mort_model_config_and_precedence() {
   init_output=$(HOME="$TEST_HOME" "$LEMURS" init --mort-model init/model) || return 1
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
   case "$init_output" in *"mort_model=init/model"*) ;; *) fail "init did not report its Mort model"; return 1 ;; esac
   assert_contains "$TEST_REPO/.lemurs/config" "mort_model=init/model" || return 1
   configured_global=$(HOME="$TEST_HOME" "$LEMURS" config --global get mort-model) || return 1
@@ -2394,6 +2406,7 @@ test_mort_writable_roots_configuration_and_launch_paths() {
     HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
     complete_plan "shared-$provider" || return 1
     env HOME="$TEST_HOME" "$LEMURS" maurice "shared-$provider" --retro >/dev/null || return 1
     env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "shared-$provider" --follow-up >/dev/null || return 1
@@ -2409,7 +2422,7 @@ test_task_commit_ownership_and_path_probe_guidance() {
     cd "$TEST_REPO" || return 1
     guidance_root=$(pwd -P)
     init_repo || return 1
-    for role in maurice mort julien; do
+    for role in maurice mort julien clover; do
       HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
     done
     printf '%s\n' original >tracked.txt
@@ -2452,7 +2465,7 @@ test_shared_permission_failures() {
     new_repo "permission-failures-$provider"
     cd "$TEST_REPO" || return 1
     init_repo || return 1
-    for role in mort maurice julien; do
+    for role in mort maurice julien clover; do
       HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
     done
     for denied_role in mort julien maurice; do
@@ -2512,6 +2525,7 @@ test_julien_independent_planning() {
         cd "$TEST_REPO" || return 1
         init_repo || return 1
         HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+        HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
         write_active_plan reviewed || return 1
         planning_root="$TEST_REPO"
         if [ "$location" = backend ]; then
@@ -2592,6 +2606,7 @@ test_repository_knowledge_during_julien() {
       cd "$TEST_REPO" || return 1
       init_repo || return 1
       HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+      HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
       write_active_plan reviewed || return 1
       env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT=original-fact \
         "$LEMURS" maurice --new seed >/dev/null || return 1
@@ -2697,6 +2712,7 @@ test_julien_review_integrity() {
       init_repo || return 1
       prepare_commit_repo || return 1
       HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+      HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
       printf '%s\n' baseline >source.txt
       git add source.txt && git commit -qm baseline || return 1
       write_active_plan integrity || return 1
@@ -2772,6 +2788,7 @@ test_julien_review_integrity() {
     init_repo || return 1
     prepare_commit_repo || return 1
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
     printf '/target/\n/.m2repo/\n' >>.gitignore
     mkdir target .m2repo
     printf '%s\n' pre-existing >source.txt
@@ -2863,6 +2880,7 @@ test_mort_reasoning_effort_config_and_precedence() {
   init_output=$(HOME="$TEST_HOME" "$LEMURS" init --mort-reasoning-effort high) || return 1
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
   case "$init_output" in *"mort_reasoning_effort=high"*) ;; *) fail "init did not report Mort reasoning effort"; return 1 ;; esac
   assert_contains "$TEST_REPO/.lemurs/config" "mort_reasoning_effort=high" || return 1
   configured_global=$(HOME="$TEST_HOME" "$LEMURS" config --global get mort-reasoning-effort) || return 1
@@ -4016,6 +4034,7 @@ test_quota_reviews_and_replan() {
   export MOCK_EXPECT_ROOTS="$TEST_HOME/shared cache"
   for provider in codex claude; do
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
     if [ "$provider" = codex ]; then maurice_provider=claude; else maurice_provider=codex; fi
     HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$maurice_provider" >/dev/null || return 1
     activate_plan "review-quota-$provider" || return 1
@@ -4213,6 +4232,7 @@ test_compaction_metadata() {
   for provider in claude codex; do
     HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
     write_active_plan "compaction-$provider" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
     compaction_output=$(env HOME="$TEST_HOME" CODEX_HOME="$TEST_HOME/custom-codex" MOCK_COMPACTIONS=1 \
       "$LEMURS" mort "compaction-$provider" --autonomous --one-task --verbose) || return 1
@@ -4372,6 +4392,7 @@ test_large_autonomous_prompts() {
     init_repo || return 1
     HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
     write_active_plan large-context "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
     python3 - "$TEST_REPO/.lemurs/knowledge.md" <<'PYCONTEXT'
 from pathlib import Path
@@ -5144,7 +5165,7 @@ test_autonomous_blocker_recovery() {
       cd "$TEST_REPO" || return 1
       init_repo || return 1
       prepare_commit_repo || return 1
-      for role in mort julien maurice; do
+      for role in mort julien clover maurice; do
         HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
       done
       write_active_plan recovery "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
@@ -5194,7 +5215,7 @@ test_autonomous_blocker_budget() {
     new_repo "blocker-budget-$provider"
     cd "$TEST_REPO" || return 1
     init_repo || return 1
-    for role in mort julien maurice; do
+    for role in mort julien clover maurice; do
       HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
     done
     for scenario in malformed approve repeated shared replan replan-rejected replan-twice zero-revise zero-replan recovered; do
@@ -5257,7 +5278,7 @@ test_autonomous_blocker_stops() {
     cd "$TEST_REPO" || return 1
     init_repo || return 1
     prepare_commit_repo || return 1
-    for role in mort julien maurice; do
+    for role in mort julien clover maurice; do
       HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
     done
     for scenario in decision permission review done preserve cancel-blocker cancel-maurice cancel-revision integrity; do
@@ -7209,8 +7230,11 @@ test_team_retro_discussion() {
   sed 's/\[pending\]/[blocked]/' .lemurs/plans/alpha/plan.md >blocked.tmp
   mv blocked.tmp .lemurs/plans/alpha/plan.md
   HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-model retro-model >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set julien-reasoning-effort high >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-model mock-medium-model >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort low >/dev/null || return 1
   : >"$MOCK_LOG"
   printf 'ordinary message\n@mort implementation\n@julien verification\n@clover readability\n@maurice synthesis\n@all compare\n/quit\n' |
     HOME="$TEST_HOME" "$LEMURS" retro beta alpha >output || return 1
@@ -7236,8 +7260,9 @@ for launch in re.split(r'^PROVIDER=', open(sys.argv[1]).read(), flags=re.M):
         continue
     discussion = launch.split('--- Saved discussion ---', 1)[1]
     if role[1] == 'clover':
-        assert launch.startswith('claude\n')
-        assert '--model retro-model --effort high' in launch
+        assert launch.startswith('codex\n')
+        assert '--model mock-medium-model' in launch
+        assert 'model_reasoning_effort=low' in launch
         assert 'julien: julien contribution' in discussion
     if role[1] == 'maurice':
         assert 'clover: clover contribution' in discussion
@@ -7260,6 +7285,9 @@ test_team_retro_retry_reports() {
   init_repo || return 1
   activate_plan alpha || return 1
   activate_plan beta || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-model clover-retry >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort medium >/dev/null || return 1
   printf '/retry\n/quit\n' | HOME="$TEST_HOME" MOCK_TEAM_FAIL=julien "$LEMURS" retro alpha >output 2>&1 || return 1
   retro_id=$(HOME="$TEST_HOME" "$LEMURS" retro --list | awk 'NR==1 {print $1}')
   retro_dir=".lemurs/retrospectives/$retro_id"
@@ -7271,9 +7299,11 @@ test_team_retro_retry_reports() {
   assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'julien clover clover ' || return 1
   assert_not_contains "$retro_dir/discussion.md" 'FAILED_SECRET' || return 1
   assert_contains output 'clover failed' || return 1
+  assert_equals "$(grep -c -- '--model clover-retry --effort medium' "$MOCK_LOG")" 2 || return 1
   : >"$MOCK_LOG"
   printf '/finish\nno\n/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >output || return 1
   assert_equals "$(sed -n 's/^TEAM_ROLE=//p' "$MOCK_LOG" | tr '\n' ' ')" 'clover maurice maurice ' || return 1
+  assert_contains "$MOCK_LOG" '--model clover-retry --effort medium' || return 1
   assert_contains "$retro_dir/state.json" '"status": "draft"' || return 1
   [ ! -f "$retro_dir/actions.json" ] || return 1
   printf '/finish\nyes\n' | HOME="$TEST_HOME" "$LEMURS" retro --resume "$retro_id" >output || return 1
@@ -7474,6 +7504,9 @@ test_reviewed_tdd() (
     new_repo "tdd-$scenario"
     cd "$TEST_REPO" || return 1
     init_repo || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-model clover-tdd >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort medium >/dev/null || return 1
     prepare_commit_repo || return 1
     printf 'answer = 0\n' >source.py
     git add source.py && git commit -qm 'Original production' || return 1
@@ -7548,10 +7581,19 @@ test_schema5_approval_gate() (
           fail 'interrupted review unexpectedly completed'; return 1
         fi
         assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'T001 [review]' || return 1
+        local retained retained_hash
+        retained=$(grep -l '^# Julien task review' "$TEST_REPO/.lemurs/plans/$scenario/reviews/"*.md)
+        retained_hash=$(cksum "$retained")
+        HOME="$TEST_HOME" "$LEMURS" config set julien-model subsequent-julien >/dev/null || return 1
+        HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
+        HOME="$TEST_HOME" "$LEMURS" config set clover-model subsequent-clover >/dev/null || return 1
+        HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort medium >/dev/null || return 1
         : >"$MOCK_LOG"
         output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
         assert_output_contains "$output" 'Julien approval reused for T001:' || return 1
         assert_not_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+        assert_equals "$(cksum "$retained")" "$retained_hash" || return 1
+        assert_output_contains "$output" 'Clover session started: claude (model: subsequent-clover, reasoning effort: medium)' || return 1
         ;;
       commit-failure)
         if output=$(env HOME="$TEST_HOME" MOCK_GIT_FAIL_PHASE=commit MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" \
@@ -7625,6 +7667,163 @@ assert git('rev-parse', state['branches']['work'] + '^{tree}') == git('rev-parse
 assert git('rev-list', '--count', state['start'] + '..HEAD') == '1'
 assert 'Commit reading order:' in remote['prs'][0]['body']
 PYDRAFT
+)
+
+test_clover_preflight() (
+  new_repo clover-preflight
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan preflight 2026-09-28T10:00:00Z
+  local output key value
+  cp .lemurs/config "$TEST_HOME/config"
+  for key in missing agent model reasoning_effort; do
+    cp "$TEST_HOME/config" .lemurs/config
+    case "$key" in
+      missing) sed '/^clover_agent=/d' .lemurs/config >"$TEST_HOME/invalid" ;;
+      *)
+        case "$key" in model) value='' ;; *) value=unsupported ;; esac
+        sed "s/^clover_$key=.*/clover_$key=$value/" .lemurs/config >"$TEST_HOME/invalid"
+        ;;
+    esac
+    cp "$TEST_HOME/invalid" .lemurs/config
+    : >"$MOCK_LOG"
+    if output=$(HOME="$TEST_HOME" "$LEMURS" mort preflight 2>&1); then
+      fail "invalid Clover $key started Mort"; return 1
+    fi
+    assert_output_contains "$output" 'clover_' || return 1
+    if output=$(HOME="$TEST_HOME" "$LEMURS" retro preflight 2>&1); then
+      fail "invalid Clover $key started retrospective"; return 1
+    fi
+    assert_output_contains "$output" 'clover_' || return 1
+    [ ! -d .lemurs/retrospectives ] || fail 'preflight created meeting state' || return 1
+    [ ! -s "$MOCK_LOG" ] || fail 'preflight launched a provider' || return 1
+  done
+  # Direct Maurice remains independent of Clover.
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new independent --model maurice/override --reasoning-effort low >/dev/null || return 1
+)
+
+test_clover_config() (
+  new_repo clover-config
+  cd "$TEST_REPO" || return 1
+  local output key value
+  output=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+  assert_output_contains "$output" 'clover_agent=unconfigured (unconfigured)' || return 1
+  assert_output_contains "$output" 'clover_model=default (default)' || return 1
+  assert_output_contains "$output" 'clover_reasoning_effort=default (default)' || return 1
+  for key in agent model reasoning_effort; do
+    case "$key" in agent) value=claude ;; model) value=claude-opus-5-5 ;; *) value=medium ;; esac
+    HOME="$TEST_HOME" "$LEMURS" config --global set "clover-${key//_/-}" "$value" >/dev/null || return 1
+    assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config --global get "clover_$key")" "$value" || return 1
+    output=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+    assert_output_contains "$output" "clover_$key=$value (global)" || return 1
+  done
+  HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  for key in agent model reasoning_effort; do
+    value=$(HOME="$TEST_HOME" "$LEMURS" config --global get "clover_$key") || return 1
+    assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get "clover-${key//_/-}")" "$value" || return 1
+    output=$(HOME="$TEST_HOME" "$LEMURS" config) || return 1
+    assert_output_contains "$output" "clover_$key=$value (project)" || return 1
+  done
+  HOME="$TEST_HOME" "$LEMURS" config --global set clover-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" init --clover-model custom/model --clover-reasoning-effort high >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get clover_agent)" claude || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get clover_model)" custom/model || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get clover_reasoning_effort)" high || return 1
+  for key in agent model reasoning-effort; do
+    case "$key" in model) value=$'bad\nmodel' ;; *) value=unsupported ;; esac
+    if HOME="$TEST_HOME" "$LEMURS" config set "clover-$key" "$value" >/dev/null 2>&1; then
+      fail "invalid Clover $key accepted"; return 1
+    fi
+  done
+  if HOME="$TEST_HOME" "$LEMURS" init --clover-model '' >/dev/null 2>&1; then return 1; fi
+  if HOME="$TEST_HOME" "$LEMURS" init --clover-reasoning-effort invalid >/dev/null 2>&1; then return 1; fi
+  output=$(HOME="$TEST_HOME" "$LEMURS" init --help) || return 1
+  assert_output_contains "$output" '--clover-model MODEL' || return 1
+  assert_output_contains "$output" '--clover-reasoning-effort EFFORT' || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" config --help) || return 1
+  assert_output_contains "$output" 'clover_agent, clover-agent' || return 1
+)
+
+test_clover_mixed_providers() (
+  local provider julien output
+  for provider in claude codex; do
+    new_repo "clover-mixed-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    if [ "$provider" = claude ]; then julien=codex; else julien=claude; fi
+    HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-model clover/custom >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort medium >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$julien" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set julien-model julien/custom >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set julien-reasoning-effort high >/dev/null || return 1
+    printf 'CODEX_REPO_GUIDANCE\n' >AGENTS.md
+    printf 'CLAUDE_REPO_GUIDANCE\n' >CLAUDE.md
+    git add AGENTS.md CLAUDE.md && git commit -qm guidance || return 1
+    write_active_plan mixed 2026-09-28T10:00:00Z
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort mixed --model mort/override --reasoning-effort low 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" "Clover session started: $provider (model: clover/custom, reasoning effort: medium)" || return 1
+    python3 - "$MOCK_LOG" "$TEST_REPO/.lemurs/plans/mixed/reviews" "$provider" "$julien" <<'CHECK' || return 1
+import re, sys
+from pathlib import Path
+seen = set()
+for launch in re.split(r'^PROVIDER=', Path(sys.argv[1]).read_text(), flags=re.M):
+    match = re.search(r'--- (Clover|Julien) (task|final goal|compact history) review ---', launch)
+    if not match:
+        continue
+    role, kind = match.groups()
+    kind = kind.replace('final goal', 'final')
+    provider = sys.argv[3] if role == 'Clover' else sys.argv[4]
+    effort = 'medium' if role == 'Clover' else 'high'
+    args = launch.splitlines()[1]
+    assert launch.startswith(provider + '\n'), launch[:200]
+    assert '--model ' + role.lower() + '/custom' in args, args
+    assert ('--effort ' + effort if provider == 'claude' else 'model_reasoning_effort=' + effort) in args, args
+    assert ('CLAUDE_REPO_GUIDANCE' if provider == 'claude' else 'CODEX_REPO_GUIDANCE') in launch
+    assert 'mort/override' not in args
+    seen.add((role, kind))
+assert {('Clover', 'task'), ('Clover', 'final'), ('Clover', 'compact history'), ('Julien', 'task'), ('Julien', 'final')} <= seen, seen
+reports = set()
+for path in Path(sys.argv[2]).glob('*.md'):
+    body = path.read_text()
+    role = body.split()[1]
+    if role == 'Lemurs':
+        assert 'see individual reports in Evidence' in body
+        assert '- Agent:' not in body
+    elif role in ('Clover', 'Julien'):
+        provider = sys.argv[3] if role == 'Clover' else sys.argv[4]
+        effort = 'medium' if role == 'Clover' else 'high'
+        assert f'- Agent: `{provider}`' in body
+        assert f'- Model: `{role.lower()}/custom`' in body
+        assert f'- Reasoning effort: `{effort}`' in body
+        reports.add((role, body.split()[2]))
+assert {('Clover', 'task'), ('Clover', 'final'), ('Clover', 'history')} <= reports, reports
+CHECK
+    # Default effort is resolved independently, including retry/addressed/resumed turns.
+    HOME="$TEST_HOME" "$LEMURS" config set clover-model mock-medium-model >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort default >/dev/null || return 1
+    : >"$MOCK_LOG"
+    printf '@clover follow up\n@all compare\n/quit\n' | HOME="$TEST_HOME" "$LEMURS" retro mixed >/dev/null || return 1
+    python3 - "$MOCK_LOG" "$provider" <<'CHECK' || return 1
+import re, sys
+from pathlib import Path
+count = 0
+for launch in re.split(r'^PROVIDER=', Path(sys.argv[1]).read_text(), flags=re.M):
+    if 'TEAM_ROLE=clover' not in launch:
+        continue
+    args = launch.splitlines()[1]
+    assert launch.startswith(sys.argv[2] + '\n')
+    assert '--model mock-medium-model' in args
+    if sys.argv[2] == 'codex':
+        assert 'model_reasoning_effort=medium' in args
+    else:
+        assert '--effort' not in args
+    count += 1
+assert count == 3, count
+CHECK
+  done
 )
 
 test_clover_role_foundation() (
@@ -7901,6 +8100,9 @@ test_feedback_delivery() (
   assert_equals "$("$LEMURS" --version)" 'lemurs 3.0.1' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-model clover-feedback >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort medium >/dev/null || return 1
   prepare_commit_repo || return 1
   setup_delivery_remote || return 1
   activate_plan feature || return 1
@@ -7983,6 +8185,12 @@ PYHANDOFF
   python3 - <<'PYFINAL' || return 1
 import json, pathlib, subprocess
 s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+for report in pathlib.Path('.lemurs/plans').glob('*/reviews/*.md'):
+    body = report.read_text()
+    if body.startswith('# Clover '):
+        assert '- Agent: `claude`' in body, report
+        assert '- Model: `clover-feedback`' in body, report
+        assert '- Reasoning effort: `medium`' in body, report
 assert s['stage']=='colleague-review' and len(s['rounds'])==3
 assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='2'
 PYFINAL
@@ -8194,7 +8402,7 @@ test_principles() (
     printf 'PRIVATE_GUIDANCE\n' >.lemurs/instructions.md
     git add AGENTS.md CLAUDE.md && git commit -qm 'Synthetic guidance' || return 1
     git push -q origin master || return 1
-    for role in maurice mort julien; do
+    for role in maurice mort julien clover; do
       HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
     done
     activate_plan principles || return 1
@@ -8250,7 +8458,10 @@ run_test "schema-5 requires both reviewers and replans cannot approve code" test
 run_test "schema-5 Mort preserves task recovery context across retries and resumes" test_schema5_mort_recovery_context
 run_test "schema-5 interrupted review reuses only matching approval" test_schema5_approval_gate interrupted
 run_test "schema-5 commit failures prevent completion" test_schema5_approval_gate commit-failure
-run_test "Clover role inherits reviewer execution and rejects mutations" test_clover_role_foundation
+run_test "Clover preflight rejects missing and invalid settings before launch" test_clover_preflight
+run_test "Clover configuration aliases defaults and precedence" test_clover_config
+run_test "Clover mixed providers route reviews reports history and retrospectives" test_clover_mixed_providers
+run_test "Clover independent reviewer execution rejects mutations" test_clover_role_foundation
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names
 run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase
 run_test "coordination activation prerequisite review" test_coordination activation

@@ -249,6 +249,7 @@ Usage:
   lemurs init [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
               [--maurice-model MODEL] [--maurice-reasoning-effort EFFORT]
               [--julien-model MODEL] [--julien-reasoning-effort EFFORT]
+              [--clover-model MODEL] [--clover-reasoning-effort EFFORT]
 
 Arguments:
   None.
@@ -262,14 +263,17 @@ Options:
   --julien-model MODEL           Set the model used by Julien.
   --julien-reasoning-effort EFFORT
                                   Set the reasoning effort used by Julien.
+  --clover-model MODEL           Set the model used by Clover.
+  --clover-reasoning-effort EFFORT
+                                  Set the reasoning effort used by Clover.
   -h, --help                     Show this help page.
 
 Accepted values and defaults:
   With no option, init checks existing project configuration, then global
   configuration, before using the fallback described for each setting.
-  Providers are configuration-only. mort_agent, maurice_agent, and
-  julien_agent each accept codex or claude and must be configured before that
-  role runs. Init retains project values, copies available global values into
+  Providers are configuration-only. mort_agent, maurice_agent, julien_agent,
+  and clover_agent each accept codex or claude and must be configured before
+  that role runs. Init retains project values, copies available global values into
   the project, and reports missing roles as unconfigured without detecting or
   selecting a provider.
   MODEL   A provider model name or default. The built-in default is default,
@@ -361,7 +365,7 @@ Options:
 Accepted values and defaults:
   mort_agent, mort-agent; maurice_agent, maurice-agent;
   default_base, default-base (project → global → master)
-  julien_agent, julien-agent
+  julien_agent, julien-agent; clover_agent, clover-agent
     codex, claude. Each role provider is required before that role runs.
     Resolution uses project configuration, then global configuration. There
     is no provider detection, cross-role fallback, or invocation override.
@@ -377,11 +381,13 @@ Accepted values and defaults:
     A project-only comma-separated list of absolute directories all roles may
     write outside the repository, or none (default). mort_writable_roots and
     mort-writable-roots remain aliases; setting either removes the legacy key.
-  maurice_model, maurice-model; julien_model, julien-model
+  maurice_model, maurice-model; julien_model, julien-model;
+  clover_model, clover-model
     Provider model names or default, with the same precedence and provider
     behavior as mort_model.
   maurice_reasoning_effort, maurice-reasoning-effort;
-  julien_reasoning_effort, julien-reasoning-effort
+  julien_reasoning_effort, julien-reasoning-effort;
+  clover_reasoning_effort, clover-reasoning-effort
     The same accepted values and provider behavior as mort_reasoning_effort.
 
 Examples:
@@ -479,7 +485,7 @@ Options:
   -h, --help                Show this help page.
 
 Accepted values and defaults:
-  Mort requires mort_agent and julien_agent. Each resolves project
+  Mort requires mort_agent, julien_agent, and clover_agent. Each resolves project
   configuration, then global configuration, with no provider flag, detection,
   or role fallback. maurice_agent is required only when review requests replan.
   MODEL   A provider model name or default. default omits the provider model
@@ -1341,11 +1347,12 @@ global_config_path() {
 normalize_key() {
   case "$1" in
     agent)
-      die "configuration key 'agent' was removed; configure mort-agent, maurice-agent, and julien-agent separately"
+      die "configuration key 'agent' was removed; configure mort-agent, maurice-agent, julien-agent, and clover-agent separately"
       ;;
     mort_agent|mort-agent) printf '%s\n' mort_agent ;;
     maurice_agent|maurice-agent) printf '%s\n' maurice_agent ;;
     julien_agent|julien-agent) printf '%s\n' julien_agent ;;
+    clover_agent|clover-agent) printf '%s\n' clover_agent ;;
     default_base|default-base) printf '%s\n' default_base ;;
     mort_mode|mort-mode) die "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
@@ -1354,27 +1361,29 @@ normalize_key() {
     maurice_model|maurice-model) printf '%s\n' maurice_model ;;
     maurice_reasoning_effort|maurice-reasoning-effort) printf '%s\n' maurice_reasoning_effort ;;
     julien_model|julien-model) printf '%s\n' julien_model ;;
+    clover_model|clover-model) printf '%s\n' clover_model ;;
     julien_reasoning_effort|julien-reasoning-effort) printf '%s\n' julien_reasoning_effort ;;
+    clover_reasoning_effort|clover-reasoning-effort) printf '%s\n' clover_reasoning_effort ;;
     *) die "unknown configuration key: $1" ;;
   esac
 }
 
 validate_setting() {
   case "$1" in
-    mort_agent|maurice_agent|julien_agent)
+    mort_agent|maurice_agent|julien_agent|clover_agent)
       case "$2" in codex|claude) return 0 ;; esac
       die "$1 must be 'codex' or 'claude'"
       ;;
     default_base)
       git check-ref-format --branch "$2" >/dev/null 2>&1 || die "default_base must be a valid branch name"
       ;;
-    mort_model|maurice_model|julien_model)
+    mort_model|maurice_model|julien_model|clover_model)
       case "$2" in
         ""|*$'\n'*|*$'\r'*) die "$1 must be a non-empty, single-line model name or 'default'" ;;
       esac
       return 0
       ;;
-    mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort)
+    mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort)
       case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
       die "$1 must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
       ;;
@@ -1476,14 +1485,14 @@ resolve_setting() {
     fi
   fi
   case "$setting_key" in
-    mort_agent|maurice_agent|julien_agent)
+    mort_agent|maurice_agent|julien_agent|clover_agent)
       RESOLVED_VALUE=""
       RESOLVED_SOURCE=unconfigured
       return
       ;;
     default_base) RESOLVED_VALUE=master ;;
-    mort_model|maurice_model|julien_model) RESOLVED_VALUE=default ;;
-    mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort) RESOLVED_VALUE=default ;;
+    mort_model|maurice_model|julien_model|clover_model) RESOLVED_VALUE=default ;;
+    mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort) RESOLVED_VALUE=default ;;
     writable_roots) RESOLVED_VALUE=none ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
@@ -1495,6 +1504,7 @@ role_agent_key_alias() {
     mort_agent) printf '%s\n' mort-agent ;;
     maurice_agent) printf '%s\n' maurice-agent ;;
     julien_agent) printf '%s\n' julien-agent ;;
+    clover_agent) printf '%s\n' clover-agent ;;
     *) die "unknown role provider setting: $1" ;;
   esac
 }
@@ -1510,7 +1520,7 @@ require_role_agent() {
 }
 
 removed_agent_option() {
-  die "--agent was removed; configure mort-agent, maurice-agent, and julien-agent separately"
+  die "--agent was removed; configure mort-agent, maurice-agent, julien-agent, and clover-agent separately"
 }
 
 validate_plan_name() {
@@ -2813,13 +2823,13 @@ process_instruction_scope() {
   fi
 }
 
-# Identity and configuration are independent of authority. Clover shares Julien's profile.
+# Identity and configuration are independent of authority.
 role_definition() {
   case "$1" in
     maurice|Maurice) ROLE_ID=maurice; ROLE_NAME=Maurice; ROLE_KIND=planner; ROLE_PROFILE=maurice ;;
     mort|Mort) ROLE_ID=mort; ROLE_NAME=Mort; ROLE_KIND=implementer; ROLE_PROFILE=mort ;;
     julien|Julien) ROLE_ID=julien; ROLE_NAME=Julien; ROLE_KIND=reviewer; ROLE_PROFILE=julien ;;
-    clover|Clover) ROLE_ID=clover; ROLE_NAME=Clover; ROLE_KIND=reviewer; ROLE_PROFILE=julien ;;
+    clover|Clover) ROLE_ID=clover; ROLE_NAME=Clover; ROLE_KIND=reviewer; ROLE_PROFILE=clover ;;
     *) die "unknown internal role: $1" ;;
   esac
   ROLE_INSTRUCTIONS="$ROLE_ID.md"
@@ -5463,12 +5473,15 @@ cmd_init() {
   init_mort_agent=""
   init_maurice_agent=""
   init_julien_agent=""
+  init_clover_agent=""
   init_model=""
   init_reasoning_effort=""
   init_maurice_model=""
   init_maurice_reasoning_effort=""
   init_julien_model=""
+  init_clover_model=""
   init_julien_reasoning_effort=""
+  init_clover_reasoning_effort=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --agent|--agent=*) removed_agent_option ;;
@@ -5503,10 +5516,22 @@ cmd_init() {
         init_julien_model=$2
         shift 2
         ;;
+      --clover-model)
+        [ "$#" -ge 2 ] || die "--clover-model requires a value"
+        validate_setting clover_model "$2"
+        init_clover_model=$2
+        shift 2
+        ;;
       --julien-reasoning-effort)
         [ "$#" -ge 2 ] || die "--julien-reasoning-effort requires a value"
         validate_setting julien_reasoning_effort "$2"
         init_julien_reasoning_effort=$2
+        shift 2
+        ;;
+      --clover-reasoning-effort)
+        [ "$#" -ge 2 ] || die "--clover-reasoning-effort requires a value"
+        validate_setting clover_reasoning_effort "$2"
+        init_clover_reasoning_effort=$2
         shift 2
         ;;
       *) die "unknown init option: $1" ;;
@@ -5519,6 +5544,8 @@ cmd_init() {
   init_maurice_agent=$RESOLVED_VALUE
   resolve_setting julien_agent ""
   init_julien_agent=$RESOLVED_VALUE
+  resolve_setting clover_agent ""
+  init_clover_agent=$RESOLVED_VALUE
   resolve_setting mort_model "$init_model"
   init_model=$RESOLVED_VALUE
   resolve_setting mort_reasoning_effort "$init_reasoning_effort"
@@ -5529,17 +5556,24 @@ cmd_init() {
   init_maurice_reasoning_effort=$RESOLVED_VALUE
   resolve_setting julien_model "$init_julien_model"
   init_julien_model=$RESOLVED_VALUE
+  resolve_setting clover_model "$init_clover_model"
+  init_clover_model=$RESOLVED_VALUE
   resolve_setting julien_reasoning_effort "$init_julien_reasoning_effort"
   init_julien_reasoning_effort=$RESOLVED_VALUE
+  resolve_setting clover_reasoning_effort "$init_clover_reasoning_effort"
+  init_clover_reasoning_effort=$RESOLVED_VALUE
   [ -z "$init_mort_agent" ] || validate_setting mort_agent "$init_mort_agent"
   [ -z "$init_maurice_agent" ] || validate_setting maurice_agent "$init_maurice_agent"
   [ -z "$init_julien_agent" ] || validate_setting julien_agent "$init_julien_agent"
+  [ -z "$init_clover_agent" ] || validate_setting clover_agent "$init_clover_agent"
   validate_setting mort_model "$init_model"
   validate_setting mort_reasoning_effort "$init_reasoning_effort"
   validate_setting maurice_model "$init_maurice_model"
   validate_setting maurice_reasoning_effort "$init_maurice_reasoning_effort"
   validate_setting julien_model "$init_julien_model"
+  validate_setting clover_model "$init_clover_model"
   validate_setting julien_reasoning_effort "$init_julien_reasoning_effort"
+  validate_setting clover_reasoning_effort "$init_clover_reasoning_effort"
   mkdir -p "$ROOT/.lemurs/plans" || die "cannot create .lemurs/plans"
   acquire_lock "$ROOT/.lemurs/.lock"
   private_instructions="$ROOT/.lemurs/instructions.md"
@@ -5553,12 +5587,15 @@ cmd_init() {
   [ -z "$init_mort_agent" ] || config_write "$ROOT/.lemurs/config" mort_agent "$init_mort_agent"
   [ -z "$init_maurice_agent" ] || config_write "$ROOT/.lemurs/config" maurice_agent "$init_maurice_agent"
   [ -z "$init_julien_agent" ] || config_write "$ROOT/.lemurs/config" julien_agent "$init_julien_agent"
+  [ -z "$init_clover_agent" ] || config_write "$ROOT/.lemurs/config" clover_agent "$init_clover_agent"
   config_write "$ROOT/.lemurs/config" mort_model "$init_model"
   config_write "$ROOT/.lemurs/config" mort_reasoning_effort "$init_reasoning_effort"
   config_write "$ROOT/.lemurs/config" maurice_model "$init_maurice_model"
   config_write "$ROOT/.lemurs/config" maurice_reasoning_effort "$init_maurice_reasoning_effort"
   config_write "$ROOT/.lemurs/config" julien_model "$init_julien_model"
+  config_write "$ROOT/.lemurs/config" clover_model "$init_clover_model"
   config_write "$ROOT/.lemurs/config" julien_reasoning_effort "$init_julien_reasoning_effort"
+  config_write "$ROOT/.lemurs/config" clover_reasoning_effort "$init_clover_reasoning_effort"
   gitignore_file="$ROOT/.gitignore"
   if ! grep -Fqx '/.lemurs/' "$gitignore_file" 2>/dev/null; then
     if [ -s "$gitignore_file" ] && [ -n "$(tail -c 1 "$gitignore_file" 2>/dev/null)" ]; then
@@ -5573,17 +5610,21 @@ cmd_init() {
   say "mort_agent=${init_mort_agent:-unconfigured}"
   say "maurice_agent=${init_maurice_agent:-unconfigured}"
   say "julien_agent=${init_julien_agent:-unconfigured}"
+  say "clover_agent=${init_clover_agent:-unconfigured}"
   say "mort_model=$init_model"
   say "mort_reasoning_effort=$init_reasoning_effort"
   say "maurice_model=$init_maurice_model"
   say "maurice_reasoning_effort=$init_maurice_reasoning_effort"
   say "julien_model=$init_julien_model"
+  say "clover_model=$init_clover_model"
   say "julien_reasoning_effort=$init_julien_reasoning_effort"
-  if [ -z "$init_mort_agent" ] || [ -z "$init_maurice_agent" ] || [ -z "$init_julien_agent" ]; then
+  say "clover_reasoning_effort=$init_clover_reasoning_effort"
+  if [ -z "$init_mort_agent" ] || [ -z "$init_maurice_agent" ] || [ -z "$init_julien_agent" ] || [ -z "$init_clover_agent" ]; then
     say "Configure each unconfigured role before running it:"
     [ -n "$init_mort_agent" ] || say "  lemurs config set mort-agent codex        # or claude"
     [ -n "$init_maurice_agent" ] || say "  lemurs config set maurice-agent claude   # or codex"
     [ -n "$init_julien_agent" ] || say "  lemurs config set julien-agent claude    # or codex"
+    [ -n "$init_clover_agent" ] || say "  lemurs config set clover-agent claude    # or codex"
   fi
 }
 
@@ -5611,6 +5652,9 @@ cmd_config() {
     resolve_setting julien_agent ""
     display_julien_agent=${RESOLVED_VALUE:-unconfigured}
     display_julien_agent_source=$RESOLVED_SOURCE
+    resolve_setting clover_agent ""
+    display_clover_agent=${RESOLVED_VALUE:-unconfigured}
+    display_clover_agent_source=$RESOLVED_SOURCE
     resolve_setting mort_model ""
     display_model=$RESOLVED_VALUE
     display_model_source=$RESOLVED_SOURCE
@@ -5629,12 +5673,19 @@ cmd_config() {
     resolve_setting julien_model ""
     display_julien_model=$RESOLVED_VALUE
     display_julien_model_source=$RESOLVED_SOURCE
+    resolve_setting clover_model ""
+    display_clover_model=$RESOLVED_VALUE
+    display_clover_model_source=$RESOLVED_SOURCE
     resolve_setting julien_reasoning_effort ""
     display_julien_reasoning_effort=$RESOLVED_VALUE
     display_julien_reasoning_effort_source=$RESOLVED_SOURCE
+    resolve_setting clover_reasoning_effort ""
+    display_clover_reasoning_effort=$RESOLVED_VALUE
+    display_clover_reasoning_effort_source=$RESOLVED_SOURCE
     say "mort_agent=$display_mort_agent ($display_mort_agent_source)"
     say "maurice_agent=$display_maurice_agent ($display_maurice_agent_source)"
     say "julien_agent=$display_julien_agent ($display_julien_agent_source)"
+    say "clover_agent=$display_clover_agent ($display_clover_agent_source)"
     resolve_setting default_base ""
     say "default_base=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     say "mort_model=$display_model ($display_model_source)"
@@ -5643,7 +5694,9 @@ cmd_config() {
     say "maurice_model=$display_maurice_model ($display_maurice_model_source)"
     say "maurice_reasoning_effort=$display_maurice_reasoning_effort ($display_maurice_reasoning_effort_source)"
     say "julien_model=$display_julien_model ($display_julien_model_source)"
+    say "clover_model=$display_clover_model ($display_clover_model_source)"
     say "julien_reasoning_effort=$display_julien_reasoning_effort ($display_julien_reasoning_effort_source)"
+    say "clover_reasoning_effort=$display_clover_reasoning_effort ($display_clover_reasoning_effort_source)"
     return
   fi
   case "$config_action" in
@@ -6783,17 +6836,21 @@ write_review_report() {
     printf -- '- Plan: `%s`\n' "$review_plan"
     printf -- '- Target: `%s` — %s\n' "$review_target" "$review_title"
     delivery tdd-summary "$review_plan" "$review_target"
-    printf -- '- Agent: `%s`\n' "$review_agent"
-    printf -- '- Model: `%s`\n' "$review_model"
-    printf -- '- Reasoning effort: `%s`\n' "$review_effort"
-    printf -- '- Started: `%s`\n' "$(session_value_or_unavailable SESSION_STARTED_AT)"
-    printf -- '- Finished: `%s`\n' "$(session_value_or_unavailable SESSION_FINISHED_AT)"
-    printf -- '- Elapsed seconds: `%s`\n' "$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)"
-    printf -- '- Provider status: `%s`\n' "$(session_value_or_unavailable SESSION_STATUS)"
-    printf -- '- Input tokens: `%s`\n' "$(session_value_or_unavailable SESSION_INPUT_TOKENS)"
-    printf -- '- Cached input tokens: `%s`\n' "$(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS)"
-    printf -- '- Output tokens: `%s`\n' "$(session_value_or_unavailable SESSION_OUTPUT_TOKENS)"
-    printf -- '- Context remaining: `%s`\n' "$(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
+    if [ "${REVIEWER_NAME:-${LAST_REVIEWER_NAME:-Julien}}" = Lemurs ]; then
+      printf -- '- Reviewer configuration and session details: see individual reports in Evidence.\n'
+    else
+      printf -- '- Agent: `%s`\n' "$review_agent"
+      printf -- '- Model: `%s`\n' "$review_model"
+      printf -- '- Reasoning effort: `%s`\n' "$review_effort"
+      printf -- '- Started: `%s`\n' "$(session_value_or_unavailable SESSION_STARTED_AT)"
+      printf -- '- Finished: `%s`\n' "$(session_value_or_unavailable SESSION_FINISHED_AT)"
+      printf -- '- Elapsed seconds: `%s`\n' "$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)"
+      printf -- '- Provider status: `%s`\n' "$(session_value_or_unavailable SESSION_STATUS)"
+      printf -- '- Input tokens: `%s`\n' "$(session_value_or_unavailable SESSION_INPUT_TOKENS)"
+      printf -- '- Cached input tokens: `%s`\n' "$(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS)"
+      printf -- '- Output tokens: `%s`\n' "$(session_value_or_unavailable SESSION_OUTPUT_TOKENS)"
+      printf -- '- Context remaining: `%s`\n' "$(session_value_or_unavailable SESSION_CONTEXT_REMAINING)"
+    fi
     [ -z "$review_source" ] || printf -- '- Source: `%s`\n' "${review_source#"$ROOT"/}"
     [ -z "$review_previous" ] || printf -- '- Previous review: `%s`\n' "${review_previous#"$ROOT"/}"
     write_compaction_report autonomous
@@ -7115,7 +7172,7 @@ finish_delivery() {
           review_attempt=1
           review_attempt_total=$((mort_max_retries + 1))
           run_reviewer_review history
-          write_review_report "$plan_dir" "$mort_plan" history history "Append-only correction commits" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+          write_review_report "$plan_dir" "$mort_plan" history history "Append-only correction commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
           [ "$REVIEW_RESULT" = approve ] || return 1
           delivery preparation-review "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
         fi
@@ -7180,7 +7237,7 @@ finish_delivery() {
       review_attempt=$((attempt + 1))
       review_attempt_total=$((mort_max_retries + 1))
       run_reviewer_review history
-      write_review_report "$plan_dir" "$mort_plan" history history "Logical review commits" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+      write_review_report "$plan_dir" "$mort_plan" history history "Logical review commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
       if [ "$REVIEW_RESULT" = approve ]; then
         delivery preparation-review "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
         finish_delivery_publication
@@ -7313,7 +7370,7 @@ run_code_reviews() {
           continue 2
         fi
         reset_automatic_commit_result 0
-        write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
+        write_review_report "$plan_dir" "$mort_plan" "$gate_kind" "$gate_target" "${TASK_TITLE:-Goal acceptance}" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "${2:-}"
         delivery approval-record "$mort_plan" "$REVIEWER_ID" "$LAST_REVIEW_REPORT" "$REVIEW_SNAPSHOT" "$COORDINATION_EVIDENCE" || die "review snapshot changed; retained work requires fresh approvals"
         retained_report=$LAST_REVIEW_REPORT
         [ "$review_status" -ne 130 ] || return 130
@@ -7352,7 +7409,16 @@ run_julien_review() {
   run_reviewer_review "$@"
 }
 
+select_reviewer_runtime() {
+  local profile=$REVIEWER_ID key
+  for key in agent model launch_effort model_display effort_display; do
+    local source="mort_${profile}_${key}"
+    printf -v "reviewer_$key" '%s' "${!source}"
+  done
+}
+
 run_reviewer_review() {
+  select_reviewer_runtime
   LAST_REVIEWER_NAME=$REVIEWER_NAME
   reset_compactions
   local review_before review_after review_contract_status review_outcomes
@@ -7368,7 +7434,7 @@ run_reviewer_review() {
   review_source=${2:-}
   review_candidate=${3:-}
   review_prior=${4:-}
-  build_base_prompt "$REVIEWER_ID" "$mort_julien_agent"
+  build_base_prompt "$REVIEWER_ID" "$reviewer_agent"
   append_coordination_prompt "$mort_plan" "$REVIEWER_ID"
   review_task_block=""
   review_evidence_block=""
@@ -7491,14 +7557,14 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
   fi
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-reviewer-review.XXXXXX") || die "cannot create ${REVIEWER_NAME} output capture"
   run_lifecycle "${REVIEWER_NAME} $review_kind review $review_attempt/$review_attempt_total: $review_target"
-  run_lifecycle "${REVIEWER_NAME} session started: $mort_julien_agent (model: $mort_julien_model_display, reasoning effort: $mort_julien_effort_display)"
+  run_lifecycle "${REVIEWER_NAME} session started: $reviewer_agent (model: $reviewer_model_display, reasoning effort: $reviewer_effort_display)"
   [ "$tdd_review_tracked" -eq 0 ] || tdd_session begin
-  run_autonomous_role_agent "$REVIEWER_NAME" "$plan_dir" "$mort_julien_agent" "$ROLE_OUTPUT_FILE" "$mort_julien_model" "$mort_julien_launch_effort"
+  run_autonomous_role_agent "$REVIEWER_NAME" "$plan_dir" "$reviewer_agent" "$ROLE_OUTPUT_FILE" "$reviewer_model" "$reviewer_launch_effort"
   review_status=$?
   if [ -n "$REVIEWER_INTEGRITY_DIAGNOSTIC" ]; then
     reset_automatic_commit_result "$mort_commit"
     [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "${REVIEWER_NAME} integrity failure"
-    write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" escalate \
+    write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" escalate \
       "${REVIEWER_NAME} review rejected; execution stopped before applying its result." "$REVIEWER_INTEGRITY_DIAGNOSTIC" \
       "Inspect the retained changes and diagnostics before resuming execution." "$review_source"
     die "$REVIEWER_INTEGRITY_DIAGNOSTIC Review: $LAST_REVIEW_REPORT"
@@ -7566,7 +7632,7 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
   elif [ "$REVIEW_RESULT" != escalate ]; then
     coordination_boundary "${TASK_ID:-all}" || exit 2
     if [ "$review_before" != "$COORDINATION_EVIDENCE" ]; then
-      write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" revise \
+      write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" revise \
         "Readiness evidence changed during ${REVIEWER_NAME} review; fresh review required, no retry consumed." "$REVIEW_EVIDENCE" none "$review_source"
       run_lifecycle "Readiness evidence changed; discarding ${REVIEWER_NAME} result and repeating $review_kind review (no retry consumed)."
       continue
@@ -8140,6 +8206,13 @@ cmd_mort() {
   mort_julien_model=$RESOLVED_VALUE
   resolve_setting julien_reasoning_effort ""
   mort_julien_effort=$RESOLVED_VALUE
+  resolve_setting clover_agent ""
+  mort_clover_agent=$RESOLVED_VALUE
+  require_role_agent clover_agent "$mort_clover_agent"
+  resolve_setting clover_model ""
+  mort_clover_model=$RESOLVED_VALUE
+  resolve_setting clover_reasoning_effort ""
+  mort_clover_effort=$RESOLVED_VALUE
   resolve_setting maurice_agent ""
   mort_maurice_agent=$RESOLVED_VALUE
   resolve_setting maurice_model ""
@@ -8150,6 +8223,8 @@ cmd_mort() {
   validate_setting mort_reasoning_effort "$mort_reasoning_effort"
   validate_setting julien_model "$mort_julien_model"
   validate_setting julien_reasoning_effort "$mort_julien_effort"
+  validate_setting clover_model "$mort_clover_model"
+  validate_setting clover_reasoning_effort "$mort_clover_effort"
   validate_setting maurice_model "$mort_maurice_model"
   validate_setting maurice_reasoning_effort "$mort_maurice_effort"
   if [ "$mort_verbose" -eq 1 ] && [ "$mort_mode" != autonomous ]; then
@@ -8265,6 +8340,10 @@ cmd_mort() {
   mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT
   mort_julien_model_display=$ROLE_MODEL_DISPLAY
   mort_julien_effort_display=$ROLE_EFFORT_DISPLAY
+  resolve_autonomous_role_runtime "$mort_clover_agent" "$mort_clover_model" "$mort_clover_effort"
+  mort_clover_launch_effort=$ROLE_LAUNCH_EFFORT
+  mort_clover_model_display=$ROLE_MODEL_DISPLAY
+  mort_clover_effort_display=$ROLE_EFFORT_DISPLAY
   if [ -n "$mort_maurice_agent" ]; then
     resolve_autonomous_role_runtime "$mort_maurice_agent" "$mort_maurice_model" "$mort_maurice_effort"
     mort_maurice_launch_effort=$ROLE_LAUNCH_EFFORT
@@ -8881,7 +8960,7 @@ Usage: lemurs retro [PLAN...]
 
 Discuss selected current draft, active, or completed plans with Mort, Julien,
 Clover, and Maurice. Without names, choose multiple plans by number. Blocked work is
-included. Clover shares Julien's provider, model, and reasoning effort.
+included. Each participant uses its own configured provider, model, and reasoning effort.
 Ordinary messages address Maurice; @mort, @julien, @clover, @maurice, and @all
 select participants. Opening and @all order: Mort, Julien, Clover, Maurice.
 /retry continues an unfinished turn. /finish previews a report
@@ -9002,9 +9081,13 @@ cmd_retro() {
     require_current_plan_contract "$retro_plan"
   done
   # Validate every configured participant before creating state or launching any provider.
-  for retro_plan in mort julien maurice; do
+  for retro_plan in mort julien clover maurice; do
     resolve_setting "${retro_plan}_agent" ""
     require_role_agent "${retro_plan}_agent" "$RESOLVED_VALUE"
+    resolve_setting "${retro_plan}_model" ""
+    validate_setting "${retro_plan}_model" "$RESOLVED_VALUE"
+    resolve_setting "${retro_plan}_reasoning_effort" ""
+    validate_setting "${retro_plan}_reasoning_effort" "$RESOLVED_VALUE"
   done
   TEAM_RETRO_TEMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-team-retro.XXXXXX") || die "cannot create session captures"
   if [ -z "$retro_id" ]; then

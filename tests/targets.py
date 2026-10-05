@@ -50,7 +50,7 @@ else:
     git('config', 'user.name', 'Test')
     git('config', 'user.email', 'test@example.invalid')
     run('init')
-    for role in ('maurice', 'mort', 'julien'):
+    for role in ('maurice', 'mort', 'julien', 'clover'):
         run('config', 'set', role + '-agent', 'codex')
     git('add', '.gitignore')
     git('commit', '-qm', 'baseline')
