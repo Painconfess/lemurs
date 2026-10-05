@@ -25,6 +25,8 @@ FOLLOW_TAIL_PID=""
 FOLLOW_RELAY_PID=""
 FOLLOW_TEMP_DIR=""
 FOLLOW_CAPTURE_OPEN=0
+DELIVERY_PID=""
+DELIVERY_PREPARE_OUTPUT_FILE=""
 MORT_OUTPUT_FILE=""
 RUN_EVENT_FILE=""
 MORT_TASK_OUTPUT_FILE=""
@@ -677,6 +679,7 @@ command_help() {
 }
 
 release_lock() {
+  [ "${MORT_RUN_ACTIVE:-0}" -eq 0 ] || return 0
   lock_index=${#LOCK_DIRS[@]}
   while [ "$lock_index" -gt 0 ]; do
     lock_index=$((lock_index - 1))
@@ -719,6 +722,10 @@ cleanup_follow() {
 }
 
 cleanup_mort() {
+  [ "${MORT_RUN_ACTIVE:-0}" -eq 0 ] || return 0
+  stop_delivery
+  [ -z "$DELIVERY_PREPARE_OUTPUT_FILE" ] || rm -f "$DELIVERY_PREPARE_OUTPUT_FILE"
+  DELIVERY_PREPARE_OUTPUT_FILE=""
   stop_quota_wait
   if [ -n "$MORT_RESULT_FILE" ]; then
     rm -rf "$MORT_RESULT_FILE"
@@ -1229,7 +1236,29 @@ render_run_events() {
   done
 }
 
+stop_delivery() {
+  if [ -n "$DELIVERY_PID" ]; then
+    kill -TERM "$DELIVERY_PID" 2>/dev/null || true
+    wait "$DELIVERY_PID" 2>/dev/null || true
+    DELIVERY_PID=""
+  fi
+}
+
+finish_mort_run() {
+  local result=$1 outcome
+  [ "${MORT_RUN_ACTIVE:-0}" -eq 1 ] || return 0
+  MORT_RUN_ACTIVE=0
+  if [ "$result" -eq 130 ]; then outcome=cancelled
+  elif [ "$result" -ne 0 ]; then outcome=${RUN_OUTCOME:-failed}
+  else outcome=${RUN_OUTCOME:-stopped}; fi
+  [ "$result" -eq 0 ] || [ "$outcome" != completed ] || outcome=failed
+  run_summary "$outcome"
+  exec 9>&-
+}
+
 signal_exit() {
+  stop_delivery
+  finish_mort_run 130
   cleanup_interactive_prompt
   cleanup_team_retro
   cleanup_meeting_schema
@@ -1245,7 +1274,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'cleanup_interactive_prompt; cleanup_team_retro; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'finish_mort_run $?; cleanup_interactive_prompt; cleanup_team_retro; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1908,6 +1937,10 @@ run_total_value() {
 }
 
 run_summary() {
+  if [ "${MORT_RUN_ACTIVE:-0}" -eq 1 ]; then
+    RUN_OUTCOME=$1
+    return 0
+  fi
   summary_outcome=$1
   RUN_FINISHED_EPOCH=$(date +%s)
   RUN_FINISHED_AT=$(date -u -r "$RUN_FINISHED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
@@ -7164,13 +7197,14 @@ finish_delivery() {
     if [ "$(delivery correction-field "$mort_plan" status)" != completed ]; then
       delivery_role=$(delivery correction-field "$mort_plan" role) || return 1
       if [ "$delivery_role" != work ]; then
-        prepared=$(delivery prepare "$mort_plan" "$delivery_role") || return 1
+        prepare_delivery || { warn "$prepared"; return 1; }
         if [ "$(delivery field "$mort_plan" preparation review path)" = null ]; then
           local REVIEWER_ID=clover REVIEWER_NAME=Clover REVIEW_EXTRA_ROOT=$prepared
           REVIEW_SNAPSHOT=""
           REVIEW_APPROVAL_SET=""
           review_attempt=1
           review_attempt_total=$((mort_max_retries + 1))
+          run_lifecycle "Reviewing prepared $delivery_role history with Clover."
           run_reviewer_review history
           write_review_report "$plan_dir" "$mort_plan" history history "Append-only correction commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
           [ "$REVIEW_RESULT" = approve ] || return 1
@@ -7227,8 +7261,8 @@ finish_delivery() {
   REVIEW_SNAPSHOT=""
   REVIEW_APPROVAL_SET=""
   while [ "$attempt" -le "$mort_max_retries" ]; do
-    run_lifecycle "Preparing logical $delivery_role commits (attempt $((attempt + 1)))."
-    if prepared=$(delivery prepare "$mort_plan" "$delivery_role" 2>&1); then
+    run_lifecycle "Delivery preparation attempt $((attempt + 1))."
+    if prepare_delivery; then
       if [ "$(delivery field "$mort_plan" preparation review path)" != null ]; then
         finish_delivery_publication
         return "$?"
@@ -7236,6 +7270,7 @@ finish_delivery() {
       REVIEW_EXTRA_ROOT=$prepared
       review_attempt=$((attempt + 1))
       review_attempt_total=$((mort_max_retries + 1))
+      run_lifecycle "Reviewing prepared $delivery_role history with Clover."
       run_reviewer_review history
       write_review_report "$plan_dir" "$mort_plan" history history "Logical review commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
       if [ "$REVIEW_RESULT" = approve ]; then
@@ -7332,7 +7367,26 @@ tdd_session() {
 }
 
 delivery() {
-  LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" "$@"
+  local progress_fd=""
+  [ "${MORT_RUN_ACTIVE:-0}" -ne 1 ] || progress_fd=9
+  LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" LEMURS_PROGRESS_FD="$progress_fd" LEMURS_RUN_EVENT_FILE="$RUN_EVENT_FILE" \
+    python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" "$@"
+}
+
+prepare_delivery() {
+  local result
+  DELIVERY_PREPARE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-preparation.XXXXXX") || return 1
+  # Wait in the controller so its signal trap can stop verification immediately.
+  LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" LEMURS_PROGRESS_FD=9 LEMURS_RUN_EVENT_FILE="$RUN_EVENT_FILE" \
+    python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" prepare "$mort_plan" "$delivery_role" >"$DELIVERY_PREPARE_OUTPUT_FILE" 2>&1 &
+  DELIVERY_PID=$!
+  wait "$DELIVERY_PID"
+  result=$?
+  DELIVERY_PID=""
+  prepared=$(cat "$DELIVERY_PREPARE_OUTPUT_FILE")
+  rm -f "$DELIVERY_PREPARE_OUTPUT_FILE"
+  DELIVERY_PREPARE_OUTPUT_FILE=""
+  return "$result"
 }
 
 run_code_reviews() {
@@ -8068,6 +8122,8 @@ follow_capture() {
   : >"$follow_seen" || die "cannot create Mort follower buffer"
 
   printf '%s: following autonomous run (PID %s)...\n' "$PROGRAM_NAME" "$capture_owner" >&2
+  exec 8<"$capture_file" || return 1
+  FOLLOW_CAPTURE_OPEN=1
   render_run_events "$capture_verbose" <"$follow_fifo" | tee "$follow_seen" &
   FOLLOW_RELAY_PID=$!
   tail -n +1 -f "$capture_file" >"$follow_fifo" &
@@ -8090,7 +8146,10 @@ follow_capture() {
     FOLLOW_RELAY_PID=""
   fi
 
-  sed -n '1,$p' "$capture_file" >"$follow_snapshot" || true
+  # The owner may unlink the stream during cleanup; retain its final events.
+  sed -n '1,$p' <&8 >"$follow_snapshot" || true
+  exec 8<&-
+  FOLLOW_CAPTURE_OPEN=0
   render_run_events "$capture_verbose" <"$follow_snapshot" >"$follow_rendered_snapshot"
   followed_bytes=$(wc -c <"$follow_seen" | tr -d ' ')
   snapshot_bytes=$(wc -c <"$follow_rendered_snapshot" | tr -d ' ')
@@ -8134,6 +8193,25 @@ cmd_follow() {
 }
 
 cmd_mort() {
+  if [ "${MORT_RUN_ACTIVE:-0}" -eq 1 ]; then
+    cmd_mort_impl "$@"
+    return "$?"
+  fi
+  MORT_RUN_ACTIVE=1
+  RUN_OUTCOME=""
+  reset_run_totals
+  RUN_STARTED_EPOCH=$(date +%s)
+  RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  exec 9>&1
+  cmd_mort_impl "$@"
+  local result=$?
+  finish_mort_run "$result"
+  release_lock
+  cleanup_mort
+  return "$result"
+}
+
+cmd_mort_impl() {
   require_initialized
   reset_automatic_commit_result 0
   mort_plan=""
@@ -8280,9 +8358,6 @@ cmd_mort() {
     RUN_EVENT_FILE="$ROOT/.lemurs/.run-events.autonomous.$$"
     : >"$RUN_EVENT_FILE" || die "cannot create autonomous run event stream"
   fi
-  reset_run_totals
-  RUN_STARTED_EPOCH=$(date +%s)
-  RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
   if [ "$mort_mode" = autonomous ]; then
     run_lifecycle "Plan: $mort_plan"
   fi
@@ -8366,6 +8441,7 @@ cmd_mort() {
   if [ "$current_status" = completed ]; then
     finish_delivery
     local delivery_result=$?
+    [ "$delivery_result" -ne 0 ] || RUN_OUTCOME=completed
     release_lock
     cleanup_mort
     return "$delivery_result"
@@ -8412,7 +8488,7 @@ cmd_mort() {
           fi
           delivery accept "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "cannot record accepted implementation"
           complete_plan_after_review "$plan_dir" "$mort_plan" "$LAST_REVIEW_REPORT" || die "cannot complete reviewed plan"
-          run_summary completed
+          run_lifecycle "Implementation approved; preparing delivery."
           if ! finish_delivery; then
             release_lock
             cleanup_mort
@@ -8420,6 +8496,7 @@ cmd_mort() {
           fi
           release_lock
           cleanup_mort
+          RUN_OUTCOME=completed
           say "Implementation completed: $mort_plan"
           return 0
           ;;

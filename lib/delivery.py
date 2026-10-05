@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from urllib.parse import quote
 
@@ -793,6 +795,46 @@ def assert_accepted(root, state):
         require(digest(read(root, f'.lemurs/{name}')) == expected, 'guidance changed; fresh code approval required')
 
 
+def progress(message):
+    # A separate inherited descriptor keeps command-substitution results clean.
+    descriptor = os.environ.get('LEMURS_PROGRESS_FD')
+    if descriptor:
+        os.write(int(descriptor), (message + '\n').encode())
+    events = os.environ.get('LEMURS_RUN_EVENT_FILE')
+    if events:
+        with open(events, 'a') as stream:
+            stream.write(''.join('lifecycle\t' + line + '\n' for line in message.splitlines()))
+
+
+def verify_command(directory, command, log, evidence):
+    log.write(('$ ' + command + '\n').encode())
+    log.flush()
+    progress(f'Verification: {command}; live log: {evidence}')
+    started = time.monotonic()
+    process = subprocess.Popen(['bash', '-c', command], cwd=directory,
+                               stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        while True:
+            try:
+                status = process.wait(timeout=30)
+                progress(f'Verification {"passed" if status == 0 else "failed"} (exit status {status}): {command}')
+                return status
+            except subprocess.TimeoutExpired:
+                progress(f'Verification running ({int(time.monotonic() - started)}s elapsed): {command}; live log: {evidence}')
+    finally:
+        # Stop the whole check, including descendants, before sealing its evidence.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
 def prepare_history(root, plan, role):
     parent, state = delivery_state(root, plan)
     if (state.get('pending') or {}).get('operation') == 'correction-compact':
@@ -802,11 +844,13 @@ def prepare_history(root, plan, role):
     incremental = parent != plan and bool(tdd_tasks(root, plan / 'plan.md'))
     base = state['prs'][role]['headRefOid'] if incremental else state['start']
     require(role in ('draft', 'colleague'), 'invalid delivery destination')
+    progress(f'Preparing logical {role} commits.')
     previous = state.get('preparation')
     if previous and previous.get('complete'):
         require(previous['role'] == role, 'another preparation is pending')
         directory = Path(previous['path'])
         require(git(directory, 'rev-parse', 'HEAD') == previous['head'] and not git(directory, 'status', '--porcelain'), 'prepared history changed')
+        progress(f'Resuming prepared {role} history: {directory}')
         return str(directory)
     if previous:
         # Retain failed worktrees; restart native replay from immutable task commits.
@@ -824,6 +868,7 @@ def prepare_history(root, plan, role):
     seen = set()
     for index, group in enumerate(outline):
         group_id = f'C{index + 1:03d}'
+        progress(f'Preparing group {index + 1}/{len(outline)}: {group["title"]}')
         commits = [c for c in state['commits'] if c['group'] in group['sources'] and not c['empty'] and (not incremental or c['plan'] == plan.name)]
         for commit in commits:
             if commit['head'] in seen:
@@ -832,20 +877,28 @@ def prepare_history(root, plan, role):
             git(directory, 'cherry-pick', '--no-commit', commit['head'])
         expected_tree = git(directory, 'write-tree')
         evidence = parent / 'preparation' / f'{directory.name}-{group_id}.log'
-        output = b''
-        for original in selected_groups:
-            if original['id'] not in group['sources']:
-                continue
-            verification = next(g for g in state['groups'] if g['id'] == original['id']) if incremental else original
-            for command in verification.get('checks', [verification['verify']]):
-                checked = subprocess.run(['bash', '-c', command], cwd=directory, capture_output=True)
-                output += ('$ ' + command + '\n').encode() + checked.stdout + checked.stderr
-                if checked.returncode:
-                    atomic(root, evidence, output, immutable=True)
-                    prep['failure'] = {'command': command, 'exit_status': checked.returncode, 'evidence': str(evidence)}
-                    store_delivery(root, parent, state)
-                    raise Invalid(f'intermediate verification failed (exit status {checked.returncode}): {command}; retained {directory}, evidence {evidence}')
-        atomic(root, evidence, output, immutable=True)
+        safe(root, evidence).parent.mkdir(parents=True, exist_ok=True)
+        command, status = '', 130
+        log = open(safe(root, evidence), 'xb')
+        try:
+            with log:
+                for original in selected_groups:
+                    if original['id'] not in group['sources']:
+                        continue
+                    verification = next(g for g in state['groups'] if g['id'] == original['id']) if incremental else original
+                    for command in verification.get('checks', [verification['verify']]):
+                        status = 130
+                        status = verify_command(directory, command, log, evidence)
+                        if status:
+                            raise Invalid(f'intermediate verification failed (exit status {status}): {command}; retained {directory}, evidence {evidence}')
+        except (Invalid, OSError, KeyboardInterrupt):
+            evidence.chmod(0o444)
+            prep['failure'] = {'command': command, 'exit_status': status, 'evidence': str(evidence)}
+            store_delivery(root, parent, state)
+            raise
+        finally:
+            if evidence.exists():
+                evidence.chmod(0o444)
         require(git(directory, 'write-tree') == expected_tree and not git(directory, 'diff', '--name-only') and not git(directory, 'ls-files', '--others', '--exclude-standard'), 'verification changed source content')
         empty = expected_tree == git(directory, 'rev-parse', 'HEAD^{tree}')
         if not empty:
@@ -877,6 +930,7 @@ def push_head(root, parent, state, branch, head):
     require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'origin changed since planning')
     state['pending'] = {'operation': 'push', 'branch': branch, 'head': head}
     store_delivery(root, parent, state)
+    progress(f'Publishing branch: {branch}')
     remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
     if not remote or remote[0] != head:
         git(root, 'push', 'origin', f'{head}:refs/heads/{branch}')
@@ -908,6 +962,7 @@ def publish_pr(root, plan, role):
     push_head(root, parent, state, branch, head)
     state['pending'] = {'operation': 'create-pr', 'role': role, 'branch': branch, 'head': head}
     store_delivery(root, parent, state)
+    progress(f'Publishing {role} pull request.')
     matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--base', state['base'], '--head', branch,
                       '--json', 'number,url,headRefOid,state,isDraft', '--limit', '100')
     require(len(matches) <= 1, 'multiple PRs for the delivery branch; inspect before resuming')
@@ -1725,8 +1780,18 @@ def main():
 
 
 if __name__ == "__main__":
+    def interrupted(signum, frame):
+        for interrupted_signal in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(interrupted_signal, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, interrupted)
     try:
         main()
+    except KeyboardInterrupt:
+        progress('Delivery cancelled; preparation and verification evidence retained.')
+        sys.exit(130)
     except (Invalid, OSError, ValueError, KeyError) as error:
         print(f"lemurs: delivery: {error}", file=sys.stderr)
         sys.exit(1)
