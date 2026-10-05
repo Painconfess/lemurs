@@ -58,7 +58,7 @@ def repo(name):
     root.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "master", str(root)], check=True)
     run(root, "init")
-    for role in ("maurice", "mort", "julien"):
+    for role in ("maurice", "mort", "julien", "clover"):
         run(root, "config", "set", role + "-agent", "codex")
     for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid")):
         subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
@@ -285,6 +285,7 @@ def activation():
     assert planfile(client, "client").read_bytes() == approved
     assert any("Configure julien_agent" in path.read_text() for path in (planfile(client, "client").parent / "reviews").glob("*prerequisites*"))
     run(client, "config", "set", "julien-agent", "claude")
+    config.write_text(re.sub(r"^clover_agent=.*\n", "", config.read_text(), flags=re.M))
     LOG.write_text("")
     run(client, "maurice", "client", env={"MOCK_ACTION": "approve_existing"})
     assert "PROVIDER=claude" in LOG.read_text()

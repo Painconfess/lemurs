@@ -2,7 +2,7 @@
 
 Lemurs is a Bash CLI for collaborative planning and isolated coding-agent execution. It wraps the installed Codex or Claude Code CLI; it does not use provider APIs.
 
-Maurice runs structured planning meetings inside a Git repository. Every task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. After Mort reports success, independent Julien (correctness and acceptance) and Clover (agreed conventions and readability) review schema-5 tasks and the full goal before completion. Julien can return work to Mort or request a narrow Maurice plan revision. Clover uses the Julien provider configuration. Plans and retained reports live in the gitignored `.lemurs/` directory.
+Maurice runs structured planning meetings inside a Git repository. Every task records a concrete implementation approach as well as its objective, completion condition, and verification. Mort executes every remaining task in order by default, opening a fresh coding-agent session and recording a separate result for each task. After Mort reports success, independent Julien (correctness and acceptance) and Clover (agreed conventions and readability) review schema-5 tasks and the full goal before completion. Julien can return work to Mort or request a narrow Maurice plan revision. Clover uses its own provider, model, and reasoning-effort configuration. Plans and retained reports live in the gitignored `.lemurs/` directory.
 
 After a plan completes, `lemurs maurice PLAN --retro` runs an evidence-led review of whether the goal was actually achieved. The completed plan stays immutable regardless of the verdict.
 
@@ -57,11 +57,12 @@ lemurs init --mort-model default --mort-reasoning-effort default
 lemurs config set mort-agent codex
 lemurs config set maurice-agent claude
 lemurs config set julien-agent claude
+lemurs config set clover-agent claude
 lemurs maurice --new email-registration
 lemurs mort email-registration
 ```
 
-`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. It creates empty mode-`600` `.lemurs/instructions.md` and `.lemurs/knowledge.md` files when absent and never replaces either existing file. Providers are required configuration rather than `init` or command options: `mort_agent`, `maurice_agent`, and `julien_agent` each accept `codex` or `claude`. Init retains existing project values, copies available global values into the project, and finishes successfully while reporting any missing roles as `unconfigured`; it never detects a provider or borrows another role's value.
+`init` is idempotent and adds `/.lemurs/` to the repository root `.gitignore`. It creates empty mode-`600` `.lemurs/instructions.md` and `.lemurs/knowledge.md` files when absent and never replaces either existing file. Providers are required configuration rather than `init` or command options: `mort_agent`, `maurice_agent`, `julien_agent`, and `clover_agent` each accept `codex` or `claude`. Init retains existing project values, copies available global values into the project, and finishes successfully while reporting any missing roles as `unconfigured`; it never detects a provider or borrows another role's value.
 
 Mort defaults directly to autonomous execution; use `lemurs mort PLAN --interactive` for an interactive run. Legacy project/global `mort_mode` entries are ignored without rewriting configuration files. `mort_mode`/`mort-mode` configuration commands and `init --mort-mode` are no longer supported.
 
@@ -155,7 +156,7 @@ lemurs retro --resume 20260923T120000Z-a1b2c3d4
 Mort opens with execution friction, Julien challenges evidence and verification and owns
 correctness and acceptance, Clover examines agreed conventions, readability, maintainability,
 and review friction, and Maurice synthesizes and facilitates. Each uses its configured provider,
-model, and reasoning effort; Clover inherits Julien's configuration. Each runs in a fresh session
+model, and reasoning effort, including Clover. Each runs in a fresh session
 with the saved discussion. Ordinary messages address Maurice; `@mort`, `@julien`, `@clover`,
 `@maurice`, and `@all` address specific participants. Opening and `@all` turns run
 Mort → Julien → Clover → Maurice, sharing each preceding reply. `/retry` continues an unfinished
@@ -243,9 +244,10 @@ Provider selection is configuration-only and role-specific:
 lemurs config set mort-agent codex
 lemurs config set maurice-agent claude
 lemurs config set julien-agent claude
+lemurs config set clover-agent claude
 ```
 
-The underscore aliases `mort_agent`, `maurice_agent`, and `julien_agent` are equivalent. Each provider resolves project configuration, then global configuration, and is otherwise unconfigured. Mort requires `mort_agent` and `julien_agent`; `maurice_agent` is required only when Julien requests replanning. Direct Maurice planning, retrospective, and follow-up work requires `maurice_agent`. There is no provider detection, cross-role fallback, or provider invocation flag. The removed `agent` key and `--agent` options fail with migration guidance. Existing `agent=...` lines are ignored and left untouched.
+The underscore aliases `mort_agent`, `maurice_agent`, `julien_agent`, and `clover_agent` are equivalent. Each provider resolves project configuration, then global configuration, and is otherwise unconfigured. Mort requires `mort_agent`, `julien_agent`, and `clover_agent`; `maurice_agent` is required only when Julien requests replanning. Direct Maurice planning, retrospective, and follow-up work requires `maurice_agent`. There is no provider detection, cross-role fallback, or provider invocation flag. The removed `agent` key and `--agent` options fail with migration guidance. Existing `agent=...` lines are ignored and left untouched.
 
 Mode, model, and reasoning settings continue to use invocation option, project configuration, global configuration, then their applicable built-in or provider-aware default.
 
@@ -281,7 +283,7 @@ lemurs config set mort-reasoning-effort default
 lemurs mort email-registration --reasoning-effort default
 ```
 
-Maurice and Julien have equivalent per-role model and reasoning-effort settings:
+Maurice, Julien, and Clover have equivalent per-role model and reasoning-effort settings:
 
 ```bash
 lemurs config set maurice-model default
@@ -290,7 +292,22 @@ lemurs config set julien-model default
 lemurs config set julien-reasoning-effort high
 ```
 
-`lemurs maurice --model` and `--reasoning-effort` override Maurice for one interactive meeting. `lemurs mort --model` and `--reasoning-effort` override Mort only. Internally, review-driven replanning uses Maurice's configured model and effort, while every Julien review uses Julien's configured model and effort. Each role resolves its model-default reasoning against its own provider and preserves that provider's argument syntax.
+Existing projects must configure Clover explicitly; there is no fallback to Julien.
+For example, to retain a Claude Opus selection:
+
+```bash
+lemurs config set clover-agent claude
+lemurs config set clover-model claude-opus-5-5
+lemurs config set clover-reasoning-effort medium
+```
+
+These are examples, not built-in defaults. Clover's model and effort default to
+`default`. `lemurs init --clover-model MODEL --clover-reasoning-effort EFFORT`
+sets those project values. Configuration changes affect subsequent sessions;
+retained reviewer reports and reused approvals keep their original settings.
+Combined review summaries reference those individual reports.
+
+`lemurs maurice --model` and `--reasoning-effort` override Maurice for one interactive meeting. `lemurs mort --model` and `--reasoning-effort` override Mort only. Internally, review-driven replanning uses Maurice's configured model and effort, while each Julien or Clover review uses that reviewer's configured model and effort. Each role resolves its model-default reasoning against its own provider and preserves that provider's argument syntax.
 
 All Codex launches use workspace-write and network access. Autonomous Mort, Maurice replanning, and every Julien review use `--approve-for-me` with `approval_policy=on-request`, so native automatic review can evaluate escalation requests. That flag selects workspace-write itself and must not be combined with `--sandbox`. Interactive Codex sessions retain the provider's configured approval policy. See [Codex automatic review](https://learn.chatgpt.com/docs/sandboxing/auto-review).
 
@@ -311,6 +328,7 @@ lemurs config set mort-reasoning-effort high
 lemurs config set maurice-agent claude
 lemurs config set maurice-model sonnet
 lemurs config set julien-agent claude
+lemurs config set clover-agent claude
 lemurs config set julien-model opus
 ```
 
