@@ -498,13 +498,9 @@ integer range; the count must be positive and the index smaller than the count.
 
 For repository changes, push a descriptive feature branch and open a pull request against `master`. Its six CI shards provide full-suite verification; wait for that exact PR's checks before merging. Do not manually dispatch the full suite for this workflow.
 
-Keep local checks focused unless GitHub explicitly reports that its Actions minute quota is exhausted. In that case, run the full suite locally on the clean, exact PR head commit:
+Keep local checks focused. If GitHub explicitly reports that jobs could not start because of exhausted Actions minutes, failed account payments, or a billing/spending limit, record the evidence, exact PR head SHA, and passing focused local check commands and results in the PR. No local full-suite run is required for this billing-blocked exception. Ordinary test failures and other CI errors do not qualify.
 
-```bash
-env -u TEST_FILTER -u TEST_SHARD_INDEX -u TEST_SHARD_COUNT bash tests/run.sh
-```
-
-Record the quota evidence, tested commit SHA, command, and result in the PR. Rerun the full suite after subsequent changes. A passing local fallback permits merging when no other checks fail and branch protection allows it; report any protection blocker without bypassing it. Ordinary test failures and other CI errors do not qualify. State whether full-suite verification came from CI or the local quota fallback.
+When this exception applies and no other checks fail, merge the PR without waiting for user confirmation, delete its feature branch locally and remotely, switch to `master`, and run `git pull --ff-only`. Do not leave the PR open solely because of the billing block. Respect branch protection and report any protection blocker without bypassing it. State that only focused local checks passed; claim full-suite verification only when a full suite actually passed, identifying the run.
 
 ### Shared engineering methodology
 
