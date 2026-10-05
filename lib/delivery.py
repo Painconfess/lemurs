@@ -1220,7 +1220,7 @@ def feedback_meeting_context(root, plan):
 
 
 
-def classification(root, plan, path):
+def classification_value(root, plan, path):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
     require(round['plan'] == plan.name and round['status'] == 'planning', 'unexpected correction round')
@@ -1229,26 +1229,32 @@ def classification(root, plan, path):
     ids = {item['id'] for item in round['feedback']}
     require(isinstance(value['actionable'], list) and isinstance(value['ignored'], list) and isinstance(value['lessons'], list), 'classification fields must be lists')
     classified = value['actionable'] + value['ignored']
-    require(len(classified) == len(ids) and set(classified) == ids, 'classify every submitted comment exactly once')
+    require(all(isinstance(item, str) for item in classified) and len(classified) == len(ids) and set(classified) == ids, 'classify every submitted comment exactly once')
     for lesson in value['lessons']:
-        require(set(lesson) == {'kind', 'text', 'sources', 'evidence'}, 'invalid lesson fields')
+        require(isinstance(lesson, dict) and set(lesson) == {'kind', 'text', 'sources', 'evidence'}, 'invalid lesson fields')
         require(lesson['kind'] in ('convention', 'verification', 'fact') and isinstance(lesson['text'], str) and lesson['text'].strip(), 'invalid lesson')
-        require(isinstance(lesson['sources'], list) and lesson['sources'] and set(lesson['sources']) <= ids and isinstance(lesson['evidence'], str) and lesson['evidence'].strip(), 'lessons need source comments and evidence')
+        require(isinstance(lesson['sources'], list) and lesson['sources'] and all(isinstance(item, str) for item in lesson['sources']) and set(lesson['sources']) <= ids and isinstance(lesson['evidence'], str) and lesson['evidence'].strip(), 'lessons need source comments and evidence')
+    return value
+
+
+def classification(root, plan, path):
+    value = classification_value(root, plan, path)
     save(root, plan / 'classification.json', {'format': FORMAT, **value})
     return 'proposed' if value['actionable'] or value['lessons'] else 'none'
 
 
-def feedback_validate(root, plan):
+def feedback_validate(root, plan, value=None):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
-    value = load(root, plan / 'classification.json')
+    if value is None:
+        value = load(root, plan / 'classification.json')
     candidate = plan / 'feedback-candidate/revision.md'
     outline = groups(root, candidate)
     text = read(root, candidate).decode()
     require(re.search(r'^lemurs: (.+)$', text, re.M)[1] == re.search(r'^lemurs: (.+)$', read(root, parent / 'plan.md').decode(), re.M)[1], 'feedback must preserve parent schema')
-    tdd_tasks(root, candidate)
+    tasks = tdd_tasks(root, candidate)
     require(not re.search(r'^## Open Questions\s*$', text, re.M), 'unresolved Open Questions require another feedback meeting')
-    covered = re.findall(r'^- Feedback: (.+)$', text, re.M)
+    covered = [link for task in tasks.values() for link in re.findall(r'^- Feedback: (.+)$', task['body'], re.M)]
     covered = set(' '.join(covered).split())
     require(set(value['actionable']) <= covered <= {item['id'] for item in round['feedback']}, 'each actionable comment must be linked to a corrective task')
     before = read(root, plan / 'plan.md').decode()
@@ -1647,6 +1653,9 @@ def main():
         print(feedback_meeting_context(root, plan))
     elif command == "feedback-classify":
         print(classification(root, plan, *args))
+    elif command == "feedback-preflight":
+        value = classification_value(root, plan, plan / 'feedback-candidate/classification.json')
+        feedback_validate(root, plan, value)
     elif command == "feedback-validate":
         feedback_validate(root, plan)
     elif command == "feedback-approve":

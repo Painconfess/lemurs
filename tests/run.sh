@@ -374,6 +374,35 @@ fi
 
 if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
   mock_pause feedback
+  if [ -n "${MOCK_FEEDBACK_BIN:-}" ]; then
+    python3 -B - "$MOCK_FEEDBACK_LIB" "$MOCK_FEEDBACK_PEER" <<'PYINCOMING' || exit 97
+import os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import coordination as c
+root, peer = pathlib.Path.cwd(), pathlib.Path(sys.argv[2])
+name = os.environ['LEMURS_MESSAGE_PLAN']
+assert os.environ['LEMURS_MESSAGE_ROLE'] == 'maurice'
+record = c.new_record(peer, 'peer', 'maurice', root, name, 'maurice', 'Feedback context', 'Preserve the approved scope.', [])
+c.publish_record(peer, record)
+PYINCOMING
+    "$MOCK_FEEDBACK_BIN" messages inbox "$LEMURS_MESSAGE_PLAN" maurice >/dev/null || exit 97
+    case "${MOCK_FEEDBACK_DEFECT:-}" in
+      mailbox-edit) chmod u+w .lemurs/messages/outbox/*.md; printf tampered >>.lemurs/messages/outbox/*.md ;;
+      mailbox-delete) rm -f .lemurs/messages/outbox/*.md ;;
+      mailbox-forge)
+        python3 -B - "$MOCK_FEEDBACK_LIB" <<'PYFORGE' || exit 97
+import os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import coordination as c
+root = pathlib.Path.cwd()
+directory = root / '.lemurs/plans' / os.environ['LEMURS_MESSAGE_PLAN'] / 'messages'
+record = c.message(root, next(directory.glob('*.md')))
+record['body'] = 'Fabricated evidence'
+c.atomic(root, directory / (c.digest(c.canonical(record).encode()) + '.md'), c.encoded(record), True)
+PYFORGE
+        ;;
+    esac
+  fi
   candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Plan candidate: //p')
   classification=$(printf '%s\n' "$prompt" | sed -n 's/^Classification candidate: //p')
   python3 - "$candidate" "$classification" <<'PYFEEDBACK'
@@ -403,6 +432,7 @@ PYFEEDBACK
       questions) printf '\n## Open Questions\n- Which behavior?\n' >>"$candidate" ;;
       source) printf '%s\n' 'unauthorized' >>feature.txt ;;
       control) printf '%s\n' 'unauthorized' >>.lemurs/plans/feature/plan.md ;;
+      mailbox) printf 'fabricated' >".lemurs/plans/$LEMURS_MESSAGE_PLAN/messages/fake.md" ;;
       guidance) printf '%s\n' 'unauthorized' >>.lemurs/instructions.md ;;
     esac
     printf 'LEMURS_CORRECTIONS: escalate\nLEMURS_DETAILS: misleading terminal output\n'
@@ -1772,7 +1802,7 @@ test_command_specific_help() {
     case "$help_command" in
       validate-plan)
         help_purpose="Check a plan candidate before approval without changing repository state."
-        help_usage="lemurs validate-plan PLAN [--revision]"
+        help_usage="lemurs validate-plan PLAN [--revision | --feedback]"
         ;;
       init)
         help_purpose="Initialize Lemurs in a Git repository."
@@ -7637,13 +7667,26 @@ test_interactive_feedback() (
     for arguments in '--interactive' '--handoff --interactive' '--fix --interactive'; do
       if output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest $arguments </dev/null 2>&1); then fail "invalid nonterminal command accepted: $arguments"; return 1; fi
     done
+    export MOCK_FEEDBACK_BIN="$LEMURS" MOCK_FEEDBACK_LIB="$PROJECT_DIR/lib" MOCK_FEEDBACK_PEER="$TEST_HOME/peer"
+    python3 -B - "$PROJECT_DIR/lib" "$MOCK_FEEDBACK_PEER" <<'PYIDENTITY' || return 1
+import pathlib, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import coordination as c
+root, peer = pathlib.Path.cwd(), pathlib.Path(sys.argv[2])
+subprocess.run(['git', 'init', '-q', str(peer)], check=True)
+text = (root / '.lemurs/plans/feature/plan.md').read_text().replace('name: feature', 'name: peer')
+c.atomic(peer, '.lemurs/plans/peer/plan.md', text.encode())
+c.connect(root, 'peer', peer, 'local')
+c.publish_record(root, c.new_record(root, 'feature', 'maurice', peer, 'peer', 'maurice', 'Baseline', 'Protected message.', []))
+PYIDENTITY
     cp -R .lemurs "$TEST_HOME/baseline"
     cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
-    for scenario in no eof yes reopen failure interrupt escalate none malformed symlink questions source control guidance; do
+    for scenario in no eof yes reopen autonomous failure interrupt escalate none malformed symlink questions source control guidance mailbox mailbox-edit mailbox-delete mailbox-forge; do
       # Restore only this disposable fixture between independent conversations.
       rm -rf .lemurs
       cp -R "$TEST_HOME/baseline" .lemurs
       cp "$TEST_HOME/github-baseline" "$TEST_HOME/mock-github.json"
+      rm -rf "$MOCK_FEEDBACK_PEER/.lemurs/messages"
       git reset --hard -q "$feedback_head" || return 1
       git update-ref -d refs/lemurs/delivery/feature/feature-fix-001 || return 1
       git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$feedback_branch" "$feedback_head" || return 1
@@ -7663,12 +7706,18 @@ PYCOMMENT
         failure) provider_exit=1 ;;
         interrupt) defect=signal ;;
         escalate) outcome=escalate ;;
-        malformed|symlink|questions|source|control|guidance) defect=$scenario ;;
+        malformed|symlink|questions|source|control|guidance|mailbox|mailbox-edit|mailbox-delete|mailbox-forge) defect=$scenario ;;
       esac
       git switch -q master || return 1
       status=0
-      output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
+      if [ "$scenario" = autonomous ]; then
+        output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr --latest --fix 2>&1) || status=$?
+      else
+        output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
+      fi
       assert_equals "$(git branch --show-current)" "$feedback_branch" || return 1
+      assert_contains "$MOCK_LOG" "validate-plan feature-fix-001 --feedback" || return 1
+      [ -n "$(find .lemurs/plans/feature-fix-001/messages -name '*.md' -print)" ] || return 1
       [ ! -e .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || { fail "meeting leaked locks: $scenario"; return 1; }
       case "$scenario" in
         no|eof|reopen)
@@ -7684,10 +7733,10 @@ PYCOMMENT
             assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
             assert_contains "$MOCK_LOG" 'User agreed: preserve the feature contract.' || return 1
           fi ;;
-        yes|none)
+        yes|none|autonomous)
           [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
           assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
-          if [ "$scenario" = yes ]; then
+          if [ "$scenario" != none ]; then
             assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
           else
             assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
@@ -7696,6 +7745,9 @@ PYCOMMENT
           [ "$status" -ne 0 ] || { fail "$scenario unexpectedly succeeded: $output"; return 1; }
           [ "$scenario" != interrupt ] || assert_equals "$status" 130 || return 1
           assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          case "$scenario" in
+            mailbox*) assert_output_contains "$output" 'feedback planning changed protected mailbox evidence' || return 1 ;;
+          esac
           case "$output" in *'Continue autonomously'*) fail "$scenario offered continuation"; return 1 ;; esac
           if [ "$scenario" = escalate ] || [ "$scenario" = failure ]; then
             : >"$MOCK_LOG"
@@ -8184,6 +8236,7 @@ run_test "preparation history review may adjust titles" test_preparation_recover
 run_test "preparation environment escalation retains evidence" test_preparation_recovery escalate
 run_test "preparation grouping code defects use reviewed corrections" test_preparation_recovery blocked
 run_test "interactive feedback meetings and autonomous resume" test_interactive_feedback
+run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py" --preflight
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "schema-5 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery

@@ -217,13 +217,14 @@ help_validate_plan() {
 Check a plan candidate before approval without changing repository state.
 
 Usage:
-  lemurs validate-plan PLAN [--revision]
+  lemurs validate-plan PLAN [--revision | --feedback]
 
 Arguments:
   PLAN          Existing plan name.
 
 Options:
   --revision    Select revision.md explicitly (no fallback).
+  --feedback    Check feedback-candidate/revision.md and its classification in delivery context.
   -h, --help    Show this help.
 
 Accepted values and defaults:
@@ -2117,7 +2118,9 @@ cmd_validate_plan() (
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --help|-h) help_validate_plan; return ;;
-      --revision) [ "$selected" = plan.md ] || die "--revision specified twice"; selected=revision.md ;;
+      --revision|--feedback)
+        [ "$selected" = plan.md ] || die "candidate selectors cannot be combined or repeated"
+        if [ "$1" = --feedback ]; then selected=feedback-candidate/revision.md; else selected=revision.md; fi ;;
       --*) die "unknown validate-plan option: $1" ;;
       *) [ -z "$name" ] || die "only one plan may be selected"; name=$1 ;;
     esac
@@ -2129,7 +2132,13 @@ cmd_validate_plan() (
   for component in "$ROOT/.lemurs" "$ROOT/.lemurs/plans" "$ROOT/.lemurs/plans/$name" "$path"; do
     [ ! -L "$component" ] || die "symlinked plan storage is not supported: $component"
   done
+  [ ! -L "${path%/*}" ] || die "symlinked plan storage is not supported: ${path%/*}"
   [ -f "$path" ] || die "missing candidate: $path"
+  if [ "$selected" = feedback-candidate/revision.md ]; then
+    validate_feedback_candidate "$name" || return 1
+    say "Plan validation passed: $name/$selected (schema 5). No approval or activation performed."
+    return
+  fi
   validate_plan_schema "$path" "plan validation" || return 1
   coordination supported-sources "$name" "$path" || return 1
   if [ "$selected" = revision.md ]; then
@@ -2155,10 +2164,24 @@ cmd_validate_plan() (
   say "Plan validation passed: $name/$selected (schema 5). No approval or activation performed."
 )
 
+# Validate against the real delivery context without persisting classification.
+validate_feedback_candidate() (
+  local name=$1 path="$ROOT/.lemurs/plans/$1/feedback-candidate/revision.md"
+  delivery feedback-preflight "$name" || return 1
+  validate_plan_schema "$path" "feedback validation" || return 1
+  coordination supported-sources "$name" "$path" || return 1
+  validate_created_unchanged "$path" "$(frontmatter_value "$ROOT/.lemurs/plans/$name/plan.md" created)" || return 1
+  validate_draft_identity "$path" "$name" || return 1
+  validate_active_plan "$path" "$name" 1
+)
+
 append_plan_preflight_prompt() {
   local name=$1 candidate_file=$2 command
   printf -v command '%q validate-plan %q' "$SCRIPT_DIR/$(basename -- "$0")" "$name"
-  [ "${candidate_file##*/}" != revision.md ] || command="$command --revision"
+  case "$candidate_file" in
+    */feedback-candidate/revision.md) command="$command --feedback" ;;
+    */revision.md) command="$command --revision" ;;
+  esac
   PROMPT="$PROMPT
 
 --- Candidate preflight ---
@@ -6903,6 +6926,11 @@ Write the two result fields above to this exact result file: $candidate/result.t
 Write the meeting summary and decisions to: $candidate/summary.md
 Terminal output is not a result."
     fi
+    append_plan_preflight_prompt "$mort_plan" "$candidate/revision.md"
+    append_coordination_prompt "$mort_plan" maurice
+    if [ -n "$COORDINATION_PLAN" ]; then
+      coordination snapshot "$COORDINATION_PLAN" >"$captures/mailbox-before" || return 1
+    fi
     capture_tracked_worktree_state "$captures/source-before" || return 1
     git -C "$ROOT" show-ref >"$captures/refs-before" || return 1
     capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
@@ -6921,6 +6949,9 @@ Terminal output is not a result."
     fi
     cksum "$ROOT/.lemurs/instructions.md" "$ROOT/.lemurs/knowledge.md" >"$captures/guidance-after" || return 1
     cmp -s "$captures/guidance-before" "$captures/guidance-after" || die "feedback planning changed protected guidance; inspect $captures"
+    if [ -n "$COORDINATION_PLAN" ]; then
+      coordination audit "$COORDINATION_PLAN" "$captures/mailbox-before" || die "feedback planning changed protected mailbox evidence; inspect $captures"
+    fi
     capture_tracked_worktree_state "$captures/source-after" || return 1
     git -C "$ROOT" show-ref >"$captures/refs-after" || return 1
     capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
@@ -6954,11 +6985,8 @@ Terminal output is not a result."
       details=$(parse_result_field "$candidate/result.txt" LEMURS_DETAILS:)
     fi
     if [ "$planner_status" -eq 0 ] && [ -n "$details" ] &&
-       action=$(delivery feedback-classify "$mort_plan" "$candidate/classification.json") && [ "$action" = "$result" ] &&
-       validate_created_unchanged "$candidate/revision.md" "$(frontmatter_value "$plan_file" created)" &&
-       validate_draft_identity "$candidate/revision.md" "$mort_plan" &&
-       (validate_active_plan "$candidate/revision.md" "$mort_plan" 1) &&
-       delivery feedback-validate "$mort_plan"; then
+       validate_feedback_candidate "$mort_plan" &&
+       action=$(delivery feedback-classify "$mort_plan" "$candidate/classification.json") && [ "$action" = "$result" ]; then
       delivery feedback-meeting-ready "$mort_plan" "$result" "$details" || return 1
       if [ "$interactive" -eq 1 ]; then
         if ! confirm "Continue autonomously with review, implementation, and publishing corrections?"; then
