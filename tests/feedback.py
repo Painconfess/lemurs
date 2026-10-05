@@ -160,6 +160,7 @@ Keep the feature readable.
     child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
     assert 'task_complexity:' not in (child / 'plan.md').read_text()
     assert 'lemurs: 5' in (child / 'plan.md').read_text()
+    assert d.groups(root, child / 'plan.md')[0]['title'] == 'Describe this group’s requested fixes'
     assert d.feedback_begin(root, plan) == child.name
     d.feedback_meeting(root, child, 'start')
     old_child = child
@@ -173,7 +174,7 @@ Keep the feature readable.
     assert d.classification(root, child, candidate) == 'proposed'
     rejected(lambda: d.classification(root, child, child / 'feedback.json'), 'invalid feedback classification')
     revision = child / 'feedback-candidate/revision.md'
-    revision.write_text(revision.read_text() + '\n- Feedback: 1:comment:6\n')
+    revision.write_text(revision.read_text().replace('Describe this group’s requested fixes', 'Clarify feature behavior') + '\n- Feedback: 1:comment:6\n')
     if '--preflight' in sys.argv:
         binary = Path(__file__).resolve().parents[1] / 'bin/lemurs'
         subprocess.run([str(binary), 'init'], cwd=root, check=True, capture_output=True)
@@ -318,6 +319,9 @@ Keep the feature readable.
     assert d.feedback_begin(root, plan) == child.name
     assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'active'
     assert (plan / 'plan.md').read_text() == original
+    assert d.groups(root, child / 'plan.md')[0]['title'] == 'Clarify feature behavior'
+    assert d.groups(root, child / 'plan.md')[0]['id'] == state['groups'][0]['id']
+    assert d.delivery_state(root, plan)[1]['groups'][0]['title'] == 'Feature'
     approval = approve(child)
     owner = str(os.getpid())
     d.atomic(root, '.lemurs/.knowledge.lock/pid', (owner + '\n').encode())
