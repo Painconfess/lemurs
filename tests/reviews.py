@@ -94,6 +94,18 @@ with tempfile.TemporaryDirectory() as temporary:
     knowledge.write_text('new legacy context')
     assert d.approval_begin(root, plan, 'task', 'T001', 'ready') != value['snapshot']
     assert not d.load(root, plan / 'approval.json')['reports']
+    # A resumed handoff must not expose a stale Julien report as current evidence.
+    for changed in (source, root / '.lemurs/instructions.md', None):
+        current = d.approval_begin(root, plan, 'task', 'T001', 'ready')
+        d.approval_record(root, plan, 'julien', str(plan / 'julien.md'), current, 'ready')
+        if changed:
+            before = changed.read_bytes()
+            changed.write_bytes(before + b'changed')
+        evidence = 'changed prerequisite' if changed is None else 'ready'
+        assert d.approval_begin(root, plan, 'task', 'T001', evidence) != current
+        assert not d.approval_report(root, plan, 'julien')
+        if changed:
+            changed.write_bytes(before)
     # Final review survives publication before acceptance and repeated updates afterwards.
     final = d.approval_begin(root, plan, 'final', 'goal', '')
     for reviewer in d.REVIEWERS:
