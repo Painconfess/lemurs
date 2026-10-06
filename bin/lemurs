@@ -6981,6 +6981,10 @@ run_feedback_plan() {
     die "Unresolved feedback meeting; use --fix --interactive or submit new GitHub clarification."
   fi
   while [ "$attempt" -le "$mort_max_retries" ]; do
+    if [ -n "$(delivery correction-field "$mort_plan" guidance)" ]; then
+      attempt=$(delivery guidance-attempt "$mort_plan" "$mort_max_retries" planning) || return 1
+      attempt=$((attempt - 1))
+    fi
     if [ "$interactive" -eq 1 ]; then
       meeting_evidence=$(delivery feedback-meeting "$mort_plan" start) || return 1
       rm -f "$candidate/result.txt" "$candidate/summary.md"
@@ -7108,6 +7112,7 @@ Terminal output is not a result."
 
 fix_delivery() {
   local child parent_plan=$mort_plan
+  local mort_plan=$mort_plan plan_dir=$plan_dir plan_file=$plan_file DELIVERY_PARENT_DIR=${DELIVERY_PARENT_DIR:-}
   child=$(delivery feedback-begin "$mort_plan" "${PR_INTERACTIVE:-0}") || return 1
   if [ -z "$child" ]; then
     run_lifecycle "No new actionable feedback: no submitted comments need processing."
@@ -7193,8 +7198,91 @@ finish_delivery_publication() {
   fi
 }
 
+revalidate_delivery_guidance() {
+  local parent selected before_tree before_head next findings
+  local mort_plan=$mort_plan plan_dir=$plan_dir plan_file=$plan_file DELIVERY_PARENT_DIR=${DELIVERY_PARENT_DIR:-}
+  local TASK_ID="" TASK_TITLE="Goal acceptance" GUIDANCE_REVALIDATION=1
+  parent=$(delivery parent "$mort_plan") || return 1
+  before_tree=$(delivery field "$mort_plan" accepted tree) || return 1
+  before_head=$(delivery field "$mort_plan" prs draft headRefOid) || return 1
+  if [ "$before_head" != null ]; then
+    before_tree=$(git -C "$ROOT" rev-parse "$before_head^{tree}") || return 1
+  fi
+  while :; do
+    TASK_ID=""
+    selected=$(delivery guidance-begin "$mort_plan") || return 1
+    case "$selected" in
+      current) return 0 ;;
+      correction)
+        [ "$(delivery field "$mort_plan" guidance_revalidation status)" = correction ] || return 0 ;;
+    esac
+    if [ "$selected" != correction ]; then
+      mort_plan=${selected#*:}
+      plan_dir="$ROOT/.lemurs/plans/$mort_plan"
+      plan_file="$plan_dir/plan.md"
+      acquire_plan_lock "$mort_plan"
+      DELIVERY_PARENT_DIR=""
+      [ "$mort_plan" = "$parent" ] || DELIVERY_PARENT_DIR="$ROOT/.lemurs/plans/$parent"
+      tdd_session recover
+      if [ "${selected%%:*}" = revision ]; then
+        REVIEW_RESULT=replan
+      else
+        review_attempt=$(delivery guidance-attempt "$mort_plan" "$mort_max_retries") || return 1
+        review_attempt_total=$((mort_max_retries + 1))
+        run_lifecycle ".lemurs/instructions.md changed; Julien and Clover are revalidating $mort_plan."
+        run_code_reviews final || return "$?"
+      fi
+    else
+      REVIEW_RESULT=replan
+    fi
+    case "$REVIEW_RESULT" in
+      approve)
+        delivery guidance-accept "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || return 1
+        run_lifecycle "Guidance approval renewed; delivery progress and source history retained."
+        return 0 ;;
+      revise|replan)
+        next=$selected
+        if [ "$selected" != correction ] && [ "${selected%%:*}" != revision ]; then
+          next=$(delivery guidance-findings "$mort_plan") || return 1
+        fi
+        GUIDANCE_REVALIDATION=0
+        if [ "${next%%:*}" = revision ]; then
+          findings=$(delivery field "$mort_plan" guidance_revalidation findings path) || return 1
+          run_lifecycle "Guidance findings retained: $findings; extending the unpublished correction through reviewed replanning."
+          mort_retry_count=$(delivery tdd-budget "$mort_plan" goal get "$mort_max_retries") || return 1
+          mort_follow_replan "$findings" 'Reassess the retained Julien and Clover findings against current instructions; preserve completed tasks and scope.' || return 1
+          cmd_mort "$mort_plan" --autonomous || return "$?"
+        else
+          run_lifecycle "Guidance findings retained: .lemurs/plans/$(delivery field "$mort_plan" guidance_revalidation round)/feedback.json; resuming reviewed corrections."
+          mort_plan=$parent
+          plan_dir="$ROOT/.lemurs/plans/$parent"
+          plan_file="$plan_dir/plan.md"
+          fix_delivery || return "$?"
+        fi
+        acquire_lock "$ROOT/.lemurs/.lock"
+        acquire_plan_lock "$parent"
+        if [ "$(delivery field "$parent" stage)" = corrections ]; then return 2; fi
+        if [ "${DELIVERY_ACTION:-}" = handoff ] && [ "$(delivery field "$parent" accepted tree)" != "$before_tree" ]; then
+          run_lifecycle "Guidance corrections changed the author draft; review it and run pr $parent --handoff again."
+          return 2
+        fi
+        GUIDANCE_REVALIDATION=1 ;;
+      retry) run_lifecycle "Guidance review interrupted or incomplete; retained approvals will be reused." ;;
+      *)
+        delivery blocker "$mort_plan" "Guidance revalidation: $REVIEW_FEEDBACK $REVIEW_USER_DECISION; retained reports: $REVIEW_EVIDENCE" || return 1
+        return 1 ;;
+    esac
+  done
+}
+
 finish_delivery() {
   local stage published prepared preparation_feedback attempt=0 delivery_role=draft
+  if [ "$(delivery field "$mort_plan" accepted)" != null ] && [ "$(delivery field "$mort_plan" stage)" != no-changes ]; then
+    local guidance_status=0
+    revalidate_delivery_guidance || guidance_status=$?
+    [ "$guidance_status" -ne 2 ] || return 0
+    [ "$guidance_status" -eq 0 ] || return "$guidance_status"
+  fi
   if [ -f "$plan_dir/delivery-link.json" ]; then
     if [ "$(delivery correction-field "$mort_plan" status)" != completed ]; then
       delivery_role=$(delivery correction-field "$mort_plan" role) || return 1
@@ -7250,7 +7338,7 @@ finish_delivery() {
     return
   fi
   published=$(delivery field "$mort_plan" prs "$delivery_role" url) || return 1
-  if [ "$published" != null ]; then
+  if [ "$published" != null ] && { [ "$(delivery field "$mort_plan" preparation)" = null ] || [ "$(delivery field "$mort_plan" preparation review path)" != null ]; }; then
     if [ "$delivery_role" = colleague ]; then
       finish_delivery_publication
     else
@@ -7571,6 +7659,12 @@ $(plan_review_evidence "$plan_dir")"
   esac
   if [ "$REVIEWER_ID" = clover ] && [ "$review_kind" != history ]; then
     review_instruction="Review agreed conventions and concrete readability problems only. Blocking findings must cite the applicable rule or explain the reading difficulty and required correction. Personal preferences and architectural suggestions are advisory. Do not duplicate correctness review."
+  fi
+  if [ "${GUIDANCE_REVALIDATION:-0}" -eq 1 ]; then
+    review_instruction="$review_instruction Shared .lemurs/instructions.md changed after the recorded approval. Reassess the entire delivered feature against the current instructions, preserving approved scope and completed tasks. Prior approval is historical evidence only. Escalate conflicting instructions, scope expansion, or required user decisions."
+    review_evidence_block="$review_evidence_block
+--- Complete delivery diff against the pinned base ---
+$(git -C "$ROOT" diff --no-ext-diff "$(delivery field "$mort_plan" start)" HEAD)"
   fi
   PROMPT="$PROMPT
 

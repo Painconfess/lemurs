@@ -53,6 +53,8 @@ elif args[:2] == ['pr', 'create']:
               'isDraft': True, 'state': 'OPEN', 'body': Path(option('--body-file')).read_text(), 'statusCheckRollup': []}
     if os.environ.get('MOCK_GH_CI_FAILURE') == '1':
         result['statusCheckRollup'] = [{'name': 'focused', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
+    elif os.environ.get('MOCK_GH_CI_SUCCESS') == '1':
+        result['statusCheckRollup'] = [{'name': 'focused', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]
     state['prs'].append(result)
     save()
     if os.environ.get('MOCK_GH_LOST_CREATE') == '1':
