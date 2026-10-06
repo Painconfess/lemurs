@@ -50,6 +50,30 @@ def check(directory):
                 paths.add((provider, marker))
         if role == 'mort' and '--- Interactive result file ---' not in prompt:
             paths.add((provider, 'autonomous Mort'))
+        assert 'Run task-relevant verification with the shared tooling access' not in prompt
+        if role in ('mort', 'julien'):
+            for text in ('inspect retained evidence and the intervening changes',
+                         'behavior, assertions, dependencies, relevant environment assumptions, and verification coverage',
+                         'a whitespace-only diff is not sufficient proof',
+                         'distinguish reused results from checks executed now',
+                         'Rerun affected checks when validity is uncertain or behavior changed',
+                         'Preserve explicit execution requirements',
+                         'mandatory independent RED CHECKOUT verification',
+                         'reusing test evidence never reuses an invalidated approval'):
+                assert text in prompt, (role, text)
+        if role == 'mort':
+            for text in ('complete task diff, including new files', 'formatting, naming, imports, unused fixtures, and scenario readability',
+                         'cheap convention checks before expensive verification', 'Record the checks performed in `LEMURS_VERIFICATION`'):
+                assert text in prompt, text
+        if role == 'julien':
+            assert 'Delegate ordinary formatting and readability judgments to Clover' in prompt
+            assert 'when they are explicit task deliverables' in prompt
+            assert 'run the specified checks in RED CHECKOUT' in prompt
+        if role == 'clover':
+            for text in ('Use Julien’s applicable behavioral verification', 'state the reason before the check',
+                         'retain it in `LEMURS_EVIDENCE`', 'supplied preparation evidence',
+                         'independent blocking judgments'):
+                assert text in prompt, text
         shared = '--- Lemurs shared engineering principles ---'
         assert prompt.count(shared) == 1, (provider, role, 'shared inclusion')
         assert prompt.count('# Shared engineering principles') == (0 if 'CUSTOM_PRINCIPLES' in prompt else 1)

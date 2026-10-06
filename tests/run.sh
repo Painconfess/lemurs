@@ -600,6 +600,9 @@ mock_review_output() {
 
 case "$prompt" in
   *"--- Clover "*" review ---"*)
+    if [ -n "${MOCK_REVIEW_HANDOFF_CHECK:-}" ]; then
+      printf '%s' "$prompt" | python3 -B "$MOCK_REVIEW_HANDOFF_CHECK" || exit 96
+    fi
     mock_pause clover-review
     [ -z "${MOCK_CLOVER_FILE:-}" ] || printf "mutation\n" >>"$MOCK_CLOVER_FILE"
     {
@@ -7586,16 +7589,22 @@ PYTDD
 
 test_schema5_approval_gate() (
   for scenario in "$@"; do
-    new_repo "schema5-$scenario"
+    new_repo "schema5-${HANDOFF_PROVIDER:+$HANDOFF_PROVIDER-}$scenario"
     cd "$TEST_REPO" || return 1
     init_repo || return 1
+    if [ -n "${HANDOFF_PROVIDER:-}" ]; then
+      HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$HANDOFF_PROVIDER" >/dev/null || return 1
+      HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$HANDOFF_PROVIDER" >/dev/null || return 1
+    fi
     prepare_commit_repo || return 1
     setup_delivery_remote || return 1
-    activate_plan "$scenario" || return 1
+    local task_count=1
+    if [ -n "${HANDOFF_PROVIDER:-}" ] && [ "$scenario" = approve ]; then task_count=2; fi
+    activate_plan "$scenario" "$task_count" || return 1
     : >"$MOCK_LOG"
     local output
     case "$scenario" in
-      interrupted)
+      interrupted|source-change|guidance-change)
         if output=$(env HOME="$TEST_HOME" MOCK_CLOVER_EXIT=130 MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" 2>&1); then
           fail 'interrupted review unexpectedly completed'; return 1
         fi
@@ -7604,7 +7613,7 @@ test_schema5_approval_gate() (
         retained=$(grep -l '^# Julien task review' "$TEST_REPO/.lemurs/plans/$scenario/reviews/"*.md)
         retained_hash=$(cksum "$retained")
         local context
-        context=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/interrupted/approval.json"))["knowledge"]["path"])')
+        context=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["knowledge"]["path"])' ".lemurs/plans/$scenario/approval.json")
         for publication in 1 2; do
           env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT="recovery-$publication" \
             "$LEMURS" maurice --new "publisher-$publication" >/dev/null || return 1
@@ -7613,11 +7622,28 @@ test_schema5_approval_gate() (
         HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
         HOME="$TEST_HOME" "$LEMURS" config set clover-model subsequent-clover >/dev/null || return 1
         HOME="$TEST_HOME" "$LEMURS" config set clover-reasoning-effort medium >/dev/null || return 1
+        case "$scenario" in
+          source-change) printf 'changed source\n' >>feature.txt ;;
+          guidance-change) printf 'Use descriptive names.\n' >>.lemurs/instructions.md ;;
+        esac
         : >"$MOCK_LOG"
+        if [ "$scenario" = source-change ]; then
+          if output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" 2>&1); then
+            fail 'unexplained source changes resumed review'; return 1
+          fi
+          assert_output_contains "$output" 'unexplained source changes block execution' || return 1
+          assert_not_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+          continue
+        fi
         output=$(HOME="$TEST_HOME" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
-        assert_output_contains "$output" 'Julien approval reused for T001:' || return 1
-        assert_not_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
-        assert_contains "$MOCK_LOG" "Repository knowledge file (read-only during this session): $context" || return 1
+        if [ "$scenario" = interrupted ]; then
+          assert_output_contains "$output" 'Julien approval reused for T001:' || return 1
+          assert_not_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+          assert_contains "$MOCK_LOG" "Repository knowledge file (read-only during this session): $context" || return 1
+        else
+          assert_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+          assert_not_contains "$MOCK_LOG" "Source: $retained" || return 1
+        fi
         assert_contains "$MOCK_LOG" 'recovery-2' || return 1
         assert_equals "$(cksum "$retained")" "$retained_hash" || return 1
         assert_output_contains "$output" 'Clover session started: claude (model: subsequent-clover, reasoning effort: medium)' || return 1
@@ -7653,6 +7679,13 @@ test_schema5_approval_gate() (
         ;;
     esac
   done
+)
+
+test_reviewer_evidence_handoff() (
+  export MOCK_REVIEW_HANDOFF_CHECK="$PROJECT_DIR/tests/reviewer_evidence.py"
+  export HANDOFF_PROVIDER=$1
+  test_schema5_approval_gate approve disagree replan interrupted source-change guidance-change || return 1
+  python3 -B "$MOCK_REVIEW_HANDOFF_CHECK" --restart "$LEMURS" || return 1
 )
 
 test_draft_delivery_recovery() (
@@ -8749,6 +8782,8 @@ run_test "schema-5 automatic draft recovers lost PR responses" test_draft_delive
 run_test "schema-5 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$LEMURS"
 run_test "schema-5 revision inputs checkpoint guards" python3 "$PROJECT_DIR/tests/revision_inputs.py"
 run_test "schema-5 revision inputs interactive recovery" test_revision_inputs_recovery
+run_test "reviewer evidence handoff codex" test_reviewer_evidence_handoff codex
+run_test "reviewer evidence handoff claude" test_reviewer_evidence_handoff claude
 run_test "schema-5 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
 run_test "schema-5 requires both reviewers and replans cannot approve code" test_schema5_approval_gate approve disagree replan
 run_test "schema-5 Mort preserves task recovery context across retries and resumes" test_schema5_mort_recovery_context
