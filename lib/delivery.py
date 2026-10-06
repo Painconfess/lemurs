@@ -62,12 +62,13 @@ def source_content(root):
     return contents
 
 
-def snapshot(root, plan, evidence, knowledge_hash=None):
+def snapshot(root, plan, evidence, knowledge_hash=None, instructions_hash=None):
     contents = source_content(root)
     text = read(root, plan / "plan.md").decode()
     text = re.sub(r"^(status|updated):.*$", "", text, flags=re.M)
     text = re.sub(r"^(### T\d{3}) \[(pending|review|done|blocked)\]", r"\1", text, flags=re.M)
-    guidance = [(name, knowledge_hash if name == "knowledge.md" and knowledge_hash is not None
+    guidance = [(name, instructions_hash if name == "instructions.md" and instructions_hash is not None
+                 else knowledge_hash if name == "knowledge.md" and knowledge_hash is not None
                  else digest(read(root, f".lemurs/{name}")))
                 for name in ("instructions.md", "knowledge.md")]
     correction = []
@@ -601,6 +602,8 @@ def delivery_status(root, plan):
         except (Invalid, OSError, ValueError, KeyError) as error:
             checks = str(error)
     print(f'Checks: {checks}')
+    if state.get('accepted') and digest(read(root, '.lemurs/instructions.md')) != state['accepted']['guidance']['instructions.md']:
+        print('Guidance: .lemurs/instructions.md changed; revalidation required on the next delivery action')
     retained = tdd_state(root, plan)
     print('Reviewed TDD: ' + canonical(retained))
     print(f"Blocker: {state.get('blocker') or state.get('pending') or ('task blocked' if active and active[2] == 'blocked' else 'none recorded')}")
@@ -792,13 +795,18 @@ def accept_delivery(root, plan, approval, evidence):
     sealed = load(root, approval)
     knowledge_hash = approval_knowledge(root, plan, sealed) or digest(read(root, '.lemurs/knowledge.md'))
     require(sealed['snapshot'] == snapshot(root, plan, evidence, knowledge_hash) and sealed['kind'] == 'final', 'final approval does not match accepted content')
-    state['accepted'] = {'plan': plan.name, 'prerequisites': evidence, 'head': git(root, 'rev-parse', 'HEAD'), 'tree': git(root, 'rev-parse', 'HEAD^{tree}'), 'approval': approval,
-                         'guidance': {'instructions.md': digest(read(root, '.lemurs/instructions.md')), 'knowledge.md': knowledge_hash}}
+    accepted = {'plan': plan.name, 'prerequisites': evidence, 'head': git(root, 'rev-parse', 'HEAD'), 'tree': git(root, 'rev-parse', 'HEAD^{tree}'), 'approval': approval,
+                'guidance': {'instructions.md': digest(read(root, '.lemurs/instructions.md')), 'knowledge.md': knowledge_hash}}
+    if state.get('accepted') and state['accepted'] != accepted:
+        state.setdefault('acceptance_history', []).append(state['accepted'])
+    state['accepted'] = accepted
+    if state.get('guidance_revalidation'):
+        state['guidance_revalidation'].update(status='complete', approval=approval)
     state['stage'] = 'corrections' if parent != plan else 'draft-preparation'
     store_delivery(root, parent, state)
 
 
-def assert_accepted(root, state):
+def accepted_status(root, state):
     require(state['accepted'], 'final internal approval is missing')
     require(not git(root, 'status', '--porcelain'), 'unexplained working tree changes block delivery')
     require(git(root, 'rev-parse', 'HEAD') == state['accepted']['head'], 'source HEAD changed since internal approval')
@@ -812,15 +820,155 @@ def assert_accepted(root, state):
     reviewed_plan = safe(root, f".lemurs/plans/{accepted['plan']}")
     knowledge_hash = approval_knowledge(root, reviewed_plan, sealed) or accepted['guidance']['knowledge.md']
     require(knowledge_hash == accepted['guidance']['knowledge.md'], 'accepted knowledge context changed')
-    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence, knowledge_hash), 'reviewed requirements, guidance, or prerequisites changed')
+    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence, knowledge_hash, accepted['guidance']['instructions.md']), 'reviewed requirements, guidance, or prerequisites changed')
     require(sealed['required'] == REVIEWERS and sealed['kind'] == 'final' and sealed['plan'] == accepted['plan'], 'final approval identity mismatch')
     for reviewer in REVIEWERS:
         report = sealed['reports'][reviewer]
         require(report['outcome'] == 'approve' and digest(read(root, report['path'])) == report['hash'], 'accepted review evidence changed')
-    for name, expected in state['accepted']['guidance'].items():
-        if name == 'knowledge.md':
-            continue
-        require(digest(read(root, f'.lemurs/{name}')) == expected, 'guidance changed; fresh code approval required')
+    target = digest(read(root, '.lemurs/instructions.md'))
+    return {'status': 'current' if target == accepted['guidance']['instructions.md'] else 'instructions-changed',
+            'target': target, 'plan': accepted['plan']}
+
+
+def assert_accepted(root, state):
+    require(accepted_status(root, state)['status'] == 'current',
+            '.lemurs/instructions.md changed; fresh code approval required')
+
+
+def assert_feedback_baseline(root, state):
+    status = accepted_status(root, state)
+    if status['status'] == 'current':
+        return
+    recovery = state.get('guidance_revalidation') or {}
+    round = state['rounds'][-1]
+    require(recovery.get('previous') == state['accepted'] and recovery.get('target') == status['target'] and
+            recovery.get('round') == round['plan'] and round.get('guidance') == recovery.get('id'),
+            '.lemurs/instructions.md changed; renew guidance review before correction planning')
+
+
+def guidance_begin(root, plan):
+    parent, state = delivery_state(root, plan)
+    # Activated corrections already run both final reviewers under current guidance.
+    if state['rounds'] and state['rounds'][-1]['status'] in ('active', 'activating'):
+        child = state['rounds'][-1]['plan']
+        if state['accepted']['plan'] != child or not re.search(r'^status: completed$', read(root, f'.lemurs/plans/{child}/plan.md').decode(), re.M):
+            return 'correction'
+    status = accepted_status(root, state)
+    if status['status'] == 'current':
+        return 'current'
+    previous = state.get('guidance_revalidation')
+    if previous and previous['status'] == 'revision' and previous['target'] == status['target']:
+        require(previous['previous'] == state['accepted'] and digest(read(root, previous['findings']['path'])) == previous['findings']['hash'],
+                'guidance revision evidence changed')
+        return 'revision:' + status['plan']
+    if previous and previous['status'] == 'correction' and previous['target'] == status['target']:
+        assert_feedback_baseline(root, state)
+        return 'correction'
+    if not previous or previous['previous'] != state['accepted'] or previous['target'] != status['target']:
+        if previous:
+            state.setdefault('guidance_history', []).append(previous)
+        state['guidance_revalidation'] = {
+            'id': uuid.uuid4().hex, 'previous': state['accepted'], 'target': status['target'],
+            'status': 'reviewing', 'attempts': previous['attempts'] if previous and previous['status'] != 'complete' else 0}
+        store_delivery(root, parent, state)
+    return 'review:' + status['plan']
+
+
+def guidance_attempt(root, plan, maximum, phase='review'):
+    parent, state = delivery_state(root, plan)
+    recovery = state['guidance_revalidation']
+    require(phase in ('review', 'planning'), 'invalid guidance recovery phase')
+    counter, key = recovery, 'attempts'
+    if phase == 'planning':
+        assert_feedback_baseline(root, state)
+        counter, key = state['rounds'][-1], 'guidance_attempts'
+        require(counter['plan'] == plan.name and counter.get('guidance'), 'unexpected guidance planning round')
+    else:
+        require(accepted_status(root, state)['target'] == recovery['target'] and recovery['previous'] == state['accepted'],
+                'guidance recovery inputs changed; rerun delivery')
+        if safe(root, plan / 'approval.json').exists():
+            value = load(root, plan / 'approval.json')
+            if (value['kind'] == 'final' and value['plan'] == plan.name and
+                    value['snapshot'] == snapshot(root, plan, state['accepted']['prerequisites'], approval_knowledge(root, plan, value)) and
+                    all(approval_report(root, plan, reviewer) for reviewer in REVIEWERS)):
+                return max(1, recovery['attempts'])
+    require(counter.get(key, 0) <= int(maximum), 'guidance revalidation retry limit exhausted; inspect retained reviews or increase --max-retries')
+    counter[key] = counter.get(key, 0) + 1
+    store_delivery(root, parent, state)
+    return counter[key]
+
+
+def guidance_accept(root, plan, approval, evidence):
+    parent, state = delivery_state(root, plan)
+    status = accepted_status(root, state)
+    recovery = state['guidance_revalidation']
+    require(recovery['previous'] == state['accepted'] and recovery['target'] == status['target'] and plan.name == status['plan'],
+            'guidance recovery inputs changed; fresh review required')
+    sealed = load(root, approval)
+    knowledge = approval_knowledge(root, plan, sealed) or digest(read(root, '.lemurs/knowledge.md'))
+    refreshed = dict(state['accepted'], approval=approval, prerequisites=evidence,
+                     guidance={'instructions.md': status['target'], 'knowledge.md': knowledge})
+    assert_accepted(root, dict(state, accepted=refreshed))
+    # A pending meeting remains the same proposal; retain its old binding before
+    # updating only the instruction input which these reviews have renewed.
+    if state['rounds'] and state['rounds'][-1]['status'] == 'planning':
+        round = state['rounds'][-1]
+        meeting = round.get('meeting')
+        if meeting:
+            child = safe(root, f".lemurs/plans/{round['plan']}")
+            feedback_meeting_context(root, child)
+            for path, expected in meeting['inputs'].items():
+                if Path(path) == root / '.lemurs/instructions.md':
+                    require(expected == state['accepted']['guidance']['instructions.md'], 'pending meeting instructions changed')
+                else:
+                    require(digest(read(root, path)) == expected, 'pending meeting inputs changed')
+            retained = child / 'history' / f"guidance-{recovery['id']}-meeting.json"
+            data = (canonical(meeting) + '\n').encode()
+            atomic(root, retained, data, immutable=True)
+            meeting['history'][str(retained)] = digest(data)
+            meeting['inputs'][str(root / '.lemurs/instructions.md')] = status['target']
+    state.setdefault('acceptance_history', []).append(state['accepted'])
+    state['accepted'] = refreshed
+    recovery.update(status='complete', approval=approval)
+    if state.get('preparation') and state['preparation'].get('review'):
+        prep = state['preparation']
+        prep.setdefault('review_history', []).append(prep['review'])
+        prep['review'] = None
+    state.pop('blocker', None)
+    store_delivery(root, parent, state)
+
+
+def guidance_findings(root, plan):
+    parent, state = delivery_state(root, plan)
+    recovery = state['guidance_revalidation']
+    require(plan.name == state['accepted']['plan'] and accepted_status(root, state)['target'] == recovery['target'] and recovery['previous'] == state['accepted'],
+            'guidance recovery inputs changed; rerun delivery')
+    approval = load(root, plan / 'approval.json')
+    require(approval['snapshot'] == snapshot(root, plan, state['accepted']['prerequisites'], approval_knowledge(root, plan, approval)),
+            'guidance findings inputs changed')
+    reports = []
+    for reviewer in REVIEWERS:
+        report = approval['reports'][reviewer]
+        require(report['outcome'] in ('approve', 'revise', 'replan'), 'guidance findings require completed reviews without escalation')
+        require(digest(read(root, report['path'])) == report['hash'], 'guidance findings evidence changed')
+        reports.append(f"--- {report['path']} ---\n" + read(root, report['path']).decode())
+    require(any(approval['reports'][r]['outcome'] in ('revise', 'replan') for r in REVIEWERS), 'no corrective guidance findings')
+    body = '.lemurs/instructions.md changed. Reassess within the original approved scope.\n' + '\n'.join(reports)
+    entry = {'id': 'guidance:' + recovery['id'], 'body': body, 'author': 'Lemurs'}
+    entry['hash'] = digest(canonical(entry).encode())
+    if state['rounds'] and state['rounds'][-1]['status'] == 'active' and state['rounds'][-1]['plan'] == plan.name:
+        # This correction is code-approved but not published. Extend its existing
+        # plan through reviewed replanning; its completed tasks remain immutable.
+        path = plan / 'history' / f"guidance-{recovery['id']}.md"
+        atomic(root, path, body.encode(), immutable=True)
+        recovery.update(status='revision', round=plan.name, findings={'path': str(path), 'hash': digest(body.encode())})
+        state['rounds'][-1].setdefault('guidance_revisions', []).append(recovery['id'])
+        if state.get('preparation'):
+            state.setdefault('preparations', []).append(state['preparation'])
+            state['preparation'] = None
+        store_delivery(root, parent, state)
+        return 'revision:' + plan.name
+    return feedback_begin(root, parent, entry, materialize=False, guidance=recovery['id'])
 
 
 def progress(message):
@@ -1125,10 +1273,33 @@ def feedback(root, plan):
     return entries
 
 
-def feedback_begin(root, plan, internal=None, materialize=True, interactive=False):
+def feedback_begin(root, plan, internal=None, materialize=True, interactive=False, guidance=None):
     parent, state = delivery_state(root, plan)
     require(state['stage'] in ('author-review', 'colleague-review', 'corrections') or (internal and state['stage'] in ('draft-preparation', 'colleague-preparation')), 'feedback is available during human review or failed preparation only')
-    if state['rounds'] and state['rounds'][-1]['status'] == 'planning' and not state['rounds'][-1].get('internal'):
+    carried = []
+    if guidance:
+        recovery = state['guidance_revalidation']
+        require(recovery['id'] == guidance and recovery['previous'] == state['accepted'] and
+                recovery['target'] == accepted_status(root, state)['target'], 'guidance recovery identity changed')
+        if state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
+            previous = state['rounds'][-1]
+            if previous.get('guidance') == guidance:
+                return previous['plan']
+            require(previous['status'] == 'planning', 'activated corrections must resume before guidance recovery')
+            child = safe(root, f".lemurs/plans/{previous['plan']}")
+            context = feedback_meeting_context(root, child)
+            for name in ('revision.md', 'summary.md', 'result.txt', 'classification.json'):
+                path = child / 'feedback-candidate' / name
+                if path.exists():
+                    data = read(root, path)
+                    retained = child / 'history' / f'guidance-{guidance}' / name
+                    atomic(root, retained, data, immutable=True)
+                    context += f'\n--- Retained proposal: {retained} ---\n' + data.decode()
+            internal['body'] += '\nPreserve these prior decisions and unprocessed feedback:\n' + context
+            internal['hash'] = digest(canonical({k: v for k, v in internal.items() if k != 'hash'}).encode())
+            carried = previous['feedback']
+            previous['status'] = 'superseded'
+    if not guidance and state['rounds'] and state['rounds'][-1]['status'] == 'planning' and not state['rounds'][-1].get('internal'):
         latest = feedback(root, parent)
         previous = state['rounds'][-1]['feedback']
         if sorted((x['id'], x['hash']) for x in latest) != sorted((x['id'], x['hash']) for x in previous):
@@ -1140,10 +1311,11 @@ def feedback_begin(root, plan, internal=None, materialize=True, interactive=Fals
     if state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
         round = state['rounds'][-1]
     else:
-        assert_accepted(root, state)
+        if not guidance:
+            assert_accepted(root, state)
         role = state.get('active_role', 'work')
         if internal:
-            entries = [internal]
+            entries = carried + [internal]
         else:
             pr = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,state')
             require(pr['state'] == 'OPEN' and pr['headRefOid'] == state['accepted']['head'], 'review PR changed; inspect before correcting it')
@@ -1155,6 +1327,12 @@ def feedback_begin(root, plan, internal=None, materialize=True, interactive=Fals
                  'status': 'planning', 'role': role, 'internal': bool(internal), 'created': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
         require(not safe(root, f".lemurs/plans/{round['plan']}").exists(), 'correction plan name already exists; preserve the existing plan before retrying')
         state['rounds'].append(round)
+        if guidance:
+            round['guidance'] = guidance
+            state['guidance_revalidation'].update(status='correction', round=round['plan'])
+            if state.get('preparation'):
+                state.setdefault('preparations', []).append(state['preparation'])
+                state['preparation'] = None
         state.pop('blocker', None)
         state.update(stage='corrections', pending={'operation': 'feedback-plan', 'plan': round['plan']})
         store_delivery(root, parent, state)
@@ -1209,7 +1387,7 @@ def feedback_meeting(root, plan, operation):
     meeting = round.get('meeting')
     if not meeting and operation == 'status':
         return 'absent'
-    assert_accepted(root, state)
+    assert_feedback_baseline(root, state)
     if meeting:
         for path, expected in meeting['inputs'].items():
             require(digest(read(root, path)) == expected, 'interactive proposal inputs changed; inspect retained evidence')
@@ -1264,7 +1442,7 @@ def feedback_meeting_ready(root, plan, action=None, details=None):
     meeting = state['rounds'][-1].get('meeting')
     if not meeting:
         return
-    assert_accepted(root, state)
+    assert_feedback_baseline(root, state)
     candidate = plan / 'feedback-candidate'
     editable = {str(candidate / name) for name in ('revision.md', 'classification.json')}
     # Controller-validated autonomous revisions may replace the live proposal,
@@ -1353,6 +1531,8 @@ def feedback_validate(root, plan, value=None):
 def feedback_approve(root, plan, report, action):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
+    if round['status'] == 'planning':
+        assert_feedback_baseline(root, state)
     require(round['plan'] == plan.name and report_fields(root, report)[0] == 'approve', 'feedback planning is not approved')
     require(read(root, report).decode().startswith('# Julien feedback review\n'), 'feedback review identity mismatch')
     value = load(root, plan / 'classification.json')
@@ -1365,6 +1545,9 @@ def feedback_approve(root, plan, report, action):
         for entry in round['feedback']:
             state['feedback'][entry['id']] = entry['hash']
         round['status'] = 'noop'
+        if round.get('guidance'):
+            state['guidance_revalidation']['status'] = 'reviewing'
+            approval_invalidate(root, safe(root, f".lemurs/plans/{state['accepted']['plan']}"))
         state['stage'] = {'work': 'draft-preparation', 'draft': 'author-review', 'colleague': 'colleague-review'}[round['role']]
     else:
         candidate = plan / 'feedback-candidate/revision.md'
@@ -1448,7 +1631,7 @@ def finish_correction(root, plan):
         state.setdefault('preparations', []).append(state['preparation'])
         state['preparation'] = None
     state.update(stage={'work': 'draft-preparation', 'draft': 'author-review', 'colleague': 'colleague-review'}[role], pending=None)
-    if round.get('internal'):
+    if round.get('internal') or round.get('guidance_revisions'):
         state.pop('author_approval', None)
     store_delivery(root, parent, state)
     return state['prs'][role]['url'] if role != 'work' else 'Internal preparation corrections accepted'
@@ -1746,7 +1929,7 @@ def main():
     elif command == "correction-field":
         _, state = delivery_state(root, plan)
         require(state["rounds"][-1]["plan"] == plan.name, "unexpected correction round")
-        print(state["rounds"][-1][args[0]])
+        print(state["rounds"][-1].get(args[0], ''))
     elif command == "correction-compact":
         compact_correction(root, plan, *args)
     elif command == "correction-finish":
@@ -1770,6 +1953,14 @@ def main():
         task_commit(root, plan, *args)
     elif command == "accept":
         accept_delivery(root, plan, *args)
+    elif command == "guidance-begin":
+        print(guidance_begin(root, plan))
+    elif command == "guidance-attempt":
+        print(guidance_attempt(root, plan, *args))
+    elif command == "guidance-accept":
+        guidance_accept(root, plan, *args)
+    elif command == "guidance-findings":
+        print(guidance_findings(root, plan))
     elif command == "prepare":
         print(prepare_history(root, plan, *args))
     elif command == "preparation-review":

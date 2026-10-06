@@ -8244,6 +8244,153 @@ assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],
 PYFINAL
 )
 
+test_guidance_revalidation() (
+  local output before scenario
+  new_repo guidance-revalidation
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  cp .lemurs/plans/feature/delivery.json "$TEST_HOME/before-guidance.json"
+  # Another completed delivery publishes a reviewed lesson into shared instructions.
+  git switch -q master || return 1
+  activate_plan publisher || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/publisher.txt" "$LEMURS" mort publisher 2>&1) || { fail "$output"; return 1; }
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/2/comments'] = [[{'id': 10, 'body': 'Apply the convention', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+  output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_LESSON=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/publisher.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr publisher --fix 2>&1) || { fail "$output"; return 1; }
+  before=$(cksum .lemurs/plans/feature/delivery.json)
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" '.lemurs/instructions.md changed; revalidation required' || return 1
+  assert_equals "$(cksum .lemurs/plans/feature/delivery.json)" "$before" || return 1
+  [ ! -s "$MOCK_LOG" ] || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Guidance approval renewed' || return 1
+  assert_contains "$MOCK_LOG" 'Shared .lemurs/instructions.md changed' || return 1
+  python3 - "$TEST_HOME/before-guidance.json" <<'PYRENEW' || return 1
+import json, pathlib, sys
+before = json.loads(pathlib.Path(sys.argv[1]).read_text())
+after = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+for key in ('stage', 'branches', 'prs', 'commits', 'feedback', 'rounds'):
+    assert before[key] == after[key], key
+for key in ('head', 'tree', 'plan'):
+    assert before['accepted'][key] == after['accepted'][key], key
+assert after['acceptance_history'][-1] == before['accepted']
+assert after['accepted']['approval'] != before['accepted']['approval']
+assert after['guidance_revalidation']['status'] == 'complete'
+PYRENEW
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+  assert_not_contains "$MOCK_LOG" 'PROMPT=' || return 1
+  # Retain Julien across interruption, unless the instructions change again.
+  for scenario in reuse changed; do
+    printf '\nGuidance %s\n' "$scenario" >>.lemurs/instructions.md
+    if output=$(HOME="$TEST_HOME" MOCK_CLOVER_EXIT=130 "$LEMURS" pr feature --fix 2>&1); then fail 'interruption accepted'; return 1; fi
+    [ "$scenario" != changed ] || printf '\nFurther instructions\n' >>.lemurs/instructions.md
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    if [ "$scenario" = reuse ]; then
+      assert_output_contains "$output" 'Julien approval reused for goal:' || return 1
+    else
+      assert_contains "$MOCK_LOG" '--- Julien final goal review ---' || return 1
+    fi
+  done
+  # Findings append one reviewed round; a handoff must stop for author review.
+  before=$(git rev-parse HEAD)
+  printf '\nCorrect the feature\n' >>.lemurs/instructions.md
+  output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/guidance-sequence" MOCK_CLOVER_SEQUENCE=replan,approve MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Guidance corrections changed the author draft' || return 1
+  git merge-base --is-ancestor "$before" HEAD || return 1
+  python3 - <<'PYCORRECT' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['stage'] == 'author-review' and len(s['rounds']) == 1
+assert s['rounds'][0]['status'] == 'completed' and s['rounds'][0]['guidance']
+assert 'colleague' not in s['prs'] and not s.get('author_approval')
+assert s['accepted']['plan'] == 'feature-fix-001'
+PYCORRECT
+  # Revalidate the accepted correction, preserving its parent context, and continue handoff.
+  printf '\nApproval-only handoff\n' >>.lemurs/instructions.md
+  output=$(HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'revalidating feature-fix-001' || return 1
+  assert_output_contains "$output" 'Colleague PR ready:' || return 1
+)
+
+test_guidance_preparation() (
+  local output scenario=$1
+  new_repo "guidance-preparation-$scenario"
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  if output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/prepare-sequence" MOCK_CLOVER_SEQUENCE=approve,approve,escalate MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1); then
+    fail 'history escalation accepted'; return 1
+  fi
+  cp .lemurs/plans/feature/delivery.json "$TEST_HOME/prepared.json"
+  printf '\nNew instructions during preparation\n' >>.lemurs/instructions.md
+  if [ "$scenario" = corrections ]; then
+    output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/recovery-sequence" MOCK_CLOVER_SEQUENCE=replan,approve MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  else
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Resuming prepared draft history:' || return 1
+  fi
+  assert_output_contains "$output" 'Author draft ready:' || return 1
+  python3 - "$TEST_HOME/prepared.json" "$scenario" <<'PYPREP' || return 1
+import json, pathlib, sys
+before = json.loads(pathlib.Path(sys.argv[1]).read_text())
+after = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert after['stage'] == 'author-review' and after['preparation'] is None
+retained = next(p for p in after['preparations'] if p['path'] == before['preparation']['path'])
+assert retained['verified'] == before['preparation']['verified']
+if sys.argv[2] == 'corrections':
+    assert len(after['rounds']) == 1 and after['rounds'][0]['status'] == 'completed'
+else:
+    assert retained['review'] and not after['rounds']
+PYPREP
+)
+
+test_guidance_accepted_correction() (
+  local output before
+  new_repo guidance-accepted-correction
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  before=$(git rev-parse HEAD)
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Correct the feature', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+  if output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/correction-sequence" MOCK_CLOVER_SEQUENCE=approve,approve,escalate MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=first-correction "$LEMURS" pr feature --fix 2>&1); then
+    fail 'history escalation accepted'; return 1
+  fi
+  cp .lemurs/plans/feature-fix-001/plan.md "$TEST_HOME/completed-correction.md"
+  printf '\nNew instructions before correction publication\n' >>.lemurs/instructions.md
+  output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/revalidation-sequence" MOCK_CLOVER_SEQUENCE=replan,approve MOCK_REPLAN_ACTION=add-task MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=renewed-correction "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'extending the unpublished correction through reviewed replanning' || return 1
+  assert_output_contains "$output" 'Guidance corrections changed the author draft' || return 1
+  git merge-base --is-ancestor "$before" HEAD || return 1
+  python3 - "$TEST_HOME/completed-correction.md" <<'PYREVISED' || return 1
+import json, pathlib, re, sys
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+before = pathlib.Path(sys.argv[1]).read_text()
+after = pathlib.Path('.lemurs/plans/feature-fix-001/plan.md').read_text()
+pattern = r'^### T001 .*?(?=^### |\Z)'
+assert re.search(pattern, before, re.M | re.S)[0].strip() == re.search(pattern, after, re.M | re.S)[0].strip()
+assert '### T002 [done]' in after
+assert s['stage'] == 'author-review' and len(s['rounds']) == 1
+assert s['rounds'][0]['status'] == 'completed' and s['rounds'][0]['guidance_revisions']
+assert s['accepted']['plan'] == 'feature-fix-001' and 'colleague' not in s['prs']
+assert s['guidance_revalidation']['status'] == 'complete'
+PYREVISED
+)
+
 test_automatic_checkout() (
   local output name branch_one branch_two head_one head_two lock
   new_repo automatic-checkout
@@ -8504,6 +8651,11 @@ run_test "principles installation ordering and every role prompt" test_principle
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"
 run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper
+run_test "guidance revalidation integrity and recovery" python3 "$PROJECT_DIR/tests/guidance.py"
+run_test "guidance revalidation delivery resumption" test_guidance_revalidation
+run_test "guidance revalidation interrupted preparation" test_guidance_preparation approve
+run_test "guidance revalidation preparation corrections" test_guidance_preparation corrections
+run_test "guidance revalidation unpublished accepted corrections" test_guidance_accepted_correction
 run_test "schema-5 automatic checkout across plans" test_automatic_checkout
 run_test "schema-5 automatic checkout safety guards" python3 "$PROJECT_DIR/tests/checkout.py"
 run_test "delivery preparation live progress cancellation and resumed completion" test_delivery_live_progress
