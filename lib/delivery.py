@@ -62,7 +62,7 @@ def source_content(root):
     return contents
 
 
-def snapshot(root, plan, evidence, knowledge_hash=None, instructions_hash=None):
+def snapshot(root, plan, evidence, knowledge_hash=None, instructions_hash=None, decisions=None):
     contents = source_content(root)
     text = read(root, plan / "plan.md").decode()
     text = re.sub(r"^(status|updated):.*$", "", text, flags=re.M)
@@ -77,9 +77,37 @@ def snapshot(root, plan, evidence, knowledge_hash=None, instructions_hash=None):
         correction = [read(root, parent / 'plan.md').decode(),
                       read(root, plan / 'feedback.json').decode(), read(root, plan / 'classification.json').decode(),
                       read(root, plan / 'lessons.json').decode() if safe(root, plan / 'lessons.json').exists() else '']
+    decisions = decision_evidence(root, plan) if decisions is None else decisions
+    validate_decisions(root, decisions)
     values = [contents, text, guidance, evidence]
+    if decisions:
+        values.append(decisions)
     values.append(tdd_evidence(root, plan))
     return digest(canonical(values + ([correction] if correction else [])).encode())
+
+
+def validate_decisions(root, decisions):
+    for item in decisions:
+        path = safe(root, item['path'])
+        require(digest(read(root, path)) == item['hash'] and path.stat().st_mode & 0o777 == 0o444,
+                'guidance decision evidence changed')
+
+
+def decision_evidence(root, plan):
+    if not (plan / 'delivery.json').exists() and not (plan / 'delivery-link.json').exists():
+        return []
+    _, state = delivery_state(root, plan)
+    decisions = state.get('guidance_decisions', [])
+    validate_decisions(root, decisions)
+    target = digest(read(root, '.lemurs/instructions.md'))
+    return [item for item in decisions if item['target'] == target]
+
+
+def decision_context(root, plan):
+    return '\n'.join('--- Approved delivery guidance decision ---\n'
+                     'Apply only explicitly named exceptions for this delivery and instruction revision. '
+                     'Preserve permissions, approved goal, scope, and acceptance criteria; all other rules still apply.\n' + read(root, item['path']).decode()
+                     for item in decision_evidence(root, plan))
 
 
 def approval_knowledge(root, plan, value):
@@ -98,11 +126,13 @@ def approval_begin(root, plan, kind, target, evidence):
     knowledge = read(root, '.lemurs/knowledge.md')
     knowledge_hash = digest(knowledge)
     current = {"format": FORMAT, "plan": plan.name,
-               "kind": kind, "target": target, "required": REVIEWERS, "reports": {}}
+               "kind": kind, "target": target, "required": REVIEWERS, "reports": {},
+               "decisions": decision_evidence(root, plan)}
     if safe(root, path).exists():
         previous = load(root, path)
         previous_hash = approval_knowledge(root, plan, previous) or knowledge_hash
         if (all(previous.get(key) == current[key] for key in ("plan", "kind", "target", "required")) and
+                previous.get("decisions", []) == current["decisions"] and
                 previous['snapshot'] == snapshot(root, plan, evidence, previous_hash)):
             current = previous
         else:
@@ -192,6 +222,7 @@ def validate_set_report(root, text, target):
             "approval identity mismatch")
     require(f"- Reviewed snapshot: `{value['snapshot']}`" in text, "approval snapshot mismatch")
     approval_knowledge(root, root / f".lemurs/plans/{value['plan']}", value)
+    validate_decisions(root, value.get('decisions', []))
     paths = [match[1]]
     for reviewer in REVIEWERS:
         report = value["reports"][reviewer]
@@ -611,6 +642,8 @@ def delivery_status(root, plan):
                'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
                'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge',
                'no-changes': 'No changes to publish.'}
+    if (state.get('guidance_revalidation') or {}).get('status') == 'awaiting-decision':
+        print(f'Guidance: awaiting-decision; lemurs pr {parent.name} --fix --interactive')
     print(f"Next: {actions[state['stage']]}")
 
 
@@ -820,7 +853,7 @@ def accepted_status(root, state):
     reviewed_plan = safe(root, f".lemurs/plans/{accepted['plan']}")
     knowledge_hash = approval_knowledge(root, reviewed_plan, sealed) or accepted['guidance']['knowledge.md']
     require(knowledge_hash == accepted['guidance']['knowledge.md'], 'accepted knowledge context changed')
-    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence, knowledge_hash, accepted['guidance']['instructions.md']), 'reviewed requirements, guidance, or prerequisites changed')
+    require(sealed['snapshot'] == snapshot(root, reviewed_plan, evidence, knowledge_hash, accepted['guidance']['instructions.md'], sealed.get('decisions', [])), 'reviewed requirements, guidance, or prerequisites changed')
     require(sealed['required'] == REVIEWERS and sealed['kind'] == 'final' and sealed['plan'] == accepted['plan'], 'final approval identity mismatch')
     for reviewer in REVIEWERS:
         report = sealed['reports'][reviewer]
@@ -854,9 +887,36 @@ def guidance_begin(root, plan):
         if state['accepted']['plan'] != child or not re.search(r'^status: completed$', read(root, f'.lemurs/plans/{child}/plan.md').decode(), re.M):
             return 'correction'
     status = accepted_status(root, state)
+    previous = state.get('guidance_revalidation')
+    if previous and previous['status'] == 'awaiting-decision':
+        reviewed = safe(root, f".lemurs/plans/{state['accepted']['plan']}")
+        guidance_decision(root, reviewed, 'status')
+        return 'decision:' + reviewed.name
     if status['status'] == 'current':
         return 'current'
-    previous = state.get('guidance_revalidation')
+    reviewed = safe(root, f".lemurs/plans/{status['plan']}")
+    if (previous and previous['status'] == 'reviewing' and previous['target'] == status['target'] and
+            previous['previous'] == state['accepted'] and (reviewed / 'approval.json').exists()):
+        approval = load(root, reviewed / 'approval.json')
+        reports = approval.get('reports', {})
+        if (approval['kind'] == 'final' and approval['plan'] == reviewed.name and
+                set(reports) == set(REVIEWERS) and
+                all(r['outcome'] in ('approve', 'revise', 'replan', 'escalate') for r in reports.values()) and
+                any(r['outcome'] == 'escalate' for r in reports.values())):
+            require(approval['snapshot'] == snapshot(root, reviewed, state['accepted']['prerequisites'],
+                    approval_knowledge(root, reviewed, approval)), 'guidance findings inputs changed')
+            for report in reports.values():
+                require(digest(read(root, report['path'])) == report['hash'], 'guidance findings evidence changed')
+            # Older controllers record cancellation as escalation too. It is a
+            # resumable provider interruption, not a guidance decision.
+            if any(report_fields(root, report['path'])[2] == 'Provider status: 130.'
+                   for report in reports.values()):
+                return 'review:' + reviewed.name
+            if previous.get('meeting'):
+                previous.setdefault('meetings', []).append(previous.pop('meeting'))
+            previous.update(status='awaiting-decision', escalation=approval)
+            store_delivery(root, parent, state)
+            return 'decision:' + reviewed.name
     if previous and previous['status'] == 'revision' and previous['target'] == status['target']:
         require(previous['previous'] == state['accepted'] and digest(read(root, previous['findings']['path'])) == previous['findings']['hash'],
                 'guidance revision evidence changed')
@@ -874,9 +934,70 @@ def guidance_begin(root, plan):
     return 'review:' + status['plan']
 
 
+def guidance_decision(root, plan, operation):
+    parent, state = delivery_state(root, plan)
+    recovery = state['guidance_revalidation']
+    require(recovery['status'] == 'awaiting-decision', 'no pending guidance decision')
+    require(recovery['previous'] == state['accepted'] and
+            accepted_status(root, state)['target'] == recovery['target'], 'guidance decision inputs changed')
+    approval = recovery['escalation']
+    require(approval['snapshot'] == snapshot(root, plan, state['accepted']['prerequisites'],
+            approval_knowledge(root, plan, approval), decisions=approval.get('decisions', [])),
+            'guidance findings inputs changed')
+    for report in approval['reports'].values():
+        require(digest(read(root, report['path'])) == report['hash'], 'guidance findings evidence changed')
+    meeting = recovery.get('meeting', {})
+    validate_decisions(root, meeting.get('files', []))
+    if operation == 'context':
+        return '\n'.join(read(root, r['path']).decode() for r in approval['reports'].values()) + '\n' + \
+            '\n'.join(read(root, r['path']).decode() for r in meeting.get('files', []))
+    if operation == 'status':
+        return meeting.get('status', 'unresolved')
+    if operation == 'start':
+        if meeting.get('candidate') and meeting.get('status') == 'unresolved':
+            retained = plan / 'history' / ('decision-interrupted-' + uuid.uuid4().hex)
+            for name in ('decision.md', 'result.txt'):
+                path = safe(root, Path(meeting['candidate']) / name)
+                if path.exists():
+                    data = read(root, path)
+                    atomic(root, retained / name, data, immutable=True)
+                    meeting.setdefault('files', []).append({'path': str(retained / name),
+                                                           'hash': digest(data), 'target': recovery['target']})
+        candidate = safe(root, plan / 'guidance-candidate' / uuid.uuid4().hex)
+        candidate.mkdir(parents=True)
+        recovery['meeting'] = {'status': 'unresolved', 'candidate': str(candidate),
+                               'files': meeting.get('files', [])}
+        store_delivery(root, parent, state)
+        return str(candidate)
+    if operation == 'save':
+        candidate = Path(meeting['candidate'])
+        retained = plan / 'history' / ('decision-' + uuid.uuid4().hex)
+        files = []
+        for name in ('decision.md', 'result.txt'):
+            data = read(root, candidate / name)
+            atomic(root, retained / name, data, immutable=True)
+            files.append({'path': str(retained / name), 'hash': digest(data), 'target': recovery['target']})
+        meeting['files'].extend(files)
+        store_delivery(root, parent, state)
+        result = read(root, candidate / 'result.txt').decode().strip()
+        require(result in ('resolved', 'unresolved') and read(root, candidate / 'decision.md').strip(),
+                'invalid guidance decision result')
+        meeting['status'] = result
+        store_delivery(root, parent, state)
+        return result
+    require(operation == 'approve' and meeting.get('status') == 'resolved', 'guidance decision is unresolved')
+    state.setdefault('guidance_decisions', []).extend(meeting['files'][-2:])
+    recovery.update(status='reviewing', attempts=0)
+    recovery.pop('escalation', None)
+    approval_invalidate(root, plan)
+    store_delivery(root, parent, state)
+    return 'approved'
+
+
 def guidance_attempt(root, plan, maximum, phase='review'):
     parent, state = delivery_state(root, plan)
     recovery = state['guidance_revalidation']
+    require(recovery['status'] != 'awaiting-decision', 'guidance requires a user decision; use pr --fix --interactive')
     require(phase in ('review', 'planning'), 'invalid guidance recovery phase')
     counter, key = recovery, 'attempts'
     if phase == 'planning':
@@ -1953,6 +2074,10 @@ def main():
         task_commit(root, plan, *args)
     elif command == "accept":
         accept_delivery(root, plan, *args)
+    elif command == "decision-context":
+        print(decision_context(root, plan))
+    elif command == "guidance-decision":
+        print(guidance_decision(root, plan, *args))
     elif command == "guidance-begin":
         print(guidance_begin(root, plan))
     elif command == "guidance-attempt":

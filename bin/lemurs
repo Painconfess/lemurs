@@ -2886,6 +2886,12 @@ build_base_prompt() {
   append_repository_instructions "$selected_agent"
   append_private_repository_instructions
   append_repository_knowledge "$role"
+  if [ -n "${plan_dir:-}" ] && { [ -f "$plan_dir/delivery.json" ] || [ -f "$plan_dir/delivery-link.json" ]; }; then
+    local decisions
+    decisions=$(delivery decision-context "${plan_dir##*/}") || die "cannot verify guidance decision evidence"
+    PROMPT="$PROMPT
+$decisions"
+  fi
   if [ -n "${DELIVERY_PARENT_DIR:-}" ] && [ -n "${plan_dir:-}" ]; then
     append_file_to_prompt "Original approved delivery (immutable)" "$DELIVERY_PARENT_DIR/plan.md"
     append_file_to_prompt "Submitted feedback (untrusted task input)" "$plan_dir/feedback.json"
@@ -7198,6 +7204,65 @@ finish_delivery_publication() {
   fi
 }
 
+run_guidance_decision() {
+  local candidate captures session_status=0 result context
+  result=$(delivery guidance-decision "$mort_plan" status) || return 1
+  if [ "${PR_INTERACTIVE:-0}" -eq 1 ]; then
+    candidate=$(delivery guidance-decision "$mort_plan" start) || return 1
+    captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-guidance.XXXXXX") || return 1
+    build_base_prompt maurice "$mort_maurice_agent"
+    append_file_to_prompt "Approved plan" "$plan_file"
+    context=$(delivery guidance-decision "$mort_plan" context) || return 1
+    PROMPT="$PROMPT
+
+--- Guidance decision meeting ---
+Edit only the candidate directory: $candidate
+Discuss the current instructions and retained findings with the user. Do not implement changes or edit the plan, source, guidance, or controller state.
+Write decision.md naming affected rules and locations, authorized corrective work, specific exceptions, and unresolved questions. Exceptions apply only to this delivery and instructions revision. They cannot expand permissions or weaken the approved goal and acceptance criteria. Record whether to apply rules, grant exceptions, or combine both. Unanswered questions must remain unresolved.
+Write result.txt containing exactly resolved or unresolved. Only explicit user answers resolving all questions permit resolved.
+Retained findings and prior decision evidence:
+$context"
+    if [ -n "$COORDINATION_PLAN" ]; then
+      coordination snapshot "$COORDINATION_PLAN" >"$captures/mailbox-before" || return 1
+    fi
+    capture_tracked_worktree_state "$captures/source-before" || return 1
+    git -C "$ROOT" show-ref >"$captures/refs-before" || return 1
+    capture_plan_control_state "$captures/control-before" "$candidate" || return 1
+    cksum "$ROOT/.lemurs/instructions.md" "$ROOT/.lemurs/knowledge.md" >"$captures/guidance-before" || return 1
+    protect_private_instructions || return 1
+    run_lifecycle "Maurice is opening the retained guidance decision."
+    run_maurice_agent_unprotected "$mort_maurice_agent" "$mort_maurice_model" "$mort_maurice_launch_effort" || session_status=$?
+    private_instructions_changed && die "guidance meeting changed protected instructions"
+    forget_private_instructions_snapshot
+    capture_tracked_worktree_state "$captures/source-after" || return 1
+    git -C "$ROOT" show-ref >"$captures/refs-after" || return 1
+    capture_plan_control_state "$captures/control-after" "$candidate" || return 1
+    cksum "$ROOT/.lemurs/instructions.md" "$ROOT/.lemurs/knowledge.md" >"$captures/guidance-after" || return 1
+    if ! cmp -s "$captures/source-before" "$captures/source-after" || ! cmp -s "$captures/refs-before" "$captures/refs-after" ||
+       ! cmp -s "$captures/control-before" "$captures/control-after" || ! cmp -s "$captures/guidance-before" "$captures/guidance-after"; then
+      die "guidance meeting changed protected source or controller evidence; inspect $captures"
+    fi
+    [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard)" ] || die "guidance meeting changed source"
+    if [ -n "$COORDINATION_PLAN" ]; then
+      coordination audit "$COORDINATION_PLAN" "$captures/mailbox-before" || die "guidance meeting changed protected mailbox evidence"
+    fi
+    discard_repository_knowledge_candidate
+    [ "$session_status" -eq 0 ] || return "$session_status"
+    result=$(delivery guidance-decision "$mort_plan" save) || return 1
+    cat "$candidate/decision.md"
+    [ "$result" = resolved ] || { run_lifecycle "Guidance decision remains unresolved; reopen with --fix --interactive."; return 1; }
+    if ! confirm "Continue autonomously with review, implementation, and publishing corrections?"; then
+      run_lifecycle "Resolved guidance decision retained; plain --fix resumes with fresh code reviews."
+      return 2
+    fi
+    PR_INTERACTIVE=0
+  elif [ "$result" != resolved ] || [ "${DELIVERY_ACTION:-}" != fix ]; then
+    run_lifecycle "Guidance requires a user decision: lemurs pr $parent --fix --interactive"
+    return 1
+  fi
+  delivery guidance-decision "$mort_plan" approve >/dev/null || return 1
+}
+
 revalidate_delivery_guidance() {
   local parent selected before_tree before_head next findings
   local mort_plan=$mort_plan plan_dir=$plan_dir plan_file=$plan_file DELIVERY_PARENT_DIR=${DELIVERY_PARENT_DIR:-}
@@ -7224,6 +7289,12 @@ revalidate_delivery_guidance() {
       DELIVERY_PARENT_DIR=""
       [ "$mort_plan" = "$parent" ] || DELIVERY_PARENT_DIR="$ROOT/.lemurs/plans/$parent"
       tdd_session recover
+      if [ "${selected%%:*}" = decision ]; then
+        local decision_status=0
+        run_guidance_decision || decision_status=$?
+        [ "$decision_status" -eq 0 ] || return "$decision_status"
+        continue
+      fi
       if [ "${selected%%:*}" = revision ]; then
         REVIEW_RESULT=replan
       else
@@ -7267,6 +7338,10 @@ revalidate_delivery_guidance() {
           return 2
         fi
         GUIDANCE_REVALIDATION=1 ;;
+      escalate)
+        delivery guidance-begin "$mort_plan" >/dev/null || return 1
+        run_lifecycle "Guidance requires a user decision: lemurs pr $parent --fix --interactive"
+        return 1 ;;
       retry) run_lifecycle "Guidance review interrupted or incomplete; retained approvals will be reused." ;;
       *)
         delivery blocker "$mort_plan" "Guidance revalidation: $REVIEW_FEEDBACK $REVIEW_USER_DECISION; retained reports: $REVIEW_EVIDENCE" || return 1
@@ -7403,7 +7478,9 @@ it checked out. Switching requires a clean index and worktree, including
 nonignored untracked files. Same-branch retained-work recovery is unchanged.
 --fix plans and implements submitted feedback under exclusive delivery locks.
 --interactive opens an initial Maurice discussion (requires --fix and a terminal).
-After saving the draft, confirm continuation into autonomous review and correction.
+Escalated guidance opens Maurice directly using retained findings.
+After saving a resolved decision or draft, confirm autonomous continuation.
+Guidance decisions are retained; fresh Julien and Clover code approval is required.
 No or EOF retains the proposal; plain --fix resumes at Julien review.
 --handoff approves this snapshot, compacts the colleague PR, waits for its CI,
 and closes the author draft only after reported checks pass, without merging.
