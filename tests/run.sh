@@ -372,6 +372,13 @@ PYGROUPING
   exit 0
 fi
 
+if [[ "$prompt" == *"--- Guidance decision meeting ---"* ]]; then
+  candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Edit only the candidate directory: //p')
+  printf '%s\n' 'User decision: apply verification rules; except naming in feature.txt for this delivery only. No unresolved questions.' >"$candidate/decision.md"
+  printf '%s\n' "${MOCK_GUIDANCE_RESULT:-resolved}" >"$candidate/result.txt"
+  exit "${MOCK_GUIDANCE_EXIT:-0}"
+fi
+
 if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
   mock_pause feedback
   if [ -n "${MOCK_FEEDBACK_BIN:-}" ]; then
@@ -8321,6 +8328,70 @@ PYCORRECT
   assert_output_contains "$output" 'Colleague PR ready:' || return 1
 )
 
+test_guidance_decision() (
+  local output before scenario
+  new_repo guidance-decision
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  printf '\nNew naming rules\n' >>.lemurs/instructions.md
+  if output=$(HOME="$TEST_HOME" MOCK_FINAL_REVIEW=escalate "$LEMURS" pr feature --fix 2>&1); then fail 'escalation accepted'; return 1; fi
+  assert_output_contains "$output" '--fix --interactive' || { fail "$output"; return 1; }
+  # Reproduce deliveries left by older controllers, without requiring user repair.
+  python3 - <<'PYOLD' || return 1
+import json, pathlib
+p = pathlib.Path('.lemurs/plans/feature/delivery.json'); s = json.loads(p.read_text())
+s['guidance_revalidation']['status'] = 'reviewing'
+s['guidance_revalidation'].pop('escalation')
+p.write_text(json.dumps(s))
+PYOLD
+  : >"$MOCK_LOG"
+  for scenario in fix handoff mort; do
+    if [ "$scenario" = mort ]; then
+      output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) && return 1
+    else
+      output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --"$scenario" 2>&1) && return 1
+    fi
+    assert_output_contains "$output" '--fix --interactive' || { fail "$output"; return 1; }
+  done
+  assert_not_contains "$MOCK_LOG" 'PROMPT=' || return 1
+  python3 - <<'PYBLOCK' || return 1
+import json
+r = json.load(open('.lemurs/plans/feature/delivery.json'))['guidance_revalidation']
+assert r['status'] == 'awaiting-decision' and r['attempts'] == 1
+PYBLOCK
+  for scenario in unresolved failure no eof; do
+    : >"$MOCK_LOG"
+    if [ "$scenario" = unresolved ]; then
+      output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_RESULT=unresolved feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1
+    elif [ "$scenario" = failure ]; then
+      output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_EXIT=130 feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1
+    else
+      output=$(HOME="$TEST_HOME" feedback_terminal "$scenario" "$LEMURS" pr feature --fix --interactive 2>&1) || { fail "$output"; return 1; }
+    fi
+    assert_contains "$MOCK_LOG" '--- Guidance decision meeting ---' || return 1
+    assert_not_contains "$MOCK_LOG" '--- Julien final goal review ---' || return 1
+    [ ! -e .lemurs/.lock ] && [ ! -e .lemurs/.locks/plans/feature ] || return 1
+  done
+  before=$(git rev-parse HEAD)
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Guidance approval renewed' || return 1
+  assert_contains "$MOCK_LOG" '--- Julien final goal review ---' || return 1
+  assert_contains "$MOCK_LOG" '--- Clover final goal review ---' || return 1
+  assert_contains "$MOCK_LOG" 'User decision: apply verification rules' || return 1
+  assert_equals "$(git rev-parse HEAD)" "$before" || return 1
+  python3 - <<'PYDECISION' || return 1
+import json, pathlib
+s = json.load(open('.lemurs/plans/feature/delivery.json'))
+a = json.load(open(s['accepted']['approval']))
+assert a['decisions'] == s['guidance_decisions'] and not s['rounds']
+p = pathlib.Path(a['decisions'][0]['path']); p.chmod(0o644); p.write_text('tampered')
+PYDECISION
+  if output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --handoff 2>&1); then return 1; fi
+  assert_output_contains "$output" 'guidance decision evidence changed' || return 1
+)
+
 test_guidance_preparation() (
   local output scenario=$1
   new_repo "guidance-preparation-$scenario"
@@ -8652,6 +8723,7 @@ run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/revie
 run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper
 run_test "guidance revalidation integrity and recovery" python3 "$PROJECT_DIR/tests/guidance.py"
+run_test "guidance revalidation decision recovery" test_guidance_decision
 run_test "guidance revalidation delivery resumption" test_guidance_revalidation
 run_test "guidance revalidation interrupted preparation" test_guidance_preparation approve
 run_test "guidance revalidation preparation corrections" test_guidance_preparation corrections

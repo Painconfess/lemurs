@@ -136,6 +136,13 @@ Keep the feature readable.
     assert d.guidance_attempt(root, plan, '1') == 1
     review(outcomes=('approve', 'retry'))
     assert d.approval_report(root, plan, 'julien')
+    review(outcomes=('approve', 'escalate'))
+    cancelled = d.load(root, plan / 'approval.json')
+    report = Path(cancelled['reports']['clover']['path'])
+    report.write_text(report.read_text().replace('Checked', 'Provider status: 130.'))
+    d.approval_record(root, plan, 'clover', str(report), cancelled['snapshot'], '')
+    assert d.guidance_begin(root, plan) == 'review:feature'
+    assert d.delivery_state(root, plan)[1]['guidance_revalidation']['attempts'] == 1
     instructions.write_text('Changed again.\n')
     rejected(lambda: d.guidance_attempt(root, plan, '1'), 'inputs changed')
     assert d.guidance_begin(root, plan) == 'review:feature'
@@ -275,4 +282,59 @@ Keep the feature readable.
     assert (child / 'plan.md').read_text() == text
     findings = state['guidance_revalidation']['findings']
     assert 'Follow current guidance' in d.read(root, findings['path']).decode()
+    # Decisions bind new approvals without changing historical review context.
+    for resolution, outcome in [('exceptions', 'approve'), ('rules', 'replan'), ('mixed', 'replan')]:
+        instructions.write_text('Decision revision: ' + resolution)
+        assert d.guidance_begin(root, plan) == 'review:' + child.name
+        d.guidance_attempt(root, child, '2')
+        review(child, ('approve', 'escalate'))
+        assert d.guidance_begin(root, plan) == 'decision:' + child.name
+        blocked = copy.deepcopy(d.delivery_state(root, plan)[1])
+        for _ in range(3):
+            assert d.guidance_begin(root, plan) == 'decision:' + child.name
+            rejected(lambda: d.guidance_attempt(root, child, '2'), 'user decision')
+        assert d.delivery_state(root, plan)[1] == blocked
+        # Retained review bytes and instruction revision cannot drift.
+        report = Path(blocked['guidance_revalidation']['escalation']['reports']['clover']['path'])
+        data = report.read_bytes()
+        report.write_bytes(data + b'changed')
+        rejected(lambda: d.guidance_begin(root, plan), 'findings evidence changed')
+        report.write_bytes(data)
+        data = instructions.read_bytes()
+        instructions.write_bytes(data + b'changed')
+        rejected(lambda: d.guidance_begin(root, plan), 'decision inputs changed')
+        instructions.write_bytes(data)
+        candidate = Path(d.guidance_decision(root, child, 'start'))
+        (candidate / 'decision.md').write_text('Unanswered question')
+        (candidate / 'result.txt').write_text('unresolved')
+        assert d.guidance_decision(root, child, 'save') == 'unresolved'
+        rejected(lambda: d.guidance_decision(root, child, 'approve'), 'unresolved')
+        candidate = Path(d.guidance_decision(root, child, 'start'))
+        (candidate / 'decision.md').write_text('Authorized ' + resolution + ' for source.txt; no questions.')
+        (candidate / 'result.txt').write_text('resolved')
+        assert d.guidance_decision(root, child, 'save') == 'resolved'
+        assert 'Unanswered question' in d.guidance_decision(root, child, 'context')
+        d.guidance_decision(root, child, 'approve')
+        assert not (child / 'approval.json').exists()
+        d.accepted_status(root, d.delivery_state(root, plan)[1])
+        assert 'Authorized ' + resolution in d.decision_context(root, child)
+        if resolution == 'exceptions':
+            # A second escalation cannot reuse the earlier resolution.
+            review(child, ('escalate', 'approve'))
+            assert d.guidance_begin(root, plan) == 'decision:' + child.name
+            assert d.guidance_decision(root, child, 'status') == 'unresolved'
+            candidate = Path(d.guidance_decision(root, child, 'start'))
+            (candidate / 'decision.md').write_text('Explicit additional exception for source.txt.')
+            (candidate / 'result.txt').write_text('resolved')
+            d.guidance_decision(root, child, 'save')
+            d.guidance_decision(root, child, 'approve')
+        approval = review(child, ('approve', outcome))
+        if outcome == 'approve':
+            d.guidance_accept(root, child, approval, '')
+            assert d.load(root, approval)['decisions']
+            assert d.guidance_begin(root, plan) == 'current'
+        else:
+            assert d.guidance_findings(root, child) == 'revision:' + child.name
+        assert (child / 'plan.md').read_text() == text
+        assert len(d.delivery_state(root, plan)[1]['rounds']) == len(blocked['rounds'])
 print('guidance revalidation historical integrity, retry budgets, preparation, proposals and no-op gates passed')
