@@ -8154,6 +8154,136 @@ PYRETRY
   done
 )
 
+test_pr_correction_maurice_recovery() (
+  local provider output parent child published_head scenario protected ready release meeting_pid=""
+  trap '[ -z "$meeting_pid" ] || { : >"$release"; wait "$meeting_pid" 2>/dev/null || true; }' EXIT
+  for provider in codex claude; do
+    new_repo "correction-maurice-$provider"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    git branch release || return 1
+    git push -q origin release || return 1
+    HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new feature --base release >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+    parent=.lemurs/plans/feature
+    child=.lemurs/plans/feature-fix-001
+    published_head=$(git rev-parse HEAD)
+    cp "$parent/plan.md" "$TEST_HOME/original-plan"
+    python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Correct the feature', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+    if output=$(HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_BLOCKER_REVIEW=escalate \
+      MOCK_DETAILS='Process listing requires a user decision.' MOCK_BLOCKER_DECISION='Choose an authorized verification method.' \
+      "$LEMURS" pr feature --fix 2>&1); then fail 'correction unexpectedly completed'; return 1; fi
+    assert_contains "$child/plan.md" 'T001 [blocked]' || return 1
+    cp "$child/plan.md" "$TEST_HOME/blocked-plan"
+    cp "$parent/delivery.json" "$TEST_HOME/blocked-delivery"
+    cp "$child/tdd.json" "$TEST_HOME/blocked-tdd"
+    cp -R "$child/reviews" "$TEST_HOME/reviews"
+    cp -R "$child/runs" "$TEST_HOME/runs"
+    : >"$MOCK_LOG"
+    if output=$(HOME="$TEST_HOME" "$LEMURS" maurice feature-fix-001 --base master 2>&1); then return 1; fi
+    assert_output_contains "$output" 'approved target is pinned' || return 1
+    assert_not_contains "$MOCK_LOG" '--- Living plan ---' || return 1
+
+    # Invalid links and missing parent records must never manufacture a child delivery.
+    for scenario in missing-link malformed-link missing-parent missing-record; do
+      cp "$child/delivery-link.json" "$TEST_HOME/link-$scenario" || return 1
+      case "$scenario" in
+        missing-link) mv "$child/delivery-link.json" "$TEST_HOME/removed-link" ;;
+        malformed-link) chmod u+w "$child/delivery-link.json"; printf '{}\n' >"$child/delivery-link.json" ;;
+        missing-parent) chmod u+w "$child/delivery-link.json"; printf '{"format":1,"parent":"absent"}\n' >"$child/delivery-link.json" ;;
+        missing-record) mv "$parent/delivery.json" "$TEST_HOME/removed-delivery" ;;
+      esac
+      if HOME="$TEST_HOME" "$LEMURS" maurice feature-fix-001 >/dev/null 2>&1; then fail "$scenario accepted"; return 1; fi
+      assert_not_contains "$MOCK_LOG" '--- Living plan ---' || return 1
+      [ ! -e "$child/delivery.json" ] || return 1
+      [ ! -e "$child/delivery-link.json" ] || chmod u+w "$child/delivery-link.json"
+      cp "$TEST_HOME/link-$scenario" "$child/delivery-link.json" || return 1
+      chmod 444 "$child/delivery-link.json"
+      [ "$scenario" != missing-record ] || mv "$TEST_HOME/removed-delivery" "$parent/delivery.json"
+    done
+
+    # A failed meeting retains its edited candidate without applying it.
+    if output=$(HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_EXIT=7 "$LEMURS" maurice feature-fix-001 2>&1); then return 1; fi
+    assert_output_contains "$output" 'revision was retained' || return 1
+    assert_contains "$child/revision.md" 'T001 [pending]' || return 1
+    assert_contains "$MOCK_LOG" 'Choose an authorized verification method.' || return 1
+    assert_contains "$MOCK_LOG" 'example/project release at' || return 1
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice feature-fix-001 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Revision draft saved' || return 1
+    cmp "$TEST_HOME/blocked-plan" "$child/plan.md" || return 1
+    cmp "$TEST_HOME/blocked-delivery" "$parent/delivery.json" || return 1
+
+    for protected in "$parent/delivery.json" "$parent/history/target.json" "$child/delivery-link.json"; do
+      ready="$TEST_HOME/ready-${protected##*/}"
+      release="$TEST_HOME/release-${protected##*/}"
+      HOME="$TEST_HOME" MOCK_ACTION=save MOCK_WAIT_ROLE=maurice MOCK_READY_FILE="$ready" MOCK_RELEASE_FILE="$release" \
+        "$LEMURS" maurice feature-fix-001 >"$TEST_HOME/meeting-output" 2>&1 &
+      meeting_pid=$!
+      wait_for_file "$ready" || return 1
+      for scenario in feature feature-fix-001; do
+        if output=$(HOME="$TEST_HOME" "$LEMURS" maurice "$scenario" 2>&1); then return 1; fi
+        assert_output_contains "$output" "plan '$scenario' is locked" || return 1
+      done
+      cp "$protected" "$TEST_HOME/protected"
+      chmod u+w "$protected"
+      printf '\n' >>"$protected"
+      : >"$release"
+      if wait "$meeting_pid"; then fail 'protected mutation accepted'; return 1; fi
+      meeting_pid=""
+      assert_contains "$TEST_HOME/meeting-output" 'changed the protected delivery target' || return 1
+      cp "$TEST_HOME/protected" "$protected"
+      [ "$protected" = "$parent/delivery.json" ] || chmod 444 "$protected"
+      cmp "$TEST_HOME/blocked-plan" "$child/plan.md" || return 1
+      [ ! -d .lemurs/.locks/plans/feature ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || return 1
+    done
+    # A parent owner also prevents a child meeting from starting.
+    mkdir .lemurs/.locks/plans/feature
+    printf '%s\n' "$$" >.lemurs/.locks/plans/feature/pid
+    : >"$MOCK_LOG"
+    if output=$(HOME="$TEST_HOME" "$LEMURS" maurice feature-fix-001 2>&1); then return 1; fi
+    assert_output_contains "$output" "plan 'feature' is locked" || return 1
+    assert_not_contains "$MOCK_LOG" '--- Living plan ---' || return 1
+    rm .lemurs/.locks/plans/feature/pid
+    rmdir .lemurs/.locks/plans/feature
+
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice feature-fix-001 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Revision approved' || return 1
+    assert_contains "$child/plan.md" 'T001 [pending]' || return 1
+    diff -r "$TEST_HOME/reviews" "$child/reviews" || return 1
+    diff -r "$TEST_HOME/runs" "$child/runs" || return 1
+    cmp "$TEST_HOME/blocked-tdd" "$child/tdd.json" || return 1
+    python3 - "$child" "$TEST_HOME/blocked-delivery" <<'PYRECOVERY' || return 1
+import json, pathlib, sys
+child = pathlib.Path(sys.argv[1])
+old = json.loads(pathlib.Path(sys.argv[2]).read_text())
+new = json.loads((child.parent / 'feature/delivery.json').read_text())
+assert old['commits'] == new['commits'] and old['rounds'] == new['rounds']
+records = list((child / 'history/revisions').glob('*/record.md'))
+assert any('interactive-maurice' in p.read_text() and '- Outcome: `applied`' in p.read_text() for p in records)
+assert list((child / 'history/revisions').glob('*/applied.md'))
+PYRECOVERY
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected \
+      "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    git merge-base --is-ancestor "$published_head" HEAD || return 1
+    cmp "$TEST_HOME/original-plan" "$parent/plan.md" || return 1
+    [ ! -e "$child/delivery.json" ] || { fail 'child delivery created'; return 1; }
+    python3 - "$TEST_HOME/mock-github.json" <<'PYDONE' || return 1
+import json, pathlib, sys
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+gh = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert len(gh['prs']) == 1 and s['rounds'][0]['status'] == 'completed'
+assert s['base'] == 'release' and s['stage'] == 'author-review'
+PYDONE
+  done
+)
+
 test_feedback_delivery() (
   local output
   new_repo feedback-delivery
@@ -8776,6 +8906,7 @@ run_test "interactive feedback meetings and autonomous resume" test_interactive_
 run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py" --preflight
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
+run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "schema-5 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
 run_test "reviewed TDD and schema-5 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-5 automatic draft recovers lost PR responses" test_draft_delivery_recovery

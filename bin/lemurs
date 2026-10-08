@@ -6035,6 +6035,14 @@ cmd_maurice() {
     fi
   fi
   [ -f "$plan_dir/plan.md" ] || die "plan not found: $maurice_plan (use --new to create it)"
+  maurice_delivery_plan=$maurice_plan
+  if [ -e "$plan_dir/delivery-link.json" ] || [ -L "$plan_dir/delivery-link.json" ]; then
+    maurice_delivery_plan=$(delivery parent "$maurice_plan") || die "invalid corrective plan link"
+    [ "$maurice_delivery_plan" = "$maurice_plan" ] || acquire_plan_lock "$maurice_delivery_plan"
+    [ "$(delivery parent "$maurice_plan")" = "$maurice_delivery_plan" ] ||
+      die "corrective plan link changed while starting the meeting"
+  fi
+  maurice_delivery_dir="$ROOT/.lemurs/plans/$maurice_delivery_plan"
   maurice_created=$(frontmatter_value "$plan_dir/plan.md" created 2>/dev/null) ||
     die "unsupported Lemurs contract: $maurice_plan"
   current_status=$(plan_status "$plan_dir/plan.md")
@@ -6138,13 +6146,17 @@ This is an interactive, manually approved follow-up. The lineage records structu
 $(cat "$prerequisite_review")"
   done
   maurice_target_context=""
-  if [ -f "$plan_dir/delivery.json" ]; then
+  if [ "$maurice_delivery_plan" != "$maurice_plan" ] || [ -f "$plan_dir/delivery.json" ]; then
     maurice_target_context=$(delivery target "$maurice_plan" "$maurice_base") || die "cannot validate pinned delivery target"
   else
     resolve_setting default_base "$maurice_base"
     maurice_target_context=$(delivery target "$maurice_plan" "$RESOLVED_VALUE") || die "cannot select delivery target"
   fi
-  maurice_target_hash=$(git hash-object "$plan_dir/delivery.json") || die "cannot protect delivery target"
+  maurice_target_files=("$maurice_delivery_dir/delivery.json" "$maurice_delivery_dir/history/target.json")
+  if [ "$maurice_delivery_plan" != "$maurice_plan" ]; then
+    maurice_target_files+=("$plan_dir/delivery-link.json")
+  fi
+  maurice_target_hash=$(git hash-object "${maurice_target_files[@]}") || die "cannot protect delivery target"
   maurice_target_context="Pinned delivery target: $maurice_target_context
 Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
   if [ "$meeting_kind" = revision ]; then
@@ -6179,7 +6191,8 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   MAURICE_SCHEMA_SESSION=1
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
-  if [ -n "$maurice_target_context" ] && [ "$maurice_target_hash" != "$(git hash-object "$plan_dir/delivery.json")" ]; then
+  if ! maurice_current_target_hash=$(git hash-object "${maurice_target_files[@]}") ||
+     [ "$maurice_target_hash" != "$maurice_current_target_hash" ]; then
     die "Maurice changed the protected delivery target; inspect retained evidence before resuming"
   fi
   if ! normalize_meeting_schema "$meeting_file" "$maurice_supplied_schema"; then
