@@ -543,8 +543,8 @@ def groups(root, path):
 
 def target(root, plan, base):
     path = plan / "delivery.json"
-    if safe(root, path).exists():
-        _, state = delivery_state(root, plan)
+    if safe(root, plan / "delivery-link.json").exists() or safe(root, path).exists():
+        plan, state = delivery_state(root, plan)
         baseline = load(root, plan / "history/target.json")
         require(all(state[key] == baseline[key] for key in ("repository", "remote", "base", "start", "author")), "pinned target record changed")
         require(not base or base == state["base"], "approved target is pinned; create a new plan to change it")
