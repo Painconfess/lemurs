@@ -3061,6 +3061,15 @@ test_unsafe_names_and_noninteractive_selector() {
   [ ! -e "$TEST_REPO/escape" ] || fail "unsafe plan escaped state directory"
 }
 
+test_restart_plan_refresh_base() {
+  new_repo "restart-refresh"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan refresh || return 1
+  write_active_plan ordinary || return 1
+  env HOME="$TEST_HOME" python3 "$PROJECT_DIR/tests/restart_refresh.py" "$LEMURS"
+}
+
 test_restart_plan_archives_and_resets_executions() {
   new_repo "restart-plan"
   cd "$TEST_REPO" || return 1
@@ -3243,6 +3252,10 @@ test_restart_plan_preserves_followup_lineage() {
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice restart-root-followup-1 >/dev/null || return 1
   assert_contains "$MOCK_LOG" '# Retrospective: restart-root' || return 1
+  HOME="$TEST_HOME" "$LEMURS" restart-plan restart-root-followup-1 --refresh-base --yes >/dev/null || return 1
+  cmp -s "$TEST_TMP/restart-child-origin.md" "$child_origin" || return 1
+  assert_contains "$child_dir/plan.md" 'status: draft' || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice restart-root-followup-1 >/dev/null || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort restart-root-followup-1 --autonomous >/dev/null || return 1
 
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice restart-root-followup-1 --follow-up >/dev/null || return 1
@@ -8934,6 +8947,7 @@ run_test "coordination waiting survives blocker recovery and stops after escalat
 run_test "coordination blocker ownership validation and recovery races" test_coordination blocker_ownership
 run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
+run_test "restart-plan refresh invalidates archived handoff evidence" test_coordination refresh_base
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
 run_test "coordination corrections revisions and dependency cycles" test_coordination corrections
 run_test "coordination rechecks task review and final boundaries after restart" test_coordination boundaries
@@ -8968,6 +8982,7 @@ run_test "Mort reasoning-effort configuration and precedence" test_mort_reasonin
 run_test "Mort reasoning defaults and Maurice role isolation" test_mort_reasoning_effort_launch_paths_and_defaults
 run_test "Mort reasoning-effort validation and help" test_mort_reasoning_effort_validation_and_help
 run_test "unsafe names and non-interactive selectors" test_unsafe_names_and_noninteractive_selector
+run_test "restart-plan refreshes the pinned base with fresh approval and failure safety" test_restart_plan_refresh_base
 run_test "restart-plan archives immutable executions and resets current task state" test_restart_plan_archives_and_resets_executions
 run_test "restart-plan preserves follow-up lineage and archived retrospective sources" test_restart_plan_preserves_followup_lineage
 run_test "restart-plan respects repository execution locks" test_restart_plan_respects_execution_lock

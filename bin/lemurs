@@ -607,13 +607,14 @@ help_restart_plan() {
 Restart an active or completed plan with fresh task state.
 
 Usage:
-  lemurs restart-plan [PLAN] [--yes]
-  lemurs restart-plan --latest [--yes]
+  lemurs restart-plan [PLAN] [--yes] [--refresh-base]
+  lemurs restart-plan --latest [--yes] [--refresh-base]
 
 Arguments:
   PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
 
 Options:
+  --refresh-base  Pin the latest recorded remote base and return to draft.
   --latest   Select the most recently updated active or completed plan.
   --yes, -y  Skip the restart confirmation.
   -h, --help Show this help page.
@@ -624,7 +625,9 @@ Accepted values and defaults:
   Restarting archives the current execution, reuses its latest approved plan,
   resets every task to pending, and creates a fresh activation snapshot. Git
   and all other external state remain unchanged. Dirty worktrees are allowed
-  and recorded.
+  and recorded. With --refresh-base, a clean checkout (including untracked
+  files) is required. Exit Maurice first; approve the refreshed draft with
+  Maurice before Mort can create its new execution branch.
 
 Examples:
   lemurs restart-plan email-registration
@@ -5080,9 +5083,9 @@ reset_plan_execution_state() {
   reset_source=$1
   reset_target=$2
   reset_time=$3
-  awk -v updated="$reset_time" '
+  awk -v updated="$reset_time" -v status="${4:-active}" '
     NR == 1 { front = 1 }
-    front && /^status:[[:space:]]*/ { print "status: active"; next }
+    front && /^status:[[:space:]]*/ { print "status: " status; next }
     front && /^updated:[[:space:]]*/ { print "updated: " updated; next }
     front && NR > 1 && $0 == "---" { front = 0 }
     /^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / {
@@ -5116,7 +5119,7 @@ validate_restarted_plan() {
   restarted_plan=$2
   restarted_name=$3
   restarted_check_dir=$4
-  validate_active_plan "$restarted_plan" "$restarted_name" || return 1
+  validate_active_plan "$restarted_plan" "$restarted_name" 1 || return 1
   restarted_task_counts=$(awk '
     /^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / {
       total++
@@ -5170,6 +5173,10 @@ write_restart_record() {
     printf -- '- Archive: `%s`\n' "$restart_record_archive"
     printf -- '- Git HEAD: `%s`\n' "$restart_record_head"
     printf -- '- Worktree: `%s`\n' "$restart_record_worktree_state"
+    if [ -n "${restart_new_base:-}" ]; then
+      printf -- '- Previous base SHA: `%s`\n' "$restart_old_base"
+      printf -- '- Refreshed base SHA: `%s`\n' "$restart_new_base"
+    fi
     if [ -n "$restart_record_worktree" ]; then
       printf '\n## Worktree state\n\n~~~text\n%s\n~~~\n' "$restart_record_worktree"
     fi
@@ -5232,7 +5239,7 @@ stage_restarted_plan() {
       die "cannot preserve restart history"
   fi
   restart_transition_time=$(utc_iso)
-  reset_plan_execution_state "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md.reset" "$restart_transition_time" ||
+  reset_plan_execution_state "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md.reset" "$restart_transition_time" "${restart_status:-active}" ||
     die "cannot reset plan task state"
   mv -f "$restart_staged_plan/plan.md.reset" "$restart_staged_plan/plan.md" ||
     die "cannot install reset plan state"
@@ -5242,8 +5249,12 @@ stage_restarted_plan() {
     cmp -s "$restart_archive_dir/history/origin.md" "$restart_staged_plan/history/origin.md" ||
       die "restarted plan did not preserve follow-up lineage"
   fi
-  delivery tdd-restart "$restart_stage_name" "$restart_staged_plan" "$restart_archive_dir" || die "cannot stage fresh TDD delivery"
-  save_activation_snapshot "$restart_staged_plan"
+  if [ -n "${restart_new_base:-}" ]; then
+    delivery tdd-restart "$restart_stage_name" "$restart_staged_plan" "$restart_archive_dir" "$restart_new_base" || die "cannot stage refreshed delivery"
+  else
+    delivery tdd-restart "$restart_stage_name" "$restart_staged_plan" "$restart_archive_dir" || die "cannot stage fresh TDD delivery"
+    save_activation_snapshot "$restart_staged_plan"
+  fi
   write_restart_record "$restart_staged_plan" "$restart_stage_name" \
     "$restart_stage_source_execution" "$restart_stage_new_execution" \
     "$restart_stage_source_status" "$restart_archive_relative" \
@@ -5283,9 +5294,14 @@ cmd_restart_plan() {
   restart_plan=""
   restart_latest=0
   restart_yes=0
+  restart_refresh=0
+  restart_status=active
+  restart_old_base=""
+  restart_new_base=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --latest) restart_latest=1; shift ;;
+      --refresh-base) restart_refresh=1; shift ;;
       --yes|-y) restart_yes=1; shift ;;
       --*) die "unknown restart-plan option: $1" ;;
       *)
@@ -5338,6 +5354,17 @@ cmd_restart_plan() {
   restart_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
   [ -n "$restart_head" ] || restart_head=unavailable
   restart_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
+  if [ "$restart_refresh" -eq 1 ]; then
+    restart_worktree=$(git -C "$ROOT" status --short --untracked-files=all) || die "cannot inspect Git worktree"
+    [ -z "$restart_worktree" ] || die "--refresh-base requires a clean checkout, including untracked files"
+    restart_bases=$(delivery refresh-base "$restart_plan") || die "cannot refresh recorded delivery target"
+    restart_old_base=${restart_bases%% *}
+    restart_new_base=${restart_bases#* }
+    restart_status=draft
+    say "Previous base SHA: $restart_old_base"
+    say "Refreshed base SHA: $restart_new_base"
+    say "The refreshed plan will be a draft requiring Maurice's approval."
+  fi
   warn "restarting sets every task to pending and archives the current execution; Git and all other external state remain unchanged"
   if [ -n "$restart_worktree" ]; then
     warn "the Git worktree is dirty; restart will preserve and record its current state"
@@ -5353,7 +5380,9 @@ cmd_restart_plan() {
     "$restart_source_execution" "$restart_new_execution" "$restart_source_status" \
     "$restart_head" "$restart_worktree"
   install_restarted_plan "$restart_plan"
-  publish_plan_handoffs "$restart_plan" || warn "restarted plan retained; reconnect sources before publishing handoffs"
+  if [ "$restart_refresh" -eq 0 ]; then
+    publish_plan_handoffs "$restart_plan" || warn "restarted plan retained; reconnect sources before publishing handoffs"
+  fi
   release_lock
   say "Plan restarted: $restart_plan"
   say "Archived execution: $restart_source_execution"

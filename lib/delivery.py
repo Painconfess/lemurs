@@ -541,6 +541,24 @@ def groups(root, path):
     return result
 
 
+def latest_base(root, state):
+    branch = api(root, state, f"branches/{quote(state['base'], safe='')}")
+    start = branch["commit"]["sha"]
+    git(root, "fetch", "origin", f"refs/heads/{state['base']}")
+    require(git(root, "rev-parse", "FETCH_HEAD") == start, "target moved during planning; retry target selection")
+    return start
+
+
+def refresh_base(root, plan):
+    require(not safe(root, plan / 'delivery-link.json').exists(), 'restart a PR feedback plan through its parent delivery')
+    state = target(root, plan, '')
+    require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'recorded target remote differs from origin')
+    info = json.loads(run(root, 'gh', 'repo', 'view', '--json', 'nameWithOwner,viewerPermission'))
+    require(info['nameWithOwner'].lower() == state['repository'].lower(), 'recorded target repository differs from GitHub repository')
+    require(info['viewerPermission'] in ('WRITE', 'MAINTAIN', 'ADMIN'), 'delivery requires push permission on the target repository')
+    return state['start'], latest_base(root, state)
+
+
 def target(root, plan, base):
     path = plan / "delivery.json"
     if safe(root, plan / "delivery-link.json").exists() or safe(root, path).exists():
@@ -566,10 +584,7 @@ def target(root, plan, base):
     require(origin_path and origin_path[1].lower() == repository.lower(), "GitHub target must match origin; fork automation is unsupported")
     require(repository_info["viewerPermission"] in ("WRITE", "MAINTAIN", "ADMIN"), "delivery requires push permission on the target repository")
     state = {"format": FORMAT, "checkout": str(root), "repository": repository, "remote": git(root, "remote", "get-url", "origin"), "base": base}
-    branch = api(root, state, f"branches/{quote(base, safe='')}")
-    start = branch["commit"]["sha"]
-    git(root, "fetch", "origin", f"refs/heads/{base}")
-    require(git(root, "rev-parse", "FETCH_HEAD") == start, "target moved during planning; retry target selection")
+    start = latest_base(root, state)
     author = json.loads(run(root, "gh", "api", "user"))["login"]
     token = uuid.uuid4().hex[:12]
     stem = f"lemurs/{plan.name}-{token}"
@@ -1964,14 +1979,19 @@ def main():
         owner = item.get('owner', args[0])
         print(f"- TDD recovery owner: `{owner}`; remaining: {tdd_remaining(retained, owner)}")
         print('- TDD evidence: ' + canonical(item))
+    elif command == "refresh-base":
+        print(' '.join(refresh_base(root, plan)))
     elif command == "tdd-restart":
-        destination, archive = map(Path, args)
+        destination, archive = map(Path, args[:2])
+        start = args[2] if len(args) == 3 else None
         require(not safe(root, archive / 'delivery-link.json').exists(), 'restart a PR feedback plan through its parent delivery')
         state = load(root, archive / 'delivery.json')
         stem = f"lemurs/{plan.name}-{uuid.uuid4().hex[:12]}"
         fresh = {key: state[key] for key in ('format', 'checkout', 'repository', 'remote', 'base', 'start', 'author')}
         fresh.update(stage='implementation', branches={role: stem + '-' + role for role in ('work', 'draft', 'colleague')},
                      groups=groups(root, destination / 'plan.md'), prs={}, commits=[], feedback={}, rounds=[], pending=None, accepted=None)
+        if start is not None:
+            fresh.update(start=start, stage='planning', groups=[])
         save(root, destination / 'delivery.json', fresh)
         atomic(root, destination / 'history/target.json', (canonical(fresh) + '\n').encode(), immutable=True)
     elif command == "tdd-owner":
