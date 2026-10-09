@@ -1,4 +1,5 @@
 """Reviewed TDD contracts and dirty correction evidence; no provider judgment claim."""
+import hashlib
 from pathlib import Path
 import re
 import subprocess
@@ -77,8 +78,14 @@ with tempfile.TemporaryDirectory() as temporary:
 
     # The reviewed red checkpoint precedes production work.
     (root / 'check.py').write_text('from source import answer\nassert answer == 1\n')
-    (root / 'old-test.bin').write_bytes(b'\x00old')
+    binary = b'\x00' + hashlib.shake_256(b'large TDD evidence').digest(d.LIMIT)
+    (root / 'old-test.bin').write_bytes(binary)
     d.tdd_review(root, plan, 'T001')
+    first = d.tdd_state(root, plan)['tasks']['T001']
+    assert Path(first['patch']['path']).stat().st_size > d.LIMIT
+    assert (Path(first['red']['path']) / 'old-test.bin').read_bytes() == binary
+    d.tdd_review(root, plan, 'T001')
+    assert d.tdd_state(root, plan)['tasks']['T001'] == first
     approval = approve('T001')
     d.git(root, 'add', '-A')
     d.git(root, 'commit', '-qm', 'Reviewed red tests')
@@ -95,7 +102,7 @@ with tempfile.TemporaryDirectory() as temporary:
     refs = d.git(root, 'show-ref')
     (root / 'check.py').write_text('from source import answer\nassert answer == 2\n')
     (root / 'old-test.bin').unlink()
-    (root / 'new-test.bin').write_bytes(b'\x00\xffnew')
+    (root / 'new-test.bin').write_bytes(binary[::-1])
     (root / 'check.py').chmod(0o755)
     d.tdd_review(root, plan, 'T003')
     state = d.tdd_state(root, plan)
@@ -103,7 +110,7 @@ with tempfile.TemporaryDirectory() as temporary:
     red = Path(correction['red']['path'])
     assert (red / 'source.py').read_text() == 'answer = 0\n'
     assert (root / 'source.py').read_text() == 'answer = 2\n'
-    assert (red / 'new-test.bin').read_bytes() == b'\x00\xffnew'
+    assert (red / 'new-test.bin').read_bytes() == binary[::-1]
     assert not (red / 'old-test.bin').exists()
     assert (red / 'check.py').stat().st_mode & 0o111
     checked = subprocess.run(['python3', '-B', 'check.py'], cwd=red, capture_output=True)
@@ -113,10 +120,15 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(root, 'rev-parse', 'HEAD') == tests_head
     patch = Path(correction['patch']['path'])
     content = patch.read_bytes()
+    assert len(content) > d.LIMIT
+    assert d.tdd_blob(root, plan, content) == correction['patch']
+    rejected(lambda: d.atomic(root, patch, content + b'conflict', immutable=True, limit=None))
+    assert patch.read_bytes() == content
     assert b'answer = 2' not in content.split(b'diff --git a/check.py')[0]
     patch.chmod(0o644)
     patch.write_bytes(content + b'tampered')
     rejected(lambda: d.tdd_evidence(root, plan))
+    rejected(lambda: d.tdd_blob(root, plan, content))
     patch.write_bytes(content)
     (red / 'source.py').write_text('answer = 2\n')
     rejected(lambda: d.tdd_evidence(root, plan))
@@ -141,6 +153,25 @@ with tempfile.TemporaryDirectory() as temporary:
     d.tdd_enter(root, plan, 'T004')
     (root / 'check.py').write_text('from source import answer\nassert answer == 2, "expected two"\n')
     d.tdd_review(root, plan, 'T004')
+    retained = d.tdd_state(root, plan)
+    assert Path(retained['tasks']['T004']['entry']['path']).stat().st_size > d.LIMIT
+    replay = Path(retained['tasks']['T004']['red']['path'])
+    assert (replay / 'new-test.bin').read_bytes() == binary[::-1]
+    assert not (replay / 'old-test.bin').exists()
+    # Resume the old size-limit failure with its patch, approvals and retries intact.
+    retained['tasks']['T004'].pop('red')
+    retained['tasks']['T004']['red_error'] = 'source exceeds 4194304 bytes'
+    d.save(root, plan / 'tdd.json', retained)
+    plan_before = file.read_bytes()
+    d.tdd_review(root, plan, 'T004')
+    recovered = d.tdd_state(root, plan)
+    assert 'red_error' not in recovered['tasks']['T004']
+    assert recovered['tasks']['T004'].get('red')
+    recovered['tasks']['T004'].pop('red')
+    retained['tasks']['T004'].pop('red_error')
+    assert recovered == retained and file.read_bytes() == plan_before
+    assert (root / '.git/index').read_bytes() == index
+    assert (root / 'source.py').read_text() == 'answer = 2\n'
     (root / 'source.py').write_text('answer = 3\n')
     d.tdd_review(root, plan, 'T004')
     failed = d.tdd_state(root, plan)['tasks']['T004']
@@ -181,6 +212,25 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.tdd_budget(root, plan, 'T002', 'charge', '5') == 5
     session('recover')
     assert d.tdd_budget(root, plan, 'T003', 'get', '10') == 5
+    # Only patch callers opt out; metadata keeps its exact 4 MiB boundary.
+    metadata = plan / 'metadata.json'
+    for size in (d.LIMIT, d.LIMIT + 1):
+        data = b'{}' + b' ' * (size - 2)
+        metadata.write_bytes(data)
+        record = {'path': str(metadata), 'hash': d.digest(data)}
+        if size == d.LIMIT:
+            assert d.tdd_read(root, record) == data
+            d.atomic(root, metadata, data, immutable=True)
+        else:
+            rejected(lambda: d.tdd_read(root, record))
+            rejected(lambda: d.atomic(root, metadata, data, immutable=True))
+    link = plan / 'patch-link'
+    link.symlink_to(patch)
+    for unsafe in (link, plan / '..' / 'escape.patch', Path(temporary).parent / 'outside.patch', plan):
+        record = {'path': str(unsafe), 'hash': d.digest(content)}
+        rejected(lambda: d.tdd_read(root, record, limit=None))
+        rejected(lambda: d.atomic(root, unsafe, content, immutable=True, limit=None))
+    assert not list(plan.rglob('.publish-*'))
     # Immutable approvals pin the metadata as well as patch bytes.
     state['tasks']['T003']['start'] = base
     d.save(root, plan / 'tdd.json', state)

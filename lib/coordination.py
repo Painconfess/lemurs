@@ -75,14 +75,14 @@ def safe(root, path):
     return path
 
 
-def read(root, path):
+def read(root, path, *, limit=LIMIT):
     path = safe(root, path)
     require(path.is_file(), f"missing source: {path}")
-    require(path.stat().st_size <= LIMIT, f"source exceeds {LIMIT} bytes: {path}")
+    require(limit is None or path.stat().st_size <= limit, f"source exceeds {limit} bytes: {path}")
     return path.read_bytes()
 
 
-def atomic(root, path, data, immutable=False):
+def atomic(root, path, data, immutable=False, *, limit=LIMIT):
     path = safe(root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".publish-", dir=str(path.parent))
@@ -96,7 +96,7 @@ def atomic(root, path, data, immutable=False):
             try:
                 os.link(temporary, path)
             except FileExistsError:
-                require(read(root, path) == data, f"immutable record collision: {path}")
+                require(read(root, path, limit=limit) == data, f"immutable record collision: {path}")
         else:
             os.replace(temporary, path)
     finally:
