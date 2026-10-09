@@ -947,6 +947,23 @@ def handoffs():
     assert len(records(source, "reviewed")) == 2
 
 
+def refresh_base():
+    source, client = pair()
+    coordinate_client(client, source)
+    run(source, "mort", "api")
+    old_records = records(source, "reviewed")
+    assert old_records
+    run(source, "restart-plan", "api", "--refresh-base", "--yes")
+    assert "status: draft" in planfile(source, "api").read_text()
+    assert records(source, "reviewed") == old_records
+    run(client, "mort", "client", status=2)
+    run(source, "maurice", "api", env={"MOCK_ACTION": "approve_existing"})
+    run(client, "mort", "client", status=2)
+    run(source, "mort", "api")
+    run(client, "mort", "client")
+    assert "status: completed" in planfile(client, "client").read_text()
+
+
 def corrections():
     source, client = pair(source_tasks=2)
     coordinate_client(client, source)
