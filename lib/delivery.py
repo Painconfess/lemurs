@@ -13,7 +13,7 @@ import time
 import uuid
 from urllib.parse import quote
 
-from coordination import Invalid, atomic, canonical, read, require, safe
+from coordination import LIMIT, Invalid, atomic, canonical, read, require, safe
 
 FORMAT = 1
 REVIEWERS = ["julien", "clover"]
@@ -305,12 +305,12 @@ def source_tree(root):
 
 def tdd_blob(root, plan, data):
     path = plan / 'tdd-evidence' / (digest(data) + '.patch')
-    atomic(root, path, data, immutable=True)
+    atomic(root, path, data, immutable=True, limit=None)
     return {'path': str(path), 'hash': digest(data)}
 
 
-def tdd_read(root, record):
-    data = read(root, record['path'])
+def tdd_read(root, record, *, limit=LIMIT):
+    data = read(root, record['path'], limit=limit)
     require(digest(data) == record['hash'], 'TDD evidence was modified')
     return data
 
@@ -370,7 +370,7 @@ def tdd_review(root, plan, task):
     with tempfile.TemporaryDirectory(dir=git(root, 'rev-parse', '--absolute-git-dir')) as directory:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
         run(root, 'git', 'read-tree', record['start'], env=env)
-        entry = tdd_read(root, record['entry'])
+        entry = tdd_read(root, record['entry'], limit=None)
         if entry:
             run(root, 'git', 'apply', '--cached', '--binary', '-', env=env, input=entry)
         require(run(root, 'git', 'write-tree', env=env).decode().strip() == record['entry_tree'], 'TDD entry evidence changed')
@@ -392,10 +392,10 @@ def tdd_review(root, plan, task):
         git(root, 'worktree', 'add', '--detach', str(directory), baseline)
         for correction in prior:
             tdd_approved(root, correction)
-            data = tdd_read(root, correction['patch'])
+            data = tdd_read(root, correction['patch'], limit=None)
             if data:
                 run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
-        data = tdd_read(root, patch)
+        data = tdd_read(root, patch, limit=None)
         if data:
             run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
         record['red'] = {'path': str(directory), 'head': baseline, 'tree': git(directory, 'write-tree'),
@@ -413,7 +413,7 @@ def tdd_evidence(root, plan):
     for task, record in state['tasks'].items():
         for key in ('entry', 'patch'):
             if key in record:
-                tdd_read(root, record[key])
+                tdd_read(root, record[key], limit=None)
         for prior in record.get('prior', []):
             tdd_read(root, prior)
         if record.get('tests'):
