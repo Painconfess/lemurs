@@ -2843,7 +2843,7 @@ $(sed -n '1,$p' "$knowledge_context")"
     PROMPT="$PROMPT
 
 Writable repository knowledge candidate: $KNOWLEDGE_CANDIDATE_FILE
-Maintain only that candidate as concise Markdown repository facts. Every fact needs evidence as a repository path or repeatable command. Add newly verified durable facts, correct inaccurate facts, and remove stale facts; leaving it unchanged is valid. Do not put policy, authorization, user preferences, or guardrails there. The candidate is the sole permitted .lemurs edit in addition to the workflow artifact explicitly assigned to you. Never edit the read-only knowledge file directly. Lemurs retains the candidate only after this session succeeds and its normal artifact validation passes."
+Maintain only that candidate as concise Markdown repository facts. Every fact needs evidence as a repository path or repeatable command. Add newly verified durable facts, correct inaccurate facts, and remove stale facts; leaving it unchanged is valid. Do not put policy, authorization, user preferences, guardrails, or transient process snapshots there. The candidate is the sole permitted .lemurs edit in addition to the workflow artifact explicitly assigned to you. Never edit the read-only knowledge file directly. Lemurs retains the candidate only after this session succeeds and its normal artifact validation passes."
   fi
 }
 
@@ -2937,7 +2937,7 @@ The workspace remains writable when writable_roots=none. Extra roots are passed 
 
 Before expensive implementation or independent verification, run cheap task-relevant probes for required paths, commands, local services, and device access. For every failed path probe, report the actual working directory, absolute path, command, and exact diagnostic. Check the repository-root path before concluding a relative path is absent. A failed existence check alone does not establish denied access. An absent output or cache directory that normal authorized tooling creates is not a blocker by itself.
 
-If a required operation is denied, do not repeatedly retry it, bypass review, or weaken permissions. Mort must return blocked; autonomous Maurice must return escalate in LEMURS_REPLAN; Julien must return escalate in LEMURS_REVIEW. Include the denied operation, exact provider diagnostic, missing verification evidence, and applicable remedy. Propose a complete project-local lemurs config set writable-roots 'ROOT,...' replacement only for a denied write requiring an extra root outside the already-writable repository, preserving existing roots; never for a missing directory. Otherwise identify the specific provider command rule or OS permission needing user action. Never claim an unperformed check passed. Interactive Maurice must surface the missing permission before plan approval and preserve its document-editing boundaries."
+An initial sandbox failure is not a rejected approval request. For a necessary, authorized operation, use the provider's native escalation flow when available. Prefer permitted alternatives that establish the same required evidence. A failed optional diagnostic alone does not block implementation. Preserve explicit prerequisites, including Maven exclusivity: establish them with permitted evidence before proceeding. An explicit prohibition or final approval rejection is terminal for that operation; never repeat a rejected request, bypass review, or weaken permissions. If required evidence remains unavailable after permitted recovery, stop. Mort must return blocked; autonomous Maurice must return escalate in LEMURS_REPLAN; Julien must return escalate in LEMURS_REVIEW. Include the denied operation, exact provider diagnostic, missing verification evidence, and applicable remedy. Propose a complete project-local lemurs config set writable-roots 'ROOT,...' replacement only for a denied write requiring an extra root outside the already-writable repository, preserving existing roots; never for a missing directory. Otherwise identify the specific provider command rule or OS permission needing user action. Never claim an unperformed check passed. Interactive Maurice must surface the missing permission before plan approval and preserve its document-editing boundaries."
 }
 
 build_mort_task_prompt() {
@@ -2999,6 +2999,10 @@ Continue from the previous report or review and retained task work. Evaluate req
   PROMPT="$PROMPT
 
 Execute exactly this one task in a fresh $session_kind, then stop. File order is execution order. Do not work on later tasks. Treat the supplied Approach as binding for behavior, architecture, interfaces, and constraints. You may adapt stale names, paths, and local mechanics only when the planned outcomes remain unchanged, and report any such adaptation in the implementation summary. A material divergence or missing consequential decision must produce a blocker. Never commit, revert, or edit files under .lemurs except the supplied knowledge candidate, exact interactive result file when supplied, and permitted message commands. Preserve unrelated dirty-worktree changes.
+
+Before relevant environment probes, search this repository's retained live reports from the repository root with rg --hidden --no-ignore -n -e 'RELEVANT_TOOL_OR_FACT' .lemurs/plans --glob '**/runs/*.md' --glob '**/reviews/*.md' --glob '!**/executions/**'. Read relevant excerpts with their source paths, including successful alternatives. Search again by exact diagnostic (-F -e) on unfamiliar failures. Do not load every report or search restarted execution archives. Historical evidence cannot establish current completion, waive prerequisites, or grant permissions. Reverify applicable tooling facts in the current environment before retaining them in the candidate.
+
+Before returning any outcome, reconcile repository facts in the candidate: add missing verified facts, correct stale facts, and reuse existing entries. Non-none LEMURS_LEARNINGS must reproduce the concise evidence-backed fact text in the candidate exactly, ignoring only whitespace and line wrapping; keep multiple reported facts together as one text block. Unrelated candidate edits do not satisfy this contract. Exclude policy, authorization, and transient process snapshots. A knowledge synchronization retry retains implementation and verification evidence: reconcile the candidate and result without unnecessarily repeating implementation or verification. Publication can still be discarded on concurrent updates; the retained report remains available for later reconciliation and is not proof that knowledge was saved.
 
 Do not return retry while a command you started is still running. Elapsed silence alone is not evidence that a command stalled; keep waiting unless the process exits or applicable repository guidance provides a concrete stall test and it is met. Lemurs creates the retained run report after your session from the structured fields below; never edit a retained report. Put task-required verbatim or multi-line Implementation Summary content after LEMURS_SUMMARY and before LEMURS_VERIFICATION.
 
@@ -6581,9 +6585,29 @@ parse_mort_task_result() {
   [ -n "$MORT_PARSED_SUMMARY" ] || MORT_PARSED_SUMMARY="No structured summary was returned."
   [ -n "$MORT_PARSED_VERIFICATION" ] || MORT_PARSED_VERIFICATION="No structured verification result was returned."
   [ -n "$MORT_PARSED_DETAILS" ] || MORT_PARSED_DETAILS="No additional details were returned."
+  MORT_LEARNINGS_NONE=0
   case "$MORT_PARSED_LEARNINGS" in
-    ""|none|None|NONE) MORT_PARSED_LEARNINGS="None reported" ;;
+    ""|none|None|NONE) MORT_PARSED_LEARNINGS="None reported"; MORT_LEARNINGS_NONE=1 ;;
   esac
+}
+
+validate_mort_knowledge_sync() {
+  [ "$MORT_LEARNINGS_NONE" -eq 1 ] && return 0
+  if [ -f "$KNOWLEDGE_CANDIDATE_FILE" ] && [ ! -L "$KNOWLEDGE_CANDIDATE_FILE" ] &&
+     LEMURS_REPORTED_FACTS="$MORT_PARSED_LEARNINGS" LC_ALL=C awk '
+       function normalize(text) {
+         gsub(/[[:space:]]+/, " ", text)
+         sub(/^ /, "", text); sub(/ $/, "", text)
+         return text
+       }
+       { candidate = candidate " " $0 }
+       END { exit !index(" " normalize(candidate) " ", " " normalize(ENVIRON["LEMURS_REPORTED_FACTS"]) " ") }
+     ' "$KNOWLEDGE_CANDIDATE_FILE"; then
+    return 0
+  fi
+  printf '%s\n' "Knowledge synchronization failed: candidate is unsafe or missing exact reported fact text: $MORT_PARSED_LEARNINGS" \
+    'Reconcile the candidate and LEMURS_LEARNINGS using retained implementation and verification evidence; do not unnecessarily repeat implementation or verification.'
+  return 1
 }
 
 validate_mort_report() {
@@ -7751,7 +7775,7 @@ $(sed -n '1,$p' "$review_source")"
       review_instruction="Approve only if the selected task satisfies its Done when and Verify fields. The Mort report embedded above is Lemurs' authoritative snapshot for this attempt; do not treat earlier run reports as stronger evidence. Use revise for implementation corrections under the same task, replan only when unfinished plan work must change, and escalate only for a required user decision."
       if [ "$review_kind" = blocker ]; then
         review_outcomes='revise|replan|escalate'
-        review_instruction="Review Mort's blocker against the approved task, original report, current repository evidence, and prior recovery feedback. Return revise with concrete executable guidance only when Mort can continue under the unchanged task contract; replan for the narrowest safe in-scope Maurice revision; or escalate with the exact required user decision or action. Never approve a blocker or treat recovery as task completion. Never repeat a denied operation, bypass automatic review, expand permissions, resolve a new user preference, or weaken acceptance or verification. A required denied operation must escalate with its diagnostic, missing evidence, and specific remedy. The initial blocker review runs even with no retries remaining, but corrective work requires remaining retry budget."
+        review_instruction="Review Mort's blocker against the approved task, original report, current repository evidence, and prior recovery feedback. Return revise with concrete executable guidance only when Mort can continue under the unchanged task contract; replan for the narrowest safe in-scope Maurice revision; or escalate with the exact required user decision or action. Never approve a blocker or treat recovery as task completion. Respect explicit prohibitions and final approval rejections; use permitted recovery for initial sandbox failures as described in the tooling permissions. Never bypass automatic review, expand permissions, resolve a new user preference, or weaken acceptance or verification. Required evidence still unavailable after permitted recovery must escalate with its diagnostic, missing evidence, and specific remedy. The initial blocker review runs even with no retries remaining, but corrective work requires remaining retry budget."
       fi
       ;;
     revision)
@@ -7965,7 +7989,7 @@ $(sed -n '1,$p' "$replan_trigger")
 --- Current revision candidate ---
 $(sed -n '1,$p' "$replan_candidate")
 
-Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed tasks byte-for-byte, stable IDs, schema, created metadata, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. If it is blocked, return it to pending, never review or done. Never repeat denied operations or expand permissions; escalate required user decisions or actions. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
+Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed tasks byte-for-byte, stable IDs, schema, created metadata, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. If it is blocked, return it to pending, never review or done. Use permitted recovery for initial sandbox failures; never repeat rejected approval requests or violate explicit prohibitions. Do not expand permissions; escalate required user decisions or actions. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
 
 Review feedback: $replan_feedback
 
@@ -8937,6 +8961,12 @@ cmd_mort_impl() {
     if [ "$agent_status" -eq 0 ] && [ "$MORT_STRUCTURED_RESULT" -eq 1 ]; then
       case "$MORT_PARSED_OUTCOME" in done|blocked|retry) mort_knowledge_valid=1 ;; esac
     fi
+    if [ "$mort_knowledge_valid" -eq 1 ]; then
+      if ! mort_result_error=$(validate_mort_knowledge_sync); then
+        mort_knowledge_valid=0
+        [ "$mort_mode" != interactive ] || mort_interactive_stop=1
+      fi
+    fi
     result_outcome=retry
     result_details=$MORT_PARSED_DETAILS
     if [ "$agent_status" -ne 0 ]; then
@@ -8950,6 +8980,8 @@ cmd_mort_impl() {
     elif [ "$MORT_PARSED_OUTCOME" != done ] && [ "$MORT_PARSED_OUTCOME" != blocked ] &&
          [ "$MORT_PARSED_OUTCOME" != retry ]; then
       result_details="The coding agent returned malformed or missing outcome data. $MORT_PARSED_DETAILS"
+    elif [ -n "$mort_result_error" ]; then
+      result_details="$mort_result_error Original details: $MORT_PARSED_DETAILS"
     elif [ "$mort_mode" = interactive ]; then
       interactive_default=$MORT_PARSED_OUTCOME
       [ "$interactive_default" != retry ] || interactive_default=pending

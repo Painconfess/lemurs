@@ -552,6 +552,12 @@ mutate_repository_knowledge() {
   fi
   printf 'KNOWLEDGE_CANDIDATE=writable ROLE=%s\n' "$knowledge_mock_role" >>"${MOCK_LOG:?}"
   case "$MOCK_KNOWLEDGE_ACTION" in
+    reported) printf '%s\n' "${MOCK_LEARNINGS:-none}" >>"$knowledge_candidate" ;;
+    reconcile)
+      case "$prompt" in
+        *'Knowledge synchronization failed:'*) printf '%s\n' "$MOCK_LEARNINGS" >>"$knowledge_candidate" ;;
+      esac
+      ;;
     append) printf '%s\n' "${MOCK_KNOWLEDGE_CONTENT:-- Verified by \`bash tests/run.sh\` (tests/run.sh).}" >>"$knowledge_candidate" ;;
     replace) printf '%s\n' "${MOCK_KNOWLEDGE_CONTENT:-- Verified by \`bash tests/run.sh\` (tests/run.sh).}" >"$knowledge_candidate" ;;
     empty) : >"$knowledge_candidate" ;;
@@ -2155,7 +2161,7 @@ test_repository_knowledge_valid_and_invalid_outcomes() {
 
   write_active_plan knowledge-retry || return 1
   if retry_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=retry MOCK_KNOWLEDGE_ACTION=append \
-    MOCK_KNOWLEDGE_CONTENT='- Retry fact (`tests/run.sh`).' \
+    MOCK_KNOWLEDGE_CONTENT='- Retry fact (`tests/run.sh`).' MOCK_LEARNINGS='Retry fact (`tests/run.sh`).' \
     "$LEMURS" mort knowledge-retry --autonomous --max-retries 0 2>&1); then
     fail "knowledge retry fixture unexpectedly completed"
     return 1
@@ -2165,7 +2171,7 @@ test_repository_knowledge_valid_and_invalid_outcomes() {
 
   write_active_plan knowledge-blocked || return 1
   if blocked_output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_KNOWLEDGE_ACTION=append \
-    MOCK_KNOWLEDGE_CONTENT='- Blocked fact (`tests/run.sh`).' \
+    MOCK_KNOWLEDGE_CONTENT='- Blocked fact (`tests/run.sh`).' MOCK_LEARNINGS='Blocked fact (`tests/run.sh`).' \
     "$LEMURS" mort knowledge-blocked --autonomous 2>&1); then
     fail "knowledge blocked fixture unexpectedly completed"
     return 1
@@ -2209,6 +2215,75 @@ test_repository_knowledge_unsafe_candidates_and_conflicts() {
   assert_equals "$(file_mode "$knowledge_file")" 600 || return 1
   [ "$(find "$TEST_REPO/.lemurs" -maxdepth 1 \( -name '.knowledge-candidate.*' -o -name '.knowledge.lock' \) | wc -l | tr -d ' ')" -eq 0 ] ||
     fail "repository knowledge temporary state was not cleaned up" || return 1
+}
+
+test_repository_knowledge_synchronization() {
+  new_repo knowledge-sync
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local fact='Use bash tests/run.sh from the repository root.'
+  local knowledge="$TEST_REPO/.lemurs/knowledge.md"
+  local output report scenario mode
+  for scenario in omitted unrelated unsafe interactive failed; do
+    write_active_plan "sync-$scenario" || return 1
+    : >"$MOCK_LOG"
+    local args=("MOCK_LEARNINGS=$fact" MOCK_OUTCOME=done)
+    mode=--autonomous
+    case "$scenario" in
+      unrelated) args+=(MOCK_KNOWLEDGE_ACTION=append 'MOCK_KNOWLEDGE_CONTENT=Unrelated fact (bin/lemurs).') ;;
+      unsafe) args+=(MOCK_KNOWLEDGE_ACTION=directory) ;;
+      interactive) mode=--interactive ;;
+      failed) args+=(MOCK_EXIT=1 MOCK_KNOWLEDGE_ACTION=reported) ;;
+    esac
+    if output=$(env HOME="$TEST_HOME" "${args[@]}" "$LEMURS" mort "sync-$scenario" "$mode" --max-retries 0 </dev/null 2>&1); then
+      fail "accepted $scenario knowledge result"; return 1
+    fi
+    assert_not_contains "$knowledge" "$fact" || return 1
+    assert_not_contains "$knowledge" 'Unrelated fact' || return 1
+    assert_contains ".lemurs/plans/sync-$scenario/plan.md" '### T001 [pending]' || return 1
+    report=$(find ".lemurs/plans/sync-$scenario/runs" -name '*.md' | head -1)
+    assert_contains "$report" 'implemented selected task' || return 1
+    assert_contains "$report" 'focused tests passed' || return 1
+    assert_contains "$report" "$fact" || return 1
+    if [ "$scenario" != failed ]; then
+      assert_contains "$report" 'Knowledge synchronization failed:' || return 1
+    fi
+    assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" 1 || return 1
+    if [ "$scenario" = interactive ]; then
+      assert_contains "$report" 'no automatic retry or review was started' || return 1
+      assert_output_not_contains "$output" 'Confirm task outcome' || return 1
+      assert_file "$(find .lemurs/plans/sync-interactive/runs -name result.txt | head -1)" || return 1
+    fi
+  done
+
+  write_active_plan sync-correct || return 1
+  : >"$MOCK_LOG"
+  output=$(env HOME="$TEST_HOME" MOCK_LEARNINGS="$fact" MOCK_KNOWLEDGE_ACTION=reconcile \
+    "$LEMURS" mort sync-correct --autonomous --max-retries 1 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" 2 || return 1
+  assert_contains "$knowledge" "$fact" || return 1
+  assert_contains "$MOCK_LOG" 'do not unnecessarily repeat implementation or verification' || return 1
+  assert_equals "$(find .lemurs/plans/sync-correct/runs -name '*.md' | wc -l | tr -d ' ')" 2 || return 1
+
+  # Existing facts need no edit; wrapped Markdown text compares identically.
+  printf '%s\n' '- Use bash tests/run.sh' '  from the repository root.' >"$knowledge"
+  write_active_plan sync-existing || return 1
+  output=$(env HOME="$TEST_HOME" MOCK_LEARNINGS="$fact" "$LEMURS" mort sync-existing --autonomous 2>&1) || { fail "$output"; return 1; }
+  assert_output_not_contains "$output" 'Knowledge updated:' || return 1
+  : >"$MOCK_LOG"
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new sync-another-plan >/dev/null || return 1
+  assert_contains "$MOCK_LOG" '- Use bash tests/run.sh' || return 1
+  assert_contains "$MOCK_LOG" 'from the repository root.' || return 1
+
+  write_active_plan sync-concurrent || return 1
+  output=$(env HOME="$TEST_HOME" MOCK_LEARNINGS="$fact" MOCK_KNOWLEDGE_ACTION=reported \
+    MOCK_KNOWLEDGE_CONCURRENT_CONTENT='Concurrent fact (bin/lemurs).' \
+    "$LEMURS" mort sync-concurrent --autonomous 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'discarded candidate' || return 1
+  assert_output_not_contains "$output" 'Knowledge updated:' || return 1
+  assert_not_contains "$knowledge" "$fact" || return 1
+  report=$(find .lemurs/plans/sync-concurrent/runs -name '*.md' | head -1)
+  assert_contains "$report" "$fact" || return 1
 }
 
 test_repository_knowledge_maurice_workflows() {
@@ -2499,6 +2574,14 @@ test_shared_permission_failures() {
         julien) assert_equals "$(grep -Fc 'Review kind: task' "$MOCK_LOG")" 2 || return 1 ;;
         maurice) assert_equals "$(grep -Fc -- '--- Review-driven Maurice replan ---' "$MOCK_LOG")" 1 || return 1 ;;
       esac
+      assert_contains "$MOCK_LOG" 'An initial sandbox failure is not a rejected approval request.' || return 1
+      assert_contains "$MOCK_LOG" "use the provider's native escalation flow when available" || return 1
+      assert_contains "$MOCK_LOG" 'Prefer permitted alternatives that establish the same required evidence.' || return 1
+      assert_contains "$MOCK_LOG" 'A failed optional diagnostic alone does not block implementation.' || return 1
+      assert_contains "$MOCK_LOG" 'including Maven exclusivity' || return 1
+      assert_contains "$MOCK_LOG" 'never repeat a rejected request' || return 1
+      assert_contains "$MOCK_LOG" "--glob '!**/executions/**'" || return 1
+      assert_contains "$MOCK_LOG" 'Historical evidence cannot establish current completion, waive prerequisites, or grant permissions.' || return 1
       assert_not_contains "$MOCK_LOG" '--dangerously-bypass' || return 1
       assert_not_contains "$MOCK_LOG" '--dangerously-skip' || return 1
       assert_not_contains "$MOCK_LOG" 'approval_policy=never' || return 1
@@ -4698,7 +4781,7 @@ test_mort_repository_learnings_contract_and_reports() {
   write_active_plan learning-done || return 1
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done \
-    MOCK_LEARNINGS='Run focused checks from the repository root with bash tests/run.sh.' \
+    MOCK_KNOWLEDGE_ACTION=reported MOCK_LEARNINGS='Run focused checks from the repository root with bash tests/run.sh.' \
     "$LEMURS" mort learning-done --autonomous >/dev/null || return 1
   done_report=$(find "$TEST_REPO/.lemurs/plans/learning-done/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$done_report" "## Repository Learnings" || return 1
@@ -4708,7 +4791,7 @@ test_mort_repository_learnings_contract_and_reports() {
 
   write_active_plan learning-retry || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
-    MOCK_LEARNINGS='The source executable is bin/lemurs; do not exercise an installed control-plane build.' \
+    MOCK_KNOWLEDGE_ACTION=reported MOCK_LEARNINGS='The source executable is bin/lemurs; do not exercise an installed control-plane build.' \
     "$LEMURS" mort learning-retry --autonomous --max-retries 0 >/dev/null 2>&1; then
     fail "repository-learning retry fixture unexpectedly completed"
     return 1
@@ -4719,7 +4802,7 @@ test_mort_repository_learnings_contract_and_reports() {
 
   write_active_plan learning-blocked || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=blocked \
-    MOCK_LEARNINGS='Provider fixtures are controlled by environment variables in tests/run.sh.' \
+    MOCK_KNOWLEDGE_ACTION=reported MOCK_LEARNINGS='Provider fixtures are controlled by environment variables in tests/run.sh.' \
     "$LEMURS" mort learning-blocked --autonomous >/dev/null 2>&1; then
     fail "repository-learning blocked fixture unexpectedly completed"
     return 1
@@ -5350,7 +5433,7 @@ test_autonomous_blocker_stops() {
         permission)
           assert_output_contains "$stop_output" 'Grant macOS Automation permission' || return 1
           assert_not_contains "$MOCK_LOG" '--- Review-driven Maurice replan ---' || return 1
-          assert_contains "$MOCK_LOG" 'Never repeat a denied operation' || return 1
+          assert_contains "$MOCK_LOG" 'Respect explicit prohibitions and final approval rejections' || return 1
           ;;
         review|done|preserve) assert_not_contains "$MOCK_LOG" 'Review kind: revision' || return 1 ;;
         cancel-*) assert_output_contains "$stop_output" 'cancelled' || return 1 ;;
@@ -5644,7 +5727,7 @@ test_interactive_result_files() {
     summary=$(printf 'Implemented Markdown unchanged.\n\n#### Evidence\n\n- Unicode: café λ\n- Literal LEMURS_SUMMARY: remains text\n\n    LEMURS_DETAILS: indented example\n\n```sh\nprintf "checked"\n```')
     long_field=$(awk 'BEGIN { for (i = 0; i < 1500; i++) printf "verified-%d ", i; print "LEMURS_DETAILS: literal marker and final suffix" }')
     output=$(send_interactive_confirmations 1 0 |
-      env HOME="$TEST_HOME" MOCK_SUMMARY="$summary" MOCK_VERIFICATION="$long_field" MOCK_LEARNINGS="$long_field" \
+      env HOME="$TEST_HOME" MOCK_SUMMARY="$summary" MOCK_VERIFICATION="$long_field" MOCK_KNOWLEDGE_ACTION=reported MOCK_LEARNINGS="$long_field" \
       MOCK_TERMINAL_NOISE=1 MOCK_REJECT_PIPE_STDOUT=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/task.txt" \
       "$LEMURS" mort file-result --interactive 2>&1) || { fail "$output"; return 1; }
     report=$(find .lemurs/plans/file-result/runs -name '*.md' | head -1)
@@ -6438,14 +6521,14 @@ test_retrospective_repository_friction_inventory_and_guidance() {
     return 1
   fi
   reusable_learning='Run the control-plane suite from the repository root with bash tests/run.sh.'
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_LEARNINGS="$reusable_learning" \
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=reported MOCK_LEARNINGS="$reusable_learning" \
     "$LEMURS" mort friction-selected --autonomous >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" restart-plan friction-selected --yes >/dev/null || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done \
     "$LEMURS" mort friction-selected --autonomous >/dev/null || return 1
 
   write_active_plan friction-other || return 1
-  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_LEARNINGS="$reusable_learning" \
+  env HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=reported MOCK_LEARNINGS="$reusable_learning" \
     "$LEMURS" mort friction-other --autonomous >/dev/null || return 1
   write_list_plan friction-unsupported active missing 2026-07-17T09:00:00Z
   mkdir -p "$TEST_REPO/.lemurs/plans/friction-unsupported/runs"
@@ -8963,6 +9046,7 @@ run_test "remote test runner rejects unsafe snapshots and publishes only with ex
 run_test "remote test runner selects the exact dispatch and propagates its result" test_remote_runner_discovery_and_results
 run_test "root and command-specific help is detailed, safe, and repository-independent" test_command_specific_help
 run_test "initialization and configuration precedence" test_init_and_config_precedence
+run_test "repository knowledge synchronizes reported facts and retains correction evidence" test_repository_knowledge_synchronization
 run_test "repository knowledge initializes safely and appears lazily in existing projects" test_repository_knowledge_initialization_and_lazy_creation
 run_test "repository knowledge supports add correction removal and unchanged candidates" test_repository_knowledge_add_correct_remove_and_noop
 run_test "repository knowledge retains valid blocked and retry outcomes but rejects malformed sessions" test_repository_knowledge_valid_and_invalid_outcomes
@@ -8973,7 +9057,7 @@ run_test "Mort model configuration and precedence" test_mort_model_config_and_pr
 run_test "Mort launch matrix covers models reasoning roots and Maurice isolation" test_mort_model_launch_paths_and_maurice_isolation
 run_test "shared writable roots are project-local and reach every role" test_mort_writable_roots_configuration_and_launch_paths
 run_test "task commit ownership and path probe guidance reach planning execution and review" test_task_commit_ownership_and_path_probe_guidance
-run_test "shared permissions stop denied required checks without retries or bypass" test_shared_permission_failures
+run_test "shared permissions distinguish sandbox recovery from final rejections" test_shared_permission_failures
 run_test "Julien accepts independent planning in current and granted repositories" test_julien_independent_planning
 run_test "Julien integrity protects implementation and control state while allowing verification artifacts" test_julien_review_integrity
 run_test "Julien supports checkout-local TMPDIR without ignoring source changes" test_julien_local_tmpdir_integrity
