@@ -1068,33 +1068,37 @@ retain_repository_knowledge_candidate() {
   cleanup_repository_knowledge
 }
 
+validate_private_instructions() {
+  [ -f "$ROOT/.lemurs/instructions.md" ] && [ ! -L "$ROOT/.lemurs/instructions.md" ] || {
+    warn "private repository guidance must be an existing regular file, not a symlink; if missing, run lemurs init"
+    return 1
+  }
+}
+
 protect_private_instructions() {
   PRIVATE_INSTRUCTIONS_FILE="$ROOT/.lemurs/instructions.md"
   PRIVATE_INSTRUCTIONS_BACKUP=""
   PRIVATE_INSTRUCTIONS_EXISTED=0
   PRIVATE_INSTRUCTIONS_MODE=""
-  if [ -e "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-    [ -f "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ] || {
-      warn "private repository guidance is not a regular file"
-      PRIVATE_INSTRUCTIONS_FILE=""
-      return 1
-    }
-    PRIVATE_INSTRUCTIONS_EXISTED=1
-    PRIVATE_INSTRUCTIONS_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-private-instructions.XXXXXX") || return 1
-    cp -p "$PRIVATE_INSTRUCTIONS_FILE" "$PRIVATE_INSTRUCTIONS_BACKUP" || {
-      rm -f "$PRIVATE_INSTRUCTIONS_BACKUP"
-      PRIVATE_INSTRUCTIONS_BACKUP=""
-      PRIVATE_INSTRUCTIONS_FILE=""
-      return 1
-    }
-    PRIVATE_INSTRUCTIONS_MODE=$(private_instructions_mode "$PRIVATE_INSTRUCTIONS_FILE") || {
-      rm -f "$PRIVATE_INSTRUCTIONS_BACKUP"
-      PRIVATE_INSTRUCTIONS_BACKUP=""
-      PRIVATE_INSTRUCTIONS_FILE=""
-      PRIVATE_INSTRUCTIONS_EXISTED=0
-      return 1
-    }
-  fi
+  validate_private_instructions || {
+    PRIVATE_INSTRUCTIONS_FILE=""
+    return 1
+  }
+  PRIVATE_INSTRUCTIONS_EXISTED=1
+  PRIVATE_INSTRUCTIONS_BACKUP=$(mktemp "${TMPDIR:-/tmp}/lemurs-private-instructions.XXXXXX") || return 1
+  cp -p "$PRIVATE_INSTRUCTIONS_FILE" "$PRIVATE_INSTRUCTIONS_BACKUP" || {
+    rm -f "$PRIVATE_INSTRUCTIONS_BACKUP"
+    PRIVATE_INSTRUCTIONS_BACKUP=""
+    PRIVATE_INSTRUCTIONS_FILE=""
+    return 1
+  }
+  PRIVATE_INSTRUCTIONS_MODE=$(private_instructions_mode "$PRIVATE_INSTRUCTIONS_FILE") || {
+    rm -f "$PRIVATE_INSTRUCTIONS_BACKUP"
+    PRIVATE_INSTRUCTIONS_BACKUP=""
+    PRIVATE_INSTRUCTIONS_FILE=""
+    PRIVATE_INSTRUCTIONS_EXISTED=0
+    return 1
+  }
 }
 
 private_instructions_mode() {
@@ -1179,16 +1183,14 @@ show_private_instructions_diff() {
 }
 
 keep_private_instructions() {
-  if [ -e "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-    if [ ! -f "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-      warn "cannot keep private repository guidance because it is not a regular file"
-      return 1
-    fi
-    chmod 600 "$PRIVATE_INSTRUCTIONS_FILE" || {
-      warn "cannot protect private repository guidance"
-      return 1
-    }
+  if [ ! -f "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    warn "cannot keep private repository guidance because it is not a regular file"
+    return 1
   fi
+  chmod 600 "$PRIVATE_INSTRUCTIONS_FILE" || {
+    warn "cannot protect private repository guidance"
+    return 1
+  }
   forget_private_instructions_snapshot
 }
 
@@ -1549,6 +1551,7 @@ require_role_agent() {
     die "$required_agent_key is not configured; run 'lemurs config set $required_agent_alias codex' or choose claude"
   fi
   validate_setting "$required_agent_key" "$required_agent_value"
+  validate_private_instructions || die "cannot prepare provider session"
 }
 
 removed_agent_option() {
@@ -2815,10 +2818,11 @@ Before changing files, inspect any additional AGENTS.md and CLAUDE.md files that
 
 append_private_repository_instructions() {
   private_instruction_file="$ROOT/.lemurs/instructions.md"
-  [ -s "$private_instruction_file" ] || return
+  validate_private_instructions || die "cannot load private repository guidance"
+  [ -s "$private_instruction_file" ] || return 0
   PROMPT="$PROMPT
 
-Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may edit the private guidance, only after an explicit user request; Lemurs displays and confirms any resulting diff. Every autonomous role must leave it unchanged.
+Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may edit the private guidance, only after an explicit user request, and must retain the regular file even when clearing its contents; Lemurs displays and confirms any resulting diff. Every autonomous role must leave it unchanged.
 
 --- Private repository guidance (.lemurs/instructions.md) ---
 $(sed -n '1,$p' "$private_instruction_file")"
@@ -3029,6 +3033,11 @@ run_maurice_agent() {
   protect_private_instructions || return 1
   run_maurice_agent_unprotected "$@"
   private_agent_status=$?
+  if [ ! -e "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
+    warn "deleting .lemurs/instructions.md is invalid; clear its contents instead"
+    restore_private_instructions || return 1
+    return 1
+  fi
   if private_instructions_changed; then
     show_private_instructions_diff
     if confirm "Keep changes to .lemurs/instructions.md?"; then
@@ -4173,7 +4182,7 @@ Git HEAD: $retrospective_head
 Worktree state:
 $retrospective_worktree
 
-This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, reviewer reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to .lemurs/instructions.md; Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, reviewer reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to the contents of .lemurs/instructions.md; retain the regular file even when clearing its contents. Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
   say "Starting the retrospective with Maurice for $retrospective_plan..."
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
@@ -6218,7 +6227,7 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit .lemurs/instructions.md only when the user explicitly requests that edit; Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit or clear the contents of .lemurs/instructions.md only when the user explicitly requests that edit; always retain the regular file. Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   append_plan_preflight_prompt "$maurice_plan" "$meeting_file"
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1

@@ -328,6 +328,7 @@ mutate_private_guidance() {
     none) ;;
     append) printf '%s\n' 'PROPOSED_PRIVATE_GUIDANCE' >>"$MOCK_PRIVATE_FILE" ;;
     replace) printf '%s\n' 'PROPOSED_PRIVATE_GUIDANCE' >"$MOCK_PRIVATE_FILE" ;;
+    clear) : >"$MOCK_PRIVATE_FILE" ;;
     delete) rm -f "$MOCK_PRIVATE_FILE" ;;
     directory)
       rm -f "$MOCK_PRIVATE_FILE"
@@ -3487,8 +3488,25 @@ test_private_instructions_prompts_and_protection() {
 
   rm -f "$private_file" || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new private-absent >/dev/null || return 1
-  assert_not_contains "$MOCK_LOG" "Private repository guidance (.lemurs/instructions.md)" || return 1
+  if private_missing_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new private-absent 2>&1); then
+    fail "Maurice accepted missing private guidance"; return 1
+  fi
+  assert_output_contains "$private_missing_output" "run lemurs init" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "missing private guidance launched a provider" || return 1
+  env HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
+  assert_file "$private_file" || return 1
+  [ ! -s "$private_file" ] || fail "init did not restore empty private guidance" || return 1
+  assert_equals "$(file_mode "$private_file")" 600 || return 1
+
+  mv "$private_file" "$TEST_HOME/private-symlink-target" || return 1
+  ln -s "$TEST_HOME/private-symlink-target" "$private_file" || return 1
+  if private_unsafe_output=$(env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new private-symlink 2>&1); then
+    fail "Maurice accepted symlinked private guidance"; return 1
+  fi
+  assert_output_contains "$private_unsafe_output" "not a symlink" || return 1
+  [ ! -s "$MOCK_LOG" ] || fail "symlinked private guidance launched a provider" || return 1
+  rm "$private_file" || return 1
+  mv "$TEST_HOME/private-symlink-target" "$private_file" || return 1
 
   printf '%s\n' 'PRIVATE_REPOSITORY_GUIDANCE_MARKER' >"$private_file"
   printf '%s\n' 'REPOSITORY_KNOWLEDGE_MARKER' >"$TEST_REPO/.lemurs/knowledge.md"
@@ -3561,15 +3579,54 @@ test_interactive_private_instructions_confirmation() {
   assert_contains "$TEST_REPO/.lemurs/plans/private-yes/plan.md" "status: active" || return 1
 
   printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=save \
-    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=delete \
-    "$LEMURS" maurice --new private-delete >/dev/null || return 1
-  [ ! -e "$private_file" ] || fail "accepted private-guidance deletion was restored" || return 1
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=clear \
+    "$LEMURS" maurice --new private-clear >/dev/null || return 1
+  assert_file "$private_file" || return 1
+  [ ! -s "$private_file" ] || fail "accepted clearing left private guidance contents" || return 1
+  assert_equals "$(file_mode "$private_file")" 600 || return 1
+  : >"$MOCK_LOG"
 
   printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=save \
     MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=replace \
-    "$LEMURS" maurice --new private-create >/dev/null || return 1
+    "$LEMURS" maurice --new private-replace >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" "Private repository guidance (.lemurs/instructions.md)" || return 1
   assert_contains "$private_file" "PROPOSED_PRIVATE_GUIDANCE" || return 1
   assert_equals "$(file_mode "$private_file")" 600 || return 1
+
+  chmod 640 "$private_file" || return 1
+  cp "$private_file" "$TEST_HOME/private-delete-before" || return 1
+  if private_delete_output=$(printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=delete \
+    "$LEMURS" maurice --new private-delete 2>&1); then
+    fail "Maurice accepted private-guidance deletion"; return 1
+  fi
+  assert_output_contains "$private_delete_output" "deleting .lemurs/instructions.md is invalid" || return 1
+  assert_output_not_contains "$private_delete_output" "Keep changes to .lemurs/instructions.md?" || return 1
+  cmp -s "$TEST_HOME/private-delete-before" "$private_file" ||
+    fail "deleted private guidance was not restored" || return 1
+  assert_equals "$(file_mode "$private_file")" 640 || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/private-delete/plan.md" "status: draft" || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/private-delete/history/activation.md" ] ||
+    fail "deletion session activated its plan" || return 1
+
+  complete_plan private-retro-delete || return 1
+  if private_delete_output=$(printf 'yes\n' | env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete \
+    MOCK_RETROSPECTIVE_VERDICT=achieved MOCK_RETROSPECTIVE_CONFIDENCE=high \
+    MOCK_RETROSPECTIVE_ACHIEVED=2 MOCK_RETROSPECTIVE_PARTIAL=0 \
+    MOCK_RETROSPECTIVE_MISSED=0 MOCK_RETROSPECTIVE_UNCLEAR=0 \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=delete \
+    "$LEMURS" maurice private-retro-delete --retro 2>&1); then
+    fail "retrospective accepted private-guidance deletion"; return 1
+  fi
+  assert_output_contains "$private_delete_output" "deleting .lemurs/instructions.md is invalid" || return 1
+  assert_output_not_contains "$private_delete_output" "Keep changes to .lemurs/instructions.md?" || return 1
+  cmp -s "$TEST_HOME/private-delete-before" "$private_file" ||
+    fail "retrospective did not restore deleted private guidance" || return 1
+  assert_equals "$(file_mode "$private_file")" 640 || return 1
+  assert_file "$TEST_REPO/.lemurs/plans/private-retro-delete/retrospective.md" || return 1
+  if find "$TEST_REPO/.lemurs/plans/private-retro-delete/retrospectives" -type f -name '*.md' 2>/dev/null | grep -q .; then
+    fail "deletion session archived its retrospective"; return 1
+  fi
 
   printf '%s\n' 'PRIVATE_REJECTION_BASELINE' >"$private_file"
   chmod 600 "$private_file" || return 1
