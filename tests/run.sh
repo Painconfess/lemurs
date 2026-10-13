@@ -507,12 +507,26 @@ if [[ "$prompt" == *'--- Team retrospective participant:'* ]]; then
   export TEAM_PROMPT="$prompt" TEAM_ROLE="$team_role"
   python3 - <<'TEAM'
 import json, os, re
+from pathlib import Path
 prompt = os.environ['TEAM_PROMPT']
 role = os.environ['TEAM_ROLE']
+state_path = Path(re.search(r'^Meeting state: (.*)$', prompt, re.M)[1])
+discussion_path = Path(re.search(r'^Saved discussion: (.*)$', prompt, re.M)[1])
+evidence_dir = Path(re.search(r'^Evidence directory: (.*)$', prompt, re.M)[1])
+assert all(p.is_absolute() for p in [state_path, discussion_path, evidence_dir])
+state = json.loads(state_path.read_text())
+discussion = discussion_path.read_text()
+assert all(t['text'] in discussion for t in state['turns'])
+assert state['pending'][0] == role
+with open(os.environ['MOCK_LOG'], 'a') as log:
+    log.write('READ_TURNS=' + json.dumps(state['turns']) + '\n')
+    log.write('READ_COMMITMENTS=' + json.dumps(state['commitments']) + '\n')
+    for name in state['manifest']:
+        log.write('READ_EVIDENCE=' + (evidence_dir / name).read_text() + '\n')
 reply = role + ' contribution: supported finding; uncertainty retained.'
 if 'Response mode: report' in prompt:
     ident = re.search(r'^Meeting ID: (.*)$', prompt, re.M)[1]
-    actions = json.loads(re.search(r'^Current approved commitments: (.*)$', prompt, re.M)[1])
+    actions = state['commitments']
     if not actions:
         actions = [{'id': ident + '-A1', 'owner': 'team', 'action': 'Verify the retry boundary',
                     'success_check': 'focused check passes', 'finding': 'F1', 'status': 'open'}]
@@ -522,7 +536,7 @@ if 'Response mode: report' in prompt:
             actions[0]['evidence'] = 'User reported focused check passed during this meeting.'
     reply = json.dumps({'successes': ['Retained evidence'], 'uncertainties': ['Cause not established'],
         'findings': [{'id': 'F1', 'incident': 'Retry friction', 'impact': 'Rework',
-                      'evidence': [{'kind': 'hypothesis', 'detail': 'Possible missed validation'}],
+                      'evidence': [{'kind': 'repository', 'detail': next(iter(state['manifest']))}],
                       'causal_chain': ['Detection may have been late; unconfirmed'],
                       'root_causes': 'Unresolved', 'missing_evidence': ['Inspect initial failure'],
                       'prevention': 'Check retry boundary'}], 'commitments': actions})
@@ -7433,14 +7447,14 @@ for launch in re.split(r'^PROVIDER=', open(sys.argv[1]).read(), flags=re.M):
     role = re.search(r'^TEAM_ROLE=(.*)$', launch, re.M)
     if not role:
         continue
-    discussion = launch.split('--- Saved discussion ---', 1)[1]
+    discussion = re.search(r'^READ_TURNS=(.*)$', launch, re.M)[1]
     if role[1] == 'clover':
         assert launch.startswith('codex\n')
         assert '--model mock-medium-model' in launch
         assert 'model_reasoning_effort=low' in launch
-        assert 'julien: julien contribution' in discussion
+        assert 'julien contribution' in discussion
     if role[1] == 'maurice':
-        assert 'clover: clover contribution' in discussion
+        assert 'clover contribution' in discussion
 PY
   [ ! -d .lemurs/.lock ] || return 1
   [ ! -d .lemurs/.locks/plans/alpha ] || return 1

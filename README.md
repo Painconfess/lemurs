@@ -180,6 +180,10 @@ Actions do not automatically create or execute implementation plans.
 
 Meetings live in `.lemurs/retrospectives/ID/` with `state.json`, `discussion.md`, copied
 `evidence/`, and a `preview.md`. Approval publishes immutable `report.md` and `actions.json`.
+Participant prompts reference the meeting files instead of embedding their contents.
+Participants read the current request, commitments, and relevant discussion in bounded
+sections, use the state's manifest as the evidence inventory, and inspect snapshots before
+citing them. Recorded Git diffs and conversation remain available without inflating prompts.
 Only user messages and successful decoded final replies enter the discussion. Evidence
 includes current plan, history, run and review reports, and current-execution retrospectives;
 restarted executions and unselected-plan friction are excluded. Git HEAD and worktree state

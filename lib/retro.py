@@ -226,16 +226,10 @@ def main():
         return
     elif command == 'context':
         print('Meeting ID:', ident)
-        print('Original evidence Git state:', json.dumps(state['git']))
-        print('Resume Git state (later drift):', json.dumps(state.get('resumed_git')))
-        print('Current approved commitments:', json.dumps(state['commitments']))
-        print('Evidence boundary: only the following selected current-execution snapshots.')
-        for path in state['manifest']:
-            print(f'\n--- Snapshot: {path} ---\n' + safe(directory / 'evidence' / path).read_text())
-        print('\n--- Saved discussion ---')
-        for turn in state['turns']:
-            print(f"\n{turn['role']}: {turn['text']}")
-        print('\nResponse mode:', state['mode'])
+        print('Response mode:', state['mode'])
+        print('Meeting state:', safe(directory / 'state.json').absolute())
+        print('Saved discussion:', safe(directory / 'discussion.md').absolute())
+        print('Evidence directory:', safe(directory / 'evidence').absolute())
         return
     elif command == 'enqueue':
         require(not state['pending'], 'unfinished turn: use /retry first')
