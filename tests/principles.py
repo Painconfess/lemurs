@@ -77,6 +77,16 @@ def check(directory):
         shared = '--- Lemurs shared engineering principles ---'
         assert prompt.count(shared) == 1, (provider, role, 'shared inclusion')
         assert prompt.count('# Shared engineering principles') == (0 if 'CUSTOM_PRINCIPLES' in prompt else 1)
+        for text in ('Keep deliverables about the project',
+                     'Delivered source, tests, documentation, configuration, and filenames',
+                     'no internal plan names, task/group IDs, correction-plan IDs, `.lemurs` paths, agent-role attribution, or workflow commentary',
+                     'Allow necessary ignore entries, existing branch naming, and descriptive commit titles without internal identifiers',
+                     'Preserve private `.lemurs` records and operational output',
+                     'Maurice must keep titles and plan sections used in PR descriptions free of internal orchestration references',
+                     'Mort must check the complete change, including new files',
+                     'Clover must treat violations as required corrections during code and history review',
+                     'legitimate references required by an explicit task developing or documenting Lemurs remain valid'):
+            assert (text in prompt) == ('CUSTOM_PRINCIPLES' not in prompt), (provider, role, text)
         title = 'team retrospective' if role == 'team' else role
         assert prompt.index(shared) < prompt.index(f'--- Lemurs {title} instructions ---')
         primary = 'AGENTS' if provider == 'codex' else 'CLAUDE'
