@@ -1,5 +1,6 @@
 """Focused state-contract checks, alongside the shell mock-provider integration tests."""
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -60,6 +61,7 @@ retro.save(legacy_dir, state)
 call('resume', legacy)
 resumed = json.loads((legacy_dir / 'state.json').read_text())
 assert resumed['turns'] == turns and resumed['pending'] == ['julien', 'maurice']
+assert call('enqueue', legacy, input='new request', check=False).returncode != 0
 for role in ['julien', 'maurice']:
     assert call('next', legacy).stdout.strip() == role
     call('reply', legacy, role, input=role + ' saved reply')
@@ -75,8 +77,43 @@ assert call('next', legacy).stdout.strip() == 'clover'
 call('reply', legacy, 'clover', input='Direct Clover reply')
 assert call('next', legacy).stdout == ''
 context = call('context', legacy).stdout
-assert 'mort: Saved pre-Clover contribution' in context
-assert 'clover: clover new reply' in context and 'clover: Direct Clover reply' in context
+discussion = (legacy_dir / 'discussion.md').read_text()
+assert 'Saved pre-Clover contribution' in discussion
+assert 'clover new reply' in discussion and 'Direct Clover reply' in discussion
+assert 'Saved pre-Clover contribution' not in context
+
+# Retained multi-megabyte evidence, Git diffs, and discussion never enter the prompt.
+state = json.loads((legacy_dir / 'state.json').read_text())
+payloads = {name: (name + '_RETAINED\n') * 100000 for name in
+            ['evidence', 'diff', 'staged', 'discussion', 'commitment']}
+snapshot = legacy_dir / 'evidence/alpha/runs/large.md'
+snapshot.parent.mkdir(parents=True, exist_ok=True)
+snapshot.write_text(payloads['evidence'])
+snapshot.chmod(0o444)
+state['manifest']['alpha/runs/large.md'] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+state['git'].update(diff=payloads['diff'], staged=payloads['staged'])
+state['resumed_git'] = copy.deepcopy(state['git'])
+state['turns'].append({'role': 'user', 'text': payloads['discussion']})
+state['commitments'][0]['action'] = payloads['commitment']
+retro.save(legacy_dir, state)
+retained = {p: p.read_bytes() for p in legacy_dir.rglob('*') if p.is_file()}
+context = call('context', legacy).stdout
+assert len(context) < 4096
+assert all(name + '_RETAINED' not in context for name in payloads)
+assert all(name not in context for name in state['manifest'])
+fields = dict(line.split(': ', 1) for line in context.splitlines())
+assert set(fields) == {'Meeting ID', 'Response mode', 'Meeting state',
+                       'Saved discussion', 'Evidence directory'}
+assert fields['Meeting ID'] == legacy and fields['Response mode'] == 'discussion'
+assert Path(fields['Meeting state']).is_absolute()
+assert json.loads(Path(fields['Meeting state']).read_text()) == state
+assert Path(fields['Saved discussion']).is_absolute()
+assert payloads['discussion'] in Path(fields['Saved discussion']).read_text()
+evidence = Path(fields['Evidence directory'])
+assert evidence.is_absolute() and evidence.is_dir()
+for name, digest in state['manifest'].items():
+    assert hashlib.sha256((evidence / name).read_bytes()).hexdigest() == digest
+assert all(p.read_bytes() == content for p, content in retained.items())
 
 # Completed meetings remain untouched and reject new routing.
 for command in [('resume',), ('enqueue',), ('reply', 'clover')]:
