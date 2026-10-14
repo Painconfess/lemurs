@@ -10,6 +10,7 @@ import time
 
 root, home = Path.cwd(), Path(os.environ['TEST_HOME'])
 cli = sys.argv[1]
+phase = 'Setup' if len(sys.argv) > 2 and sys.argv[2] == 'setup' else 'Verification'
 env = dict(os.environ, HOME=str(home), MOCK_IMPLEMENT_FILE=str(root / 'feature.txt'))
 state_path = root / '.lemurs/plans/feature/delivery.json'
 
@@ -42,12 +43,12 @@ with follow_path.open('w') as follow_log:
                 until(lambda: 'live log:' in contents(follow_path))
                 state = json.loads(state_path.read_text())
                 prep = state['preparation']
-                logs = list((state_path.parent / 'preparation').glob(Path(prep['path']).name + '-*.log'))
+                logs = list((state_path.parent / ('worktree-setup' if phase == 'Setup' else 'preparation')).glob(Path(prep['path']).name + '-*.log'))
                 assert len(logs) == 1
                 log = logs[0]
                 until(lambda: 'stderr ready\n' in contents(log))
                 assert 'stdout ready\nstderr ready\n' in contents(log)
-                assert 'Verification:' in contents(output_path)
+                assert phase + ':' in contents(output_path)
                 assert 'Run summary: completed' not in contents(output_path)
                 assert 'Run summary: completed' not in contents(follow_path)
                 assert (root / '.lemurs/.lock/pid').exists()
@@ -70,15 +71,15 @@ with follow_path.open('w') as follow_log:
                     (home / 'check.pid').unlink()
                     until(lambda: 'Run summary: cancelled' in contents(follow_path))
                 else:
-                    until(lambda: 'Verification running (' in contents(output_path))
-                    until(lambda: 'Verification running (' in contents(follow_path))
-                    heartbeat = re.search(r'Verification running \((\d+)s elapsed\)', contents(output_path))
+                    until(lambda: phase + ' running (' in contents(output_path))
+                    until(lambda: phase + ' running (' in contents(follow_path))
+                    heartbeat = re.search(phase + r' running \((\d+)s elapsed\)', contents(output_path))
                     assert heartbeat and int(heartbeat[1]) >= 30
                     assert 'Run summary: completed' not in contents(output_path)
                     (home / 'release-check').touch()
                     assert process.wait(timeout=90) == 0, contents(output_path)
                     text = contents(output_path)
-                    transitions = ['Verification passed', 'Reviewing prepared draft history', 'Publishing branch:', 'Author draft ready:', 'Run summary: completed']
+                    transitions = [phase + ' passed', 'Reviewing prepared draft history', 'Publishing branch:', 'Author draft ready:', 'Run summary: completed']
                     positions = [text.index(item) for item in transitions]
                     assert positions == sorted(positions), text
                     summaries = re.findall(r'Run summary: completed in ([\d,]+)s; sessions: ([\d,]+);', text)

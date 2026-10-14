@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -377,6 +378,7 @@ def tdd_review(root, plan, task):
     patch = tdd_blob(root, plan, tdd_patch(root, record['entry_tree'], source_tree(root)))
     if record.get('patch') == patch and record.get('red'):
         tdd_evidence(root, plan)
+        worktree_setup(root, plan, Path(record['red']['path']))
         return
     record['patch'] = patch
     if item['kind'] == 'correction':
@@ -405,6 +407,8 @@ def tdd_review(root, plan, task):
         record.pop('red', None)
         record['red_error'] = f'{directory}: {error}'
     save(root, plan / 'tdd.json', state)
+    if record.get('red'):
+        worktree_setup(root, plan, directory)
 
 
 def tdd_evidence(root, plan):
@@ -629,6 +633,18 @@ def activate_delivery(root, plan, candidate):
 
 
 
+def mort_recovery(root, plan):
+    parent, state = delivery_state(root, plan)
+    if state['stage'] == 'no-changes':
+        return False
+    rounds = state.get('rounds', [])
+    unfinished = [item for item in rounds if item['status'] not in ('completed', 'noop', 'superseded')]
+    if parent != plan:
+        return any(item['plan'] == plan.name for item in unfinished)
+    return bool(unfinished or state.get('pending') or state.get('preparation') or
+                state['stage'] in ('draft-preparation', 'colleague-preparation', 'corrections'))
+
+
 def delivery_status(root, plan):
     parent, state = delivery_state(root, plan)
     if state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
@@ -653,6 +669,17 @@ def delivery_status(root, plan):
     retained = tdd_state(root, plan)
     print('Reviewed TDD: ' + canonical(retained))
     print(f"Blocker: {state.get('blocker') or state.get('pending') or ('task blocked' if active and active[2] == 'blocked' else 'none recorded')}")
+    failure = (state.get('preparation') or {}).get('failure')
+    setup_record = safe(root, plan / 'worktree-setup.json')
+    if not failure and setup_record.exists():
+        setup_result = load(root, setup_record)
+        if setup_result.get('error'):
+            failure = setup_result
+    if failure:
+        print(f"Failed phase: {failure.get('phase', 'verification')}\nCommand: {failure['command']}\nExit status: {failure['exit_status']}\nEvidence: {failure['evidence']}")
+        if failure.get('phase') == 'setup':
+            print('Repair worktree_setup for fresh worktrees; repairing only a retained directory does not fix retries.')
+        print(f'Recovery: lemurs mort {plan.name}')
     actions = {'planning': 'approve the plan with Maurice', 'implementation': 'run mort', 'draft-preparation': 'rerun mort',
                'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
                'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge',
@@ -1118,21 +1145,79 @@ def progress(message):
             stream.write(''.join('lifecycle\t' + line + '\n' for line in message.splitlines()))
 
 
-def verify_command(directory, command, log, evidence):
+def setup_script(root, value):
+    if value == 'none':
+        return None
+    require(value and not Path(value).is_absolute() and not any(c in value for c in '\n\r'),
+            'worktree_setup must be a repository-relative readable Bash script or none')
+    path = safe(root, value)
+    require(path.is_file() and os.access(path, os.R_OK), f'worktree_setup is not a readable script: {value}')
+    return path
+
+
+def worktree_setup(root, plan, directory, diagnostic=None):
+    config = safe(root, '.lemurs/config')
+    value = 'none'
+    if config.exists():
+        for line in config.read_text().splitlines():
+            key, separator, setting = line.partition('=')
+            if separator and key == 'worktree_setup':
+                value = setting
+    if value == 'none':
+        if safe(root, plan / 'worktree-setup.json').exists():
+            save(root, plan / 'worktree-setup.json', {'format': FORMAT, 'script': 'none', 'exit_status': 0})
+        return
+    evidence = plan / 'worktree-setup' / f'{directory.name}-{uuid.uuid4().hex}.log'
+    safe(root, evidence).parent.mkdir(parents=True, exist_ok=True)
+    record = diagnostic if diagnostic is not None else {}
+    record.update(phase='setup', script=value, command='bash ' + shlex.quote(value),
+                  exit_status=1, evidence=str(evidence), worktree=str(directory))
+    def identity(checkout):
+        return (git(checkout, 'rev-parse', 'HEAD'),
+                (checkout / git(checkout, 'rev-parse', '--git-path', 'HEAD')).read_bytes(),
+                run(checkout, 'git', 'ls-files', '--stage', '-v', '-z'), source_content(checkout))
+    try:
+        with evidence.open('xb') as log:
+            try:
+                script = setup_script(root, value)
+                record.update(command='bash ' + shlex.quote(str(script)), script_hash=digest(script.read_bytes()))
+                before = [identity(checkout) for checkout in (root, directory)]
+                record['exit_status'] = 130
+                record['exit_status'] = verify_command(directory, record['command'], log, evidence,
+                    argv=['bash', str(script)], env=dict(os.environ, LEMURS_SOURCE_ROOT=str(root)), phase='Setup')
+                require(before == [identity(checkout) for checkout in (root, directory)],
+                        'worktree setup changed HEAD, index, or source content in a checkout')
+                require(record['exit_status'] == 0, f"worktree setup failed (exit status {record['exit_status']})")
+            except (Invalid, OSError) as error:
+                if isinstance(error, OSError):
+                    record['exit_status'] = 1
+                record['error'] = str(error)
+                log.write((str(error) + '\n').encode())
+                raise Invalid(f'{error}; retained {directory}; evidence {evidence}; repair setup for fresh worktrees, then run lemurs mort {plan.name}')
+            except KeyboardInterrupt:
+                record['error'] = 'setup cancelled'
+                raise
+    finally:
+        save(root, evidence.with_suffix('.json'), {'format': FORMAT, **record})
+        save(root, plan / 'worktree-setup.json', {'format': FORMAT, **record})
+        evidence.chmod(0o444)
+
+
+def verify_command(directory, command, log, evidence, *, argv=None, env=None, phase="Verification"):
     log.write(('$ ' + command + '\n').encode())
     log.flush()
-    progress(f'Verification: {command}; live log: {evidence}')
+    progress(f'{phase}: {command}; live log: {evidence}')
     started = time.monotonic()
-    process = subprocess.Popen(['bash', '-c', command], cwd=directory,
+    process = subprocess.Popen(argv if argv is not None else ['bash', '-c', command], cwd=directory, env=env,
                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         while True:
             try:
                 status = process.wait(timeout=30)
-                progress(f'Verification {"passed" if status == 0 else "failed"} (exit status {status}): {command}')
+                progress(f'{phase} {"passed" if status == 0 else "failed"} (exit status {status}): {command}')
                 return status
             except subprocess.TimeoutExpired:
-                progress(f'Verification running ({int(time.monotonic() - started)}s elapsed): {command}; live log: {evidence}')
+                progress(f'{phase} running ({int(time.monotonic() - started)}s elapsed): {command}; live log: {evidence}')
     finally:
         # Stop the whole check, including descendants, before sealing its evidence.
         try:
@@ -1191,9 +1276,12 @@ def prepare_history(root, plan, role):
         evidence = parent / 'preparation' / f'{directory.name}-{group_id}.log'
         safe(root, evidence).parent.mkdir(parents=True, exist_ok=True)
         command, status = '', 130
+        setup_diagnostic = {}
         log = open(safe(root, evidence), 'xb')
         try:
             with log:
+                worktree_setup(root, plan, directory, setup_diagnostic)
+                setup_diagnostic = {}
                 for original in selected_groups:
                     if original['id'] not in group['sources']:
                         continue
@@ -1205,7 +1293,7 @@ def prepare_history(root, plan, role):
                             raise Invalid(f'intermediate verification failed (exit status {status}): {command}; retained {directory}, evidence {evidence}')
         except (Invalid, OSError, KeyboardInterrupt):
             evidence.chmod(0o444)
-            prep['failure'] = {'command': command, 'exit_status': status, 'evidence': str(evidence)}
+            prep['failure'] = setup_diagnostic or {'command': command, 'exit_status': status, 'evidence': str(evidence)}
             store_delivery(root, parent, state)
             raise
         finally:
@@ -1221,6 +1309,9 @@ def prepare_history(root, plan, role):
         store_delivery(root, parent, state)
     require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compaction changed accepted content; publication blocked')
     prep['complete'] = True
+    if state.get('blocker_phase') == 'environment':
+        state.pop('blocker', None)
+        state.pop('blocker_phase', None)
     state['pending'] = None
     store_delivery(root, parent, state)
     return str(directory)
@@ -1960,7 +2051,11 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == "tdd-validate":
+    if command == "setup-validate":
+        setup_script(root, args[0])
+    elif command == "mort-eligible":
+        sys.exit(0 if mort_recovery(root, plan) else 1)
+    elif command == "tdd-validate":
         tdd_tasks(root, args[0])
     elif command == "tdd-enter":
         tdd_enter(root, plan, *args)
@@ -2033,6 +2128,10 @@ def main():
     elif command == "blocker":
         parent, state = delivery_state(root, plan)
         state['blocker'] = args[0]
+        if len(args) > 1:
+            state['blocker_phase'] = args[1]
+        else:
+            state.pop('blocker_phase', None)
         store_delivery(root, parent, state)
     elif command == "preparation-issue":
         print(preparation_issue(root, plan, *args))

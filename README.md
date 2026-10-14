@@ -221,6 +221,35 @@ Normal Maurice and Mort work uses only the live execution. Prior reports, review
 
 Restart holds both the repository execution lock and target plan lock. It allows a dirty worktree, warns without changing it, and records the exact Git HEAD and worktree status in the restart record. Lemurs does not restore, verify, or roll back Git, databases, deployments, services, or other external state. Without `--yes`, the command confirms these consequences before changing plan data.
 
+Verification worktrees can prepare ignored dependencies and local artifacts with
+`lemurs config set worktree-setup .lemurs/worktree-setup.sh`. This project-only
+setting defaults to `none` and also accepts `worktree_setup`. Supply a readable,
+repository-relative Bash script; absolute paths, traversal, and symlinks (including
+parent directories) are rejected. Lemurs resolves the script in the original
+checkout and runs `bash <resolved-script-path>` with the verification worktree as
+the working directory and `LEMURS_SOURCE_ROOT` set to the original checkout. Configuration is never
+executed as shell code.
+
+The script must be idempotent: setup runs after each assembled logical group,
+including empty groups and correction/colleague delivery, and before exposing
+new or reused TDD red checkouts to reviewers. Group manifests can change between
+runs. Only ignored dependencies and artifacts may change; Lemurs stops if HEAD,
+the staged index entries, tracked content, or nonignored files change in either
+checkout. This is a post-execution integrity check, not a sandbox or rollback.
+The repository owns dependency installation/copy policy and prerequisite checks.
+Setup output, script path and hash, exit status, and retained worktree location
+are recorded under the plan's `worktree-setup/` directory separately from approved
+TDD evidence.
+
+Setup failures stop before regrouping or agent retries. Use `lemurs pr PLAN` for
+the failed phase, command, status, evidence, and recovery command. Repair the
+script for **fresh** worktrees, then run `lemurs mort PLAN`; retries preserve the
+failed checkout and logs but assemble another checkout. Genuine verification
+failures still use grouping or reviewed corrections. Mort's chooser and `--latest`
+include completed plans with unfinished delivery, while settled author/colleague
+review and no-change deliveries are excluded. Maurice keeps completed plans
+immutable; resume their delivery through Mort.
+
 Mort commits each task with staged changes after Julien and Clover approve it, using the task title as the commit message. It never commits before review approval. A new delivery requires a clean worktree. Mort preserves retained task changes and includes them in the approved task commit. When the same task has retained retry, review, or requested-rework evidence, Mort also supplies that evidence to the next fresh session. Lemurs stages with `git add -A`, inspects the staged diff, and records the full commit hash when it creates a commit. Tasks without staged changes complete without a commit.
 
 Commit failures retain the task in review and preserve its work for recovery. Reports record `created`, `failed`, or `not attempted`, including the reason and Git diagnostic. Tasks with no staged changes record `not attempted` with reason `no changes`.
