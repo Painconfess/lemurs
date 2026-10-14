@@ -379,6 +379,11 @@ Accepted values and defaults:
     uses the selected model's advertised default with Codex and preserves the
     provider's configured effort with Claude. Explicit value availability and
     compatibility depend on the selected provider and model.
+  worktree_setup, worktree-setup
+    Project-only repository-relative readable Bash script, or none (default).
+    Runs in verification worktrees with LEMURS_SOURCE_ROOT set to this checkout.
+    Must be idempotent and change only ignored dependencies or artifacts.
+    Traversal and symlinked scripts are rejected.
   writable_roots, writable-roots
     A project-only comma-separated list of absolute directories all roles may
     write outside the repository, or none (default). mort_writable_roots and
@@ -476,7 +481,7 @@ Arguments:
 
 Options:
   --verbose                 In autonomous mode, include provider narration and tools.
-  --latest                  Select the most recently updated active plan.
+  --latest                  Select the most recently updated active plan or unfinished delivery.
   --one-task                Execute only the first unfinished task.
   --no-wait                 Exit 2 immediately when prerequisites are not ready.
   --autonomous              Run the provider non-interactively.
@@ -1387,6 +1392,7 @@ normalize_key() {
     maurice_agent|maurice-agent) printf '%s\n' maurice_agent ;;
     julien_agent|julien-agent) printf '%s\n' julien_agent ;;
     clover_agent|clover-agent) printf '%s\n' clover_agent ;;
+    worktree_setup|worktree-setup) printf '%s\n' worktree_setup ;;
     default_base|default-base) printf '%s\n' default_base ;;
     mort_mode|mort-mode) die "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
@@ -1510,7 +1516,7 @@ resolve_setting() {
     RESOLVED_SOURCE='project (legacy mort_writable_roots)'
     return
   fi
-  if [ "$setting_key" != writable_roots ]; then
+  if [ "$setting_key" != writable_roots ] && [ "$setting_key" != worktree_setup ]; then
     global_file=$(global_config_path)
     if global_value=$(config_read "$global_file" "$setting_key" 2>/dev/null); then
       RESOLVED_VALUE=$global_value
@@ -1527,7 +1533,7 @@ resolve_setting() {
     default_base) RESOLVED_VALUE=master ;;
     mort_model|maurice_model|julien_model|clover_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort) RESOLVED_VALUE=default ;;
-    writable_roots) RESOLVED_VALUE=none ;;
+    writable_roots|worktree_setup) RESOLVED_VALUE=none ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -4944,6 +4950,10 @@ prepare_plan_validation_markers() {
   wait
 }
 
+mort_plan_eligible() {
+  [ "$2" = active ] || { [ "$2" = completed ] && delivery mort-eligible "$1" >/dev/null 2>&1; }
+}
+
 latest_plan() {
   command_kind=$1
   latest_candidates=""
@@ -4955,7 +4965,8 @@ latest_plan() {
     latest_candidate_name=${latest_dir##*/}
     latest_status=$(plan_status "$latest_file")
     case "$command_kind" in
-      mort|julien) [ "$latest_status" = active ] || continue ;;
+      mort) mort_plan_eligible "$latest_candidate_name" "$latest_status" || continue ;;
+      julien) [ "$latest_status" = active ] || continue ;;
       julien-retro) [ "$latest_status" = active ] || [ "$latest_status" = completed ] || continue ;;
       maurice) [ "$latest_status" = draft ] || [ "$latest_status" = active ] || continue ;;
       maurice-followup) [ "$latest_status" = completed ] || continue ;;
@@ -4976,10 +4987,11 @@ latest_plan() {
   done <<<"$(printf '%s' "$latest_candidates" | LC_ALL=C sort -t "$latest_separator" -k1,1r -k2,2r)"
   case "$command_kind" in
     pr) die "no supported v3 plans found" ;;
-    maurice) die "no draft or active plans found" ;;
+    maurice) die "no draft or active plans found; completed plans are immutable in Maurice; use lemurs pr PLAN and lemurs mort PLAN for delivery recovery" ;;
     maurice-followup) die "no completed plans found" ;;
     maurice-retrospective) die "no completed plans found" ;;
-    mort|julien) die "no active plans found" ;;
+    mort) die "no active plans or unfinished deliveries found; inspect lemurs pr PLAN" ;;
+    julien) die "no active plans found" ;;
     julien-retro) die "no active or completed plans found" ;;
     restart-plan) die "no active or completed plans found" ;;
     delete-plan) die "no supported plans found" ;;
@@ -4994,7 +5006,8 @@ choose_plan_interactively() {
     maurice) say "Draft and active plans:" ;;
     maurice-followup) say "Completed plans:" ;;
     maurice-retrospective) say "Completed plans:" ;;
-    mort|julien) say "Active plans:" ;;
+    mort) say "Active plans and unfinished deliveries:" ;;
+    julien) say "Active plans:" ;;
     julien-retro) say "Active and completed plans:" ;;
     restart-plan) say "Active and completed plans:" ;;
     delete-plan) say "Plans:" ;;
@@ -5017,7 +5030,8 @@ choose_plan_interactively() {
     fi
     choice_status=$(plan_status "$choice_file")
     case "$command_kind" in
-      mort|julien) [ "$choice_status" = active ] || continue ;;
+      mort) mort_plan_eligible "$choice_name" "$choice_status" || continue ;;
+      julien) [ "$choice_status" = active ] || continue ;;
       julien-retro) [ "$choice_status" = active ] || [ "$choice_status" = completed ] || continue ;;
       maurice) [ "$choice_status" = draft ] || [ "$choice_status" = active ] || continue ;;
       maurice-followup) [ "$choice_status" = completed ] || continue ;;
@@ -5041,7 +5055,8 @@ choose_plan_interactively() {
       maurice) ;;
       maurice-followup) die "no completed plans found" ;;
       maurice-retrospective) die "no completed plans found" ;;
-      mort|julien) die "no active plans found" ;;
+      mort) die "no active plans or unfinished deliveries found; inspect lemurs pr PLAN" ;;
+      julien) die "no active plans found" ;;
       julien-retro) die "no active or completed plans found" ;;
       restart-plan) die "no active or completed plans found" ;;
       delete-plan) die "no plans found" ;;
@@ -5744,6 +5759,8 @@ cmd_config() {
     resolve_setting mort_reasoning_effort ""
     display_reasoning_effort=$RESOLVED_VALUE
     display_reasoning_effort_source=$RESOLVED_SOURCE
+    resolve_setting worktree_setup ""
+    say "worktree_setup=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     resolve_setting writable_roots ""
     display_writable_roots=$RESOLVED_VALUE
     display_writable_roots_source=$RESOLVED_SOURCE
@@ -5791,8 +5808,8 @@ cmd_config() {
     get)
       [ "$#" -eq 2 ] || die "usage: lemurs config [--global] get KEY"
       config_key=$(normalize_key "$2") || exit $?
-      if [ "$config_global" -eq 1 ] && [ "$config_key" = writable_roots ]; then
-        die "writable_roots is project-only"
+      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ]; }; then
+        die "$config_key is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
@@ -5811,8 +5828,8 @@ cmd_config() {
       config_key=$(normalize_key "$2") || exit $?
       config_value=$3
       validate_setting "$config_key" "$config_value"
-      if [ "$config_global" -eq 1 ] && [ "$config_key" = writable_roots ]; then
-        die "writable_roots is project-only"
+      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ]; }; then
+        die "$config_key is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
@@ -5822,6 +5839,9 @@ cmd_config() {
         require_initialized
         config_file="$ROOT/.lemurs/config"
         acquire_lock "$ROOT/.lemurs/.lock"
+      fi
+      if [ "$config_key" = worktree_setup ]; then
+        delivery setup-validate config "$config_value" || return 1
       fi
       config_write "$config_file" "$config_key" "$config_value"
       release_lock
@@ -7039,6 +7059,7 @@ LEMURS_DETAILS: concise rationale or blocker"
   ROLE_OUTPUT_FILE=""
   [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = proposed ] || {
     if [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = escalate ]; then
+      delivery blocker "$mort_plan" "$REVIEW_FEEDBACK (evidence: $captures); repair the environment for fresh worktrees, then run lemurs mort $mort_plan" environment || return 1
       run_lifecycle "Preparation needs environment intervention: $REVIEW_FEEDBACK (evidence: $captures)"
       return 1
     fi
@@ -7525,6 +7546,7 @@ finish_delivery() {
       fi
       preparation_feedback=$REVIEW_FEEDBACK
     else
+      [ "$(delivery field "$mort_plan" preparation failure phase)" != setup ] || { warn "$prepared"; return 1; }
       preparation_feedback=$prepared
       printf '%s\n' "$prepared" >&2
     fi
@@ -7611,6 +7633,17 @@ tdd_session() {
 delivery() {
   local progress_fd=""
   [ "${MORT_RUN_ACTIVE:-0}" -ne 1 ] || progress_fd=9
+  if [ "$1" = tdd-review ]; then
+    # Setup may run a long command; let the controller's signal trap stop it.
+    local result
+    LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" LEMURS_PROGRESS_FD="$progress_fd" LEMURS_RUN_EVENT_FILE="$RUN_EVENT_FILE" \
+      python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" "$@" &
+    DELIVERY_PID=$!
+    wait "$DELIVERY_PID"
+    result=$?
+    DELIVERY_PID=""
+    return "$result"
+  fi
   LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" LEMURS_PROGRESS_FD="$progress_fd" LEMURS_RUN_EVENT_FILE="$RUN_EVENT_FILE" \
     python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" "$@"
 }

@@ -164,6 +164,34 @@ with tempfile.TemporaryDirectory() as temporary:
     candidate.write_text(d.canonical([{'title': 'Another title', 'sources': ['C002', 'C001']}]))
     rejected(lambda: d.apply_grouping(root, plan), 'group membership or order')
 
+    # Setup observes each staged group snapshot, including empty groups and fresh retries.
+    script = root / '.lemurs/setup.sh'
+    config = root / '.lemurs/config'
+    config.write_text('worktree_setup=.lemurs/setup.sh\n')
+    script.write_text('mkdir -p .lemurs\ngit write-tree >>.lemurs/snapshots\n')
+    for role in ('draft', 'colleague'):
+        value = reset()
+        value['groups'].insert(0, {'id': 'C003', 'title': 'Empty', 'tasks': [], 'verify': 'true'})
+        value['blocker'] = 'Missing tool'
+        value['blocker_phase'] = 'environment'
+        d.store_delivery(root, plan, value)
+        directory = Path(d.prepare_history(root, plan, role))
+        snapshots = (directory / '.lemurs/snapshots').read_text().splitlines()
+        assert len(snapshots) == 3 and len(set(snapshots)) == 3
+        assert snapshots[-1] == value['accepted']['tree']
+        assert 'blocker' not in d.delivery_state(root, plan)[1]
+    reset()
+    script.write_text('echo unavailable >&2\nexit 28\n')
+    rejected(lambda: d.prepare_history(root, plan, 'draft'), 'exit status 28')
+    failed = d.delivery_state(root, plan)[1]['preparation']
+    assert failed['failure']['phase'] == 'setup' and not failed['verified']
+    script.write_text('mkdir -p .lemurs\ntouch .lemurs/dependency\n')
+    directory = Path(d.prepare_history(root, plan, 'draft'))
+    assert str(directory) != failed['path'] and Path(failed['path']).exists()
+    assert Path(failed['failure']['evidence']).exists()
+    assert (directory / '.lemurs/dependency').is_file()
+    config.unlink()
+
     value = reset()
     remote = Path(temporary) / 'remote.git'
     subprocess.run(['git', 'init', '-q', '--bare', str(remote)], check=True)

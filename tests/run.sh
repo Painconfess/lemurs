@@ -8882,8 +8882,14 @@ test_delivery_live_progress() (
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   export TEST_HOME
-  MOCK_GROUP_VERIFY='printf "stdout ready\n"; printf "stderr ready\n" >&2; echo $$ > "$TEST_HOME/check.pid"; while [ ! -f "$TEST_HOME/release-check" ]; do sleep 0.1; done' activate_plan feature || return 1
-  python3 "$PROJECT_DIR/tests/delivery_progress.py" "$LEMURS" || return 1
+  local command='printf "stdout ready\n"; printf "stderr ready\n" >&2; echo $$ > "$TEST_HOME/check.pid"; while [ ! -f "$TEST_HOME/release-check" ]; do sleep 0.1; done'
+  if [ "${1:-}" = setup ]; then
+    printf '%s\n' "$command" >.lemurs/setup.sh
+    HOME="$TEST_HOME" "$LEMURS" config set worktree-setup .lemurs/setup.sh >/dev/null || return 1
+    command=true
+  fi
+  MOCK_GROUP_VERIFY="$command" activate_plan feature || return 1
+  python3 "$PROJECT_DIR/tests/delivery_progress.py" "$LEMURS" "${1:-verification}" || return 1
 )
 
 test_preparation_corrections() (
@@ -8907,6 +8913,49 @@ assert s['stage']=='author-review' and len(s['rounds'])==1 and s['rounds'][0]['i
 assert s['rounds'][0]['status']=='completed'
 assert pathlib.Path('.lemurs/plans/feature/plan.md').read_text().count('[done]')==1
 PYPREP
+)
+
+test_worktree_setup_recovery() (
+  local output status=0
+  new_repo worktree-setup-recovery
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get worktree-setup)" none || return 1
+  printf 'echo missing dependency >&2\nexit 26\n' >.lemurs/setup.sh
+  for value in /tmp/setup.sh ../setup.sh .lemurs/../setup.sh missing; do
+    if HOME="$TEST_HOME" "$LEMURS" config set worktree-setup "$value" >/dev/null 2>&1; then fail 'unsafe setup path accepted'; return 1; fi
+  done
+  if HOME="$TEST_HOME" "$LEMURS" config --global set worktree-setup none >/dev/null 2>&1; then fail 'global setup accepted'; return 1; fi
+  HOME="$TEST_HOME" "$LEMURS" config set worktree-setup .lemurs/setup.sh >/dev/null || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get worktree_setup)" .lemurs/setup.sh || return 1
+  activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
+  [ "$status" -ne 0 ] || { fail 'failed setup published'; return 1; }
+  assert_not_contains "$MOCK_LOG" '--- Logical commit grouping adjustment ---' || return 1
+  assert_output_contains "$output" 'exit status 26' || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Failed phase: setup' || return 1
+  assert_output_contains "$output" 'Recovery: lemurs mort feature' || return 1
+  assert_output_contains "$output" 'fresh worktrees' || return 1
+  cp .lemurs/plans/feature/plan.md "$TEST_HOME/completed-plan"
+  cp .lemurs/plans/feature/tdd.json "$TEST_HOME/tdd-before"
+  if output=$(HOME="$TEST_HOME" "$LEMURS" maurice --latest 2>&1); then fail 'Maurice selected completed plan'; return 1; fi
+  assert_output_contains "$output" 'use lemurs pr PLAN and lemurs mort PLAN' || return 1
+  printf 'mkdir -p .lemurs\necho ready >.lemurs/dependency\n' >.lemurs/setup.sh
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort --latest 2>&1) || { fail "$output"; return 1; }
+  assert_delivery_completion "$output" || return 1
+  cmp .lemurs/plans/feature/plan.md "$TEST_HOME/completed-plan" || return 1
+  cmp .lemurs/plans/feature/tdd.json "$TEST_HOME/tdd-before" || return 1
+  python3 - <<'PYSETUP' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['stage'] == 'author-review'
+failed = s['preparations'][0]
+assert failed['failure']['phase'] == 'setup'
+assert pathlib.Path(failed['path']).is_dir() and pathlib.Path(failed['failure']['evidence']).is_file()
+PYSETUP
+  if output=$(HOME="$TEST_HOME" "$LEMURS" mort --latest 2>&1); then fail 'settled delivery selected'; return 1; fi
+  assert_output_contains "$output" 'no active plans or unfinished deliveries' || return 1
 )
 
 test_preparation_recovery() (
@@ -9049,6 +9098,9 @@ run_test "Maurice terminal continuations default to No and execute confirmed act
 run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
 run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration
 run_test "principles installation ordering and every role prompt" test_principles
+run_test "worktree setup live progress cancellation and recovery" test_delivery_live_progress setup
+run_test "worktree setup integrity TDD reuse and delivery eligibility" python3 "$PROJECT_DIR/tests/worktree_setup.py"
+run_test "worktree setup CLI configuration failure and completed recovery" test_worktree_setup_recovery
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"
 run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper
