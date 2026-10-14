@@ -470,6 +470,10 @@ magenta Clover, and bold Maurice in the default foreground. Success is green;
 waits, retries, and warnings are yellow; blocked outcomes, failures, and escalation
 are red. Prerequisite waits stay yellow even when their explanation mentions
 blocked work. Narration, tool text, telemetry, and paths keep the normal foreground.
+Team retrospectives use the same participant palette, blank lines between turns,
+bold headings and prompts, green done commitments, and yellow open or dropped
+commitments. Approval prompts and draft notices are yellow; approval confirmation
+is green. Reply content is unchanged, and `retro --list` stays plain.
 Colors require a terminal, a nonempty `TERM` other than `dumb`, and an empty or
 unset `NO_COLOR`; stdout and stderr are checked independently. Redirected output,
 stored events, and reports remain plain. No locale or UTF-8 check is required. The

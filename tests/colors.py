@@ -6,6 +6,8 @@ import pty
 import select
 import subprocess
 import signal
+import re
+import sys
 import time
 import tempfile
 
@@ -59,7 +61,7 @@ with tempfile.TemporaryDirectory() as tmp:
                    masters[1] if stderr_tty else proc.stderr.fileno()]
             buffers = [bytearray(), bytearray()]
             active = list(fds)
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + (180 if '--retro' in sys.argv else 20)
             while active:
                 if time.monotonic() > deadline:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -116,6 +118,51 @@ with tempfile.TemporaryDirectory() as tmp:
     assert esc in out and esc not in err
     out, err = run(False, False)
     assert esc not in out + err
+    preview = '# Team retrospective: example\n\n## What went well\nordinary done prose\n### example-A1 [done]\n### example-A2 [open]\n### example-A3 [dropped]'
+    retro_body = '''
+for role in mort julien clover maurice; do
+  format_lifecycle "$role: (codex; model: default; reasoning effort: default)"
+done
+format_retro_preview "$TEST_PREVIEW"
+'''
+    out, _ = run(body=retro_body, extra={'TEST_PREVIEW': preview})
+    for role, code in [('mort', 36), ('julien', 34), ('clover', 35), ('maurice', 1)]:
+        assert f'{esc}{code}m{role}{esc}0m: (codex; model: default; reasoning effort: default)\n' in out
+    assert f'{esc}1m## What went well{esc}0m\nordinary done prose\n' in out
+    for value, code in [('done', 32), ('open', 33), ('dropped', 33)]:
+        assert f'{esc}{code}m[{value}]{esc}0m\n' in out
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
+    for extra in [{'TERM': None}, {'TERM': ''}, {'TERM': 'dumb'}, {'NO_COLOR': '1'}]:
+        fallback, _ = run(body=retro_body, extra=dict(extra, TEST_PREVIEW=preview))
+        assert fallback == plain
+    fallback, _ = run(False, False, body=retro_body, extra={'TEST_PREVIEW': preview})
+    assert fallback == plain
+
+    if '--retro' in sys.argv:
+        # The shell suite supplies a repository and its existing mocked providers.
+        body = '''
+printf '1\\n/quit\\n' | "$LEMURS" retro
+id=$("$LEMURS" retro --list | awk 'NR==1 {print $1}')
+printf '/finish\\ny\\n' | "$LEMURS" retro --resume "$id"
+"$LEMURS" retro --list >"$TEST_LIST"
+'''
+        out, _ = run(body=body, extra={'TEST_LIST': str(root / 'list')})
+        assert f'{esc}1mChoose current plans (space-separated numbers; blocked tasks included):{esc}0m' in out
+        assert f'{esc}1mTeam retrospective:' in out
+        assert f'{esc}1mretro> {esc}0m' in out
+        assert f'{esc}33mDraft retained;{esc}0m resume with:' in out
+        assert f'{esc}33mApprove this report and its commitments? [y/N] {esc}0m' in out
+        assert f'{esc}32mApproved report:{esc}0m .lemurs/retrospectives/' in out
+        for role, code in [('mort', 36), ('julien', 34), ('clover', 35), ('maurice', 1)]:
+            assert f'\n\n{esc}{code}m{role}{esc}0m: (' in out
+            assert f'{role} contribution: supported finding; uncertainty retained.\n' in out
+        assert esc not in (root / 'list').read_text()
+        reports = list(Path('.lemurs/retrospectives').glob('*/report.md'))
+        assert reports
+        for path in Path('.lemurs/retrospectives').rglob('*'):
+            if path.is_file():
+                assert b'\x1b' not in path.read_bytes(), path
+        assert '\x1b' not in Path(os.environ['MOCK_LOG']).read_text()
     # Both the piped live renderer and redirected final snapshot retain styling.
     replay = fixture + '''
 printf 'REPLAY\\n'
