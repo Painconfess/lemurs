@@ -120,12 +120,13 @@ terminal_text() {
 format_lifecycle() {
   local text="$*" role="" role_style="" prefix="" value="" style=""
   case "$text" in
-    Mort\ *) role=Mort; role_style=36 ;;
-    Julien\ *) role=Julien; role_style=34 ;;
-    Clover\ *) role=Clover; role_style=35 ;;
-    Maurice\ *) role=Maurice; role_style=1 ;;
+    Mort\ *|mort:*) role=Mort; role_style=36 ;;
+    Julien\ *|julien:*) role=Julien; role_style=34 ;;
+    Clover\ *|clover:*) role=Clover; role_style=35 ;;
+    Maurice\ *|maurice:*) role=Maurice; role_style=1 ;;
   esac
   if [ -n "$role" ]; then
+    case "$text" in [a-z]*) role=${text%%:*} ;; esac
     terminal_text "$STDOUT_COLOR" "$role_style" "$role"
     text=${text#"$role"}
   fi
@@ -9361,6 +9362,26 @@ cleanup_team_retro() {
   TEAM_RETRO_TEMP=""
 }
 
+format_retro_preview() {
+  local line prefix status style
+  while IFS= read -r line; do
+    case "$line" in
+      '### '*-A[0-9]*' [done]'|'### '*-A[0-9]*' [open]'|'### '*-A[0-9]*' [dropped]')
+        prefix=${line% [*}
+        status=${line#"$prefix "}
+        style=33
+        [ "$status" != '[done]' ] || style=32
+        terminal_text "$STDOUT_COLOR" 1 "$prefix"
+        printf ' '
+        terminal_text "$STDOUT_COLOR" "$style" "$status"
+        ;;
+      '# '*|'## '*|'### '*) terminal_text "$STDOUT_COLOR" 1 "$line" ;;
+      *) printf '%s' "$line" ;;
+    esac
+    printf '\n'
+  done <<<"$1"
+}
+
 team_retro_turns() {
   local participant agent model effort result context
   while :; do
@@ -9386,7 +9407,8 @@ team_retro_turns() {
 
 --- Team retrospective participant: $participant ---
 $context"
-    say "${participant}: ($agent; model: $ROLE_MODEL_DISPLAY; reasoning effort: $ROLE_EFFORT_DISPLAY)"
+    say ""
+    format_lifecycle "${participant}: ($agent; model: $ROLE_MODEL_DISPLAY; reasoning effort: $ROLE_EFFORT_DISPLAY)"
     SESSION_FINAL_RESPONSE=""
     SESSION_DECODED_FINAL=0
     # All participants use the existing read-only Julien integrity contract.
@@ -9427,7 +9449,8 @@ cmd_retro() {
     *)
       if [ "$#" -eq 0 ]; then
         retro_choices=()
-        say 'Choose current plans (space-separated numbers; blocked tasks included):'
+        terminal_text "$STDOUT_COLOR" 1 'Choose current plans (space-separated numbers; blocked tasks included):'
+        say ""
         for retro_plan in "$ROOT/.lemurs/plans/"*; do
           [ -f "$retro_plan/plan.md" ] || continue
           retro_plan=${retro_plan##*/}
@@ -9477,19 +9500,21 @@ cmd_retro() {
   else
     team_retro resume "$retro_id" || return 1
   fi
-  say "Team retrospective: $retro_id"
+  terminal_text "$STDOUT_COLOR" 1 "Team retrospective: $retro_id"
+  say ""
   say 'Use @mort, @julien, @clover, @maurice, @all; /finish, /retry, /quit.'
   team_retro_turns || true
   while :; do
     retro_preview=$(team_retro proposal "$retro_id") || return 1
     if [ -n "$retro_preview" ]; then
-      say "$retro_preview"
-      printf 'Approve this report and its commitments? [y/N] '
+      format_retro_preview "$retro_preview"
+      terminal_text "$STDOUT_COLOR" 33 'Approve this report and its commitments? [y/N] '
       IFS= read -r retro_line || break
       case "$retro_line" in
         y|Y|yes|YES)
           if team_retro approve "$retro_id"; then
-            say "Approved report: .lemurs/retrospectives/$retro_id/report.md"
+            terminal_text "$STDOUT_COLOR" 32 "Approved report:"
+            say " .lemurs/retrospectives/$retro_id/report.md"
             return 0
           fi
           ;;
@@ -9497,7 +9522,7 @@ cmd_retro() {
         *) team_retro reject "$retro_id" || return 1 ;;
       esac
     fi
-    printf 'retro> '
+    terminal_text "$STDOUT_COLOR" 1 'retro> '
     IFS= read -r retro_line || break
     case "$retro_line" in
       /quit) break ;;
@@ -9508,7 +9533,8 @@ cmd_retro() {
       *) printf '%s\n' "$retro_line" | team_retro enqueue "$retro_id" && { team_retro_turns || true; } ;;
     esac
   done
-  say "Draft retained; resume with: lemurs retro --resume $retro_id"
+  terminal_text "$STDOUT_COLOR" 33 "Draft retained;"
+  say " resume with: lemurs retro --resume $retro_id"
 }
 
 main() {

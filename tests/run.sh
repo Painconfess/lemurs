@@ -7405,6 +7405,14 @@ test_review_loop_final_replan_and_escalation() {
   [ ! -e "$final_dir/history/completion.md" ] || fail "escalated final review wrote completion" || return 1
 }
 
+test_team_retro_colors() {
+  new_repo team-retro-colors
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan alpha || return 1
+  HOME="$TEST_HOME" LEMURS="$LEMURS" python3 "$PROJECT_DIR/tests/colors.py" --retro
+}
+
 test_team_retro_discussion() {
   new_repo team-retro-discussion
   cd "$TEST_REPO" || return 1
@@ -9161,6 +9169,7 @@ run_test "coordination integrity permits messages and protects immutable evidenc
 run_test "coordination schema defaults and provider ownership" test_coordination schema_defaults
 run_test "coordination schema cutoff and missing essential context" test_coordination compatibility
 
+run_test "team retro terminal discussion and approval colors" test_team_retro_colors
 run_test "team retro multi-plan discussion selection and role routing" test_team_retro_discussion
 run_test "team retro retries reports approval and carried commitments" test_team_retro_retry_reports
 run_test "team retro integrity locks drift and interruption cleanup" test_team_retro_integrity
