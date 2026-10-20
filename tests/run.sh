@@ -324,6 +324,10 @@ mutate_private_guidance() {
   esac
   [ -z "${MOCK_PRIVATE_MUTATE_ROLE:-}" ] ||
     [ "$MOCK_PRIVATE_MUTATE_ROLE" = "$private_mock_role" ] || return 0
+  if { [ "$private_mock_role" = maurice ] || [ "$private_mock_role" = maurice-retrospective ]; } && [ "${MOCK_PRIVATE_DIRECT:-0}" != 1 ]; then
+    private_candidate=$(printf '%s\n' "$prompt" | sed -n 's/.*isolated candidate: \(.*\/candidate\.md\)\. Never edit.*/\1/p')
+    [ -z "$private_candidate" ] || MOCK_PRIVATE_FILE=$private_candidate
+  fi
   case "$(sequence_value MOCK_PRIVATE_ACTION_SEQUENCE "${MOCK_PRIVATE_ACTION:-append}")" in
     none) ;;
     append) printf '%s\n' 'PROPOSED_PRIVATE_GUIDANCE' >>"$MOCK_PRIVATE_FILE" ;;
@@ -420,6 +424,8 @@ comments = json.loads((p.parent.parent / 'feedback.json').read_text())
 ids = [c['id'] for c in comments]
 action = os.environ.get('MOCK_FEEDBACK_RESULT', 'proposed')
 lessons = [{'kind': 'convention', 'text': 'Use descriptive public names.', 'sources': ids, 'evidence': 'feature.txt'}] if os.environ.get('MOCK_FEEDBACK_LESSON') else []
+if os.environ.get('MOCK_FEEDBACK_LESSON') == 'fact':
+    lessons = [{'kind': 'fact', 'text': 'The feature behavior is recorded in feature.txt.', 'sources': ids, 'evidence': 'cat feature.txt'}]
 pathlib.Path(sys.argv[2]).write_text(json.dumps({'actionable': ids if action == 'proposed' else [], 'ignored': [] if action == 'proposed' else ids, 'lessons': lessons}))
 s = p.read_text()
 title = 'Correct feature behavior for ' + p.parent.parent.name
@@ -639,6 +645,16 @@ case "$prompt" in
       printf 'LEMURS_USER_DECISION: none\n'
     } | mock_review_output
     exit "${MOCK_CLOVER_EXIT:-0}"
+    ;;
+  *"--- Julien approved plan guidance compatibility review ---"*)
+    mock_pause compatibility
+    {
+      printf 'LEMURS_REVIEW: %s\n' "${MOCK_COMPATIBILITY_REVIEW:-approve}"
+      printf 'LEMURS_FEEDBACK: verify planned tasks against current private instructions\n'
+      printf 'LEMURS_EVIDENCE: unchanged approved plan and pinned Git tree\n'
+      printf 'LEMURS_USER_DECISION: none\n'
+    } | mock_review_output
+    exit 0
     ;;
   *"--- Julien blocker review ---"*)
     mock_pause blocker-review
@@ -1610,7 +1626,18 @@ EOF
   cp "$TEST_HOME/manual-draft" "$TEST_REPO/.lemurs/plans/$manual_name/plan.md"
   HOME="$TEST_HOME" python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" target "$manual_name" master >/dev/null || return 1
   cp "$TEST_REPO/.lemurs/plans/$manual_name/history/activation.md" "$TEST_REPO/.lemurs/plans/$manual_name/plan.md"
-  HOME="$TEST_HOME" python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" activate "$manual_name" "$TEST_REPO/.lemurs/plans/$manual_name/plan.md" >/dev/null
+  HOME="$TEST_HOME" python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" activate "$manual_name" "$TEST_REPO/.lemurs/plans/$manual_name/plan.md" >/dev/null || return 1
+  python3 -B - "$PROJECT_DIR/lib" "$TEST_REPO" "$manual_name" <<'PYAPPROVAL'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import delivery as d
+root = Path(sys.argv[2]); plan = root / '.lemurs/plans' / sys.argv[3]
+data = d.read(root, '.lemurs/instructions.md')
+path = plan / 'history' / ('approved-instructions-' + d.digest(data) + '.md')
+d.atomic(root, path, data, immutable=True)
+d.save(root, plan / 'history/planning-guidance.json', {'format': 1, 'path': str(path), 'hash': d.digest(data)})
+PYAPPROVAL
 
 }
 
@@ -2823,7 +2850,7 @@ PYCONTEXT
       else
         [ -f "$snapshot" ] || fail "approval knowledge snapshot was removed" || return 1
       fi
-      [ ! -d "$TEST_REPO/.lemurs/.knowledge.lock" ] || fail "publication lock was not released" || return 1
+      [ ! -d "$TEST_REPO/.lemurs/.knowledge.lock" ] || fail "publication lock was not released ($provider/$scenario)" || return 1
       trap - EXIT
     done
   done
@@ -3725,7 +3752,7 @@ test_interactive_private_instructions_confirmation() {
     fail "interruption did not restore private guidance" || return 1
 
   if printf 'no\n' | env HOME="$TEST_HOME" MOCK_ACTION=save \
-    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=directory \
+    MOCK_PRIVATE_FILE="$private_file" MOCK_PRIVATE_ACTION=directory MOCK_PRIVATE_DIRECT=1 \
     "$LEMURS" maurice --new private-restore-failure >/dev/null 2>&1; then
     fail "private-guidance restoration failure was accepted"
     return 1
@@ -6332,6 +6359,14 @@ test_mort_allows_different_plan_maurice() {
 
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new parallel-planning >/dev/null || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/parallel-planning/plan.md" "status: draft" || return 1
+  local approval_output
+  approval_output=$(printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PRIVATE_FILE="$TEST_REPO/.lemurs/instructions.md" \
+    "$LEMURS" maurice --new parallel-approved 2>&1) || { fail "$approval_output"; return 1; }
+  assert_contains .lemurs/plans/parallel-approved/plan.md 'status: active' || return 1
+  assert_output_contains "$approval_output" 'Instruction proposal retained' || return 1
+  assert_output_contains "$approval_output" 'Run later: lemurs mort parallel-approved --autonomous' || return 1
+  assert_not_contains .lemurs/instructions.md PROPOSED_PRIVATE_GUIDANCE || return 1
+
   if same_plan_output=$(HOME="$TEST_HOME" "$LEMURS" maurice execution-plan 2>&1); then
     fail "Maurice opened the plan owned by Mort"
     return 1
@@ -6391,6 +6426,71 @@ test_mort_allows_different_plan_maurice() {
   trap - EXIT
 }
 
+
+test_planning_publication_cleanup() (
+  local ending output pid ready release
+  for ending in save fail signal; do
+    new_repo "planning-cleanup-$ending"
+    cd "$TEST_REPO" || return 1
+    init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+    ready="$TEST_HOME/ready" release="$TEST_HOME/release" pid=""
+    trap ': >"$release"; [ -z "$pid" ] || wait "$pid" 2>/dev/null || true' EXIT
+    local exit_status=0
+    [ "$ending" != fail ] || exit_status=7
+    env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_EXIT="$exit_status" MOCK_WAIT_ROLE=maurice \
+      MOCK_READY_FILE="$ready" MOCK_RELEASE_FILE="$release" "$LEMURS" maurice --new waiting >"$TEST_HOME/waiting.log" 2>&1 &
+    pid=$!
+    wait_for_file "$ready" || return 1
+    output=$(printf 'yes\n' | env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_PRIVATE_FILE="$TEST_REPO/.lemurs/instructions.md" \
+      "$LEMURS" maurice --new publisher 2>&1) || { fail "$output"; return 1; }
+    assert_contains .lemurs/instructions.md PROPOSED_PRIVATE_GUIDANCE || return 1
+    [ ! -d .lemurs/.knowledge.lock ] || { fail "publisher exit retained guidance lock"; return 1; }
+    [ "$ending" != signal ] || kill -TERM "$pid" || return 1
+    : >"$release"
+    local result=0
+    wait "$pid" || result=$?
+    pid=""
+    case "$ending" in save) assert_equals "$result" 0 ;; fail) assert_equals "$result" 7 ;; signal) assert_equals "$result" 130 ;; esac || { cat "$TEST_HOME/waiting.log"; return 1; }
+    assert_contains .lemurs/instructions.md PROPOSED_PRIVATE_GUIDANCE || return 1
+    [ ! -d .lemurs/.locks/plans/waiting ] || { fail 'planning lock retained'; return 1; }
+    trap - EXIT
+  done
+)
+
+test_planning_publication_review_integrity() (
+  new_repo planning-journal-integrity
+  cd "$TEST_REPO" || return 1
+  init_repo && write_active_plan guarded || return 1
+  local output
+  if output=$(env HOME="$TEST_HOME" MOCK_JULIEN_FILE="$TEST_REPO/.lemurs/.instructions-publications" \
+    "$LEMURS" mort guarded 2>&1); then
+    fail 'review accepted instruction journal tampering'; return 1
+  fi
+  assert_output_contains "$output" 'Protected repository or Lemurs control state changed during Julien review' || return 1
+  assert_contains .lemurs/plans/guarded/plan.md 'status: active' || return 1
+)
+
+test_planning_compatibility_conflict() (
+  new_repo planning-compatibility
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  activate_plan waiting || return 1
+  printf 'New consequential private rule.\n' >>.lemurs/instructions.md
+  local output
+  if output=$(env HOME="$TEST_HOME" MOCK_COMPATIBILITY_REVIEW=revise "$LEMURS" mort waiting 2>&1); then
+    fail 'conflicting guidance started implementation'; return 1
+  fi
+  assert_output_contains "$output" 'stopped before implementation' || return 1
+  [ ! -f .lemurs/plans/waiting/tdd.json ] || { fail 'implementation began'; return 1; }
+  : >"$MOCK_LOG"
+  if output=$(env HOME="$TEST_HOME" "$LEMURS" mort waiting 2>&1); then return 1; fi
+  [ ! -s "$MOCK_LOG" ] || { fail 'identical rejected compatibility review repeated'; return 1; }
+  env HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice waiting >/dev/null || return 1
+  : >"$MOCK_LOG"
+  output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/approved.txt" "$LEMURS" mort waiting 2>&1) || { fail "$output"; return 1; }
+  assert_not_contains "$MOCK_LOG" '--- Julien approved plan guidance compatibility review ---' || return 1
+  assert_file approved.txt || return 1
+)
 
 test_maurice_meetings_lock_only_their_plan() {
   new_repo "Maurice plan concurrency"
@@ -8512,6 +8612,14 @@ test_feedback_delivery() (
   prepare_commit_repo || return 1
   setup_delivery_remote || return 1
   activate_plan feature || return 1
+  local planning_pid="" planning_ready="$TEST_HOME/planning-ready" planning_release="$TEST_HOME/planning-release"
+  trap ': >"$planning_release"; [ -z "$planning_pid" ] || wait "$planning_pid" 2>/dev/null || true' EXIT
+  env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_WAIT_ROLE=maurice MOCK_READY_FILE="$planning_ready" MOCK_RELEASE_FILE="$planning_release" \
+    "$LEMURS" maurice --new plan-two >"$TEST_HOME/planning-output" 2>&1 &
+  planning_pid=$!
+  wait_for_file "$planning_ready" || return 1
+  local plan_two_pin
+  plan_two_pin=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/plan-two/delivery.json"))["start"])')
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   : >"$MOCK_LOG"
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest 2>&1) || { fail "$output"; return 1; }
@@ -8532,7 +8640,7 @@ s['feedback']['issues/1/comments'] = [[], [{'id': 10, 'body': 'Correction round 
 p.write_text(json.dumps(s))
 PYCOMMENT
     : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=1 "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON="$(if [ "$round" -eq 1 ]; then printf convention; else printf fact; fi)" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     git merge-base --is-ancestor "$published_head" HEAD || return 1
     assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
     assert_output_contains "$output" 'Preparing logical draft commits.' || return 1
@@ -8624,6 +8732,18 @@ assert subjects == [s['groups'][0]['title'], 'Correct feature behavior for featu
 assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip() == s['prs']['colleague']['headRefOid']
 assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='2'
 PYFINAL
+  kill -0 "$planning_pid" || { fail 'Maurice exited before handoff'; return 1; }
+  : >"$planning_release"
+  wait "$planning_pid" || { cat "$TEST_HOME/planning-output"; return 1; }
+  planning_pid=""
+  assert_contains .lemurs/plans/plan-two/plan.md 'status: active' || return 1
+  assert_contains .lemurs/instructions.md 'Use descriptive public names.' || return 1
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/second.txt" "$LEMURS" mort plan-two 2>&1) || { fail "$output"; return 1; }
+  assert_contains "$MOCK_LOG" '--- Julien approved plan guidance compatibility review ---' || return 1
+  assert_equals "$(python3 -c 'import json; print(json.load(open(".lemurs/plans/plan-two/delivery.json"))["start"])')" "$plan_two_pin" || return 1
+  [ ! -f feature.txt ] || { fail 'Plan Two inherited unmerged Plan One'; return 1; }
+  trap - EXIT
 )
 
 test_guidance_revalidation() (
@@ -9293,6 +9413,9 @@ run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_c
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
 run_test "Maurice uses one in-session approval and normalizes retained revisions" test_revision_candidates_and_single_approval
 run_test "Mort permits different-plan Maurice and cleans repository and plan locks" test_mort_allows_different_plan_maurice
+run_test "concurrent planning preserves published instructions on exit failure and interruption" test_planning_publication_cleanup
+run_test "concurrent planning keeps instruction publication journal protected during review" test_planning_publication_review_integrity
+run_test "concurrent planning guidance conflict stops execution and requires renewed approval" test_planning_compatibility_conflict
 run_test "Maurice meetings lock only their target plans" test_maurice_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 run_test "retrospective selection, option conflicts, overrides, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt

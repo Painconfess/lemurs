@@ -90,6 +90,8 @@ MAURICE_PROTECTED_ORIGIN_BACKUPS=()
 RESTART_STAGE_DIR=""
 RESTART_BACKUP_DIR=""
 RESTART_PLAN_DIR=""
+MAURICE_GUIDANCE_SESSION=""
+MAURICE_GUIDANCE_HASH=""
 PRIVATE_INSTRUCTIONS_BACKUP=""
 PRIVATE_INSTRUCTIONS_FILE=""
 PRIVATE_INSTRUCTIONS_EXISTED=0
@@ -694,7 +696,7 @@ release_lock() {
     lock_index=$((lock_index - 1))
     held_lock=${LOCK_DIRS[$lock_index]}
     if [ -d "$held_lock" ]; then
-      rm -f "$held_lock/pid" 2>/dev/null || true
+      rm -f "$held_lock/concurrent-publication.json" "$held_lock/pid" 2>/dev/null || true
       rmdir "$held_lock" 2>/dev/null || true
     fi
   done
@@ -994,16 +996,18 @@ begin_repository_knowledge_session() {
     lock_repository_knowledge || die "cannot snapshot repository knowledge"
     ensure_knowledge_journal || die "unsafe repository knowledge publication journal"
     KNOWLEDGE_JOURNAL_BASELINE=$(mktemp "${TMPDIR:-/tmp}/lemurs-publications.XXXXXX") || die "cannot snapshot publications"
-    cp "$ROOT/.lemurs/.knowledge-publications" "$KNOWLEDGE_JOURNAL_BASELINE" || die "cannot snapshot publications"
+    local knowledge_journal_source="$ROOT/.lemurs/.knowledge-publications"
+    [ -z "$MAURICE_GUIDANCE_SESSION" ] || knowledge_journal_source="$MAURICE_GUIDANCE_SESSION/knowledge-journal"
+    cp "$knowledge_journal_source" "$KNOWLEDGE_JOURNAL_BASELINE" || die "cannot snapshot publications"
     chmod 400 "$KNOWLEDGE_JOURNAL_BASELINE" || die "cannot protect publication snapshot"
   fi
-  cp "$KNOWLEDGE_FILE" "$KNOWLEDGE_BASELINE" || die "cannot snapshot repository knowledge"
+  cp "${MAURICE_GUIDANCE_SESSION:-$ROOT/.lemurs}/knowledge.md" "$KNOWLEDGE_BASELINE" || die "cannot snapshot repository knowledge"
   chmod 400 "$KNOWLEDGE_BASELINE" || die "cannot protect repository knowledge snapshot"
   release_repository_knowledge_lock
   KNOWLEDGE_WRITABLE=0
   if [ "$knowledge_role" = mort ] || [ "$knowledge_role" = maurice ]; then
     KNOWLEDGE_CANDIDATE_FILE=$(mktemp "$ROOT/.lemurs/.knowledge-candidate.XXXXXX") || die "cannot create repository knowledge candidate"
-    cp "$KNOWLEDGE_FILE" "$KNOWLEDGE_CANDIDATE_FILE" || die "cannot initialize repository knowledge candidate"
+    cp "$KNOWLEDGE_BASELINE" "$KNOWLEDGE_CANDIDATE_FILE" || die "cannot initialize repository knowledge candidate"
     chmod 600 "$KNOWLEDGE_CANDIDATE_FILE" || die "cannot protect repository knowledge candidate"
     KNOWLEDGE_WRITABLE=1
   fi
@@ -1137,7 +1141,40 @@ forget_private_instructions_snapshot() {
   PRIVATE_INSTRUCTIONS_MODE=""
 }
 
+begin_maurice_guidance() {
+  lock_repository_knowledge || die "cannot capture planning guidance"
+  MAURICE_GUIDANCE_SESSION=$(delivery guidance-session "$maurice_plan" "$$") || die "cannot capture planning guidance"
+  MAURICE_GUIDANCE_HASH=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$MAURICE_GUIDANCE_SESSION/session.json") || die "cannot protect planning snapshot"
+  release_repository_knowledge_lock
+}
+
+audit_maurice_guidance() (
+  KNOWLEDGE_LOCK_DIR=""
+  trap 'release_repository_knowledge_lock' EXIT
+  lock_repository_knowledge || exit 1
+  local audit_result=0
+  delivery guidance-audit "$maurice_plan" "$MAURICE_GUIDANCE_SESSION" "$MAURICE_GUIDANCE_HASH" || audit_result=$?
+  # Bash suppresses a nested EXIT trap when this audit runs from the outer EXIT trap.
+  release_repository_knowledge_lock
+  exit "$audit_result"
+)
+
+publish_maurice_instructions() (
+  local -a LOCK_DIRS=()
+  local MORT_RUN_ACTIVE=0 KNOWLEDGE_LOCK_DIR=""
+  trap 'release_repository_knowledge_lock; release_lock' EXIT
+  if [ "$(cat "$ROOT/.lemurs/.lock/pid" 2>/dev/null)" != "$$" ]; then
+    try_acquire_lock "$ROOT/.lemurs/.lock" || exit 1
+  fi
+  lock_repository_knowledge || exit 1
+  delivery instruction-proposal-publish "$maurice_plan" "$MAURICE_GUIDANCE_SESSION" "$MAURICE_GUIDANCE_HASH" "$$"
+)
+
 restore_private_instructions() {
+  if [ -n "$MAURICE_GUIDANCE_SESSION" ]; then
+    audit_maurice_guidance || return 1
+    MAURICE_GUIDANCE_SESSION=""
+  fi
   [ -n "$PRIVATE_INSTRUCTIONS_FILE" ] || return 0
   if [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ]; then
     if private_instructions_changed; then
@@ -1163,40 +1200,6 @@ restore_private_instructions() {
       return 1
     fi
   fi
-  forget_private_instructions_snapshot
-}
-
-show_private_instructions_diff() {
-  say "Proposed changes to .lemurs/instructions.md:"
-  printf '%s\n' '--- .lemurs/instructions.md (before)' '+++ .lemurs/instructions.md (proposed)'
-  if [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ] &&
-     [ -f "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-    diff -u "$PRIVATE_INSTRUCTIONS_BACKUP" "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null |
-      sed -n '3,$p' || [ "$?" -eq 1 ]
-    private_proposed_mode=$(private_instructions_mode "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null || true)
-    if [ "$private_proposed_mode" != "$PRIVATE_INSTRUCTIONS_MODE" ]; then
-      printf 'mode: %s -> %s\n' "$PRIVATE_INSTRUCTIONS_MODE" "${private_proposed_mode:-unknown}"
-    fi
-  elif [ "$PRIVATE_INSTRUCTIONS_EXISTED" -eq 1 ]; then
-    diff -u "$PRIVATE_INSTRUCTIONS_BACKUP" /dev/null 2>/dev/null |
-      sed -n '3,$p' || [ "$?" -eq 1 ]
-  elif [ -f "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-    diff -u /dev/null "$PRIVATE_INSTRUCTIONS_FILE" 2>/dev/null |
-      sed -n '3,$p' || [ "$?" -eq 1 ]
-  else
-    printf '%s\n' 'The proposed path is not a regular file.'
-  fi
-}
-
-keep_private_instructions() {
-  if [ ! -f "$PRIVATE_INSTRUCTIONS_FILE" ] || [ -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-    warn "cannot keep private repository guidance because it is not a regular file"
-    return 1
-  fi
-  chmod 600 "$PRIVATE_INSTRUCTIONS_FILE" || {
-    warn "cannot protect private repository guidance"
-    return 1
-  }
   forget_private_instructions_snapshot
 }
 
@@ -1323,7 +1326,8 @@ try_acquire_lock() {
       rm -f "$requested_claim" 2>/dev/null || true
       return 1
     fi
-    if ! rmdir "$requested_lock" 2>/dev/null; then
+    if ! rm -f "$requested_lock/concurrent-publication.json" 2>/dev/null ||
+       ! rmdir "$requested_lock" 2>/dev/null; then
       mv "$requested_claim" "$requested_pid_file" 2>/dev/null || true
       return 1
     fi
@@ -2738,6 +2742,7 @@ review_activation_prerequisites() (
   reset_compactions
   trap 'cleanup_mort; cleanup_repository_knowledge' EXIT
   KNOWLEDGE_BASELINE="" KNOWLEDGE_JOURNAL_BASELINE="" KNOWLEDGE_CANDIDATE_FILE="" KNOWLEDGE_LOCK_DIR=""
+  local PLANNING_REVIEW=1
   local mort_plan=$1 plan_file=$2 plan_dir=$3 mort_commit=0
   local TASK_ID="" TASK_TITLE="" review_attempt=1 review_attempt_total=1
   local mort_julien_agent mort_julien_model mort_julien_effort
@@ -2766,6 +2771,27 @@ review_activation_prerequisites() (
   write_review_report "$plan_dir" "$mort_plan" prerequisites prerequisites "Plan prerequisites" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$plan_file"
   say "Prerequisite review: $LAST_REVIEW_REPORT"
   [ "$REVIEW_RESULT" = approve ]
+)
+
+review_planning_guidance() (
+  local compatibility_status compatibility_key
+  compatibility_status=$(delivery planning-guidance "$mort_plan" check) || exit 1
+  case "$compatibility_status" in
+    current) exit 0 ;;
+    rejected) warn "Guidance compatibility requires plan changes. Reopen lemurs maurice $mort_plan for findings and renewed approval."; exit 1 ;;
+  esac
+  local TASK_ID="" TASK_TITLE="" review_attempt=1 review_attempt_total=1
+  local mort_commit=0
+  resolve_autonomous_role_runtime "$mort_julien_agent" "$mort_julien_model" "$mort_julien_effort"
+  local mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT mort_julien_model_display=$ROLE_MODEL_DISPLAY mort_julien_effort_display=$ROLE_EFFORT_DISPLAY
+  compatibility_key=$(delivery planning-guidance-key "$mort_plan") || exit 1
+  run_julien_review compatibility "" "$plan_file"
+  write_review_report "$plan_dir" "$mort_plan" compatibility compatibility "Approved plan guidance compatibility" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$plan_file"
+  delivery planning-guidance "$mort_plan" record "$LAST_REVIEW_REPORT" "$compatibility_key" >/dev/null || exit 1
+  if [ "$REVIEW_RESULT" != approve ]; then
+    warn "Guidance compatibility stopped before implementation. Reopen lemurs maurice $mort_plan for required changes and renewed approval. Findings: $LAST_REVIEW_REPORT"
+    exit 1
+  fi
 )
 
 help_messages() {
@@ -2824,12 +2850,12 @@ Before changing files, inspect any additional AGENTS.md and CLAUDE.md files that
 }
 
 append_private_repository_instructions() {
-  private_instruction_file="$ROOT/.lemurs/instructions.md"
+  private_instruction_file="${MAURICE_GUIDANCE_SESSION:-$ROOT/.lemurs}/instructions.md"
   validate_private_instructions || die "cannot load private repository guidance"
   [ -s "$private_instruction_file" ] || return 0
   PROMPT="$PROMPT
 
-Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may edit the private guidance, only after an explicit user request, and must retain the regular file even when clearing its contents; Lemurs displays and confirms any resulting diff. Every autonomous role must leave it unchanged.
+Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may propose private guidance edits after an explicit user request. When an isolated instruction candidate is supplied, edit only that candidate; Lemurs displays and confirms its diff and publishes only while execution is idle and its baseline is unchanged. Every autonomous role must leave it unchanged.
 
 --- Private repository guidance (.lemurs/instructions.md) ---
 $(sed -n '1,$p' "$private_instruction_file")"
@@ -2839,6 +2865,7 @@ append_repository_knowledge() {
   knowledge_role=$1
   begin_repository_knowledge_session "$knowledge_role"
   knowledge_context=$KNOWLEDGE_FILE
+  [ -z "$MAURICE_GUIDANCE_SESSION" ] || knowledge_context=$KNOWLEDGE_BASELINE
   if role_is_reviewer "$knowledge_role"; then
     knowledge_context=${REVIEW_KNOWLEDGE_CONTEXT:-$KNOWLEDGE_BASELINE}
   fi
@@ -3037,26 +3064,20 @@ $(delivery tdd-context "$plan_name" "$task_id")" || die "cannot read TDD evidenc
 
 run_maurice_agent() {
   local private_agent_status
-  protect_private_instructions || return 1
+  [ -n "$MAURICE_GUIDANCE_SESSION" ] || die "missing Maurice guidance snapshot"
   run_maurice_agent_unprotected "$@"
   private_agent_status=$?
-  if [ ! -e "$PRIVATE_INSTRUCTIONS_FILE" ] && [ ! -L "$PRIVATE_INSTRUCTIONS_FILE" ]; then
-    warn "deleting .lemurs/instructions.md is invalid; clear its contents instead"
-    restore_private_instructions || return 1
+  audit_maurice_guidance || return 1
+  if [ ! -f "$MAURICE_GUIDANCE_SESSION/candidate.md" ] || [ -L "$MAURICE_GUIDANCE_SESSION/candidate.md" ]; then
+    warn "deleting .lemurs/instructions.md is invalid; retain the regular instruction candidate and clear its contents instead"
     return 1
   fi
-  if private_instructions_changed; then
-    show_private_instructions_diff
-    if confirm "Keep changes to .lemurs/instructions.md?"; then
-      if ! keep_private_instructions; then
-        restore_private_instructions 2>/dev/null || true
-        private_agent_status=1
-      fi
-    elif ! restore_private_instructions; then
-      private_agent_status=1
+  if ! cmp -s "$MAURICE_GUIDANCE_SESSION/instructions.md" "$MAURICE_GUIDANCE_SESSION/candidate.md"; then
+    say "Proposed changes to .lemurs/instructions.md:"
+    diff -u "$MAURICE_GUIDANCE_SESSION/instructions.md" "$MAURICE_GUIDANCE_SESSION/candidate.md" || true
+    if [ "$private_agent_status" -eq 0 ] && confirm "Keep changes to .lemurs/instructions.md?"; then
+      publish_maurice_instructions || warn "Instruction proposal retained at $MAURICE_GUIDANCE_SESSION/candidate.md; execution is active or guidance changed. Reopen lemurs maurice $maurice_plan to review and publish it when execution is idle."
     fi
-  else
-    forget_private_instructions_snapshot
   fi
   return "$private_agent_status"
 }
@@ -3444,6 +3465,7 @@ capture_plan_control_state() {
   fi
   {
     find "${control_roots[@]}" -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_dir; do
+      case "$control_dir" in "${MAURICE_GUIDANCE_SESSION:-/__no_guidance_session__}"|"${MAURICE_GUIDANCE_SESSION:-/__no_guidance_session__}/"*) continue ;; esac
       if [ -n "$control_draft" ]; then
         case "$control_dir" in "$control_draft"|"$control_draft/"*) continue ;; esac
       fi
@@ -3451,6 +3473,7 @@ capture_plan_control_state() {
       printf '%s\n' "$control_dir"
     done
     find "${control_roots[@]}" ! -type d -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_file; do
+      case "$control_file" in "${MAURICE_GUIDANCE_SESSION:-/__no_guidance_session__}/"*) continue ;; esac
       if [ -n "$control_draft" ]; then
         case "$control_file" in "$control_draft"|"$control_draft/"*) continue ;; esac
       fi
@@ -3482,7 +3505,7 @@ capture_autonomous_creation_control_state() {
         case "$control_file" in "$control_draft"|"$control_draft/"*) continue ;; esac
       fi
       case "$control_file" in
-        "$ROOT/.lemurs/knowledge.md"|"$ROOT/.lemurs/.knowledge-publications"|"$ROOT/.lemurs/.knowledge-publication-pending."*|"$ROOT/.lemurs/.knowledge-candidate."*|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/knowledge.md.replacement."*|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
+        "$ROOT/.lemurs/.instructions-publications"|"$ROOT/.lemurs/.instructions-publication-pending."*|"$ROOT/.lemurs/knowledge.md"|"$ROOT/.lemurs/.knowledge-publications"|"$ROOT/.lemurs/.knowledge-publication-pending."*|"$ROOT/.lemurs/.knowledge-candidate."*|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/knowledge.md.replacement."*|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
       esac
       control_mode=$(private_instructions_mode "$control_file" 2>/dev/null || printf '%s' unknown)
       printf '%s ' "$control_mode"
@@ -3490,7 +3513,7 @@ capture_autonomous_creation_control_state() {
     done
     find "$ROOT/.lemurs" -type l -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r control_link; do
       case "$control_link" in
-        "$ROOT/.lemurs/knowledge.md"|"$ROOT/.lemurs/.knowledge-publications"|"$ROOT/.lemurs/.knowledge-publication-pending."*|"$ROOT/.lemurs/.knowledge-candidate."*|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/knowledge.md.replacement."*|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
+        "$ROOT/.lemurs/.instructions-publications"|"$ROOT/.lemurs/.instructions-publication-pending."*|"$ROOT/.lemurs/knowledge.md"|"$ROOT/.lemurs/.knowledge-publications"|"$ROOT/.lemurs/.knowledge-publication-pending."*|"$ROOT/.lemurs/.knowledge-candidate."*|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/knowledge.md.replacement."*|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
       esac
       printf '%s -> %s\n' "$control_link" "$(readlink "$control_link" 2>/dev/null || true)"
     done
@@ -4163,6 +4186,7 @@ cmd_maurice_retrospective() {
   [ -n "$retrospective_head" ] || retrospective_head=unavailable
   retrospective_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
   [ -n "$retrospective_worktree" ] || retrospective_worktree=clean
+  begin_maurice_guidance
   build_retrospective_prompt "$retrospective_agent"
   append_coordination_prompt "$retrospective_plan" maurice
   begin_retrospective_protection "$retrospective_plan_file" "$retrospective_file" retrospective
@@ -4189,7 +4213,7 @@ Git HEAD: $retrospective_head
 Worktree state:
 $retrospective_worktree
 
-This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, reviewer reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests an edit to the contents of .lemurs/instructions.md; retain the regular file even when clearing its contents. Lemurs will display and separately confirm any such private-guidance change after the session. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, reviewer reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests private guidance changes. Put those edits only in this isolated candidate: $MAURICE_GUIDANCE_SESSION/candidate.md. Never edit .lemurs/instructions.md. Retain the regular candidate file even when clearing its contents; Lemurs separately confirms the diff and publishes against the unchanged baseline. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
   say "Starting the retrospective with Maurice for $retrospective_plan..."
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
@@ -4539,10 +4563,25 @@ capture_reviewer_state() (
     private_instructions_mode "$snapshot_file" || exit 1
     git -C "$ROOT" hash-object --no-filters -- "$snapshot_file" || exit 1
   done >"$snapshot_dir/knowledge-context"
+  if [ "${PLANNING_REVIEW:-0}" -ne 1 ]; then
+    snapshot_journal="$ROOT/.lemurs/.instructions-publications"
+    if [ -e "$snapshot_journal" ] || [ -L "$snapshot_journal" ]; then
+      [ -f "$snapshot_journal" ] && [ ! -L "$snapshot_journal" ] || exit 1
+      private_instructions_mode "$snapshot_journal" || exit 1
+      git -C "$ROOT" hash-object --no-filters -- "$snapshot_journal" || exit 1
+    else
+      # A concurrent new meeting may create the empty journal.
+      printf '600\n'
+      printf '' | git -C "$ROOT" hash-object --stdin || exit 1
+    fi >"$snapshot_dir/instructions-publications"
+  fi
   snapshot_index=0
   for snapshot_root in "$@"; do
     snapshot_index=$((snapshot_index + 1))
     printf '%s\n' "$snapshot_root" >>"$snapshot_dir/roots"
+    if [ "${PLANNING_REVIEW:-0}" -eq 1 ] && [ "$snapshot_root" = "$ROOT" ]; then
+      git -C "$ROOT" rev-parse "$(delivery field "$mort_plan" start)^{tree}" >"$snapshot_dir/repository-$snapshot_index" || exit 1
+    else
     capture_tracked_worktree_state "$snapshot_dir/repository-$snapshot_index" "$snapshot_root" || exit 1
     git -C "$snapshot_root" ls-files --others --exclude-standard -z >"$snapshot_dir/untracked" || exit 1
     while IFS= read -r -d '' snapshot_file; do
@@ -4556,10 +4595,12 @@ capture_reviewer_state() (
         git -C "$snapshot_root" hash-object --no-filters -- "$snapshot_file" || exit 1
       fi
     done <"$snapshot_dir/untracked" >>"$snapshot_dir/repository-$snapshot_index" || exit 1
+    fi
     # Protect this plan and shared review context, independent of tooling grants.
     if [ "$snapshot_root" = "$ROOT" ] && [ -d "$snapshot_root/.lemurs" ]; then
       find "$snapshot_root/.lemurs" \
         \( -path "$review_snapshot" -o -path "$review_output" \
+        -o -path "${PLANNING_REVIEW:+$ROOT/.lemurs/instructions.md}" \
         -o -path "$ROOT/.lemurs/.messages.lock" \
         -o -path "${COORDINATION_PLAN:+$ROOT/.lemurs/messages/outbox}" \
         -o -path "$ROOT/.lemurs/plans/${COORDINATION_PLAN:-__none__}/messages" \
@@ -4568,6 +4609,7 @@ capture_reviewer_state() (
         -o -path "$KNOWLEDGE_FILE" -o -path "$snapshot_root/.lemurs/.knowledge-publications" \
         -o -path "$snapshot_root/.lemurs/.knowledge-publication-pending.*" -o -path "$KNOWLEDGE_FILE.replacement.*" \
         -o -path "$snapshot_root/.lemurs/.delivery-worktrees" \
+        -o -path "$snapshot_root/.lemurs/.instructions-publications" -o -path "${PLANNING_REVIEW:+$snapshot_root/.lemurs/.instructions-publication-pending.*}" \
         -o -path "$snapshot_root/.lemurs/.run-events.*" \
         -o \( -path "$ROOT/.lemurs/plans/*" ! -path "$snapshot_plan_dir" ! -path "$snapshot_plan_dir/*" ! -path "${DELIVERY_PARENT_DIR:-/__no_delivery_parent__}" ! -path "${DELIVERY_PARENT_DIR:-/__no_delivery_parent__}/*" \) \) -prune \
         -o -print0 >"$snapshot_dir/control-paths" || exit 1
@@ -4625,7 +4667,7 @@ run_autonomous_role_agent() {
     fi
     SESSION_QUOTA_RESET=""
     SESSION_STARTED_AT=""
-    protect_private_instructions || return 1
+    if [ "${PLANNING_REVIEW:-0}" -ne 1 ]; then protect_private_instructions || return 1; fi
     if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
       review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-reviewer-integrity.XXXXXX") || return 1
       review_snapshot=$(CDPATH= cd -- "$review_snapshot" && pwd -P) || return 1
@@ -4664,6 +4706,7 @@ run_autonomous_role_agent() {
       fi
       rm -rf "$review_snapshot"
     fi
+    if [ "${PLANNING_REVIEW:-0}" -eq 1 ]; then audit_maurice_guidance || return 1; fi
     [ -z "$SESSION_STARTED_AT" ] || session_finished "$quota_role"
     if private_instructions_changed; then
       restore_changed_private_instructions || true
@@ -6200,12 +6243,12 @@ This is an interactive, manually approved follow-up. The lineage records structu
         die "unsupported Lemurs contract: Julien escalation for $maurice_plan"
     fi
   fi
-  for prerequisite_review in "$plan_dir/reviews/"*-prerequisites-review*.md; do
+  for prerequisite_review in "$plan_dir/reviews/"*-prerequisites-review*.md "$plan_dir/reviews/"*-compatibility-review*.md; do
     [ -f "$prerequisite_review" ] || continue
     [ "$(review_report_outcome "$prerequisite_review")" = approve ] && continue
     maurice_escalation_evidence="$maurice_escalation_evidence
 
---- Rejected activation prerequisite review ---
+--- Rejected activation or guidance compatibility review ---
 $(cat "$prerequisite_review")"
   done
   maurice_target_context=""
@@ -6221,7 +6264,7 @@ $(cat "$prerequisite_review")"
   fi
   maurice_target_hash=$(git hash-object "${maurice_target_files[@]}") || die "cannot protect delivery target"
   maurice_target_context="Pinned delivery target: $maurice_target_context
-Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
+Another workflow may edit source files and switch this shared checkout throughout the meeting. Ground all starting-code decisions in the pinned start Git tree with git show START:path, git ls-tree START, and commit-qualified searches; checkout observations are not evidence of this plan's starting code. Never switch branches or refresh the pin implicitly. Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
   if [ "$meeting_kind" = revision ]; then
     maurice_target_context="$maurice_target_context
 Optional supplied prerequisite inputs: $plan_dir/revision-inputs.json
@@ -6230,6 +6273,7 @@ For a started implementation delivery only, explicitly select new untracked regu
   fi
   maurice_supplied_schema=$(plan_schema "$meeting_file")
   require_planning_python || die "cannot launch schema-5 planning"
+  begin_maurice_guidance
   build_base_prompt maurice "$maurice_agent"
   append_coordination_prompt "$maurice_plan" maurice
   PROMPT="$PROMPT
@@ -6242,13 +6286,14 @@ ${maurice_lineage_context}
 Plan name: $maurice_plan
 Meeting kind: $meeting_kind
 Edit this file directly: $meeting_file
+Earlier instruction proposals are retained under $plan_dir/history/guidance-session-*/candidate.md. If resuming a requested instruction edit, compare the prior proposal with its instructions.md baseline and current captured guidance, reconcile explicitly with the user, and place the reviewed proposal in the new candidate.
 ${MAURICE_REVISION_SUMMARY:+Maintain a concise change summary and rationale in: $MAURICE_REVISION_SUMMARY}
 
 $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. You may edit or clear the contents of .lemurs/instructions.md only when the user explicitly requests that edit; always retain the regular file. Lemurs will show the resulting diff and ask the user whether to keep it after the session. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. If the living plan still contains scaffold placeholders or otherwise lacks a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. Private instruction edits explicitly requested by the user go only in this isolated candidate: $MAURICE_GUIDANCE_SESSION/candidate.md. Never edit .lemurs/instructions.md. Lemurs shows and confirms the candidate diff, then publishes only against its unchanged baseline while execution is idle. Otherwise the proposal is retained for a later meeting. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again. If approval is not given, leave the candidate in draft status."
   append_plan_preflight_prompt "$maurice_plan" "$meeting_file"
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1
@@ -6452,9 +6497,14 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     save_activation_snapshot "$plan_dir"
     say "Plan activated: $maurice_plan"
   fi
+  delivery planning-guidance "$maurice_plan" approve "$MAURICE_GUIDANCE_SESSION" "$MAURICE_GUIDANCE_HASH" >/dev/null || die "cannot retain approved guidance"
   retain_repository_knowledge_candidate "$plan_dir/plan.md"
   publish_plan_handoffs "$maurice_plan" || die "approved plan retained; handoff publication needs correction"
   release_lock
+  if [ -f "$ROOT/.lemurs/.lock/pid" ] && kill -0 "$(cat "$ROOT/.lemurs/.lock/pid")" 2>/dev/null; then
+    say "Plan approved; another execution is active. Run later: lemurs mort $maurice_plan --autonomous"
+    return 0
+  fi
   if [ -t 0 ] && [ -t 1 ]; then
     say "Proposed command: lemurs mort $maurice_plan --autonomous"
     if confirm "Start Mort now to execute the approved plan autonomously?"; then
@@ -7243,7 +7293,7 @@ fix_delivery() {
 publish_delivery_lessons() {
   local result publication_status
   lock_repository_knowledge || return 1
-  result=$(delivery "$@" "$$")
+  result=$(delivery "$@" "$$" "${mort_max_retries:-3}")
   publication_status=$?
   release_repository_knowledge_lock
   [ "$publication_status" -eq 0 ] || return "$publication_status"
@@ -7780,6 +7830,14 @@ run_reviewer_review() {
   review_candidate_block=""
   review_outcomes='approve|revise|replan|escalate'
   case "$review_kind" in
+    compatibility)
+      review_heading="Julien approved plan guidance compatibility review"
+      review_target=compatibility
+      review_title="Approved plan guidance compatibility"
+      review_candidate_block="Pinned source commit: $(delivery field "$mort_plan" start)
+Approved private guidance evidence: $plan_dir/history/planning-guidance.json (absent for older approvals)."
+      review_instruction="Read the unchanged approved plan and current private guidance. Compare with retained approved instructions when available. Ground source evidence in the pinned commit using git show COMMIT:path and git ls-tree COMMIT, never the moving checkout. Approve only if the plan can be implemented unchanged under current guidance. Approval permits execution, not code acceptance. Required plan changes or conflicting rules must return revise or escalate with concrete affected tasks and required changes for Maurice and renewed user approval. Do not edit anything. Knowledge-only changes do not invalidate approval."
+      ;;
     prerequisites|feedback)
       review_heading="${REVIEWER_NAME} prerequisite review"
       review_target=prerequisites
@@ -8646,6 +8704,7 @@ cmd_mort_impl() {
   delivery select-branch "$mort_plan" || die "cannot select delivery branch"
   if [ "$current_status" = active ]; then
     publish_delivery_lessons lessons-recover "$mort_plan" || die "guidance publication recovery requires attention"
+    review_planning_guidance || die "approved plan requires guidance compatibility review or renewed approval"
     delivery start "$mort_plan" || die "cannot start or resume delivery work"
   fi
   validate_current_plan_contract "$plan_dir" "$mort_plan" ||
@@ -8770,6 +8829,15 @@ cmd_mort_impl() {
       [ "$mort_retry_count" -le "$mort_max_retries" ] || die "final recovery allowance exhausted; explicitly increase --max-retries"
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
+      local lessons_refresh
+      lock_repository_knowledge || die "cannot inspect lesson baseline"
+      lessons_refresh=$(delivery lessons-refresh "$mort_plan" "$mort_max_retries") || die "stale lessons require reconciliation"
+      release_repository_knowledge_lock
+      if [ "$lessons_refresh" = refreshed ]; then
+        run_lifecycle "Concurrent guidance publication made lessons stale; retained original evidence and rebuilt the proposal for fresh reviews."
+        mort_retry_count=$(delivery tdd-budget "$mort_plan" goal get "$mort_max_retries") || die "cannot read refreshed review budget"
+        review_attempt=$((mort_retry_count + 1))
+      fi
       run_code_reviews final "" "" "$mort_previous_report" || return "$?"
       reset_automatic_commit_result 0
       write_review_report "$plan_dir" "$mort_plan" final goal "Goal acceptance" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
@@ -8782,7 +8850,7 @@ cmd_mort_impl() {
             continue
           fi
           publish_delivery_lessons lessons-publish "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "guidance publication requires reconciliation before delivery"
-          if [ "$LESSONS_CHANGED" = changed ]; then
+          if [ "$LESSONS_CHANGED" = changed ] || [ "$LESSONS_CHANGED" = refreshed ]; then
             delivery approval-invalidate "$mort_plan" || die "cannot invalidate previous guidance approval"
             continue
           fi

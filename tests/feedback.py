@@ -401,7 +401,31 @@ Keep the feature readable.
     (root / '.lemurs/.locks/plans').mkdir(parents=True)
     d.atomic(root, '.lemurs/.locks/plans/another/pid', (str(os.getppid()) + '\n').encode())
     rejected(lambda: d.lessons_publish(root, child, approval, '', owner), 'another plan session')
-    (root / '.lemurs/.locks/plans/another/pid').unlink()
+    noop = root / '.lemurs/plans/noop'
+    d.atomic(root, noop / 'plan.md', original.replace('name: feature', 'name: noop').encode())
+    d.store_delivery(root, noop, copy.deepcopy(state))
+    d.save(root, noop / 'classification.json', {'format': 1, 'lessons': []})
+    d.lessons_prepare(root, noop)
+    noop_approval = approve(noop)
+    assert not d.lessons_publish(root, noop, noop_approval, '', owner)
+    assert d.load(root, noop / 'guidance-publication.json')['files'] == {}
+
+    meeting_plan = root / '.lemurs/plans/another'
+    d.atomic(root, '.lemurs/.knowledge.lock/pid', (str(os.getppid()) + '\n').encode())
+    d.atomic(root, '.lemurs/.locks/plans/ancestor/pid', (str(os.getppid()) + '\n').encode())
+    session = Path(d.guidance_session(root, meeting_plan, str(os.getppid())))
+    assert d.load(root, '.lemurs/.locks/plans/ancestor/concurrent-publication.json')['session'] == str(session)
+    session_hash = d.digest(d.read(root, session / 'session.json'))
+    d.atomic(root, '.lemurs/.knowledge.lock/pid', (owner + '\n').encode())
+    # Approved planning keeps its original guidance and source pin.
+    d.atomic(root, meeting_plan / 'plan.md', original.encode())
+    meeting_state = copy.deepcopy(state)
+    meeting_state.pop('started', None)
+    d.store_delivery(root, meeting_plan, meeting_state)
+    assert d.planning_guidance(root, meeting_plan, 'check') == 'review'  # old approvals
+    d.planning_guidance(root, meeting_plan, 'approve', str(session), session_hash)
+    assert d.planning_guidance(root, meeting_plan, 'check') == 'current'
+
     before = d.read(root, '.lemurs/instructions.md')
     d.atomic(root, '.lemurs/instructions.md', b'Human edit.\n')
     rejected(lambda: d.lessons_publish(root, child, approval, '', owner), 'snapshot changed')
@@ -420,11 +444,64 @@ Keep the feature readable.
         raise AssertionError('missing injected interruption')
     d.atomic = real_atomic
     assert d.load(root, child / 'guidance-publication.json')['status'] == 'pending'
+    rejected(lambda: d.guidance_session_audit(root, session, session_hash), 'incomplete instructions publication')
     assert d.lessons_publish(root, child, approval, '', owner)
     assert not d.lessons_publish(root, child, approval, '', owner)
+    d.guidance_session_audit(root, session, session_hash)
+    winner = d.read(root, '.lemurs/instructions.md')
+    d.atomic(root, '.lemurs/instructions.md', b'unauthorized')
+    rejected(lambda: d.guidance_session_audit(root, session, session_hash), 'unauthorized private instructions')
+    assert d.read(root, '.lemurs/instructions.md') == winner
+    assert d.planning_guidance(root, meeting_plan, 'check') == 'review'
+    key = d.canonical({'plan': d.digest(d.read(root, meeting_plan / 'plan.md')), 'start': meeting_state['start'], 'instructions': d.digest(winner)})
+    compatibility_report = meeting_plan / 'compatibility.md'
+    d.atomic(root, compatibility_report, b'# Julien compatibility review\n- Plan: `another`\n\n## Outcome\n\napprove\n\n## Feedback\n\nCompatible\n\n## Evidence\n\nPinned tree\n\n## User Decision\n\nnone\n')
+    d.planning_guidance(root, meeting_plan, 'record', str(compatibility_report), key)
+    assert d.planning_guidance(root, meeting_plan, 'check') == 'current'
+    d.atomic(root, '.lemurs/knowledge.md', b'knowledge-only change')
+    assert d.planning_guidance(root, meeting_plan, 'check') == 'current'
+    # Completed publication recovery bypasses even an older, unmarked live session.
+    (root / '.lemurs/.locks/plans/another/concurrent-publication.json').unlink()
+    assert not d.lessons_publish(root, child, approval, '', owner)
+    (root / '.lemurs/.locks/plans/another/pid').unlink()
+    (root / '.lemurs/.locks/plans/ancestor/pid').unlink()
+    journal = d.read(root, '.lemurs/.instructions-publications')
+    d.atomic(root, '.lemurs/.instructions-publications', journal + b'malformed')
+    rejected(lambda: d.guidance_session_audit(root, session, session_hash), 'malformed instructions publication')
+    assert d.read(root, '.lemurs/instructions.md') == winner
+    d.atomic(root, '.lemurs/.instructions-publications', journal)
+    (session / 'instructions.md').chmod(0o600)
+    rejected(lambda: d.guidance_session_audit(root, session, session_hash), 'snapshot modified')
+    (session / 'instructions.md').chmod(0o444)
+    d.atomic(root, session / 'instructions.md', b'tampered')
+    rejected(lambda: d.guidance_session_audit(root, session, session_hash), 'snapshot modified')
+    assert d.read(root, '.lemurs/instructions.md') == winner
+
     assert d.read(root, '.lemurs/instructions.md').count(b'Use descriptive public names.') == 1
     assert (root / '.lemurs/instructions.md').stat().st_mode & 0o777 == 0o600
     assert d.read(root, '.lemurs/.knowledge-publications').count(b'guidance-publication.json') == 1
+    stale = root / '.lemurs/plans/stale'
+    d.atomic(root, stale / 'plan.md', original.replace('name: feature', 'name: stale').encode())
+    d.store_delivery(root, stale, copy.deepcopy(state))
+    d.save(root, stale / 'classification.json', {'format': 1, 'lessons': [
+        {'kind': 'fact', 'text': 'Durable new fact', 'sources': ['comment'], 'evidence': '.gitignore'}]})
+    d.lessons_prepare(root, stale)
+    old_lessons = d.read(root, stale / 'lessons.json')
+    old_knowledge = d.read(root, '.lemurs/knowledge.md')
+    new_knowledge = old_knowledge + b'\nConcurrent verified fact.\n'
+    hashes = [d.run(root, 'git', 'hash-object', '--stdin', input=b).decode().strip() for b in (old_knowledge, new_knowledge)]
+    d.atomic(root, '.lemurs/knowledge.md', new_knowledge)
+    journal_path = '.lemurs/.knowledge-publications'
+    d.atomic(root, journal_path, d.read(root, journal_path) + ('\t'.join(hashes + ['.lemurs/plans/another/plan.md']) + '\n').encode())
+    assert d.lessons_refresh(root, stale, '1') == 'refreshed'
+    assert any(p.read_bytes() == old_lessons for p in (stale / 'history').glob('stale-lessons-*.json'))
+    rebuilt = d.load(root, stale / 'lessons.json')['files']['knowledge.md']
+    assert rebuilt['before'] == new_knowledge.decode() and 'Durable new fact' in rebuilt['after']
+    assert d.tdd_budget(root, stale, 'goal', 'get', '1') == 1
+    assert d.lessons_refresh(root, stale, '1') == 'current'
+    d.atomic(root, '.lemurs/knowledge.md', b'unrecorded edit')
+    rejected(lambda: d.lessons_refresh(root, stale, '1'), 'unrecorded guidance')
+    d.atomic(root, '.lemurs/knowledge.md', new_knowledge)
     rejected(lambda: d.approval_check(root, child, ''), 'snapshot changed')
     approve(child)
     d.approval_check(root, child, '')
