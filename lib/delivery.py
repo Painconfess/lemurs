@@ -548,7 +548,8 @@ def groups(root, path):
 def latest_base(root, state):
     branch = api(root, state, f"branches/{quote(state['base'], safe='')}")
     start = branch["commit"]["sha"]
-    git(root, "fetch", "origin", f"refs/heads/{state['base']}")
+    # Planning fetches objects without changing refs audited by another execution.
+    git(root, "fetch", "--no-tags", "--refmap=", "origin", f"refs/heads/{state['base']}")
     require(git(root, "rev-parse", "FETCH_HEAD") == start, "target moved during planning; retry target selection")
     return start
 
@@ -1656,7 +1657,7 @@ def feedback_meeting_check(root, plan, meeting, *, revising=False):
     raise Invalid('\n'.join(lines))
 
 
-def feedback_meeting(root, plan, operation):
+def feedback_meeting(root, plan, operation, knowledge=None):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
     require(round['plan'] == plan.name and round['status'] == 'planning',
@@ -1672,12 +1673,16 @@ def feedback_meeting(root, plan, operation):
         return meeting['status'] if meeting else 'absent'
     if operation == 'start':
         inputs = [parent / 'plan.md', plan / 'plan.md', plan / 'feedback.json',
-                  root / '.lemurs/instructions.md', root / '.lemurs/knowledge.md']
+                  root / '.lemurs/instructions.md']
         evidence = plan / 'history' / ('meeting-' + uuid.uuid4().hex)
+        if knowledge is not None:
+            require(safe(root, knowledge).parent == plan / 'history', 'meeting knowledge is outside plan history')
+        atomic(root, evidence / 'knowledge.md', read(root, knowledge or '.lemurs/knowledge.md'), immutable=True)
+        inputs.append(evidence / 'knowledge.md')
         atomic(root, evidence / 'before.md', read(root, candidate / 'revision.md'), immutable=True)
         history = dict(meeting.get('history', {})) if meeting else {}
         if meeting:
-            history.update({p: h for p, h in meeting.get('files', {}).items() if Path(p).parent == Path(meeting['evidence'])})
+            history.update({p: h for p, h in {**meeting['inputs'], **meeting.get('files', {})}.items() if Path(p).parent == Path(meeting['evidence'])})
         # Preserve unfinished session notes too, including sessions interrupted
         # before the controller could seal their result.
         for name in ('summary.md', 'result.txt', 'classification.json'):
@@ -1935,6 +1940,230 @@ def author_approve(root, plan):
     store_delivery(root, parent, state)
 
 
+def guidance_publication_barrier(root, owner):
+    # The Bash controller holds .knowledge.lock; new plan sessions use that same short barrier.
+    lock = safe(root, '.lemurs/.knowledge.lock/pid')
+    require(read(root, lock).decode().strip() == owner, 'guidance publication requires the controller lock')
+    for pid_file in safe(root, '.lemurs/.locks/plans').glob('*/pid'):
+        pid = read(root, pid_file).decode().strip()
+        require(pid.isdigit(), 'invalid plan lock owner')
+        if pid != owner:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            marker_path = pid_file.parent / 'concurrent-publication.json'
+            if safe(root, marker_path).exists():
+                marker = load(root, marker_path)
+                require(marker['owner'] == pid, 'invalid concurrent planning owner')
+                guidance_session_check(root, marker['session'], marker['hash'])
+                continue
+            raise Invalid('another plan session is active; resume guidance publication after it finishes')
+
+
+def guidance_session(root, plan, owner):
+    """Capture prompt inputs before advertising publication-safe cleanup."""
+    require(read(root, '.lemurs/.knowledge.lock/pid', limit=None).decode().strip() == owner, 'guidance snapshot requires publication lock')
+    directory = plan / 'history' / ('guidance-session-' + uuid.uuid4().hex)
+    files = {}
+    for name in ('instructions.md', 'knowledge.md'):
+        data = read(root, f'.lemurs/{name}', limit=None)
+        atomic(root, directory / name, data, immutable=True, limit=None)
+        files[name] = digest(data)
+    journal = root / '.lemurs/.instructions-publications'
+    if not safe(root, journal).exists():
+        atomic(root, journal, b'', limit=None)
+    data = read(root, journal, limit=None)
+    atomic(root, directory / 'journal', data, immutable=True, limit=None)
+    files['journal'] = digest(data)
+    knowledge_journal = safe(root, '.lemurs/.knowledge-publications')
+    if not knowledge_journal.exists():
+        atomic(root, knowledge_journal, b'', limit=None)
+    data = read(root, knowledge_journal, limit=None)
+    atomic(root, directory / 'knowledge-journal', data, immutable=True, limit=None)
+    files['knowledge-journal'] = digest(data)
+    atomic(root, directory / 'candidate.md', read(root, directory / 'instructions.md', limit=None), limit=None)
+    value = {'format': FORMAT, 'owner': owner, 'files': files,
+             'mode': safe(root, '.lemurs/instructions.md').stat().st_mode & 0o777}
+    atomic(root, directory / 'session.json', (canonical(value) + '\n').encode(), immutable=True, limit=None)
+    guidance_session_current(root, directory, digest(read(root, directory / 'session.json', limit=None)))
+    marker = {'format': FORMAT, 'owner': owner, 'session': str(directory),
+              'hash': digest(read(root, directory / 'session.json', limit=None))}
+    for pid_file in safe(root, '.lemurs/.locks/plans').glob('*/pid'):
+        if read(root, pid_file).decode().strip() == owner:
+            save(root, pid_file.parent / 'concurrent-publication.json', marker)
+    return str(directory)
+
+
+def guidance_session_check(root, directory, expected):
+    directory = safe(root, directory)
+    require((directory / 'session.json').stat().st_mode & 0o777 == 0o444 and digest(read(root, directory / 'session.json', limit=None)) == expected, 'guidance session snapshot modified')
+    value = load(root, directory / 'session.json')
+    for name, hashed in value['files'].items():
+        require(safe(root, directory / name).stat().st_mode & 0o777 == 0o444 and digest(read(root, directory / name, limit=None)) == hashed, 'guidance session snapshot modified')
+    return value
+
+
+def guidance_session_current(root, directory, expected):
+    directory = safe(root, directory)
+    guidance_session_check(root, directory, expected)
+    require(safe(root, '.lemurs/.instructions-publications').stat().st_mode & 0o777 == 0o600, 'instructions publication journal permissions changed')
+    journal = read(root, '.lemurs/.instructions-publications', limit=None)
+    prefix = read(root, directory / 'journal', limit=None)
+    require(journal.startswith(prefix), 'instructions publication journal changed')
+    require(not journal or journal.endswith(b'\n'), 'malformed instructions publication journal')
+    require(not list((root / '.lemurs').glob('.instructions-publication-pending.*')), 'incomplete instructions publication')
+    current = read(root, directory / 'instructions.md', limit=None)
+    for index, line in enumerate(journal.splitlines(keepends=True)):
+        fields = line.decode().rstrip('\n').split('\t')
+        require(len(fields) == 3 and all(re.fullmatch(r'[a-f0-9]{40,64}', h) for h in fields[:2]), 'malformed instructions publication journal')
+        before, after, source = fields
+        require(source.startswith('.lemurs/plans/') and source.endswith('/guidance-publication.json'), 'invalid instructions publication source')
+        if index < len(prefix.splitlines()):
+            continue
+        record = load(root, source)
+        require(record['status'] == 'complete', 'incomplete instructions publication')
+        source_plan = safe(root, source).parent
+        if record.get('kind') == 'instruction-proposal':
+            old, new = read(root, source_plan / 'instructions.md', limit=None), read(root, source_plan / 'published.md', limit=None)
+            require(record['before'] == digest(old) and record['after'] == digest(new), 'instruction proposal evidence modified')
+        else:
+            lessons = read(root, source_plan / 'lessons.json', limit=None)
+            require(record['lessons'] == digest(lessons) and record['approval_hash'] == digest(read(root, record['approval'], limit=None)), 'guidance publication evidence modified')
+            item = json.loads(lessons)['files']['instructions.md']
+            old, new = item['before'].encode(), item['after'].encode()
+            require(record['files']['instructions.md'] == {'before': digest(old), 'after': digest(new)}, 'guidance publication hashes changed')
+        hashes = [run(root, 'git', 'hash-object', '--stdin', input=b).decode().strip() for b in (old, new)]
+        require(hashes == [before, after], 'instructions publication evidence mismatch')
+        if index >= len(prefix.splitlines()):
+            require(current == old, 'instructions publication chain conflict')
+            current = new
+    return current
+
+
+def guidance_session_audit(root, directory, expected):
+    current = guidance_session_current(root, directory, expected)
+    path = safe(root, '.lemurs/instructions.md')
+    mode = load(root, Path(directory) / 'session.json')['mode'] if current == read(root, Path(directory) / 'instructions.md', limit=None) else 0o600
+    if not path.exists() or read(root, path, limit=None) != current or path.stat().st_mode & 0o777 != mode:
+        atomic(root, path, current, limit=None)
+        path.chmod(mode)
+        raise Invalid('unauthorized private instructions change restored; planning draft retained')
+
+
+def instruction_proposal_publish(root, directory, expected, owner):
+    require(read(root, '.lemurs/.lock/pid', limit=None).decode().strip() == owner and
+            read(root, '.lemurs/.knowledge.lock/pid', limit=None).decode().strip() == owner, 'instruction proposal requires idle execution and publication locks')
+    directory = safe(root, directory)
+    guidance_session_audit(root, directory, expected)
+    before, after = read(root, directory / 'instructions.md', limit=None), read(root, directory / 'candidate.md', limit=None)
+    require(read(root, '.lemurs/instructions.md', limit=None) == before, 'instructions baseline changed; reopen Maurice to review retained proposal')
+    if before == after:
+        return
+    guidance_publication_barrier(root, owner)
+    atomic(root, directory / 'published.md', after, immutable=True, limit=None)
+    record = {'format': FORMAT, 'kind': 'instruction-proposal', 'status': 'pending', 'before': digest(before), 'after': digest(after)}
+    publication = directory / 'guidance-publication.json'
+    save(root, publication, record)
+    hashes = [run(root, 'git', 'hash-object', '--stdin', input=b).decode().strip() for b in (before, after)]
+    line = ('\t'.join(hashes + [str(publication.relative_to(root))]) + '\n').encode()
+    pending = '.lemurs/.instructions-publication-pending.proposal'
+    atomic(root, pending, line, limit=None)
+    atomic(root, '.lemurs/instructions.md', after, limit=None)
+    journal = '.lemurs/.instructions-publications'
+    atomic(root, journal, read(root, journal, limit=None) + line, limit=None)
+    record['status'] = 'complete'
+    save(root, publication, record)
+    safe(root, pending).unlink()
+
+
+def planning_guidance(root, plan, operation, *args):
+    parent, state = delivery_state(root, plan)
+    if parent != plan or state.get('started'):
+        return 'current'
+    path = plan / 'history/planning-guidance.json'
+    if operation == 'approve':
+        directory, expected = args
+        guidance_session_check(root, directory, expected)
+        data = read(root, Path(directory) / 'instructions.md', limit=None)
+        retained = plan / 'history' / ('approved-instructions-' + digest(data) + '.md')
+        atomic(root, retained, data, immutable=True, limit=None)
+        save(root, path, {'format': FORMAT, 'path': str(retained), 'hash': digest(data)})
+        review = safe(root, plan / 'history/planning-compatibility.json')
+        if review.exists():
+            review.unlink()
+        return 'current'
+    current = digest(read(root, '.lemurs/instructions.md', limit=None))
+    approved = load(root, path) if safe(root, path).exists() else None
+    if approved:
+        require(digest(read(root, approved['path'], limit=None)) == approved['hash'], 'approved instructions snapshot modified')
+    key = {'plan': digest(read(root, plan / 'plan.md', limit=None)), 'start': state['start'], 'instructions': current}
+    review_path = plan / 'history/planning-compatibility.json'
+    review = load(root, review_path) if safe(root, review_path).exists() else None
+    if operation == 'check':
+        if review and review['key'] == key:
+            require(digest(read(root, review['report'], limit=None)) == review['hash'], 'compatibility review evidence modified')
+            return 'current' if review['outcome'] == 'approve' else 'review' if review['outcome'] == 'retry' else 'rejected'
+        return 'current' if approved and approved['hash'] == current else 'review'
+    require(operation == 'record', 'invalid planning guidance operation')
+    report, expected = args
+    require(canonical(key) == expected, 'compatibility review inputs changed')
+    require(f'- Plan: `{plan.name}`' in read(root, report, limit=None).decode(), 'compatibility review plan mismatch')
+    outcome = report_fields(root, report)[0]
+    save(root, review_path, {'format': FORMAT, 'key': key, 'report': report, 'hash': digest(read(root, report, limit=None)), 'outcome': outcome})
+    return outcome
+
+
+def lessons_refresh(root, plan, maximum):
+    path = plan / 'lessons.json'
+    if not safe(root, path).exists() or safe(root, plan / 'guidance-publication.json').exists():
+        return 'current'
+    value = load(root, path)
+    stale = [(name, item) for name, item in value['files'].items()
+             if item['before'] != item['after'] and read(root, f'.lemurs/{name}').decode() != item['before']]
+    if not stale:
+        return 'current'
+    # Only recorded winners can rebase proposals; human edits still need a decision.
+    for name, item in stale:
+        journal = '.lemurs/.' + ('knowledge' if name == 'knowledge.md' else 'instructions') + '-publications'
+        journal_bytes = read(root, journal)
+        require(not journal_bytes or journal_bytes.endswith(b'\n'), 'malformed guidance publication journal')
+        require(not list((root / '.lemurs').glob('.' + name[:-3] + '-publication-pending.*')), 'incomplete guidance publication')
+        lines = journal_bytes.decode().splitlines()
+        old = run(root, 'git', 'hash-object', '--stdin', input=item['before'].encode()).decode().strip()
+        current = git(root, 'hash-object', '--no-filters', f'.lemurs/{name}')
+        for line in lines:
+            fields = line.split('\t')
+            require(len(fields) == 3 and all(re.fullmatch(r'[a-f0-9]{40,64}', h) for h in fields[:2]) and fields[2].startswith('.lemurs/plans/'), 'malformed guidance publication journal')
+            if fields[0] == old:
+                source = safe(root, fields[2])
+                require(fields[2].startswith('.lemurs/plans/') and source.is_file(), 'missing guidance publication evidence')
+                if source.name == 'guidance-publication.json':
+                    record = load(root, source)
+                    require(record['status'] == 'complete', 'incomplete guidance publication')
+                    if record.get('kind') == 'instruction-proposal':
+                        before, after = read(root, source.parent / 'instructions.md'), read(root, source.parent / 'published.md')
+                        require(record['before'] == digest(before) and record['after'] == digest(after), 'instruction proposal evidence modified')
+                    else:
+                        proposal = read(root, source.parent / 'lessons.json')
+                        require(record['lessons'] == digest(proposal) and record['approval_hash'] == digest(read(root, record['approval'])), 'guidance publication evidence modified')
+                        published = json.loads(proposal)['files'][name]
+                        before, after = published['before'].encode(), published['after'].encode()
+                    require([run(root, 'git', 'hash-object', '--stdin', input=b).decode().strip() for b in (before, after)] == fields[:2], 'guidance publication evidence mismatch')
+                old = fields[1]
+        require(old == current, 'unrecorded guidance changes require reconciliation')
+    require(tdd_budget(root, plan, 'goal', 'get', maximum) < int(maximum), 'recovery allowance exhausted for stale lessons')
+    tdd_budget(root, plan, 'goal', 'charge', maximum)
+    retained = plan / 'history' / ('stale-lessons-' + uuid.uuid4().hex + '.json')
+    atomic(root, retained, read(root, path), immutable=True)
+    path.unlink()
+    approval_invalidate(root, plan)
+    lessons_prepare(root, plan)
+    return 'refreshed'
+
+
 def lessons_prepare(root, plan):
     path = plan / 'lessons.json'
     if safe(root, path).exists():
@@ -1956,33 +2185,22 @@ def lessons_prepare(root, plan):
     atomic(root, path, (canonical({'format': FORMAT, 'files': files}) + '\n').encode(), immutable=True)
 
 
-def lessons_publish(root, plan, approval, evidence, owner):
+def lessons_publish(root, plan, approval, evidence, owner, maximum=None):
     path = safe(root, plan / 'lessons.json')
     if not path.exists():
         return False
     publication = plan / 'guidance-publication.json'
-    # The Bash controller holds .knowledge.lock; new plan sessions use that same short barrier.
-    # ponytail: wait for other plan processes; use session-level readers only if this blocks useful parallel work.
-    lock = safe(root, '.lemurs/.knowledge.lock/pid')
-    require(read(root, lock).decode().strip() == owner, 'guidance publication requires the controller lock')
-    for pid_file in safe(root, '.lemurs/.locks/plans').glob('*/pid'):
-        pid = read(root, pid_file).decode().strip()
-        require(pid.isdigit(), 'invalid plan lock owner')
-        if pid != owner:
-            try:
-                os.kill(int(pid), 0)
-            except ProcessLookupError:
-                continue
-            except PermissionError:
-                pass
-            raise Invalid('another plan session is active; resume guidance publication after it finishes')
+    if maximum is not None and lessons_refresh(root, plan, maximum) == 'refreshed':
+        return 'refreshed'
     lessons = load(root, path)
     if safe(root, publication).exists():
         record = load(root, publication)
         require(record['lessons'] == digest(read(root, path)) and record['approval_hash'] == digest(read(root, record['approval'])), 'guidance publication inputs or evidence changed')
         if record['status'] == 'complete':
             return False
-    else:
+    if any(item['before'] != item['after'] for item in lessons['files'].values()):
+        guidance_publication_barrier(root, owner)
+    if not safe(root, publication).exists():
         require(approval_check(root, plan, evidence), 'guidance needs both code reviewers')
         require(read(root, approval) == read(root, plan / 'approval.json'), 'guidance approval evidence mismatch')
         for name, item in lessons['files'].items():
@@ -2093,7 +2311,19 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == "setup-validate":
+    if command == 'guidance-session':
+        print(guidance_session(root, plan, *args))
+    elif command == 'guidance-audit':
+        guidance_session_audit(root, *args)
+    elif command == 'instruction-proposal-publish':
+        instruction_proposal_publish(root, *args)
+    elif command == 'planning-guidance':
+        print(planning_guidance(root, plan, *args))
+    elif command == 'planning-guidance-key':
+        _, state = delivery_state(root, plan)
+        print(canonical({'plan': digest(read(root, plan / 'plan.md')), 'start': state['start'], 'instructions': digest(read(root, '.lemurs/instructions.md'))}))
+
+    elif command == "setup-validate":
         setup_script(root, args[0])
     elif command == "mort-eligible":
         sys.exit(0 if mort_recovery(root, plan) else 1)
@@ -2183,8 +2413,11 @@ def main():
         author_approve(root, plan)
     elif command == "handoff-finish":
         print(handoff_finish(root, plan))
+    elif command == "lessons-refresh":
+        print(lessons_refresh(root, plan, *args))
     elif command == "lessons-publish":
-        print('changed' if lessons_publish(root, plan, *args) else 'unchanged')
+        result = lessons_publish(root, plan, *args)
+        print('refreshed' if result == 'refreshed' else 'changed' if result else 'unchanged')
     elif command == "lessons-recover":
         path = safe(root, plan / 'guidance-publication.json')
         if path.exists() and load(root, path)['status'] == 'pending':
