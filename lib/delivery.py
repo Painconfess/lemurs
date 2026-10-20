@@ -176,7 +176,7 @@ def migrate_worktrees(root, apply=False, owner=None):
     for relative in storage['migrations']:
         if legacy / relative not in sources:
             try:
-                worktree_path(root, base / relative, missing=not storage.get('pending'))
+                worktree_path(root, base / relative, missing=relative not in storage.get('pending', []))
             except (Invalid, OSError) as error:
                 blockers.append(str(error))
     for blocker in blockers:
@@ -186,7 +186,8 @@ def migrate_worktrees(root, apply=False, owner=None):
         print('Preview only; apply with: lemurs migrate-worktrees --yes')
         return
     storage['migrations'].update({str(src.relative_to(legacy)): metadata for src, _, metadata in moves})
-    storage['pending'] = True
+    storage['pending'] = sorted(set(storage.get('pending', [])) |
+                                {str(src.relative_to(legacy)) for src, _, _ in moves})
     save(root, STORAGE, storage)
     for source, destination, _ in moves:
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -196,7 +197,7 @@ def migrate_worktrees(root, apply=False, owner=None):
         for directory in legacy.iterdir():
             directory.rmdir()
         legacy.rmdir()
-    storage['pending'] = False
+    storage['pending'] = []
     save(root, STORAGE, storage)
     print('Worktree migration complete.')
 

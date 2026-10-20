@@ -68,6 +68,8 @@ with tempfile.TemporaryDirectory() as temporary:
     d.tdd_approved(root, record)
     legacy = root / d.LEGACY / plan.name / ('draft-' + 'a' * 32)
     d.git(root, 'worktree', 'add', '--detach', str(legacy), 'HEAD')
+    clean_legacy = legacy.parent / ('colleague-' + 'b' * 32)
+    d.git(root, 'worktree', 'add', '--detach', str(clean_legacy), 'HEAD')
     (legacy / 'Fixture.java').write_text('staged\n')
     d.git(legacy, 'add', 'Fixture.java')
     (legacy / 'Fixture.java').write_text('unstaged\n')
@@ -136,6 +138,22 @@ with tempfile.TemporaryDirectory() as temporary:
     assert before == (d.run(migrated, 'git', 'diff', '--cached', '--binary'), d.run(migrated, 'git', 'diff', '--binary'))
     assert (migrated / 'untracked').read_bytes() == b'keep\x00this'
     assert (migrated / 'ignored').read_text() == 'keep ignored'
+    # A later interrupted batch must not require previously cleaned-up worktrees.
+    d.git(root, 'worktree', 'remove', str(d.worktree_path(root, clean_legacy)))
+    late_legacy = legacy.parent / ('colleague-' + 'c' * 32)
+    d.git(root, 'worktree', 'add', '--detach', str(late_legacy), 'HEAD')
+    for lock in ('.lemurs/.lock', '.lemurs/.knowledge.lock'):
+        (root / lock).mkdir()
+        (root / lock / 'pid').write_text(str(os.getpid()))
+    d.git = interrupted
+    rejected(lambda: d.migrate_worktrees(root, True, str(os.getpid())), 'simulated interruption')
+    d.git = original_git
+    assert d.worktree_storage(root)['pending'] == [str(late_legacy.relative_to(root / d.LEGACY))]
+    d.migrate_worktrees(root, True, str(os.getpid()))
+    d.worktrees_ready(root)
+    for lock in ('.lemurs/.lock', '.lemurs/.knowledge.lock'):
+        (root / lock / 'pid').unlink()
+        (root / lock).rmdir()
     d.tdd_evidence(root, plan)
     assert d.tdd_read(root, approval) == sealed
     assert d.approval_check(root, plan, '') == snapshot
