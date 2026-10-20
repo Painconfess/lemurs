@@ -1656,7 +1656,7 @@ def feedback_meeting_check(root, plan, meeting, *, revising=False):
     raise Invalid('\n'.join(lines))
 
 
-def feedback_meeting(root, plan, operation):
+def feedback_meeting(root, plan, operation, knowledge=None):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
     require(round['plan'] == plan.name and round['status'] == 'planning',
@@ -1672,12 +1672,16 @@ def feedback_meeting(root, plan, operation):
         return meeting['status'] if meeting else 'absent'
     if operation == 'start':
         inputs = [parent / 'plan.md', plan / 'plan.md', plan / 'feedback.json',
-                  root / '.lemurs/instructions.md', root / '.lemurs/knowledge.md']
+                  root / '.lemurs/instructions.md']
         evidence = plan / 'history' / ('meeting-' + uuid.uuid4().hex)
+        if knowledge is not None:
+            require(safe(root, knowledge).parent == plan / 'history', 'meeting knowledge is outside plan history')
+        atomic(root, evidence / 'knowledge.md', read(root, knowledge or '.lemurs/knowledge.md'), immutable=True)
+        inputs.append(evidence / 'knowledge.md')
         atomic(root, evidence / 'before.md', read(root, candidate / 'revision.md'), immutable=True)
         history = dict(meeting.get('history', {})) if meeting else {}
         if meeting:
-            history.update({p: h for p, h in meeting.get('files', {}).items() if Path(p).parent == Path(meeting['evidence'])})
+            history.update({p: h for p, h in {**meeting['inputs'], **meeting.get('files', {})}.items() if Path(p).parent == Path(meeting['evidence'])})
         # Preserve unfinished session notes too, including sessions interrupted
         # before the controller could seal their result.
         for name in ('summary.md', 'result.txt', 'classification.json'):

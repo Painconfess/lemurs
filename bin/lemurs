@@ -992,7 +992,7 @@ begin_repository_knowledge_session() {
   cleanup_repository_knowledge
   ensure_repository_knowledge || die "cannot prepare repository knowledge"
   KNOWLEDGE_BASELINE=$(mktemp "${TMPDIR:-/tmp}/lemurs-knowledge.XXXXXX") || die "cannot snapshot repository knowledge"
-  if role_is_reviewer "$knowledge_role"; then
+  if role_is_reviewer "$knowledge_role" || [ "$knowledge_role" = maurice ]; then
     lock_repository_knowledge || die "cannot snapshot repository knowledge"
     ensure_knowledge_journal || die "unsafe repository knowledge publication journal"
     KNOWLEDGE_JOURNAL_BASELINE=$(mktemp "${TMPDIR:-/tmp}/lemurs-publications.XXXXXX") || die "cannot snapshot publications"
@@ -2865,7 +2865,7 @@ append_repository_knowledge() {
   knowledge_role=$1
   begin_repository_knowledge_session "$knowledge_role"
   knowledge_context=$KNOWLEDGE_FILE
-  [ -z "$MAURICE_GUIDANCE_SESSION" ] || knowledge_context=$KNOWLEDGE_BASELINE
+  [ "$knowledge_role" != maurice ] || knowledge_context=$KNOWLEDGE_BASELINE
   if role_is_reviewer "$knowledge_role"; then
     knowledge_context=${REVIEW_KNOWLEDGE_CONTEXT:-$KNOWLEDGE_BASELINE}
   fi
@@ -7138,13 +7138,16 @@ run_feedback_plan() {
       attempt=$(delivery guidance-attempt "$mort_plan" "$mort_max_retries" planning) || return 1
       attempt=$((attempt - 1))
     fi
-    if [ "$interactive" -eq 1 ]; then
-      meeting_evidence=$(delivery feedback-meeting "$mort_plan" start) || return 1
-      rm -f "$candidate/result.txt" "$candidate/summary.md"
-    fi
     if [ "$meeting_status" != ready ] || [ "$interactive" -eq 1 ] || [ "$attempt" -gt 0 ]; then
     captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-feedback.XXXXXX") || return 1
     build_base_prompt maurice "$mort_maurice_agent"
+    if [ "$interactive" -eq 1 ]; then
+      local meeting_knowledge
+      meeting_knowledge=$(mktemp "$plan_dir/history/meeting-knowledge.XXXXXX") || return 1
+      cp "$KNOWLEDGE_BASELINE" "$meeting_knowledge" && chmod 444 "$meeting_knowledge" || return 1
+      meeting_evidence=$(delivery feedback-meeting "$mort_plan" start "$meeting_knowledge") || return 1
+      rm -f "$candidate/result.txt" "$candidate/summary.md" "$meeting_knowledge"
+    fi
     PROMPT="$PROMPT
 
 --- GitHub correction planning ---
@@ -7185,7 +7188,7 @@ Terminal output is not a result."
     capture_tracked_worktree_state "$captures/source-before" || return 1
     git -C "$ROOT" show-ref >"$captures/refs-before" || return 1
     capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
-    cksum "$ROOT/.lemurs/instructions.md" "$ROOT/.lemurs/knowledge.md" >"$captures/guidance-before" || return 1
+    cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-before" || return 1
     ROLE_OUTPUT_FILE="$captures/output"
     run_lifecycle "Maurice is planning submitted GitHub feedback (attempt $((attempt + 1)))."
     if [ "$interactive" -eq 1 ]; then
@@ -7198,7 +7201,8 @@ Terminal output is not a result."
       run_autonomous_role_agent Maurice "" "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort"
       planner_status=$?
     fi
-    cksum "$ROOT/.lemurs/instructions.md" "$ROOT/.lemurs/knowledge.md" >"$captures/guidance-after" || return 1
+    cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-after" || return 1
+    review_snapshot="$captures" audit_repository_knowledge || die "planning knowledge publication audit failed; inspect $captures"
     cmp -s "$captures/guidance-before" "$captures/guidance-after" || die "feedback planning changed protected guidance; inspect $captures"
     if [ -n "$COORDINATION_PLAN" ]; then
       coordination audit "$COORDINATION_PLAN" "$captures/mailbox-before" || die "feedback planning changed protected mailbox evidence; inspect $captures"
@@ -7376,8 +7380,8 @@ $context"
     fi
     capture_tracked_worktree_state "$captures/source-before" || return 1
     git -C "$ROOT" show-ref >"$captures/refs-before" || return 1
-    capture_plan_control_state "$captures/control-before" "$candidate" || return 1
-    cksum "$ROOT/.lemurs/instructions.md" "$ROOT/.lemurs/knowledge.md" >"$captures/guidance-before" || return 1
+    capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
+    cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-before" || return 1
     protect_private_instructions || return 1
     run_lifecycle "Maurice is opening the retained guidance decision."
     run_maurice_agent_unprotected "$mort_maurice_agent" "$mort_maurice_model" "$mort_maurice_launch_effort" || session_status=$?
@@ -7385,8 +7389,9 @@ $context"
     forget_private_instructions_snapshot
     capture_tracked_worktree_state "$captures/source-after" || return 1
     git -C "$ROOT" show-ref >"$captures/refs-after" || return 1
-    capture_plan_control_state "$captures/control-after" "$candidate" || return 1
-    cksum "$ROOT/.lemurs/instructions.md" "$ROOT/.lemurs/knowledge.md" >"$captures/guidance-after" || return 1
+    capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
+    cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-after" || return 1
+    review_snapshot="$captures" audit_repository_knowledge || die "planning knowledge publication audit failed; inspect $captures"
     if ! cmp -s "$captures/source-before" "$captures/source-after" || ! cmp -s "$captures/refs-before" "$captures/refs-after" ||
        ! cmp -s "$captures/control-before" "$captures/control-after" || ! cmp -s "$captures/guidance-before" "$captures/guidance-after"; then
       die "guidance meeting changed protected source or controller evidence; inspect $captures"

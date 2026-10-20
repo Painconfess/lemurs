@@ -8613,7 +8613,8 @@ test_feedback_delivery() (
   setup_delivery_remote || return 1
   activate_plan feature || return 1
   local planning_pid="" planning_ready="$TEST_HOME/planning-ready" planning_release="$TEST_HOME/planning-release"
-  trap ': >"$planning_release"; [ -z "$planning_pid" ] || wait "$planning_pid" 2>/dev/null || true' EXIT
+  local correction_pid="" correction_ready="$TEST_HOME/correction-ready" correction_release="$TEST_HOME/correction-release"
+  trap ': >"$planning_release"; : >"$correction_release"; [ -z "$correction_pid" ] || wait "$correction_pid" 2>/dev/null || true; [ -z "$planning_pid" ] || wait "$planning_pid" 2>/dev/null || true' EXIT
   env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_WAIT_ROLE=maurice MOCK_READY_FILE="$planning_ready" MOCK_RELEASE_FILE="$planning_release" \
     "$LEMURS" maurice --new plan-two >"$TEST_HOME/planning-output" 2>&1 &
   planning_pid=$!
@@ -8640,7 +8641,22 @@ s['feedback']['issues/1/comments'] = [[], [{'id': 10, 'body': 'Correction round 
 p.write_text(json.dumps(s))
 PYCOMMENT
     : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON="$(if [ "$round" -eq 1 ]; then printf convention; else printf fact; fi)" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    if [ "$round" -eq 1 ]; then
+      env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=convention \
+        MOCK_WAIT_ROLE=feedback MOCK_READY_FILE="$correction_ready" MOCK_RELEASE_FILE="$correction_release" \
+        "$LEMURS" pr feature --fix >"$TEST_HOME/correction-output" 2>&1 &
+      correction_pid=$!
+      wait_for_file "$correction_ready" 1200 || return 1
+      env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT=published-during-correction \
+        "$LEMURS" maurice --new saved-during-correction >"$TEST_HOME/concurrent-approval" 2>&1 || return 1
+      assert_contains "$TEST_HOME/concurrent-approval" 'Run later: lemurs mort saved-during-correction --autonomous' || return 1
+      : >"$correction_release"
+      wait "$correction_pid" || { cat "$TEST_HOME/correction-output"; return 1; }
+      correction_pid=""
+      output=$(cat "$TEST_HOME/correction-output")
+    else
+      output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT="round-$round" MOCK_FEEDBACK_LESSON=fact "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    fi
     git merge-base --is-ancestor "$published_head" HEAD || return 1
     assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
     assert_output_contains "$output" 'Preparing logical draft commits.' || return 1

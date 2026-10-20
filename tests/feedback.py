@@ -327,6 +327,11 @@ Keep the feature readable.
     assert d.feedback_meeting(root, child, 'status') == 'absent'
     evidence = Path(d.feedback_meeting(root, child, 'start'))
     assert d.feedback_meeting(root, child, 'status') == 'unresolved'
+    opening_knowledge = d.read(root, '.lemurs/knowledge.md')
+    d.atomic(root, '.lemurs/knowledge.md', b'New knowledge published during the meeting.\n')
+    assert d.feedback_meeting(root, child, 'status') == 'unresolved'
+    assert d.read(root, evidence / 'knowledge.md') == opening_knowledge
+    d.atomic(root, '.lemurs/knowledge.md', opening_knowledge)
     (meeting_candidate / 'summary.md').write_text('User chose the existing scope.\n')
     result_file = meeting_candidate / 'result.txt'
     result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\n')
