@@ -1,0 +1,188 @@
+"""Revision snapshots retain dirty work and reject stale or merged contracts."""
+import copy
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+import delivery as d
+
+
+def rejected(call, message):
+    try:
+        call()
+    except d.Invalid as error:
+        assert message in str(error), error
+        return
+    raise AssertionError('expected rejection: ' + message)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory).resolve()
+    subprocess.run(['git', 'init', '-q', '-b', 'work', str(root)], check=True)
+    d.git(root, 'config', 'user.name', 'Test')
+    d.git(root, 'config', 'user.email', 'test@example.invalid')
+    (root / '.gitignore').write_text('/.lemurs/\n')
+    (root / 'source').write_text('original\n')
+    d.git(root, 'add', '.')
+    d.git(root, 'commit', '-qm', 'original')
+    head = d.git(root, 'rev-parse', 'HEAD')
+    plan = root / '.lemurs/plans/feature'
+    plan.mkdir(parents=True)
+    original = '''---
+lemurs: 5
+name: feature
+status: active
+created: 2026-10-20T00:00:00Z
+updated: 2026-10-20T00:00:00Z
+---
+# Feature
+
+## Goal
+Original requirement.
+
+## Acceptance Criteria
+- Original behavior.
+
+## Scope
+- This feature.
+
+## Decisions
+- Use focused tests.
+
+## Review Commits
+
+#### C001 Feature
+- Tasks: T001
+- Verify: git diff --check
+
+## Tasks
+
+### T001 [pending] Implement feature
+- Change: Implement the feature.
+- Approach:
+  - Inspect and verify the feature.
+- Done when: The feature works.
+- Verify: git diff --check
+- TDD: exception
+'''
+    (plan / 'plan.md').write_text(original)
+    state = {'format': 1, 'checkout': str(root), 'repository': 'example/project', 'base': 'master',
+             'start': head, 'started': True, 'stage': 'implementation', 'active_role': 'work',
+             'branches': {'work': 'work'}, 'rounds': [], 'commits': [], 'pending': None,
+             'prs': {}, 'groups': d.groups(root, plan / 'plan.md')}
+    d.store_delivery(root, plan, state)
+    d.work_checkpoint(root, plan, 'begin')
+    (root / 'source').write_text('staged\n')
+    d.git(root, 'add', 'source')
+    (root / 'source').write_text('unstaged\n')
+    (root / 'new-file').write_text('retained\n')
+    d.work_checkpoint(root, plan, 'finish')
+    index = (root / '.git/index').read_bytes()
+    source = d.revision_source(root)
+    for phase in ('implementation', 'corrections', 'draft-preparation', 'colleague-preparation', 'author-review', 'colleague-review'):
+        state = d.delivery_state(root, plan)[1]
+        state['stage'] = phase
+        d.store_delivery(root, plan, state)
+        context = d.revision_begin(root, plan)
+        value = d.load(root, plan / 'revision-session.json')
+        assert 'Frozen current source tree:' in context
+        assert d.git(root, 'show', value['tree'] + ':source') == 'unstaged'
+        assert d.git(root, 'show', value['tree'] + ':new-file') == 'retained'
+        assert (root / '.git/index').read_bytes() == index
+        assert d.revision_source(root) == source
+        rejected(lambda: d.start_delivery(root, plan), 'pending delivery revision')
+        d.revision_finish(root, plan, 'abandon')
+        assert d.current_contract(root, plan).decode() == original
+    state = d.delivery_state(root, plan)[1]
+    state['pending'] = {'operation': 'compact', 'role': 'draft'}
+    state['preparation'] = {'path': 'retained preparation evidence'}
+    d.store_delivery(root, plan, state)
+    d.revision_begin(root, plan)
+    (root / 'source').write_text('new concurrent edit\n')
+    rejected(lambda: d.revision_finish(root, plan, 'approve'), 'source changed')
+    assert (root / 'source').read_text() == 'new concurrent edit\n'
+    d.revision_begin(root, plan)
+    revised = original.replace('Original requirement.', 'Revised requirement.')
+    (plan / 'plan.md').write_text(revised)
+    d.revision_finish(root, plan, 'approve')
+    assert d.current_contract(root, plan).decode() == revised
+    state = d.delivery_state(root, plan)[1]
+    assert state['pending'] is None and not state.get('preparation')
+    assert state['preparations'][-1]['path'] == 'retained preparation evidence'
+    assert (root / '.git/index').read_bytes() == index
+    # Approval never adopts unexplained work into the execution checkpoint.
+    rejected(lambda: d.start_delivery(root, plan), 'unexplained source changes')
+    state = d.delivery_state(root, plan)[1]
+    state['prs'] = {'draft': {'number': 1, 'url': 'draft'}, 'colleague': {'number': 2, 'url': 'colleague'}}
+    d.store_delivery(root, plan, state)
+    remote = {1: {'state': 'CLOSED', 'baseRefName': 'master', 'isDraft': True},
+              2: {'state': 'OPEN', 'baseRefName': 'master', 'isDraft': False}}
+    calls = []
+    d.gh_json = lambda root, state, *args: copy.deepcopy(remote[int(args[2])])
+    d.gh = lambda root, state, *args: calls.append(args)
+    d.revision_begin(root, plan)
+    assert calls == [('pr', 'ready', '2', '--undo')]
+    for role, number in (('draft', 1), ('colleague', 2)):
+        old = remote[number]['state']
+        remote[number]['state'] = 'MERGED'
+        rejected(lambda: d.revision_route(root, plan), 'was merged')
+        rejected(lambda: d.revision_finish(root, plan, 'approve'), 'was merged')
+        rejected(lambda: d.publish_pr(root, plan, role), 'was merged')
+        remote[number]['state'] = old
+    d.revision_finish(root, plan, 'abandon')
+    # Recover a lost colleague-PR response without providers or stale preparation.
+    state = d.delivery_state(root, plan)[1]
+    for branch in ('draft', 'colleague'):
+        d.git(root, 'branch', branch, head)
+    state.update(active_role='work', branches={'work': 'work', 'draft': 'draft', 'colleague': 'colleague'},
+                 accepted={'head': head, 'tree': d.git(root, 'rev-parse', head + '^{tree}')},
+                 pending={'operation': 'create-pr', 'role': 'colleague', 'branch': 'colleague', 'head': head})
+    state['prs'] = {'draft': {'number': 1, 'headRefOid': head, 'url': 'draft'}}
+    d.store_delivery(root, plan, state)
+    retained = d.revision_source(root)
+    colleague = {'number': 2, 'headRefOid': head, 'url': 'colleague', 'state': 'OPEN', 'isDraft': True}
+    d.gh_json = lambda root, state, *args: [colleague] if args[1] == 'list' else copy.deepcopy(remote[int(args[2])])
+    assert d.revision_resolve(root, plan) == plan.name
+    recovered = d.delivery_state(root, plan)[1]
+    assert recovered['prs']['colleague'] == colleague and recovered['active_role'] == 'colleague'
+    assert recovered['pending'] is None
+    assert d.revision_source(root)['content'] == retained['content']
+    assert (root / '.git/index').read_bytes() == index
+    # Later feedback inherits the explicitly approved revision, not the original plan.
+    recovered['rounds'] = [{'plan': 'feature-fix-001', 'status': 'planning', 'feedback': [],
+                            'created': '2026-10-20T00:00:00Z'}]
+    d.store_delivery(root, plan, recovered)
+    child = root / '.lemurs/plans' / d.feedback_materialize(root, plan)
+    assert 'Revised requirement.' in (child / 'plan.md').read_text()
+    candidate = child / 'feedback-candidate/revision.md'
+    d.feedback_validate(root, child, {'actionable': []})
+    candidate.write_text(candidate.read_text().replace('Revised requirement.', 'Original requirement.'))
+    rejected(lambda: d.feedback_validate(root, child, {'actionable': []}), 'cannot alter the approved goal')
+    d.describe_pr(root, plan, recovered)
+    assert 'Revised requirement.' in (plan / 'pr-description.md').read_text()
+    # New retained source must be appended to an already-published colleague head.
+    d.git(root, 'switch', 'work')
+    d.git(root, 'add', '-A')
+    d.git(root, 'commit', '-qm', 'retained reviewed correction')
+    current = d.git(root, 'rev-parse', 'HEAD')
+    recovered.update(active_role='work', rounds=[], accepted={'head': current, 'tree': d.git(root, 'rev-parse', 'HEAD^{tree}')},
+                     preparations=[{'role': 'colleague', 'head': head, 'source_head': head}])
+    recovered['commits'] = [{'plan': plan.name, 'task': 'T001', 'head': current, 'group': 'C001', 'empty': False}]
+    d.store_delivery(root, plan, recovered)
+    assert d.revision_resolve(root, plan) == plan.name
+    assert d.git(root, 'rev-parse', 'HEAD') == current
+    assert d.delivery_state(root, plan)[1]['publication_base'] == {'role': 'colleague', 'head': head, 'source_head': head}
+    # A meeting may inspect an unrecorded commit, but approval cannot adopt it.
+    (plan / 'plan.md').write_text(revised.replace('status: active', 'status: completed').replace('[pending]', '[done]'))
+    continuation = root / '.lemurs/plans' / d.revision_resolve(root, plan)
+    (root / 'unrecorded').write_text('external commit')
+    d.git(root, 'add', 'unrecorded')
+    d.git(root, 'commit', '-qm', 'unrecorded external work')
+    unrecorded = d.git(root, 'rev-parse', 'HEAD')
+    d.revision_begin(root, continuation)
+    rejected(lambda: d.activate_delivery(root, continuation, continuation / 'plan.md'), 'unrecorded commits')
+    assert d.git(root, 'rev-parse', 'HEAD') == unrecorded
+    print('dirty phase snapshots, index preservation, pause, stale approval, contract and merge guards passed')

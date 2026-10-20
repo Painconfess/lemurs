@@ -12,6 +12,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import delivery as d
 
+d.gh_json = lambda root, state, *args: {'state': 'OPEN', 'baseRefName': state.get('base', 'master')}
+
 
 def rejected(call, text):
     try:
@@ -136,7 +138,7 @@ Keep the feature readable.
     finally:
         d.subprocess.run = original_run
     d.is_collaborator = lambda root, state, username: username == 'colleague'
-    d.gh_json = lambda *args: {'state': 'OPEN', 'headRefOid': head}
+    d.gh_json = lambda *args: {'state': 'OPEN', 'baseRefName': 'master', 'headRefOid': head}
     entries = d.feedback(root, plan)
     assert {x['id'] for x in entries} == {'1:review:1', '1:inline:3', '1:comment:6'}
     assert len(calls) == 3
@@ -517,7 +519,7 @@ Keep the feature readable.
     for role in ('draft', 'colleague'):
         state['prs'][role]['url'] = 'https://example.invalid/' + role
     d.store_delivery(root, plan, state)
-    prs = {str(pr['number']): {**pr, 'state': 'OPEN', 'isDraft': True, 'body': 'Compact description', 'statusCheckRollup': []} for pr in state['prs'].values()}
+    prs = {str(pr['number']): {**pr, 'baseRefName': 'master', 'state': 'OPEN', 'isDraft': True, 'body': 'Compact description', 'statusCheckRollup': []} for pr in state['prs'].values()}
     d.gh_json = lambda root, state, *args: copy.deepcopy(prs[args[2]])
     calls = []
     lose_close = True

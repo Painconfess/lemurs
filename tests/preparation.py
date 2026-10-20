@@ -9,6 +9,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import delivery as d
 
+d.gh_json = lambda root, state, *args: {'state': 'OPEN', 'baseRefName': state.get('base', 'master')}
+
 
 def rejected(call, diagnostic):
     try:
@@ -54,7 +56,7 @@ with tempfile.TemporaryDirectory() as temporary:
                           '## Evidence\n\nCheck passed\n\n## User Decision\n\nnone\n')
         d.approval_record(root, plan, reviewer, str(report), review_snapshot, '')
     approval = d.approval_seal(root, plan, '')
-    original = {'format': 1, 'checkout': str(root), 'repository': 'example/project', 'stage': 'draft-preparation',
+    original = {'format': 1, 'checkout': str(root), 'repository': 'example/project', 'base': 'master', 'stage': 'draft-preparation',
                 'start': start, 'groups': [{'id': 'C001', 'title': 'Add the data', 'tasks': ['T001'], 'verify': 'test -f payload.bin'},
                                          {'id': 'C002', 'title': 'Rename and finish', 'tasks': ['T002', 'T003'], 'verify': 'test "$(cat renamed.txt)" = final'}],
                 'commits': [{'plan': 'example', 'task': f'T00{i+1}', 'group': 'C001' if i == 0 else 'C002', 'head': sha, 'empty': False}
@@ -74,6 +76,12 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(directory, 'rev-list', '--count', start + '..HEAD') == '2'
     assert d.git(root, 'rev-parse', 'HEAD') == third
     assert d.prepare_history(root, plan, 'draft') == str(directory)
+    value = reset()
+    value['publication_base'] = {'role': 'draft', 'head': first, 'source_head': first}
+    d.store_delivery(root, plan, value)
+    resumed = Path(d.prepare_history(root, plan, 'draft'))
+    d.git(resumed, 'merge-base', '--is-ancestor', first, 'HEAD')
+    assert d.git(resumed, 'rev-parse', 'HEAD^{tree}') == d.git(root, 'rev-parse', third + '^{tree}')
     assert (directory / 'payload.bin').read_bytes() == b'\0\xff\x00\x01'
 
     # Empty groups still verify, including physical changes that cancel out.
@@ -229,7 +237,7 @@ with tempfile.TemporaryDirectory() as temporary:
             '## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
         d.approval_record(root, child, reviewer, str(report), snap, '')
     value['accepted'].update(plan=child.name, approval=d.approval_seal(root, child, ''))
-    value['prs'] = {'draft': {'headRefOid': first}}
+    value['prs'] = {'draft': {'number': 1, 'headRefOid': first}}
     value['branches'] = {'draft': 'execution'}
     for item in value['commits'][1:]:
         item['plan'] = child.name
@@ -287,7 +295,7 @@ with tempfile.TemporaryDirectory() as temporary:
         assert args[:2] != ('git', 'push'), 'empty correction attempted a push'
         return real_run(root, *args, **kwargs)
     d.run = no_push
-    d.gh_json = lambda *args: {'state': 'OPEN', 'headRefOid': compact_head}
+    d.gh_json = lambda *args: {'state': 'OPEN', 'baseRefName': 'master', 'headRefOid': compact_head}
     d.finish_correction(root, child)
     state = d.delivery_state(root, child)[1]
     assert state['rounds'][-1]['status'] == 'completed'

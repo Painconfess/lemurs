@@ -75,7 +75,7 @@ elif args[:2] in (['pr', 'edit'], ['pr', 'ready'], ['pr', 'close']):
     if args[1] == 'edit':
         result['body'] = Path(option('--body-file')).read_text()
     elif args[1] == 'ready':
-        result['isDraft'] = False
+        result['isDraft'] = '--undo' in args
         result.update(state.get('on_ready', {}))
     else:
         result['state'] = 'CLOSED'

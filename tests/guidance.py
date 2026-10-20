@@ -12,6 +12,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import delivery as d
 
+d.gh_json = lambda root, state, *args: {'state': 'OPEN', 'baseRefName': state.get('base', 'master')}
+
 
 def rejected(call, text):
     try:
@@ -167,7 +169,7 @@ Keep the feature readable.
     # Retain a pending proposal and its decisions when guidance needs corrections.
     renewed.update(stage='author-review', preparation=None)
     d.store_delivery(root, plan, renewed)
-    d.gh_json = lambda *args: {'headRefOid': head, 'state': 'OPEN'}
+    d.gh_json = lambda *args: {'headRefOid': head, 'state': 'OPEN', 'baseRefName': 'master'}
     entry = {'id': 'comment:1', 'hash': 'comment hash', 'body': 'Pending feedback', 'author': 'author'}
     d.feedback = lambda *args: [entry]
     old_child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
