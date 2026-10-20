@@ -564,6 +564,26 @@ def revision_resolve(root, plan):
         feedback_materialize(root, parent)
         parent, state = delivery_state(root, parent)
     pending = state.get('pending') or {}
+    if pending.get('operation') == 'push':
+        role = next((role for role, branch in state['branches'].items() if branch == pending['branch']), None)
+        if role in state['prs']:
+            pr = state['prs'][role]
+            remote = gh_json(root, state, 'pr', 'view', str(pr['number']), '--json', 'headRefOid,state')
+            require(remote['state'] != 'MERGED', 'delivery PR was merged; use --follow-up')
+            require(remote['headRefOid'] in (pr['headRefOid'], pending['head']), 'interrupted push has an unexpected remote head')
+            if remote['headRefOid'] == pending['head']:
+                git(root, 'merge-base', '--is-ancestor', pr['headRefOid'], pending['head'])
+                pr['headRefOid'] = pending['head']
+                if (state.get('publication_base') or {}).get('role') == role:
+                    state.pop('publication_base')
+                latest = state['rounds'][-1] if state['rounds'] else None
+                if latest and latest['status'] == 'active' and latest['plan'] == state['accepted']['plan']:
+                    child = safe(root, f".lemurs/plans/{latest['plan']}")
+                    require(re.search(r'^status: completed$', read(root, child / 'plan.md').decode(), re.M),
+                            'published correction plan is unfinished')
+                    latest['published_head'] = pending['head']
+                state['pending'] = None
+                store_delivery(root, parent, state)
     if pending.get('operation') == 'create-pr':
         role = pending['role']
         matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--base', state['base'],
@@ -572,6 +592,8 @@ def revision_resolve(root, plan):
         if matches:
             require(matches[0]['headRefOid'] == pending['head'], 'interrupted PR head changed')
             state['prs'][role] = matches[0]
+            if (state.get('publication_base') or {}).get('role') == role:
+                state.pop('publication_base')
             store_delivery(root, parent, state)
             delivery_open(root, parent, revision=True)
     if pending.get('operation') in ('push', 'create-pr'):
@@ -635,7 +657,8 @@ def revision_resolve(root, plan):
              'role': role, 'internal': False, 'revision': True, 'previous_stage': state['stage'], 'created': created}
     if selected != parent and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
         previous = state['rounds'][-1]
-        round['carried'] = previous.get('carried', []) + [selected.name]
+        if previous.get('published_head') != (state['prs'].get(role) or {}).get('headRefOid') or not previous.get('published_head'):
+            round['carried'] = previous.get('carried', []) + [selected.name]
         round['feedback'] = previous['feedback']
         previous['status'] = 'superseded'
     state['rounds'].append(round)

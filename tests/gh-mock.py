@@ -70,13 +70,15 @@ elif args[:2] == ['pr', 'view']:
             elapsed = int(Path(os.environ['QUOTA_CLOCK']).read_text()) - 1800000000
             result['statusCheckRollup'] = state['ci_after']['checks'] if elapsed >= state['ci_after']['seconds'] else []
         save()
-elif args[:2] in (['pr', 'edit'], ['pr', 'ready'], ['pr', 'close']):
+elif args[:2] in (['pr', 'edit'], ['pr', 'ready'], ['pr', 'close'], ['pr', 'reopen']):
     result = next(pr for pr in state['prs'] if str(pr['number']) == args[2])
     if args[1] == 'edit':
         result['body'] = Path(option('--body-file')).read_text()
     elif args[1] == 'ready':
         result['isDraft'] = '--undo' in args
         result.update(state.get('on_ready', {}))
+    elif args[1] == 'reopen':
+        result['state'] = 'OPEN'
     else:
         result['state'] = 'CLOSED'
     save()

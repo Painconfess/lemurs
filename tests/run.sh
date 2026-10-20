@@ -8611,6 +8611,12 @@ test_delivery_revision() (
   HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >"$TEST_HOME/mort.log" 2>&1 ||
     { cat "$TEST_HOME/mort.log"; return 1; }
   cp "$parent/plan.md" "$TEST_HOME/completed"
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCLOSED' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['prs'][0]['state'] = 'CLOSED'
+p.write_text(json.dumps(s))
+PYCLOSED
   HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice feature >"$TEST_HOME/meeting.log" 2>&1 ||
     { cat "$TEST_HOME/meeting.log"; return 1; }
   [ -f "$child/plan.md" ] && [ -f "$parent/revision-session.json" ] || return 1

@@ -185,4 +185,23 @@ Original requirement.
     d.revision_begin(root, continuation)
     rejected(lambda: d.activate_delivery(root, continuation, continuation / 'plan.md'), 'unrecorded commits')
     assert d.git(root, 'rev-parse', 'HEAD') == unrecorded
+    d.revision_finish(root, continuation, 'abandon')
+    # A push may reach GitHub before its response reaches the controller.
+    d.git(root, 'branch', '-f', 'colleague', unrecorded)
+    d.git(root, 'switch', 'colleague')
+    (continuation / 'plan.md').write_text((continuation / 'plan.md').read_text().replace('status: draft', 'status: completed').replace('[pending]', '[done]'))
+    lost = d.delivery_state(root, plan)[1]
+    lost.update(active_role='colleague', accepted={'plan': continuation.name, 'head': unrecorded},
+                pending={'operation': 'push', 'branch': 'colleague', 'head': unrecorded},
+                rounds=[{'plan': continuation.name, 'status': 'active', 'feedback': [], 'role': 'colleague'}])
+    d.store_delivery(root, plan, lost)
+    remote[2]['headRefOid'] = unrecorded
+    replacement = d.revision_resolve(root, plan)
+    final = d.delivery_state(root, plan)[1]
+    assert replacement != continuation.name
+    assert final['prs']['colleague']['headRefOid'] == unrecorded
+    assert not final.get('publication_base')
+    assert final['rounds'][-2]['published_head'] == unrecorded
+    assert not final['rounds'][-1].get('carried'), 'already-published corrections would be replayed'
+    assert d.git(root, 'rev-parse', 'HEAD') == unrecorded
     print('dirty phase snapshots, index preservation, pause, stale approval, contract and merge guards passed')

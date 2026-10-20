@@ -5949,7 +5949,7 @@ finish_maurice_deletion() {
 
 revision_locked() {
   local -a LOCK_DIRS=()
-  acquire_lock "$ROOT/.lemurs/.lock"
+  [ "$maurice_revision_started" -eq 0 ] || acquire_lock "$ROOT/.lemurs/.lock"
   delivery "$@"
   local result=$?
   release_lock
@@ -5974,6 +5974,7 @@ cmd_maurice() {
   maurice_source_retrospective=none
   maurice_origin_file=""
   maurice_delivery_revision=0
+  maurice_revision_started=0
   MAURICE_HISTORY_DIR=""
   MAURICE_HISTORY_ID=""
   MAURICE_REVISION_SUMMARY=""
@@ -6055,6 +6056,7 @@ cmd_maurice() {
       acquire_plan_lock "$revision_selected"
       if [ "$(delivery field "$revision_parent" stage)" != planning ]; then
         maurice_delivery_revision=1
+        [ "$(delivery field "$revision_parent" started)" != true ] || maurice_revision_started=1
         maurice_plan=$(revision_locked revision-resolve "$revision_selected") || die "cannot recover revision"
         acquire_plan_lock "$maurice_plan"
       else
@@ -6525,7 +6527,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     fi
   fi
   maurice_accept_inputs=0
-  if [ "$maurice_delivery_revision" -eq 1 ]; then
+  if [ "$maurice_delivery_revision" -eq 1 ] && [ "$maurice_revision_started" -eq 1 ]; then
     acquire_lock "$ROOT/.lemurs/.lock"
   fi
   if [ "$meeting_kind" = revision ] && [ -e "$plan_dir/revision-inputs.json" ]; then
