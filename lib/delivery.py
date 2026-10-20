@@ -46,6 +46,161 @@ def save(root, path, value):
     atomic(root, path, (canonical(value) + "\n").encode())
 
 
+STORAGE = '.lemurs/worktree-storage.json'
+LEGACY = '.lemurs/.delivery-worktrees'
+
+
+def worktree_storage(root, pin=False):
+    path = safe(root, STORAGE)
+    if path.exists():
+        value = load(root, path)
+        require(value.get('checkout') == str(root), 'worktree storage belongs to another checkout')
+    else:
+        base = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+        require(base.is_absolute(), 'XDG_STATE_HOME must be absolute')
+        directory = (base / 'lemurs/worktrees' / digest(os.fsencode(root))).resolve()
+        value = {'format': FORMAT, 'checkout': str(root), 'path': str(directory), 'migrations': {}}
+    directory = Path(value['path'])
+    require(directory.is_absolute() and directory == directory.resolve(), 'worktree storage must be canonical and absolute')
+    for ancestor in (directory, *directory.parents):
+        require(not (ancestor / '.git').exists() and not (ancestor / '.git').is_symlink(),
+                f'worktree storage is inside a Git checkout: {ancestor}')
+    if pin and not path.exists():
+        atomic(root, path, (canonical(value) + '\n').encode(), immutable=True)
+    return value
+
+
+def worktree_registrations(root):
+    records = {}
+    for block in run(root, 'git', 'worktree', 'list', '--porcelain', '-z').split(b'\0\0'):
+        fields = dict(item.decode().partition(' ')[::2] for item in block.split(b'\0') if item)
+        if 'worktree' in fields:
+            records[fields['worktree']] = fields
+    return records
+
+
+def worktree_owner(root, directory):
+    require(str(directory) in worktree_registrations(root), f'unregistered worktree: {directory}')
+    require(directory.is_dir() and (directory / '.git').is_file(), f'missing linked worktree: {directory}')
+    common = Path(git(directory, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+    require(common == Path(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve(),
+            f'worktree belongs to another repository: {directory}')
+    metadata = Path(git(directory, 'rev-parse', '--absolute-git-dir'))
+    require(Path((metadata / 'gitdir').read_text().strip()) == directory / '.git',
+            f'inconsistent worktree metadata: {directory}')
+    return str(metadata)
+
+
+def worktree_path(root, path, plan=None, create=False, missing=False):
+    """Resolve only retained worktrees; ordinary control files still use safe()."""
+    storage = worktree_storage(root)
+    base = Path(storage['path'])
+    path = Path(path)
+    if not path.is_absolute():
+        path = root / path
+    legacy = root / LEGACY
+    if path.is_relative_to(legacy):
+        relative = str(safe(root, path).relative_to(legacy))
+        require(relative in storage['migrations'], 'legacy worktrees require: lemurs migrate-worktrees --yes')
+        path = base / relative
+    else:
+        relative = str(path.relative_to(base)) if path.is_relative_to(base) else ''
+    parts = Path(relative).parts
+    require(len(parts) == 2 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', parts[0]) and
+            re.fullmatch(r'(red|draft|colleague)-[a-f0-9]{32}', parts[1]), f'invalid retained worktree: {path}')
+    require(plan is None or parts[0] == plan.name, 'worktree is outside its retained plan')
+    safe(base, path)
+    if create:
+        require(not path.exists() and str(path) not in worktree_registrations(root), f'worktree collision: {path}')
+    elif not (missing and not path.exists() and str(path) not in worktree_registrations(root)):
+        owner = worktree_owner(root, path)
+        if relative in storage['migrations']:
+            require(owner == storage['migrations'][relative], 'migrated worktree ownership changed')
+    return path
+
+
+def new_worktree(root, plan, role):
+    base = Path(worktree_storage(root, pin=True)['path'])
+    return worktree_path(root, base / plan.name / f'{role}-{uuid.uuid4().hex}', plan, create=True)
+
+
+def worktrees_ready(root):
+    legacy = safe(root, LEGACY)
+    storage = worktree_storage(root)
+    require(not storage.get('pending') and not (legacy.exists() and any(legacy.iterdir())) and
+            not any(Path(p).is_relative_to(legacy) for p in worktree_registrations(root)),
+            'legacy worktrees or incomplete migration; run: lemurs migrate-worktrees --yes')
+
+
+def migrate_worktrees(root, apply=False, owner=None):
+    if apply:
+        for lock in ('.lemurs/.lock/pid', '.lemurs/.knowledge.lock/pid'):
+            require(read(root, lock).decode().strip() == owner, 'migration requires execution and planning locks')
+        for lock in safe(root, '.lemurs/.locks/plans').iterdir() if safe(root, '.lemurs/.locks/plans').exists() else []:
+            pid = read(root, lock / 'pid').decode().strip()
+            require(pid.isdigit(), 'invalid plan lock owner')
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            raise Invalid('another plan session is active; migration requires idle planning')
+    storage = worktree_storage(root)
+    base, legacy = Path(storage['path']), safe(root, LEGACY)
+    registrations = worktree_registrations(root)
+    sources = {Path(p) for p in registrations if Path(p).is_relative_to(legacy)}
+    if legacy.exists():
+        for plan in legacy.iterdir():
+            safe(root, plan)
+            require(plan.is_dir(), f'unregistered legacy entry: {plan}')
+            sources.update(plan.iterdir())
+    moves, blockers = [], []
+    for source in sorted(sources):
+        destination = base / source.relative_to(legacy)
+        print(f'{source} -> {destination}')
+        try:
+            safe(root, source)
+            relative = str(source.relative_to(legacy))
+            worktree_path(root, destination, create=True)
+            metadata = worktree_owner(root, source)
+            require(relative not in storage['migrations'] or storage['migrations'][relative] == metadata,
+                    'migration ownership changed')
+            record = registrations[str(source)]
+            require('locked' not in record and 'prunable' not in record, f'locked or stale worktree: {source}')
+            require(not any(line.startswith(b'160000 ') for line in run(source, 'git', 'ls-files', '--stage').splitlines()) and
+                    not (Path(metadata) / 'modules').exists(), f'submodule worktree cannot move: {source}')
+            moves.append((source, destination, metadata))
+        except (Invalid, OSError) as error:
+            blockers.append(str(error))
+    for relative in storage['migrations']:
+        if legacy / relative not in sources:
+            try:
+                worktree_path(root, base / relative, missing=not storage.get('pending'))
+            except (Invalid, OSError) as error:
+                blockers.append(str(error))
+    for blocker in blockers:
+        print(f'BLOCKED: {blocker}')
+    require(not blockers, 'migration blocked; no worktrees moved')
+    if not apply:
+        print('Preview only; apply with: lemurs migrate-worktrees --yes')
+        return
+    storage['migrations'].update({str(src.relative_to(legacy)): metadata for src, _, metadata in moves})
+    storage['pending'] = True
+    save(root, STORAGE, storage)
+    for source, destination, _ in moves:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        git(root, 'worktree', 'move', str(source), str(destination))
+        worktree_path(root, destination)
+    if legacy.exists():
+        for directory in legacy.iterdir():
+            directory.rmdir()
+        legacy.rmdir()
+    storage['pending'] = False
+    save(root, STORAGE, storage)
+    print('Worktree migration complete.')
+
+
 def source_content(root):
     """Read-only source identity, independent of commit boundaries."""
     paths = set(run(root, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"))
@@ -382,7 +537,7 @@ def tdd_review(root, plan, task):
     patch = tdd_blob(root, plan, tdd_patch(root, record['entry_tree'], source_tree(root)))
     if record.get('patch') == patch and record.get('red'):
         tdd_evidence(root, plan)
-        worktree_setup(root, plan, Path(record['red']['path']))
+        worktree_setup(root, plan, worktree_path(root, record['red']['path'], plan))
         return
     record['patch'] = patch
     if item['kind'] == 'correction':
@@ -392,7 +547,7 @@ def tdd_review(root, plan, task):
     else:
         baseline, prior = record['start'], []
     record['prior'] = [correction['approval'] for correction in prior]
-    directory = safe(root, f'.lemurs/.delivery-worktrees/{plan.name}/red-{uuid.uuid4().hex}')
+    directory = new_worktree(root, plan, 'red')
     directory.parent.mkdir(parents=True, exist_ok=True)
     try:
         git(root, 'worktree', 'add', '--detach', str(directory), baseline)
@@ -430,8 +585,7 @@ def tdd_evidence(root, plan):
             tdd_approved(root, record)
         red = record.get('red')
         if red:
-            directory = safe(root, red['path'])
-            require(directory.parent == safe(root, f'.lemurs/.delivery-worktrees/{plan.name}'), 'red checkout is outside its retained plan')
+            directory = worktree_path(root, red['path'], plan)
             require(git(directory, 'rev-parse', 'HEAD') == red['head'] and git(directory, 'write-tree') == red['tree'] and digest(canonical(source_content(directory)).encode()) == red['content'], 'red verification checkout was modified')
         evidence[task] = {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}
     return evidence
@@ -454,7 +608,7 @@ def tdd_context(root, plan, task):
             '\nRemaining recovery allowance: ' + str(tdd_remaining(state, owner)) +
             '\nRetained behavior and correction evidence (read the patches and approval reports):\n' +
             canonical(state['tasks']) + '\n' +
-            ('RED CHECKOUT: ' + record['red']['path'] if record.get('red') else record.get('red_error', 'No red checkout prepared yet.')))
+            ('RED CHECKOUT: ' + str(worktree_path(root, record['red']['path'], plan)) if record.get('red') else record.get('red_error', 'No red checkout prepared yet.')))
 
 
 def tdd_complete(root, plan, task, approval, head=''):
@@ -1434,6 +1588,7 @@ def setup_script(root, value):
 
 
 def worktree_setup(root, plan, directory, diagnostic=None):
+    directory = worktree_path(root, directory, plan if directory.name.startswith('red-') else None)
     config = safe(root, '.lemurs/config')
     value = 'none'
     if config.exists():
@@ -1526,14 +1681,14 @@ def prepare_history(root, plan, role):
     previous = state.get('preparation')
     if previous and previous.get('complete'):
         require(previous['role'] == role, 'another preparation is pending')
-        directory = Path(previous['path'])
+        directory = worktree_path(root, previous['path'], parent)
         require(git(directory, 'rev-parse', 'HEAD') == previous['head'] and not git(directory, 'status', '--porcelain'), 'prepared history changed')
         progress(f'Resuming prepared {role} history: {directory}')
         return str(directory)
     if previous:
         # Retain failed worktrees; restart native replay from immutable task commits.
         state.setdefault('preparations', []).append(previous)
-    directory = safe(root, f'.lemurs/.delivery-worktrees/{parent.name}/{role}-{uuid.uuid4().hex}')
+    directory = new_worktree(root, parent, role)
     prep = {'role': role, 'path': str(directory), 'head': base, 'base': base, 'source_head': state['accepted']['head'], 'verified': [], 'review': None, 'complete': False}
     state['preparation'] = prep
     state['pending'] = {'operation': 'compact', 'role': role, 'path': str(directory)}
@@ -1611,9 +1766,10 @@ def preparation_review(root, plan, report):
     prep = state['preparation']
     require(report_fields(root, report)[0] == 'approve', 'Clover must approve compact history')
     require(read(root, report).decode().startswith('# Clover history review\n'), 'history review identity mismatch')
-    require(git(Path(prep['path']), 'rev-parse', 'HEAD') == prep['head'], 'compact head changed during review')
-    require(git(Path(prep['path']), 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compact content changed during review')
-    require(not git(Path(prep['path']), 'status', '--porcelain'), 'compact source changed during review')
+    directory = worktree_path(root, prep['path'], parent)
+    require(git(directory, 'rev-parse', 'HEAD') == prep['head'], 'compact head changed during review')
+    require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compact content changed during review')
+    require(not git(directory, 'status', '--porcelain'), 'compact source changed during review')
     prep['review'] = {'path': report, 'hash': digest(read(root, report))}
     store_delivery(root, parent, state)
 
@@ -1642,7 +1798,7 @@ def publish_pr(root, plan, role):
     prep = state['preparation']
     require(prep['role'] == role and prep['review'], 'compact history approval is missing')
     require(digest(read(root, prep['review']['path'])) == prep['review']['hash'], 'history approval was modified')
-    directory, head = Path(prep['path']), prep['head']
+    directory, head = worktree_path(root, prep['path'], parent), prep['head']
     require(git(directory, 'rev-parse', 'HEAD') == head and not git(directory, 'status', '--porcelain'), 'prepared history changed')
     require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'prepared tree mismatch')
     if head == prep['base']:
@@ -1693,7 +1849,7 @@ def activate_published_branch(root, plan, role):
         return
     prep = state['preparation']
     require(role in state['prs'] and prep['role'] == role, 'published preparation is missing')
-    directory = Path(prep['path'])
+    directory = worktree_path(root, prep['path'], parent, missing=True)
     require(git(root, 'rev-parse', 'HEAD') in (state['accepted']['head'], prep['head']), 'source HEAD changed before branch activation')
     require(not git(root, 'status', '--porcelain'), 'working tree changed before branch activation')
     # Remove only a clean controller-owned worktree; never reset either published branch.
@@ -1758,6 +1914,8 @@ def apply_grouping(root, plan):
 
 def preparation_context(root, plan):
     parent, state = delivery_state(root, plan)
+    if state.get('preparation'):
+        state['preparation']['path'] = str(worktree_path(root, state['preparation']['path'], parent, missing=True))
     return canonical({'accepted': state['accepted'], 'preparation': state.get('preparation'), 'groups': state['groups'], 'grouping': state.get('grouping')})
 
 
@@ -2159,7 +2317,7 @@ def compact_correction(root, plan, role):
     require(parent != plan and role in ('draft', 'colleague'), 'only feedback can compact unpublished corrections')
     require(prep['role'] == role and prep['complete'] and prep['review'], 'correction history needs verification and Clover approval')
     require(digest(read(root, prep['review']['path'])) == prep['review']['hash'], 'correction history approval changed')
-    directory, head, raw = safe(root, prep['path']), prep['head'], prep['source_head']
+    directory, head, raw = worktree_path(root, prep['path'], parent), prep['head'], prep['source_head']
     require(git(directory, 'rev-parse', 'HEAD') == head and not git(directory, 'status', '--porcelain'), 'prepared correction history changed')
     require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'prepared correction content changed')
     git(root, 'merge-base', '--is-ancestor', prep['base'], head)
@@ -2629,7 +2787,13 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == 'revision-route':
+    if command == 'worktrees-ready':
+        worktrees_ready(root)
+    elif command == 'worktree-path':
+        print(worktree_path(root, args[0]))
+    elif command == 'migrate-worktrees':
+        migrate_worktrees(root, bool(args), args[0] if args else None)
+    elif command == 'revision-route':
         print(revision_route(root, plan))
     elif command == 'revision-resolve':
         print(revision_resolve(root, plan))
@@ -2669,7 +2833,8 @@ def main():
         tdd_evidence(root, plan)
         require(tdd_state(root, plan)['tasks'][args[0]].get('red'), 'red checkout unavailable')
     elif command == "tdd-red-path":
-        print(tdd_state(root, plan)['tasks'][args[0]].get('red', {}).get('path', ''))
+        red = tdd_state(root, plan)['tasks'][args[0]].get('red')
+        print(worktree_path(root, red['path'], plan) if red else '')
     elif command == "tdd-context":
         print(tdd_context(root, plan, *args))
     elif command == "tdd-summary":

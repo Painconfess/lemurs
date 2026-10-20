@@ -34,6 +34,7 @@ FAIL_COUNT=0
 # Keep per-test HOME directories authoritative even when the caller exports an
 # XDG configuration root. Tests that exercise XDG_CONFIG_HOME set it explicitly.
 unset XDG_CONFIG_HOME CODEX_HOME
+export XDG_STATE_HOME="$TEST_TMP/state"
 
 cleanup() {
   rm -rf "$TEST_TMP"
@@ -167,6 +168,13 @@ if [ -n "${MOCK_EXPECT_ROOTS:-}" ]; then
   previous_argument=""
   for argument in "$@"; do
     if [ "$previous_argument" = --add-dir ]; then
+      case "$argument" in
+        "$XDG_STATE_HOME"/lemurs/worktrees/*)
+          [[ "$prompt" == *'--- Julien '*review* || "$prompt" == *'--- Clover '*review* ]] || exit 93
+          [[ "$prompt" == *"RED CHECKOUT: $argument"* || "$prompt" == *"\"path\":\"$argument\""* ]] || exit 93
+          previous_argument=$argument
+          continue ;;
+      esac
       if [ "$actual_roots" = none ]; then actual_roots=$argument; else actual_roots="$actual_roots,$argument"; fi
     fi
     previous_argument=$argument
@@ -356,7 +364,7 @@ mutate_private_guidance() {
 mutate_private_guidance
 
 if [ -n "${MOCK_TDD:-}" ] && [[ "$prompt" != *'--- Living plan ---'* ]]; then
-  TDD_PROMPT="$prompt" python3 -B "$MOCK_TDD_PROVIDER"
+  TDD_PROMPT="$prompt" python3 -B "$MOCK_TDD_PROVIDER" "$@"
   exit $?
 fi
 
@@ -5173,7 +5181,7 @@ test_maurice_terminal_continuations() (
         revision) activate_plan "$name" || return 1; args=("$name") ;;
         followup) name="parent-followup-$((count - 12))"; args=(parent --follow-up) ;;
       esac
-      output=$(HOME="$TEST_HOME" MOCK_ACTION=activate TERMINAL_CHECK_MAURICE_RELEASE=1 \
+      output=$(HOME="$TEST_HOME" MOCK_ACTION=activate TERMINAL_QUEUED_ARROWS=1 TERMINAL_CHECK_MAURICE_RELEASE=1 \
         maurice_terminal "$reply" "$LEMURS" maurice "${args[@]}" 2>&1) || { fail "$output"; return 1; }
       assert_output_contains "$output" "Proposed command: lemurs mort $name --autonomous" || return 1
       assert_file ".lemurs/plans/$name/history/activation.md" || return 1
@@ -8267,7 +8275,7 @@ PYCOMMENT
       if [ "$scenario" = autonomous ]; then
         output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr --latest --fix 2>&1) || status=$?
       else
-        output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
+        output=$(HOME="$TEST_HOME" TERMINAL_QUEUED_ARROWS=1 MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
       fi
       assert_equals "$(git branch --show-current)" "$feedback_branch" || return 1
       assert_contains "$MOCK_LOG" "validate-plan feature-fix-001 --feedback" || { fail "$output"; return 1; }
@@ -9223,7 +9231,7 @@ test_preparation_recovery() (
       cat >"$TEST_HOME/bin/preparation-check" <<'CHECK'
 #!/bin/bash
 [ "$PREPARATION_TOKEN" = inherited ] || exit 41
-case "$PWD" in */.lemurs/.delivery-worktrees/*) ;; *) exit 42 ;; esac
+case "$PWD" in */lemurs/worktrees/*) ;; *) exit 42 ;; esac
 test -f feature.txt
 CHECK
       chmod +x "$TEST_HOME/bin/preparation-check"
@@ -9347,11 +9355,32 @@ test_principles() (
   test_install_and_upgrade
 )
 
+test_external_worktree_launch_guard() (
+  local output legacy
+  new_repo external-launch-guard
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo || return 1
+  legacy="$TEST_REPO/.lemurs/.delivery-worktrees/example/red-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  git worktree add --detach "$legacy" HEAD >/dev/null 2>&1 || return 1
+  : >"$MOCK_LOG"
+  if output=$(HOME="$TEST_HOME" "$LEMURS" maurice --new blocked 2>&1); then
+    fail 'provider launched with legacy worktrees'; return 1
+  fi
+  assert_output_contains "$output" 'lemurs migrate-worktrees --yes' || return 1
+  assert_not_contains "$MOCK_LOG" 'PROMPT=' || return 1
+  HOME="$TEST_HOME" "$LEMURS" migrate-worktrees --yes >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/.delivery-worktrees" ] || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new migrated >/dev/null || return 1
+  assert_contains "$MOCK_LOG" 'PROMPT=' || return 1
+)
+
+run_test "external worktree provider launch guard and CLI migration" test_external_worktree_launch_guard
 run_test "Maurice terminal continuations default to No and execute confirmed actions" test_maurice_terminal_continuations
 run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
 run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration
 run_test "principles installation ordering and every role prompt" test_principles
 run_test "worktree setup live progress cancellation and recovery" test_delivery_live_progress setup
+run_test "external worktree migration and traversal isolation" python3 "$PROJECT_DIR/tests/external_worktrees.py"
 run_test "worktree setup integrity TDD reuse and delivery eligibility" python3 "$PROJECT_DIR/tests/worktree_setup.py"
 run_test "worktree setup CLI configuration failure and completed recovery" test_worktree_setup_recovery
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"

@@ -205,6 +205,7 @@ Commands:
   pr           Show status, correct feedback, or hand off a reviewed PR.
   follow       Follow autonomous Mort runs and their reviews.
   validate-plan Check a plan candidate before approval (read-only).
+  migrate-worktrees  Preview or apply migration to external worktree storage.
   list-plans   List plans and optionally filter them by status.
   restart-plan Restart an active or completed plan with fresh task state.
   delete-plan  Permanently delete a plan and its retained data.
@@ -2950,6 +2951,7 @@ Proposed lessons do not replace the current grading rules. Mort must verify each
 }
 
 append_launch_permissions() {
+  delivery worktrees-ready storage || die "worktree migration required before launching providers"
   local launch_role=$1
   local launch_agent=$2
   local launch_kind=$3
@@ -2976,6 +2978,7 @@ Configuration source: $RESOLVED_SOURCE
 Launch permission mode: $launch_agent $launch_mode
 The workspace remains writable when writable_roots=none. Extra roots are passed through native --add-dir arguments. User, project, and managed provider rules still apply. Directory access does not grant command approval, macOS Automation/Accessibility access, or authority to change backend or database state. Preserve all applicable project restrictions. Tooling access does not establish a plan dependency. Share cross-repository plan context through Lemurs coordination commands, messages, and supplied handoff evidence; do not open another repository's plan files. Lemurs internally validates referenced source plans for declared handoffs.
 
+For bulk edits, select explicit file paths or Git-listed source files. Never recursively rewrite every matching file beneath the repository root.
 Before expensive implementation or independent verification, run cheap task-relevant probes for required paths, commands, local services, and device access. For every failed path probe, report the actual working directory, absolute path, command, and exact diagnostic. Check the repository-root path before concluding a relative path is absent. A failed existence check alone does not establish denied access. An absent output or cache directory that normal authorized tooling creates is not a blocker by itself.
 
 An initial sandbox failure is not a rejected approval request. For a necessary, authorized operation, use the provider's native escalation flow when available. Prefer permitted alternatives that establish the same required evidence. A failed optional diagnostic alone does not block implementation. Preserve explicit prerequisites, including Maven exclusivity: establish them with permitted evidence before proceeding. An explicit prohibition or final approval rejection is terminal for that operation; never repeat a rejected request, bypass review, or weaken permissions. If required evidence remains unavailable after permitted recovery, stop. Mort must return blocked; autonomous Maurice must return escalate in LEMURS_REPLAN; Julien must return escalate in LEMURS_REVIEW. Include the denied operation, exact provider diagnostic, missing verification evidence, and applicable remedy. Propose a complete project-local lemurs config set writable-roots 'ROOT,...' replacement only for a denied write requiring an extra root outside the already-writable repository, preserving existing roots; never for a missing directory. Otherwise identify the specific provider command rule or OS permission needing user action. Never claim an unperformed check passed. Interactive Maurice must surface the missing permission before plan approval and preserve its document-editing boundaries."
@@ -4529,6 +4532,7 @@ run_structured_codex() {
   for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
     provider_args+=(--add-dir "$writable_root")
   done
+  [ -z "${REVIEW_EXTRA_ROOT:-}" ] || provider_args+=(--add-dir "$REVIEW_EXTRA_ROOT")
   run_autonomous_provider codex "${provider_args[@]}" - <<<"$PROMPT"
 }
 
@@ -4552,6 +4556,7 @@ run_structured_claude() {
       provider_args+=(--add-dir "$writable_root")
     done
   fi
+  [ -z "${REVIEW_EXTRA_ROOT:-}" ] || provider_args+=(--add-dir "$REVIEW_EXTRA_ROOT")
   run_autonomous_provider claude "${provider_args[@]}" -p <<<"$PROMPT"
 }
 
@@ -4646,6 +4651,12 @@ run_autonomous_role_agent() {
   local review_output=""
   local review_root review_git_root
   local -a review_roots
+  local REVIEW_EXTRA_ROOT=${REVIEW_EXTRA_ROOT:-}
+  if role_is_reviewer "$quota_role" && [ -n "$REVIEW_EXTRA_ROOT" ]; then
+    REVIEW_EXTRA_ROOT=$(delivery worktree-path storage "$REVIEW_EXTRA_ROOT") || return 1
+  else
+    REVIEW_EXTRA_ROOT=""
+  fi
   append_launch_permissions "$quota_role" "$1" autonomous
   original_prompt=$PROMPT
   REVIEWER_INTEGRITY_DIAGNOSTIC=""
@@ -5630,9 +5641,27 @@ cmd_list_plans() {
 
 confirm() {
   printf '%s [y/N] ' "$1"
-  IFS= read -r answer || answer=""
+  IFS= read -e -r answer || answer=""
   case "$answer" in y|Y|yes|YES|Yes) return 0 ;; esac
   return 1
+}
+
+cmd_migrate_worktrees() {
+  case "${1:-}" in
+    --help|-h) say "Usage: lemurs migrate-worktrees [--yes]
+Preview retained legacy worktree moves and blockers. --yes applies while execution and planning are idle."; return ;;
+    --yes) [ "$#" -eq 1 ] || die "usage: lemurs migrate-worktrees [--yes]" ;;
+    '') [ "$#" -eq 0 ] || die "usage: lemurs migrate-worktrees [--yes]" ;;
+    *) die "usage: lemurs migrate-worktrees [--yes]" ;;
+  esac
+  require_initialized
+  if [ "$#" -eq 0 ]; then
+    delivery migrate-worktrees storage
+  else
+    acquire_lock "$ROOT/.lemurs/.lock"
+    lock_repository_knowledge || die "cannot lock planning for migration"
+    delivery migrate-worktrees storage "$$"
+  fi
 }
 
 cmd_init() {
@@ -9718,6 +9747,7 @@ main() {
   case "$command_name" in
     --version|-V) say "lemurs $LEMURS_VERSION" ;;
     --help|-h|help|"") usage ;;
+    migrate-worktrees) shift; cmd_migrate_worktrees "$@" ;;
     validate-plan) shift; cmd_validate_plan "$@" ;;
     init) shift; cmd_init "$@" ;;
     config) shift; cmd_config "$@" ;;
