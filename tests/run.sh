@@ -448,6 +448,12 @@ PYFEEDBACK
     printf 'LEMURS_CORRECTIONS: escalate\nLEMURS_DETAILS: misleading terminal output\n'
     exit "${MOCK_FEEDBACK_EXIT:-0}"
   fi
+  if [ -n "${MOCK_FEEDBACK_REVISION:-}" ]; then
+    printf '\nAutonomous correction after review.\n' >>"$candidate"
+    case "$MOCK_FEEDBACK_REVISION" in
+      summary.md|result.txt) printf 'unauthorized rewrite\n' >>"$(dirname "$candidate")/$MOCK_FEEDBACK_REVISION" ;;
+    esac
+  fi
   printf '{"type":"result","status":"success","result":"LEMURS_CORRECTIONS: %s\\nLEMURS_DETAILS: inspected submitted feedback"}\n' "${MOCK_FEEDBACK_RESULT:-proposed}"
   exit 0
 fi
@@ -656,7 +662,7 @@ case "$prompt" in
   *"--- Julien prerequisite review ---"*|*"--- Julien feedback planning review ---"*)
     mock_pause prerequisites
     {
-      printf 'LEMURS_REVIEW: %s\n' "${MOCK_PREREQUISITE_REVIEW:-approve}"
+      printf 'LEMURS_REVIEW: %s\n' "$(sequence_value MOCK_PREREQUISITE_SEQUENCE "${MOCK_PREREQUISITE_REVIEW:-approve}")"
       printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_PREREQUISITE_FEEDBACK:-all explicit prerequisites have task Requires and correct readiness}"
       printf 'LEMURS_EVIDENCE: candidate and supplied source contracts\n'
       printf 'LEMURS_USER_DECISION: none\n'
@@ -8117,7 +8123,7 @@ c.publish_record(root, c.new_record(root, 'feature', 'maurice', peer, 'peer', 'm
 PYIDENTITY
     cp -R .lemurs "$TEST_HOME/baseline"
     cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
-    for scenario in no eof yes reopen autonomous failure interrupt escalate none malformed symlink questions source control guidance mailbox mailbox-edit mailbox-delete mailbox-forge; do
+    for scenario in no eof yes revise summary.md result.txt reopen autonomous failure interrupt escalate none malformed symlink questions source control guidance mailbox mailbox-edit mailbox-delete mailbox-forge; do
       # Restore only this disposable fixture between independent conversations.
       rm -rf .lemurs
       cp -R "$TEST_HOME/baseline" .lemurs
@@ -8135,6 +8141,12 @@ PYCOMMENT
       : >"$MOCK_LOG"
       printf '  meeting: %s / %s\n' "$provider" "$scenario"
       local reply=no outcome=proposed provider_exit=0 defect=""
+      unset MOCK_PREREQUISITE_SEQUENCE MOCK_FEEDBACK_REVISION
+      case "$scenario" in
+        revise|summary.md|result.txt)
+          export MOCK_PREREQUISITE_SEQUENCE=revise,approve MOCK_FEEDBACK_REVISION="$scenario" MOCK_STATE_DIR="$TEST_HOME/reviews-$scenario"
+          reply=yes ;;
+      esac
       case "$scenario" in
         eof) reply=eof ;;
         yes) reply=yes ;;
@@ -8171,14 +8183,39 @@ PYCOMMENT
             assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
             assert_contains "$MOCK_LOG" 'User agreed: preserve the feature contract.' || return 1
           fi ;;
-        yes|none|autonomous)
+        revise|yes|none|autonomous)
           [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
           assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+          if [ "$scenario" = revise ]; then
+            assert_contains .lemurs/plans/feature-fix-001/feedback-candidate/revision.md 'Autonomous correction after review.' || return 1
+            assert_equals "$(cat .lemurs/plans/feature-fix-001/feedback-candidate/summary.md)" 'User agreed: preserve the feature contract.' || return 1
+            python3 - "$MOCK_LOG" <<'PYORDER' || return 1
+import pathlib, sys
+log = pathlib.Path(sys.argv[1]).read_text()
+first = log.index('--- Julien feedback planning review ---')
+correction = log.index('Prior review:', first)
+second = log.index('--- Julien feedback planning review ---', correction)
+assert log.index('--- Selected task ---') > second
+PYORDER
+          fi
           if [ "$scenario" != none ]; then
             assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
           else
             assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
           fi ;;
+        summary.md|result.txt)
+          [ "$status" -ne 0 ] || { fail "$scenario unexpectedly succeeded"; return 1; }
+          assert_output_contains "$output" "feedback-candidate/$scenario" || return 1
+          assert_output_contains "$output" 'feedback-candidate/revision.md' || return 1
+          assert_output_contains "$output" 'lemurs pr feature --fix --interactive' || return 1
+          assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+          # Restore only this fixture, using the diagnostic's verified commands.
+          printf '%s\n' "$output" | python3 -c 'import subprocess, sys
+commands = [line for line in sys.stdin.read().splitlines() if line.startswith(("backup=", "cp "))]
+assert commands
+subprocess.run(["bash", "-ec", "\n".join(commands)], check=True)' || return 1
+          unset MOCK_FEEDBACK_REVISION MOCK_PREREQUISITE_SEQUENCE
+          output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) || { fail "$output"; return 1; } ;;
         *)
           [ "$status" -ne 0 ] || { fail "$scenario unexpectedly succeeded: $output"; return 1; }
           [ "$scenario" != interrupt ] || assert_equals "$status" 130 || return 1
