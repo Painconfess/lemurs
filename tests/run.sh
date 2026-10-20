@@ -222,6 +222,9 @@ mock_pause() {
   pause_role=$1
   [ -z "${MOCK_WAIT_ROLE:-}" ] || [ "$MOCK_WAIT_ROLE" = "$pause_role" ] || return 0
   [ -z "${MOCK_WAIT_TASK:-}" ] || [ "$MOCK_WAIT_TASK" = "$selected_task" ] || return 0
+  if [ "$pause_role" = mort ] && [ -n "${MOCK_BACKGROUND_WRITER:-}" ]; then
+    (trap '' TERM; while :; do printf 'partial work\n' >>"$MOCK_BACKGROUND_WRITER"; sleep 0.05; done) &
+  fi
   if [ -n "${MOCK_READY_FILE:-}" ]; then
     : >"$MOCK_READY_FILE"
   fi
@@ -1005,6 +1008,9 @@ PYGROUP
         sed -e 's/^status: .*/status: active/' -e 's/\[blocked\]/[pending]/g' "$plan_file" >"$plan_file.tmp"
         mv -f "$plan_file.tmp" "$plan_file"
         enrich_unfinished_approaches "$plan_file"
+        ;;
+      abandon_revision)
+        printf 'abandon\n' >"${plan_file%/*}/revision-decision.txt"
         ;;
       mutate_done)
         sed 's/immutable completed behavior/changed completed behavior/' "$plan_file" >"$plan_file.tmp"
@@ -8596,6 +8602,70 @@ PYDONE
   done
 )
 
+test_delivery_revision() (
+  local output parent=.lemurs/plans/feature child=.lemurs/plans/feature-fix-001
+  new_repo delivery-revision
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan feature || return 1
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >"$TEST_HOME/mort.log" 2>&1 ||
+    { cat "$TEST_HOME/mort.log"; return 1; }
+  cp "$parent/plan.md" "$TEST_HOME/completed"
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCLOSED' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['prs'][0]['state'] = 'CLOSED'
+p.write_text(json.dumps(s))
+PYCLOSED
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice feature >"$TEST_HOME/meeting.log" 2>&1 ||
+    { cat "$TEST_HOME/meeting.log"; return 1; }
+  [ -f "$child/plan.md" ] && [ -f "$parent/revision-session.json" ] || return 1
+  cmp "$parent/plan.md" "$TEST_HOME/completed" || return 1
+  for action in 'mort feature' 'pr feature --fix' 'pr feature --handoff'; do
+    if output=$(HOME="$TEST_HOME" "$LEMURS" $action 2>&1); then fail 'pending revision resumed'; return 1; fi
+    assert_output_contains "$output" 'pending delivery revision' || return 1
+  done
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice feature >"$TEST_HOME/meeting.log" 2>&1 ||
+    { cat "$TEST_HOME/meeting.log"; return 1; }
+  [ ! -f "$parent/revision-session.json" ] || return 1
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/revised.txt" "$LEMURS" mort feature >"$TEST_HOME/mort.log" 2>&1 ||
+    { cat "$TEST_HOME/mort.log"; return 1; }
+  HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/handoff.log" 2>&1 ||
+    { cat "$TEST_HOME/handoff.log"; return 1; }
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice feature >"$TEST_HOME/meeting.log" 2>&1 ||
+    { cat "$TEST_HOME/meeting.log"; return 1; }
+  python3 - "$TEST_HOME/mock-github.json" <<'PYDRAFT' || return 1
+import json, pathlib, sys
+s = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert len(s['prs']) == 2 and s['prs'][1]['isDraft']
+PYDRAFT
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice feature >"$TEST_HOME/meeting.log" 2>&1 ||
+    { cat "$TEST_HOME/meeting.log"; return 1; }
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/colleague-revision.txt" "$LEMURS" mort feature >"$TEST_HOME/mort.log" 2>&1 ||
+    { cat "$TEST_HOME/mort.log"; return 1; }
+  HOME="$TEST_HOME" "$LEMURS" pr feature --handoff >"$TEST_HOME/handoff.log" 2>&1 ||
+    { cat "$TEST_HOME/handoff.log"; return 1; }
+  python3 - "$TEST_HOME/mock-github.json" <<'PYREVISION' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = json.loads(p.read_text())
+assert len(s['prs']) == 2 and not s['prs'][1]['isDraft']
+s['prs'][0]['state'] = 'MERGED'
+p.write_text(json.dumps(s))
+PYREVISION
+  if output=$(HOME="$TEST_HOME" "$LEMURS" maurice feature 2>&1); then return 1; fi
+  assert_output_contains "$output" 'was merged' || return 1
+  cmp "$parent/plan.md" "$TEST_HOME/completed" || return 1
+)
+
+test_delivery_revision_interrupt() (
+  new_repo delivery-revision-interrupt
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan feature || return 1
+  TEST_HOME="$TEST_HOME" python3 "$PROJECT_DIR/tests/revision_interrupt.py" "$LEMURS"
+)
+
 test_feedback_delivery() (
   local output
   new_repo feedback-delivery
@@ -9120,8 +9190,10 @@ test_worktree_setup_recovery() (
   assert_output_contains "$output" 'fresh worktrees' || return 1
   cp .lemurs/plans/feature/plan.md "$TEST_HOME/completed-plan"
   cp .lemurs/plans/feature/tdd.json "$TEST_HOME/tdd-before"
-  if output=$(HOME="$TEST_HOME" "$LEMURS" maurice --latest 2>&1); then fail 'Maurice selected completed plan'; return 1; fi
-  assert_output_contains "$output" 'use lemurs pr PLAN and lemurs mort PLAN' || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Revision draft saved' || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=abandon_revision "$LEMURS" maurice feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Revision abandoned' || return 1
   printf 'mkdir -p .lemurs\necho ready >.lemurs/dependency\n' >.lemurs/setup.sh
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort --latest 2>&1) || { fail "$output"; return 1; }
   assert_delivery_completion "$output" || return 1
@@ -9307,6 +9379,9 @@ run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
+run_test "delivery revision continuation and merge boundary" test_delivery_revision
+run_test "delivery revision dirty snapshots and approval guards" python3 "$PROJECT_DIR/tests/delivery_revisions.py"
+run_test "delivery revision stops execution children before checkpointing" test_delivery_revision_interrupt
 run_test "schema-5 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
 run_test "reviewed TDD and schema-5 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-5 automatic draft recovers lost PR responses" test_draft_delivery_recovery
