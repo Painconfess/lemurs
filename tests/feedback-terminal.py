@@ -35,7 +35,8 @@ while True:
     os.write(1, data)
     if b'MOCK_FEEDBACK_INTERRUPT_READY' in data:
         os.write(fd, b'\x03')
-    if not queued and os.environ.get('TERMINAL_QUEUED_ARROWS') and (b'Julien' in output or b'Starting the meeting with Maurice' in output):
+    if not queued and os.environ.get('TERMINAL_QUEUED_ARROWS') and any(checkpoint in output for checkpoint in (
+            b'Julien', b'Starting the meeting with Maurice', b'Maurice is planning submitted GitHub feedback')):
         os.write(fd, b'\x1b[B' * 3)
         queued = True
     if not answered and prompt in output:
