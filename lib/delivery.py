@@ -883,7 +883,7 @@ def accept_delivery(root, plan, approval, evidence):
 
 def accepted_status(root, state):
     require(state['accepted'], 'final internal approval is missing')
-    require(not git(root, 'status', '--porcelain'), 'unexplained working tree changes block delivery')
+    require(not git(root, '--no-optional-locks', 'status', '--porcelain'), 'unexplained working tree changes block delivery')
     require(git(root, 'rev-parse', 'HEAD') == state['accepted']['head'], 'source HEAD changed since internal approval')
     require(git(root, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'accepted tree does not match source HEAD')
     accepted = state['accepted']
@@ -1606,6 +1606,56 @@ def feedback_materialize(root, parent):
     return child.name
 
 
+def feedback_meeting_check(root, plan, meeting, *, revising=False):
+    recorded = {**meeting['inputs'], **meeting.get('history', {}), **meeting.get('files', {})}
+    candidate = plan / 'feedback-candidate'
+    editable = {str(candidate / name) for name in ('revision.md', 'classification.json')}
+    changed = []
+    for path, expected in recorded.items():
+        try:
+            matches = digest(read(root, path)) == expected
+        except (Invalid, OSError):
+            matches = False
+        if not matches:
+            changed.append(path)
+    if not any(not revising or path not in editable for path in changed):
+        return
+    lines = ['interactive proposal evidence changed; drafts retained. Changed paths (including unsealed edits that block reopening):']
+    lines.extend(f'  {path} (expected SHA-256 {recorded[path]})' for path in changed)
+    restores = []
+    for path in changed:
+        trusted = None
+        try:
+            destination = safe(root, path)
+            restorable = not destination.exists() or destination.is_file()
+        except Invalid:
+            restorable = False
+        if restorable and Path(path).parent == candidate:
+            for source, expected in recorded.items():
+                if (plan / 'history') in Path(source).parents and expected == recorded[path]:
+                    try:
+                        if digest(read(root, source)) == expected:
+                            trusted = source
+                            break
+                    except (Invalid, OSError):
+                        pass
+        if trusted is None:
+            lines.append(f'No verified retained copy for {path}; manual investigation required.')
+        else:
+            lines.append(f'Verified retained copy: {trusted} (SHA-256 {recorded[path]})')
+            restores.append((path, trusted))
+    if len(restores) == len(changed):
+        parent, _ = delivery_state(root, plan)
+        lines.append('Back up the candidate, then restore these recorded bytes before reopening:')
+        commands = ['backup=$(mktemp -d)',
+                    'cp -R ' + shlex.quote(str(candidate)) + ' "$backup/feedback-candidate"']
+        commands.extend('cp ' + shlex.quote(source) + ' ' + shlex.quote(path) for path, source in restores)
+        lines.append(' && '.join(commands))
+        lines.append('cd ' + shlex.quote(str(root)) + ' && lemurs pr ' + shlex.quote(parent.name) + ' --fix --interactive')
+        lines.append('Keep the backup; discuss any corrections in the new proposal, not the historical meeting notes.')
+    raise Invalid('\n'.join(lines))
+
+
 def feedback_meeting(root, plan, operation):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
@@ -1614,12 +1664,9 @@ def feedback_meeting(root, plan, operation):
     meeting = round.get('meeting')
     if not meeting and operation == 'status':
         return 'absent'
-    assert_feedback_baseline(root, state)
     if meeting:
-        for path, expected in meeting['inputs'].items():
-            require(digest(read(root, path)) == expected, 'interactive proposal inputs changed; inspect retained evidence')
-        for path, expected in {**meeting.get('history', {}), **meeting.get('files', {})}.items():
-            require(digest(read(root, path)) == expected, 'interactive proposal evidence changed; inspect retained evidence')
+        feedback_meeting_check(root, plan, meeting)
+    assert_feedback_baseline(root, state)
     candidate = plan / 'feedback-candidate'
     if operation == 'status':
         return meeting['status'] if meeting else 'absent'
@@ -1669,14 +1716,9 @@ def feedback_meeting_ready(root, plan, action=None, details=None):
     meeting = state['rounds'][-1].get('meeting')
     if not meeting:
         return
+    feedback_meeting_check(root, plan, meeting, revising=True)
     assert_feedback_baseline(root, state)
     candidate = plan / 'feedback-candidate'
-    editable = {str(candidate / name) for name in ('revision.md', 'classification.json')}
-    # Controller-validated autonomous revisions may replace the live proposal,
-    # but never the original meeting decisions or retained snapshots.
-    for path, expected in {**meeting['inputs'], **meeting.get('history', {}), **meeting['files']}.items():
-        if path not in editable:
-            require(digest(read(root, path)) == expected, 'interactive proposal evidence changed; inspect retained evidence')
     if action is not None:
         require(action in ('proposed', 'none') and details and '\n' not in details, 'invalid correction outcome')
         atomic(root, candidate / 'result.txt', f'LEMURS_CORRECTIONS: {action}\nLEMURS_DETAILS: {details}\n'.encode())
@@ -2160,6 +2202,11 @@ def main():
     elif command == "feedback-classify":
         print(classification(root, plan, *args))
     elif command == "feedback-preflight":
+        _, state = delivery_state(root, plan)
+        meeting = state['rounds'][-1].get('meeting')
+        if meeting:
+            feedback_meeting_check(root, plan, meeting, revising=True)
+        assert_feedback_baseline(root, state)
         value = classification_value(root, plan, plan / 'feedback-candidate/classification.json')
         feedback_validate(root, plan, value)
     elif command == "feedback-validate":

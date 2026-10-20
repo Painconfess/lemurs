@@ -7099,7 +7099,8 @@ run_feedback_plan() {
 
 --- GitHub correction planning ---
 Plan name: $mort_plan
-Edit only the candidate directory: $candidate
+Edit only these two files: $candidate/revision.md and $candidate/classification.json
+Return autonomous results in terminal output. Saved meeting notes and result files are historical evidence: never edit them during autonomous revision. Put later factual corrections in the revised proposal.
 Plan candidate: $candidate/revision.md
 Classification candidate: $candidate/classification.json
 Original completed plan: $DELIVERY_PARENT_DIR/plan.md
@@ -7120,6 +7121,7 @@ LEMURS_DETAILS: concise classification rationale or exact required user decision
       PROMPT="$PROMPT
 
 --- Interactive feedback meeting ---
+This interactive meeting additionally permits writing $candidate/summary.md and $candidate/result.txt.
 Discuss this feedback and the existing proposal with the user. Answer questions and record agreed decisions and unresolved questions in $candidate/summary.md and the proposal's Decisions section. Read the original approved plan and existing proposal first. Keep status draft. Do not request activation in-session: the CLI asks whether to continue after you close. Never edit guidance; propose lessons through classification instead. Unanswered consequential questions require escalate and an Open Questions section. Remove that section only when all questions are resolved.
 Write the two result fields above to this exact result file: $candidate/result.txt
 Write the meeting summary and decisions to: $candidate/summary.md

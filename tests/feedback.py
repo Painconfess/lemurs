@@ -22,7 +22,7 @@ def rejected(call, text):
     raise AssertionError('expected rejection: ' + text)
 
 
-with tempfile.TemporaryDirectory() as temporary:
+with tempfile.TemporaryDirectory(prefix='feedback recovery ') as temporary:
     root = Path(temporary).resolve()
     subprocess.run(['git', 'init', '-q', '-b', 'master', str(root)], check=True)
     for key, value in [('user.name', 'Test'), ('user.email', 'test@example.invalid')]:
@@ -247,6 +247,79 @@ Keep the feature readable.
         preflight(False, diagnostic='symlinked')
         directory.unlink()
         moved.rename(directory)
+        preflight()
+        evidence = Path(d.feedback_meeting(root, child, 'start'))
+        summary = directory / 'summary.md'
+        result_file = directory / 'result.txt'
+        summary.write_text('Historical decisions.\n')
+        result_file.write_text('LEMURS_CORRECTIONS: proposed\nLEMURS_DETAILS: agreed\n')
+        preflight()  # A new meeting can create unsealed notes and results.
+        d.feedback_meeting(root, child, 'save')
+        d.feedback_meeting_ready(root, child)
+        revision.write_text(valid + '\nRevised proposal.\n')
+        candidate.write_text(d.canonical(dict(proposal, lessons=[])) + '\n')
+        preflight()
+        for protected in (summary, result_file, evidence / 'before.md', evidence / 'revision.md', child / 'feedback.json', plan / 'plan.md', root / '.lemurs/instructions.md'):
+            original_bytes = protected.read_bytes()
+            d.atomic(root, protected, original_bytes + b'changed\n')
+            preflight(False, diagnostic=str(protected))
+            rejected(lambda: d.feedback_meeting_ready(root, child), str(protected))
+            d.atomic(root, protected, original_bytes)
+        summary_bytes = summary.read_bytes()
+        summary.unlink()
+        summary.symlink_to(evidence / 'summary.md')
+        preflight(False, diagnostic=str(summary))
+        try:
+            d.feedback_meeting(root, child, 'start')
+        except d.Invalid as error:
+            assert '\ncp ' not in str(error), 'must not restore through a symlink'
+        else:
+            raise AssertionError('symlink accepted')
+        summary.unlink()
+        summary.write_bytes(summary_bytes)
+        # Seal multiple revisions so recovery must find the latest matching snapshot.
+        d.feedback_meeting_ready(root, child, 'proposed', 'first revision')
+        revision.write_text(valid + '\nSecond revision.\n')
+        d.feedback_meeting_ready(root, child, 'proposed', 'second revision')
+        recorded_revision = revision.read_bytes()
+        revision.write_text(valid + '\nUnsealed revision worth keeping.\n')
+        summary.write_text('Incorrect autonomous rewrite.\n')
+        try:
+            d.feedback_meeting_check(root, child, d.delivery_state(root, child)[1]['rounds'][-1]['meeting'], revising=True)
+        except d.Invalid as error:
+            diagnostic = str(error)
+        else:
+            raise AssertionError('protected edit accepted')
+        assert str(revision) in diagnostic and str(summary) in diagnostic
+        assert 'proposal-' in diagnostic and d.digest(recorded_revision) in diagnostic
+        assert 'lemurs pr feature --fix --interactive' in diagnostic
+        for operation in ('status', 'start'):
+            rejected(lambda: d.feedback_meeting(root, child, operation), str(summary))
+        # Execute exactly the documented backup and restore commands.
+        commands = [line for line in diagnostic.splitlines() if line.startswith(('backup=', 'cp '))]
+        unsealed = revision.read_bytes()
+        failed_backup = subprocess.run(['bash', '-c', 'mktemp() { return 1; };\n' + '\n'.join(commands)])
+        assert failed_backup.returncode != 0 and revision.read_bytes() == unsealed
+        subprocess.run(['bash', '-ec', '\n'.join(commands)], check=True, env={**os.environ, 'TMPDIR': str(root)})
+        assert revision.read_bytes() == recorded_revision
+        assert summary.read_text() == 'Historical decisions.\n'
+        # A corrupt latest snapshot must never be recommended, nor an older revision.
+        meeting = d.delivery_state(root, child)[1]['rounds'][-1]['meeting']
+        latest = next(Path(path) for path, expected in meeting['history'].items()
+                      if expected == d.digest(recorded_revision))
+        latest_bytes = latest.read_bytes()
+        d.atomic(root, latest, b'corrupted retained copy')
+        revision.write_text('unsealed')
+        try:
+            d.feedback_meeting(root, child, 'start')
+        except d.Invalid as error:
+            assert 'No verified retained copy' in str(error)
+            assert '\ncp ' not in str(error) and ' --fix --interactive' not in str(error)
+        else:
+            raise AssertionError('corrupt snapshot accepted')
+        d.atomic(root, latest, latest_bytes)
+        revision.write_bytes(recorded_revision)
+        d.feedback_meeting(root, child, 'start')
         preflight()
         print('feedback candidate preflight is exact, read-only, and delivery-aware')
         sys.exit(0)
