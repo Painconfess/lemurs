@@ -225,6 +225,28 @@ Normal Maurice and Mort work uses only the live execution. Prior reports, review
 
 Restart holds both the repository execution lock and target plan lock. It allows a dirty worktree, warns without changing it, and records the exact Git HEAD and worktree status in the restart record. Lemurs does not restore, verify, or roll back Git, databases, deployments, services, or other external state. Without `--yes`, the command confirms these consequences before changing plan data.
 
+New verification and delivery worktrees live outside the checkout under
+`${XDG_STATE_HOME:-$HOME/.local/state}/lemurs/worktrees/<checkout-key>/<plan>/`.
+The key hashes the canonical checkout path; `.lemurs/worktree-storage.json` pins
+the absolute location so later environment changes do not strand retained work.
+Storage inside any Git checkout is rejected.
+
+For existing worktrees, run `lemurs migrate-worktrees` to preview destinations
+and blockers, then `lemurs migrate-worktrees --yes` while execution and planning
+are idle. Migration uses `git worktree move`, preserves staged, unstaged,
+untracked and ignored files, and resumes interrupted moves from Git registrations.
+Locked worktrees, submodules, collisions, unregistered directories and inconsistent
+metadata block migration. No force, reset, prune, replacement or compatibility
+symlink is used. Only empty legacy directories are removed. Historical reports
+and sealed approvals keep their original paths and hashes; Lemurs resolves those
+paths through the pinned migration record. Provider launches remain blocked until
+migration completes; inspection and migration commands remain available.
+
+Reviewers receive temporary tooling access to their selected external checkout,
+with the existing source-integrity audit. Bulk edits must still use explicit paths
+or Git-selected source files: relocation protects against accidental repository
+traversal, not explicit writes elsewhere on the filesystem.
+
 Verification worktrees can prepare ignored dependencies and local artifacts with
 `lemurs config set worktree-setup .lemurs/worktree-setup.sh`. This project-only
 setting defaults to `none` and also accepts `worktree_setup`. Supply a readable,

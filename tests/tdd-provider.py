@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 prompt = os.environ['TDD_PROMPT']
 mode = os.environ.get('MOCK_TDD', 'correction')
@@ -30,6 +31,8 @@ elif re.search(r'--- (Julien|Clover) .*review ---', prompt):
         outcome = 'replan'
     if '--- Julien task review ---' in prompt and 'RED CHECKOUT:' in prompt:
         directory = re.search(r'^RED CHECKOUT: (.+)$', prompt, re.M)[1]
+        roots = [sys.argv[i + 1] for i, arg in enumerate(sys.argv[:-1]) if arg == '--add-dir']
+        assert roots == [directory], roots
         if mode == 'tamper':
             Path(directory, 'source.py').write_text('answer = 100\n')
         command = subprocess.run(['python3', '-B', 'check.py'], cwd=directory, capture_output=True, text=True)

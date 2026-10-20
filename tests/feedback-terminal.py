@@ -15,6 +15,7 @@ if pid == 0:
     os.execvpe(command[0], command, os.environ)
 output = bytearray()
 answered = False
+queued = False
 deadline = time.monotonic() + 180
 while True:
     if time.monotonic() > deadline:
@@ -34,10 +35,18 @@ while True:
     os.write(1, data)
     if b'MOCK_FEEDBACK_INTERRUPT_READY' in data:
         os.write(fd, b'\x03')
+    if not queued and os.environ.get('TERMINAL_QUEUED_ARROWS') and any(checkpoint in output for checkpoint in (
+            b'Julien', b'Starting the meeting with Maurice', b'Maurice is planning submitted GitHub feedback')):
+        os.write(fd, b'\x1b[B' * 3)
+        queued = True
     if not answered and prompt in output:
         if os.environ.get('TERMINAL_CHECK_MAURICE_RELEASE'):
             assert not Path('.lemurs/.lock').exists()
             assert not any(Path('.lemurs/.locks/plans').iterdir())
+        if os.environ.get('TERMINAL_QUEUED_ARROWS'):
+            assert queued, 'no review checkpoint for queued arrows'
+            if reply == 'yes':
+                reply = 'y'
         os.write(fd, b'\x04' if reply == 'eof' else (reply + '\n').encode())
         answered = True
 _, status = os.waitpid(pid, 0)

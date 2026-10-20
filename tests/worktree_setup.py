@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as temporary:
     script.write_text('test -f "$LEMURS_SOURCE_ROOT/source.txt" || exit 31\nmkdir -p cache\nprintf ready >cache/dependency\n')
     config = root / '.lemurs/config'
     config.write_text('worktree_setup=' + str(script.relative_to(root)) + '\n')
-    directory = root / '.lemurs/.delivery-worktrees/example/test'
+    directory = d.new_worktree(root, plan, 'red')
     d.git(root, 'worktree', 'add', '--detach', str(directory), 'HEAD')
     for _ in range(2):
         d.worktree_setup(root, plan, directory)
