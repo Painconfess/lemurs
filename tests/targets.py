@@ -62,8 +62,13 @@ else:
     git('remote', 'add', 'origin', str(remote))
     git('push', '-q', 'origin', 'master', 'main', 'develop')
 
+    git('update-ref', '-d', 'refs/remotes/origin/master')
+    subprocess.run(['git', '--git-dir', str(remote), 'update-ref', 'refs/tags/server-only', git('rev-parse', 'master')], check=True)
+
     def create(name, expected, *args):
+        refs = git('show-ref')
         run('maurice', '--new', name, *args, extra={'MOCK_ACTION': 'activate'})
+        assert git('show-ref') == refs, 'planning changed refs belonging to the shared checkout'
         plan = root / '.lemurs/plans' / name
         state = json.loads((plan / 'delivery.json').read_text())
         assert state['base'] == expected and state['stage'] == 'implementation'

@@ -548,7 +548,8 @@ def groups(root, path):
 def latest_base(root, state):
     branch = api(root, state, f"branches/{quote(state['base'], safe='')}")
     start = branch["commit"]["sha"]
-    git(root, "fetch", "origin", f"refs/heads/{state['base']}")
+    # Planning fetches objects without changing refs audited by another execution.
+    git(root, "fetch", "--no-tags", "--refmap=", "origin", f"refs/heads/{state['base']}")
     require(git(root, "rev-parse", "FETCH_HEAD") == start, "target moved during planning; retry target selection")
     return start
 

@@ -8264,7 +8264,7 @@ PYCOMMENT
         output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
       fi
       assert_equals "$(git branch --show-current)" "$feedback_branch" || return 1
-      assert_contains "$MOCK_LOG" "validate-plan feature-fix-001 --feedback" || return 1
+      assert_contains "$MOCK_LOG" "validate-plan feature-fix-001 --feedback" || { fail "$output"; return 1; }
       assert_contains "$MOCK_LOG" 'Group identity is separate from commit wording.' || return 1
       assert_contains "$MOCK_LOG" 'For one task, reuse its accurate task title; for multiple tasks, summarize their combined changes.' || return 1
       [ -n "$(find .lemurs/plans/feature-fix-001/messages -name '*.md' -print)" ] || return 1

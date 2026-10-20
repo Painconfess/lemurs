@@ -7143,6 +7143,7 @@ run_feedback_plan() {
     build_base_prompt maurice "$mort_maurice_agent"
     if [ "$interactive" -eq 1 ]; then
       local meeting_knowledge
+      mkdir -p "$plan_dir/history" || return 1
       meeting_knowledge=$(mktemp "$plan_dir/history/meeting-knowledge.XXXXXX") || return 1
       cp "$KNOWLEDGE_BASELINE" "$meeting_knowledge" && chmod 444 "$meeting_knowledge" || return 1
       meeting_evidence=$(delivery feedback-meeting "$mort_plan" start "$meeting_knowledge") || return 1
