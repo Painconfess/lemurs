@@ -4242,7 +4242,7 @@ test_quota_mort_waits() {
     assert_output_contains "$quota_output" "Mort ($provider) usage limit; waiting until" || return 1
     assert_output_contains "$quota_output" "Mort ($provider) resuming after usage limit" || return 1
     assert_output_contains "$quota_output" 'sessions: 12;' || return 1
-    assert_equals "$(grep -c 'Mort session finished:' <<<"$quota_output")" 7 || return 1
+    assert_equals "$(grep -c 'Mort session finished \[' <<<"$quota_output")" 7 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 7 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=TASK:' "$MOCK_LOG")" 1 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=FINAL:' "$MOCK_LOG")" 1 || return 1
@@ -4793,7 +4793,7 @@ test_mort_order_reports_and_completion() {
   assert_output_contains "$mort_output" "Plan: ordered" || return 1
   assert_output_contains "$mort_output" "Mort attempt 1/6 for task 1/2: T001 - Implement the first objective" || return 1
   assert_output_contains "$mort_output" "Mort attempt 1/6 for task 2/2: T002 - Implement the second objective" || return 1
-  assert_output_contains "$mort_output" "Mort session finished: status success, elapsed" || return 1
+  assert_output_contains "$(sed -E 's/ \[[0-9]{2}:[0-9]{2}:[0-9]{2}\]//' <<<"$mort_output")" "Mort session finished: status success, elapsed" || return 1
   assert_output_contains "$mort_output" "Run summary: completed in" || return 1
   assert_output_contains "$mort_output" "sessions: 9; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
   assert_output_not_contains "$mort_output" "context remaining unavailable" || return 1
@@ -8101,7 +8101,7 @@ test_schema5_approval_gate() (
         fi
         assert_contains "$MOCK_LOG" 'recovery-2' || return 1
         assert_equals "$(cksum "$retained")" "$retained_hash" || return 1
-        assert_output_contains "$output" 'Clover session started: claude (model: subsequent-clover, reasoning effort: medium)' || return 1
+        assert_output_contains "$(sed -E 's/ \[[0-9]{2}:[0-9]{2}:[0-9]{2}\]//' <<<"$output")" 'Clover session started: claude (model: subsequent-clover, reasoning effort: medium)' || return 1
         ;;
       commit-failure)
         if output=$(env HOME="$TEST_HOME" MOCK_GIT_FAIL_PHASE=commit MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" \
@@ -8113,7 +8113,7 @@ test_schema5_approval_gate() (
         ;;
       approve)
         output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort "$scenario" 2>&1) || { fail "$output"; return 1; }
-        assert_output_contains "$output" 'Clover session started:' || return 1
+        assert_output_contains "$output" 'Clover session started [' || return 1
         assert_contains "$TEST_REPO/.lemurs/plans/$scenario/plan.md" 'status: completed' || return 1
         ;;
       disagree)
@@ -8281,7 +8281,7 @@ test_clover_mixed_providers() (
     write_active_plan mixed 2026-09-28T10:00:00Z
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort mixed --model mort/override --reasoning-effort low 2>&1) || { fail "$output"; return 1; }
-    assert_output_contains "$output" "Clover session started: $provider (model: clover/custom, reasoning effort: medium)" || return 1
+    assert_output_contains "$(sed -E 's/ \[[0-9]{2}:[0-9]{2}:[0-9]{2}\]//' <<<"$output")" "Clover session started: $provider (model: clover/custom, reasoning effort: medium)" || return 1
     python3 - "$MOCK_LOG" "$TEST_REPO/.lemurs/plans/mixed/reviews" "$provider" "$julien" <<'CHECK' || return 1
 import re, sys
 from pathlib import Path
@@ -8351,7 +8351,7 @@ test_clover_role_foundation() (
   write_active_plan clover 2026-09-28T10:00:00Z
   local output
   output=$(HOME="$TEST_HOME" "$LEMURS" mort clover 2>&1) || { fail "$output"; return 1; }
-  assert_output_contains "$output" 'Clover session started:' || return 1
+  assert_output_contains "$output" 'Clover session started [' || return 1
   assert_contains "$MOCK_LOG" 'Lemurs clover instructions' || return 1
   assert_contains "$MOCK_LOG" 'Personal style preferences' || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/clover/plan.md" 'status: completed' || return 1
@@ -9291,7 +9291,7 @@ import re, sys
 output = sys.argv[1]
 summaries = re.findall(r'Run summary: completed in ([\d,]+)s; sessions: ([\d,]+);', output)
 assert len(summaries) == 1, output
-assert int(summaries[0][1].replace(',', '')) == output.count(' session finished:'), output
+assert int(summaries[0][1].replace(',', '')) == output.count(' session finished ['), output
 assert output.index(sys.argv[2]) < output.index('Run summary: completed'), output
 PYCOMPLETION
 }

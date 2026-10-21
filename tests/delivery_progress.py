@@ -84,7 +84,7 @@ with follow_path.open('w') as follow_log:
                     assert positions == sorted(positions), text
                     summaries = re.findall(r'Run summary: completed in ([\d,]+)s; sessions: ([\d,]+);', text)
                     assert len(summaries) == 1 and int(summaries[0][0].replace(',', '')) >= 30, text
-                    assert int(summaries[0][1].replace(',', '')) == text.count(' session finished:'), text
+                    assert int(summaries[0][1].replace(',', '')) == text.count(' session finished ['), text
                     assert not log.stat().st_mode & 0o222
                     until(lambda: 'Run summary: completed' in contents(follow_path))
                     assert contents(follow_path).count('Run summary: completed') == 1

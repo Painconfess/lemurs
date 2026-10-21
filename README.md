@@ -426,14 +426,17 @@ retained report paths, and a final run summary:
 ```text
 Plan: email-registration
 Mort attempt 1/6 for task 1/3: T001 - Add the registration service operation
-Mort session started: codex (model: provider default, reasoning effort: model default)
-Mort session finished: status success, elapsed 5s, input 12 345, cached 2 000, output 856
+Mort session started [14:08:47]: codex (model: provider default, reasoning effort: model default)
+Mort session finished [14:08:52]: status success, elapsed 5s, input 12 345, cached 2 000, output 856
 Mort outcome: done
 Report: .lemurs/plans/email-registration/runs/20260719T223005Z-T001.md
 Julien task review 1/6: T001
 Julien review outcome: approve
 Review: .lemurs/plans/email-registration/reviews/20260719T223010Z-T001-review.md
 ```
+
+Session start and finish timestamps use local 24-hour time (`HH:MM:SS`) and
+retain their original values when followed or replayed.
 
 Pass `--verbose` to autonomous Mort to add decoded provider narration
 and readable tool progress to the same lifecycle output. Verbose output never
@@ -502,7 +505,7 @@ Mort's structured result includes `LEMURS_LEARNINGS` for concise, durable reposi
 Terminal colors are restrained: bold plan/task headings, cyan Mort, blue Julien,
 magenta Clover, and bold Maurice in the default foreground. Success is green;
 waits, retries, and warnings are yellow; blocked outcomes, failures, and escalation
-are red. Prerequisite waits stay yellow even when their explanation mentions
+are red. Session timestamps are gray. Prerequisite waits stay yellow even when their explanation mentions
 blocked work. Narration, tool text, telemetry, and paths keep the normal foreground.
 Team retrospectives use the same participant palette, blank lines between turns,
 bold headings and prompts, green done commitments, and yellow open or dropped
