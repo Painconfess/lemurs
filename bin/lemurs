@@ -695,16 +695,26 @@ command_help() {
 
 release_lock() {
   [ "${MORT_RUN_ACTIVE:-0}" -eq 0 ] || return 0
+  local planning_release_locked=0
+  if [ "${MAURICE_PLANNING:-0}" -eq 1 ] && [ "${#LOCK_DIRS[@]}" -gt 0 ]; then
+    lock_repository_knowledge || return 1
+    planning_release_locked=1
+  fi
   lock_index=${#LOCK_DIRS[@]}
   while [ "$lock_index" -gt 0 ]; do
     lock_index=$((lock_index - 1))
     held_lock=${LOCK_DIRS[$lock_index]}
     if [ -d "$held_lock" ]; then
-      rm -f "$held_lock/concurrent-publication.json" "$held_lock/pid" 2>/dev/null || true
+      if [ "$planning_release_locked" -eq 1 ] && [ -f "$held_lock/planning-session.json" ]; then
+        delivery planning-session "${held_lock##*/}" finish "$$" "$MAURICE_PLANNING_TOKEN" ||
+          warn "planning ownership completion failed for ${held_lock##*/}; overlapping retrospective needs recovery"
+      fi
+      rm -f "$held_lock/planning-session.json" "$held_lock/concurrent-publication.json" "$held_lock/pid" 2>/dev/null || true
       rmdir "$held_lock" 2>/dev/null || true
     fi
   done
   LOCK_DIRS=()
+  [ "$planning_release_locked" -eq 0 ] || release_repository_knowledge_lock
 }
 
 stop_follow_children() {
@@ -777,6 +787,14 @@ cleanup_mort() {
 }
 
 cleanup_retrospective() {
+  if [ -n "${RETROSPECTIVE_AUDIT_TOKEN:-}" ]; then
+    if lock_repository_knowledge; then
+      delivery retrospective-planning "$retrospective_plan" cleanup "$$" "$RETROSPECTIVE_AUDIT_TOKEN" ||
+        warn "retrospective ownership metadata needs recovery"
+      release_repository_knowledge_lock
+    fi
+    RETROSPECTIVE_AUDIT_TOKEN=""
+  fi
   if [ -n "$RETROSPECTIVE_PLAN_BACKUP" ] && [ -f "$RETROSPECTIVE_PLAN_BACKUP" ] && [ -n "$RETROSPECTIVE_PLAN_FILE" ]; then
     if [ ! -f "$RETROSPECTIVE_PLAN_FILE" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$RETROSPECTIVE_PLAN_FILE"; then
       retrospective_cleanup_replacement="$RETROSPECTIVE_PLAN_FILE.replacement.$$"
@@ -1330,7 +1348,7 @@ try_acquire_lock() {
       rm -f "$requested_claim" 2>/dev/null || true
       return 1
     fi
-    if ! rm -f "$requested_lock/concurrent-publication.json" 2>/dev/null ||
+    if ! rm -f "$requested_lock/planning-session.json" "$requested_lock/planning-audit.json" "$requested_lock/concurrent-publication.json" 2>/dev/null ||
        ! rmdir "$requested_lock" 2>/dev/null; then
       mv "$requested_claim" "$requested_pid_file" 2>/dev/null || true
       return 1
@@ -1355,6 +1373,12 @@ acquire_plan_lock() {
   if ! try_acquire_lock "$plan_lock_dir"; then
     release_repository_knowledge_lock
     die "plan '$requested_plan' is locked by another Lemurs process: $plan_lock_dir"
+  fi
+  if [ "${MAURICE_PLANNING:-0}" -eq 1 ]; then
+    if ! delivery planning-session "$requested_plan" start "$$" "$MAURICE_PLANNING_TOKEN"; then
+      release_repository_knowledge_lock
+      die "cannot register planning ownership for $requested_plan; reopen the session"
+    fi
   fi
   release_repository_knowledge_lock
 }
@@ -3545,7 +3569,15 @@ begin_retrospective_protection() {
   if [ -n "$COORDINATION_PLAN" ]; then
     coordination snapshot "$COORDINATION_PLAN" >"$RETROSPECTIVE_CONTROL_BEFORE.mailbox" || die "cannot protect retrospective mailbox"
   fi
-  capture_plan_control_state "$RETROSPECTIVE_CONTROL_BEFORE" "$report_file"
+  lock_repository_knowledge || die "cannot capture retrospective ownership"
+  RETROSPECTIVE_AUDIT_TOKEN=$(python3 -c 'import uuid; print(uuid.uuid4().hex)') || die "cannot identify retrospective"
+  delivery retrospective-planning "$retrospective_plan" begin "$$" "$RETROSPECTIVE_AUDIT_TOKEN" \
+    "$report_file" "$MAURICE_GUIDANCE_SESSION" "${COORDINATION_PLAN:+$ROOT/.lemurs/plans/$COORDINATION_PLAN/messages}" || {
+      release_repository_knowledge_lock
+      die "cannot capture retrospective planning baseline"
+    }
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_BEFORE" "$report_file" "${plan_file%/*}"
+  release_repository_knowledge_lock
 }
 
 audit_retrospective_protection() {
@@ -3557,6 +3589,12 @@ audit_retrospective_protection() {
   RETROSPECTIVE_TRACKED_CHANGED=0
   RETROSPECTIVE_CONTROL_CHANGED=0
   RETROSPECTIVE_UNEXPECTED=0
+  lock_repository_knowledge || die "cannot audit retrospective ownership"
+  if ! delivery retrospective-planning "$retrospective_plan" audit "$$" "$RETROSPECTIVE_AUDIT_TOKEN"; then
+    RETROSPECTIVE_CONTROL_CHANGED=1
+    RETROSPECTIVE_UNEXPECTED=1
+  fi
+  release_repository_knowledge_lock
   if [ ! -f "$plan_file" ] || ! cmp -s "$RETROSPECTIVE_PLAN_BACKUP" "$plan_file"; then
     RETROSPECTIVE_PLAN_CHANGED=1
     replacement="$plan_file.replacement.$$"
@@ -3570,7 +3608,7 @@ audit_retrospective_protection() {
       die "cannot restore retrospective draft"
   fi
   capture_tracked_worktree_state "$RETROSPECTIVE_TRACKED_AFTER"
-  capture_plan_control_state "$RETROSPECTIVE_CONTROL_AFTER" "$report_file"
+  capture_plan_control_state "$RETROSPECTIVE_CONTROL_AFTER" "$report_file" "${plan_file%/*}"
   if ! cmp -s "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER"; then
     RETROSPECTIVE_TRACKED_CHANGED=1
     RETROSPECTIVE_UNEXPECTED=1
@@ -4226,21 +4264,28 @@ This is a completed-plan retrospective meeting. Inspect the required activation 
 
   audit_retrospective_protection
   if [ "$RETROSPECTIVE_PLAN_CHANGED" -eq 1 ]; then
-    warn "Maurice changed the immutable completed plan; plan.md was restored"
+    warn "Immutable completed plan changed; plan.md was restored"
   fi
   if [ "$RETROSPECTIVE_REPORT_REMOVED" -eq 1 ]; then
-    warn "Maurice removed the retrospective draft; the prior draft was restored"
+    warn "Retrospective draft was removed; the prior draft was restored"
     retrospective_agent_status=1
   fi
   if [ "$RETROSPECTIVE_TRACKED_CHANGED" -eq 1 ]; then
-    warn "Maurice made unexpected tracked-worktree changes; they were preserved for inspection"
+    warn "Unexpected tracked-worktree changes detected; they were preserved for inspection"
     git -C "$ROOT" status --short --untracked-files=no >&2 2>/dev/null || true
   fi
   if [ "$RETROSPECTIVE_CONTROL_CHANGED" -eq 1 ]; then
-    warn "Maurice changed Lemurs data outside retrospective.md; those changes were preserved for inspection"
+    warn "Unexpected plan-data changes detected; changes were preserved for inspection"
   fi
   if [ "$retrospective_agent_status" -ne 0 ] || [ "$RETROSPECTIVE_PLAN_CHANGED" -eq 1 ] ||
      [ "$RETROSPECTIVE_UNEXPECTED" -eq 1 ]; then
+    if [ "$RETROSPECTIVE_UNEXPECTED" -eq 1 ] || [ "$RETROSPECTIVE_PLAN_CHANGED" -eq 1 ]; then
+      retrospective_diagnostics=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-retrospective-diagnostics.XXXXXX") || die "cannot retain audit diagnostics"
+      cp "$RETROSPECTIVE_PLAN_BACKUP" "$RETROSPECTIVE_TRACKED_BEFORE" "$RETROSPECTIVE_TRACKED_AFTER" \
+        "$RETROSPECTIVE_CONTROL_BEFORE" "$RETROSPECTIVE_CONTROL_AFTER" "$retrospective_diagnostics/"
+      cp "$ROOT/.lemurs/.lock/planning-audit.json" "$retrospective_diagnostics/" 2>/dev/null || true
+      warn "Before/after integrity evidence retained: $retrospective_diagnostics"
+    fi
     warn "retrospective draft was retained for the next Maurice session"
     cleanup_retrospective
     release_lock
@@ -6071,6 +6116,10 @@ cmd_maurice() {
     maurice_new=$CHOSEN_NEW
   fi
   validate_plan_name "$maurice_plan"
+  if [ "$maurice_retrospective" -eq 0 ]; then
+    MAURICE_PLANNING=1
+    MAURICE_PLANNING_TOKEN=$(python3 -c 'import uuid; print(uuid.uuid4().hex)') || die "cannot identify planning session"
+  fi
   if [ "$maurice_new" -eq 1 ] || [ "$maurice_followup" -eq 1 ]; then
     require_planning_python || die "cannot create schema-5 draft"
   fi
@@ -6086,6 +6135,9 @@ cmd_maurice() {
       if [ "$(delivery field "$revision_parent" stage)" != planning ]; then
         maurice_delivery_revision=1
         [ "$(delivery field "$revision_parent" started)" != true ] || maurice_revision_started=1
+        local revision_child
+        revision_child=$(delivery revision-lock-target "$revision_selected") || die "cannot select delivery continuation"
+        acquire_plan_lock "$revision_child"
         maurice_plan=$(revision_locked revision-resolve "$revision_selected") || die "cannot recover revision"
         acquire_plan_lock "$maurice_plan"
       else
