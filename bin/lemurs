@@ -8048,6 +8048,7 @@ run_reviewer_review() {
   LAST_REVIEWER_NAME=$REVIEWER_NAME
   reset_compactions
   local review_before review_after review_contract_status review_outcomes
+  local review_start review_head review_delivery_diff
   while :; do
   review_kind=$1
   if [ "$review_kind" != prerequisites ] && [ "$review_kind" != feedback ]; then
@@ -8116,7 +8117,7 @@ $(cat "$plan_dir/feedback.json")"
 $(task_section "$plan_file" "$TASK_ID")"
       review_evidence_block="--- Mort report ---
 $(sed -n '1,$p' "$review_source")"
-      review_instruction="Approve only if the selected task satisfies its Done when and Verify fields. The Mort report embedded above is Lemurs' authoritative snapshot for this attempt; do not treat earlier run reports as stronger evidence. Use revise for implementation corrections under the same task, replan only when unfinished plan work must change, and escalate only for a required user decision."
+      review_instruction="Approve only if the selected task satisfies its Done when and Verify fields and independently assessed affected-test coverage. Planned checks are the minimum; concrete coverage gaps prevent approval. The Mort report embedded above is Lemurs' authoritative snapshot for this attempt; do not treat earlier run reports as stronger evidence. Use revise for implementation corrections under the same task, replan only when unfinished plan work must change, and escalate only for a required user decision."
       if [ "$review_kind" = blocker ]; then
         review_outcomes='revise|replan|escalate'
         review_instruction="Review Mort's blocker against the approved task, original report, current repository evidence, and prior recovery feedback. Return revise with concrete executable guidance only when Mort can continue under the unchanged task contract; replan for the narrowest safe in-scope Maurice revision; or escalate with the exact required user decision or action. Never approve a blocker or treat recovery as task completion. Respect explicit prohibitions and final approval rejections; use permitted recovery for initial sandbox failures as described in the tooling permissions. Never bypass automatic review, expand permissions, resolve a new user preference, or weaken acceptance or verification. Required evidence still unavailable after permitted recovery must escalate with its diagnostic, missing evidence, and specific remedy. The initial blocker review runs even with no retries remaining, but corrective work requires remaining retry budget."
@@ -8147,7 +8148,7 @@ $(sed -n '1,$p' "$review_candidate")"
       review_title="Goal acceptance"
       review_evidence_block="--- Retained execution and review evidence ---
 $(plan_review_evidence "$plan_dir" "" "${CURRENT_JULIEN_REPORT:-}")"
-      review_instruction="Approve only if the complete goal and every acceptance criterion are achieved. Use replan for narrow in-scope additional work and escalate for a required user decision."
+      review_instruction="Approve only if the complete goal and every acceptance criterion are achieved, with independently assessed affected-test coverage from the complete delivery diff. Passing planned checks alone cannot justify approval with a concrete coverage gap. Use replan for narrow in-scope additional work and escalate for a required user decision."
       ;;
   esac
   if [ "$REVIEWER_ID" = clover ] && [ "$review_kind" != history ]; then
@@ -8164,9 +8165,17 @@ Julien's findings inform this review without determining Clover's independent ve
   fi
   if [ "${GUIDANCE_REVALIDATION:-0}" -eq 1 ]; then
     review_instruction="$review_instruction Shared .lemurs/instructions.md changed after the recorded approval. Reassess the entire delivered feature against the current instructions, preserving approved scope and completed tasks. Prior approval is historical evidence only. Escalate conflicting instructions, scope expansion, or required user decisions."
+  fi
+  if [ "$review_kind" = final ] || [ "${GUIDANCE_REVALIDATION:-0}" -eq 1 ]; then
+    review_start=$(delivery field "$mort_plan" start) || die "cannot read delivery review baseline"
+    git -C "$ROOT" cat-file -e "$review_start^{commit}" || die "cannot read delivery review baseline commit"
+    review_head=$(git -C "$ROOT" rev-parse --verify HEAD) || die "cannot read delivery review HEAD"
+    review_delivery_diff=$(git -C "$ROOT" diff --no-ext-diff --no-textconv "$review_start" --) || die "cannot read complete delivery review diff"
     review_evidence_block="$review_evidence_block
 --- Complete delivery diff against the pinned base ---
-$(git -C "$ROOT" diff --no-ext-diff "$(delivery field "$mort_plan" start)" HEAD)"
+Delivery-start SHA: $review_start
+Current HEAD: $review_head
+$review_delivery_diff"
   fi
   PROMPT="$PROMPT
 
