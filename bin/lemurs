@@ -124,7 +124,7 @@ terminal_text() {
 }
 
 format_lifecycle() {
-  local text="$*" role="" role_style="" prefix="" value="" style=""
+  local text="$*" role="" role_style="" prefix="" value="" style="" timestamp=""
   case "$text" in
     Mort\ *|mort:*) role=Mort; role_style=36 ;;
     Julien\ *|julien:*) role=Julien; role_style=34 ;;
@@ -136,10 +136,17 @@ format_lifecycle() {
     terminal_text "$STDOUT_COLOR" "$role_style" "$role"
     text=${text#"$role"}
   fi
+  if [[ "$text" =~ ^(\ session\ (started|finished)\ )(\[[0-9]{2}:[0-9]{2}:[0-9]{2}\])(:\ .*)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    timestamp=${BASH_REMATCH[3]}
+    text=${BASH_REMATCH[4]}
+    terminal_text "$STDOUT_COLOR" 90 "$timestamp"
+  fi
   case "$text" in
     'Plan: '*|'Task: '*|' attempt '*for\ task*) style=1 ;;
     ' outcome: '*|' review outcome: '*|' replan outcome: '*) prefix=${text%%: *}': ' ;;
     ' session finished: status '*) prefix=' session finished: status ' ;;
+    ': status '*) prefix=': status ' ;;
     'Run summary: '*) prefix='Run summary: ' ;;
     'Automatic commit: '*) prefix='Automatic commit: ' ;;
     'Colleague PR checks: '*) prefix='Colleague PR checks: ' ;;
@@ -1271,8 +1278,12 @@ run_event_emit() {
 }
 
 run_lifecycle() {
-  run_event_emit lifecycle "$*"
-  format_lifecycle "$*"
+  local text="$*"
+  if [[ "$text" =~ ^(Mort|Julien|Clover|Maurice)\ session\ (started|finished): ]]; then
+    text="${text%%:*} [$(date '+%H:%M:%S')]:${text#*:}"
+  fi
+  run_event_emit lifecycle "$text"
+  format_lifecycle "$text"
 }
 
 render_run_events() {

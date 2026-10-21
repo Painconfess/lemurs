@@ -30,7 +30,18 @@ messages = [
     'Waiting for CI (pending; 42s elapsed) on the exact colleague PR head: /plain/path',
     'Julien feedback: blocked appears in ordinary explanation',
 ]
+for role in ['Mort', 'Julien', 'Clover', 'Maurice']:
+    messages.extend([
+        f'{role} session started: claude (model: example, reasoning effort: medium)',
+        f'{role} session finished: status success, elapsed 2s, input 12 345',
+    ])
+stamped = [re.sub(r'^(Mort|Julien|Clover|Maurice) session (started|finished):',
+                  r'\1 session \2 [14:08:47]:', message) for message in messages]
 fixture = '''
+CLOCK=14:08:47
+date() {
+  if [ "$1" = '+%H:%M:%S' ]; then printf '%s\\n' "$CLOCK"; else command date "$@"; fi
+}
 RUN_EVENT_FILE="$TEST_EVENTS"
 while IFS= read -r message; do run_lifecycle "$message"; done <"$TEST_MESSAGES"
 run_event_emit transcript 'Mort outcome: blocked is provider narration'
@@ -95,6 +106,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert esc + '1mPlan: colors' in colored, repr(colored)
     for role, code in [('Mort', 36), ('Julien', 34), ('Clover', 35), ('Maurice', 1)]:
         assert f'{esc}{code}m{role}{esc}0m' in colored
+        for event in ['started', 'finished']:
+            assert f'{esc}{code}m{role}{esc}0m session {event} {esc}90m[14:08:47]{esc}0m: ' in colored
+    assert (root / 'events').read_text().splitlines()[:-1] == [
+        'lifecycle\t' + message for message in stamped]
     for value, code in [('done', 32), ('revise', 33), ('escalate', 31), ('blocked', 31), ('success', 32), ('completed', 32)]:
         assert f'{esc}{code}m{value}{esc}0m' in colored
     assert f'{esc}33mPrerequisite wait (no retry consumed){esc}0m: backend blocked: /plain/path' in colored
@@ -111,13 +126,14 @@ with tempfile.TemporaryDirectory() as tmp:
     for extra in [{'TERM': None}, {'TERM': ''}, {'TERM': 'dumb'}, {'NO_COLOR': '1'}]:
         out, err = run(extra=extra)
         assert esc not in out + err
-        assert out == '\n'.join(messages) + '\n'
+        assert out == '\n'.join(stamped) + '\n'
     out, err = run(False, True)
     assert esc not in out and esc in err
     out, err = run(True, False)
     assert esc in out and esc not in err
     out, err = run(False, False)
     assert esc not in out + err
+    assert out == '\n'.join(stamped) + '\n'
     preview = '# Team retrospective: example\n\n## What went well\nordinary done prose\n### example-A1 [done]\n### example-A2 [open]\n### example-A3 [dropped]'
     retro_body = '''
 for role in mort julien clover maurice; do
@@ -165,6 +181,7 @@ printf '/finish\\ny\\n' | "$LEMURS" retro --resume "$id"
         assert '\x1b' not in Path(os.environ['MOCK_LOG']).read_text()
     # Both the piped live renderer and redirected final snapshot retain styling.
     replay = fixture + '''
+CLOCK=23:59:59
 printf 'REPLAY\\n'
 render_run_events 1 <"$RUN_EVENT_FILE" | cat
 printf 'CAPTURE\\n'
@@ -182,6 +199,18 @@ follow_capture "$RUN_EVENT_FILE" "$$" 1
     assert streamed == captured == colored + 'Mort outcome: blocked is provider narration\n'
     out, _ = run(body=fixture + '\nrender_run_events 0 <"$RUN_EVENT_FILE"\n')
     assert out == colored * 2
+    out, _ = run(False, False, body=fixture + '''
+CLOCK=14:09:36
+run_lifecycle 'Julien session finished: status 0, elapsed 49s'
+''')
+    assert out.endswith('Julien session finished [14:09:36]: status 0, elapsed 49s\n')
+    assert 'Julien session started [14:08:47]:' in out
+    legacy = 'Julien session finished: status success, elapsed 2s'
+    out, _ = run(body='printf "lifecycle\\t%s\\n" "$TEST_LEGACY" | render_run_events 0',
+                 extra={'TEST_LEGACY': legacy})
+    assert re.sub(r'\x1b\[[0-9;]*m', '', out) == legacy + '\n'
+    assert f'{esc}32msuccess{esc}0m' in out
+    assert '[14:' not in out and esc + '90m' not in out
     out, err = run(body='die "failed /plain/path"', status=1)
     assert err == f'{esc}31mlemurs:{esc}0m failed /plain/path\n'
 print('Terminal colors, plain fallbacks, stored events, recovery waits, and replay passed')
