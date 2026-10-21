@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as temporary:
         peer.write_text('later legitimate edit')
         session('finish', second)
         rejected(lambda: audit('audit'), '.lemurs/plans/peer/plan.md')
-        evidence = d.load(root, d.RETRO_AUDIT)
+        evidence = d.load(root, d.retrospective_audit('selected'))
         assert evidence['violations'][0]['before'] != evidence['violations'][0]['after']
         audit('cleanup')
 
@@ -122,7 +122,14 @@ with tempfile.TemporaryDirectory() as temporary:
     session('finish', second)
     rejected(lambda: audit('audit'), 'abandoned planning session for peer')
     rejected(lambda: d.retrospective_planning(root, 'selected', 'cleanup', owner, second), 'identity changed')
-    assert (root / d.RETRO_AUDIT).exists()
+    assert (root / d.retrospective_audit('selected')).exists()
+    audit('cleanup')
+
+    # Preparing controller-owned selected artifacts must not erase peer violations.
+    audit('begin')
+    peer.write_text('unowned write during source preparation')
+    d.retrospective_planning(root, 'selected', 'ready', owner, token)
+    rejected(lambda: audit('audit'), '.lemurs/plans/peer/plan.md')
     audit('cleanup')
 
     # Older binaries have no ownership record: their changes get no exemption.
