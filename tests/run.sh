@@ -363,14 +363,21 @@ mutate_private_guidance() {
 
 mutate_private_guidance
 
+if [ -n "${MOCK_EXPECT_MEETING_SOURCE:-}" ] && { [[ "$prompt" == *'--- Living plan ---'* ]] || [[ "$prompt" == *'--- Julien prerequisite review ---'* ]]; }; then
+  [ "$(cat source-marker)" = "$MOCK_EXPECT_MEETING_SOURCE" ] || exit 97
+  [ "$(git symbolic-ref -q HEAD || true)" = "" ] || exit 97
+  printf 'SOURCE_VIEW=%s\n' "$PWD" >>"$MOCK_LOG"
+fi
+
 if [ -n "${MOCK_TDD:-}" ] && [[ "$prompt" != *'--- Living plan ---'* ]]; then
   TDD_PROMPT="$prompt" python3 -B "$MOCK_TDD_PROVIDER" "$@"
   exit $?
 fi
 
 if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT:-never}"* ]]; then
-  "$MOCK_MESSAGE_BIN" messages send "$MOCK_MESSAGE_PEER" "$MOCK_MESSAGE_PLAN" "$MOCK_MESSAGE_ROLE" \
-    --subject 'Scoped review finding' --body-file "$MOCK_MESSAGE_BODY" || exit 96
+  controller=$(printf '%s\n' "$prompt" | sed -n 's/^Repository root: //p' | tail -1)
+  (cd "${controller:-$PWD}" && "$MOCK_MESSAGE_BIN" messages send "$MOCK_MESSAGE_PEER" "$MOCK_MESSAGE_PLAN" "$MOCK_MESSAGE_ROLE" \
+    --subject 'Scoped review finding' --body-file "$MOCK_MESSAGE_BODY") || exit 96
 fi
 
 if [[ "$prompt" == *"--- Logical commit grouping adjustment ---"* ]]; then
@@ -869,7 +876,7 @@ EOF
       python3 - "$input_candidate" "$input_revision" "$MOCK_REVISION_INPUT" <<'PYINPUT'
 import hashlib, json, os, pathlib, sys
 candidate, revision, name = sys.argv[1:]
-p = pathlib.Path(name)
+p = pathlib.Path(candidate).parents[3] / name
 if os.environ.get('MOCK_INPUT_DURING') == '1':
     p.write_text('user supplied during meeting')
 pathlib.Path(candidate).write_text(json.dumps({'format': 1, 'revision': revision, 'files': [
@@ -3502,6 +3509,9 @@ test_maurice_activation_and_instruction_order() {
   mkdir -p src
   printf '%s\n' CHILD_AGENTS >src/AGENTS.md
   printf '%s\n' CHILD_CLAUDE >src/CLAUDE.md
+  git add AGENTS.md CLAUDE.md src && git commit -qm 'Pinned scoped instructions' || return 1
+  setup_delivery_remote || return 1
+  printf '%s\n' UNRELATED_ROOT_GUIDANCE >AGENTS.md
   cd src || return 1
   maurice_output=$(env HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new instructed) || return 1
   plan_file="$TEST_REPO/.lemurs/plans/instructed/plan.md"
@@ -3511,6 +3521,7 @@ test_maurice_activation_and_instruction_order() {
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (repository-root)" || return 1
   assert_contains "$MOCK_LOG" "Supplemental CLAUDE.md (src)" || return 1
   assert_contains "$MOCK_LOG" "Primary AGENTS.md (src)" || return 1
+  assert_not_contains "$MOCK_LOG" UNRELATED_ROOT_GUIDANCE || return 1
   grep -Fqx "VISIBLE=" "$MOCK_LOG" || fail "Maurice received a synthetic visible prompt" || return 1
   assert_contains "$MOCK_LOG" "--profile lemurs-interactive-" || return 1
   assert_contains "$MOCK_LOG" "validate-plan instructed" || return 1
@@ -6897,12 +6908,12 @@ test_retrospective_immutability_changes_and_locks() {
   cmp -s "$plan_before" "$plan_file" || fail "mutated completed plan was not restored" || return 1
   assert_file "$TEST_REPO/.lemurs/plans/locked-retro/retrospective.md" || return 1
 
-  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_MUTATE_FILE="$TEST_REPO/tracked.txt" \
+  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_MUTATE_FILE="tracked.txt" \
     "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1; then
     fail "unexpected tracked-worktree mutation was accepted"
     return 1
   fi
-  assert_contains "$TEST_REPO/tracked.txt" "unexpected retrospective source mutation" || return 1
+  assert_equals "$(cat "$TEST_REPO/tracked.txt")" baseline || return 1
 
   followup_dir="$TEST_REPO/.lemurs/plans/unapproved-followup"
   local diagnostic_output diagnostic_dir
@@ -6931,7 +6942,7 @@ test_retrospective_immutability_changes_and_locks() {
     MOCK_WAIT_ROLE=retrospective "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1 &
   retrospective_pid=$!
   wait_for_file "$ready" || return 1
-  assert_dir "$TEST_REPO/.lemurs/.lock" || return 1
+  assert_file "$TEST_REPO/.lemurs/.locks/plans/locked-retro/planning-audit.json" || return 1
   assert_dir "$TEST_REPO/.lemurs/.locks/plans/locked-retro" || return 1
   if HOME="$TEST_HOME" "$LEMURS" mort competing-active >/dev/null 2>&1; then
     fail "Mort ignored a retrospective repository lock"
@@ -6952,11 +6963,82 @@ test_retrospective_immutability_changes_and_locks() {
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1 && {
     fail "stale planning ownership received an exemption"; return 1;
   }
-  [ ! -d .lemurs/.lock ] || fail "reclaimed retrospective lock retained" || return 1
+  # Meetings do not reclaim an unrelated stale execution lock; execution owns recovery.
+  rm -f .lemurs/.lock/pid .lemurs/.lock/planning-audit.json
+  rmdir .lemurs/.lock || return 1
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new stale-peer >/dev/null || return 1
   [ ! -d .lemurs/.locks/plans/stale-peer ] || fail "stale planning metadata retained" || return 1
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice locked-retro --retro >/dev/null || return 1
 }
+
+test_concurrent_meeting_sources() (
+  local first="" second=""
+  new_repo independent-meetings
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  complete_plan first-retro && complete_plan second-retro || return 1
+  git switch master || return 1
+  printf 'starting source\n' >source-marker
+  git add source-marker && git commit -qm 'Source fixture' && git push -q origin master || return 1
+  write_active_plan xp "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
+  mkdir "$TEST_HOME/peer"
+  (cd "$TEST_HOME/peer" && git init -qb master && HOME="$TEST_HOME" "$LEMURS" init >/dev/null) || return 1
+  HOME="$TEST_HOME" "$LEMURS" config connect "$TEST_HOME/peer" --as peer --self-as main >/dev/null || return 1
+  python3 -B - "$PROJECT_DIR/lib" "$TEST_REPO" <<'PYSOURCE' || return 1
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import delivery as d
+root = Path(sys.argv[2]); plan = root / '.lemurs/plans/xp'
+d.start_delivery(root, plan)
+d.work_checkpoint(root, plan, 'begin')
+(root / 'source-marker').write_text('retained XP source\n')
+d.work_checkpoint(root, plan, 'finish')
+PYSOURCE
+  git stash push -u && git switch -c unrelated || return 1
+  printf 'unrelated staged source\n' >source-marker
+  git add source-marker || return 1
+  printf 'unrelated dirty source\n' >source-marker
+  cp .git/index "$TEST_HOME/index-before"
+  local release="$TEST_HOME/retro-release" second_release="$TEST_HOME/second-release"
+  trap ': >"$release"; : >"$second_release"; [ -z "$first" ] || wait "$first" 2>/dev/null; [ -z "$second" ] || wait "$second" 2>/dev/null' EXIT
+  HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_WAIT_ROLE=retrospective \
+    MOCK_READY_FILE="$TEST_HOME/first-ready" MOCK_RELEASE_FILE="$release" "$LEMURS" maurice first-retro --retro >"$TEST_HOME/first.log" 2>&1 &
+  first=$!
+  wait_for_file "$TEST_HOME/first-ready" || { cat "$TEST_HOME/first.log"; return 1; }
+  HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_WAIT_ROLE=retrospective \
+    MOCK_READY_FILE="$TEST_HOME/second-ready" MOCK_RELEASE_FILE="$second_release" "$LEMURS" maurice second-retro --retro >"$TEST_HOME/second.log" 2>&1 &
+  second=$!
+  wait_for_file "$TEST_HOME/second-ready" || { cat "$TEST_HOME/second.log"; return 1; }
+  if HOME="$TEST_HOME" "$LEMURS" mort xp >"$TEST_HOME/blocked.log" 2>&1; then fail 'Mort bypassed retrospective readers'; return 1; fi
+  assert_contains "$TEST_HOME/blocked.log" 'retrospective readers are active' || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_EXPECT_MEETING_SOURCE='retained XP source' \
+    "$LEMURS" maurice xp >"$TEST_HOME/revision.log" 2>&1 || { cat "$TEST_HOME/revision.log"; return 1; }
+  assert_contains "$TEST_HOME/revision.log" 'Revision approved: xp' || return 1
+  assert_equals "$(git branch --show-current)" unrelated || return 1
+  cmp .git/index "$TEST_HOME/index-before" || return 1
+  assert_equals "$(cat source-marker)" 'unrelated dirty source' || return 1
+  assert_contains "$MOCK_LOG" 'SOURCE_VIEW=' || return 1
+  : >"$release"
+  wait "$first" || { cat "$TEST_HOME/first.log"; return 1; }; first=""
+  if HOME="$TEST_HOME" "$LEMURS" mort xp >"$TEST_HOME/last-reader.log" 2>&1; then return 1; fi
+  assert_contains "$TEST_HOME/last-reader.log" 'retrospective readers are active' || return 1
+  : >"$second_release"
+  wait "$second" || { cat "$TEST_HOME/second.log"; return 1; }; second=""
+  [ ! -d .lemurs/.locks/plans/first-retro ] && [ ! -d .lemurs/.locks/plans/second-retro ] || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_EXPECT_MEETING_SOURCE='retained XP source' \
+    "$LEMURS" maurice xp >"$TEST_HOME/claude.log" 2>&1 || { cat "$TEST_HOME/claude.log"; return 1; }
+  assert_contains "$TEST_HOME/claude.log" 'Revision approved: xp' || return 1
+  cmp .git/index "$TEST_HOME/index-before" || return 1
+  git stash push -u || return 1
+  branch=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/xp/delivery.json"))["branches"]["work"])') || return 1
+  git switch "$branch" && git stash apply --index 'stash@{1}' || return 1
+  HOME="$TEST_HOME" "$LEMURS" mort xp --one-task >"$TEST_HOME/resumed.log" 2>&1 || { cat "$TEST_HOME/resumed.log"; return 1; }
+  assert_contains .lemurs/plans/xp/plan.md 'T001 [done]' || return 1
+  trap - EXIT
+)
 
 test_retrospective_planning_overlap() (
   local timing=$1 ending=$2 retro_pid="" peer_pid="" result=0
@@ -7804,21 +7886,17 @@ test_revision_inputs_recovery() (
       assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
       if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_EXIT=7 MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
       assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
-      mkdir .lemurs/.lock
-      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
-      rmdir .lemurs/.lock
-      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
-      printf 'unapproved\n' >extra
-      if HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup "$LEMURS" maurice recovery >/dev/null 2>&1; then return 1; fi
-      rm extra
-      assert_equals "$(cat "$plan/delivery.json")" "$baseline" || return 1
     fi
+    printf 'unapproved unrelated work\n' >extra
     output=$(HOME="$TEST_HOME" MOCK_ACTION=unblock MOCK_REVISION_INPUT=mockup \
       MOCK_INPUT_DURING="$([ "$scenario" = during ] && printf 1 || printf 0)" "$LEMURS" maurice recovery 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'Revision approved: recovery' || return 1
     assert_equals "$(git rev-parse HEAD)" "$first_head" || return 1
     assert_file unfinished.txt || return 1
     assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+    if HOME="$TEST_HOME" "$LEMURS" mort recovery >/dev/null 2>&1; then fail 'Mort accepted unrelated dirty work'; return 1; fi
+    assert_contains extra 'unapproved unrelated work' || return 1
+    rm extra
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" "$LEMURS" mort recovery 2>&1) || { fail "$output"; return 1; }
     assert_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
@@ -9491,6 +9569,8 @@ run_test "schema-5 feedback provenance and guidance publication recovery" python
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision continuation and merge boundary" test_delivery_revision
+run_test "concurrent meeting sources reach both providers and prerequisite review" test_concurrent_meeting_sources
+run_test "meeting sources isolate revisions completion and concurrent audits" python3 "$PROJECT_DIR/tests/meeting_sources.py"
 run_test "delivery revision dirty snapshots and approval guards" python3 "$PROJECT_DIR/tests/delivery_revisions.py"
 run_test "delivery revision stops execution children before checkpointing" test_delivery_revision_interrupt
 run_test "schema-5 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
@@ -9631,7 +9711,7 @@ run_test "retrospective planning overlaps a peer remaining open" test_retrospect
 run_test "retrospective planning overlaps provider failure" test_retrospective_planning_overlap during fail
 run_test "retrospective planning overlaps handled interruption" test_retrospective_planning_overlap during signal
 run_test "retrospective planning overlaps unrelated follow-up creation" test_retrospective_planning_overlap during followup
-run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
+run_test "retrospective restores plans, preserves unexpected changes, and holds reader and plan locks" test_retrospective_immutability_changes_and_locks
 run_test "Maurice follow-up selects completed parents with standard task sizing" test_maurice_followup_selection_and_prompt
 run_test "Maurice follow-up records siblings and causal children and resumes drafts" test_maurice_followup_lineage_activation_and_resumption
 run_test "Maurice follow-up validates retrospective evidence and protects origin metadata" test_maurice_followup_source_and_origin_protection

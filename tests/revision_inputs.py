@@ -69,13 +69,13 @@ with tempfile.TemporaryDirectory() as temporary:
         file = root / path
         old = file.read_bytes() if file.exists() else None
         file.write_text('unapproved')
-        rejected(lambda: d.revision_inputs(root, plan))
+        assert d.revision_inputs(root, plan) == evidence
         if old is None:
             file.unlink()
         else:
             file.write_bytes(old)
     (root / 'unfinished').unlink()
-    rejected(lambda: d.revision_inputs(root, plan))
+    assert d.revision_inputs(root, plan) == evidence
     (root / 'unfinished').write_text('retained Mort work')
     (root / 'mockup').unlink()
     (root / 'mockup').symlink_to(root / 'tracked')
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory() as temporary:
     rejected(lambda: d.revision_inputs(root, plan))
     d.git(root, 'reset', '-q', 'HEAD', '--', 'mockup')
     d.git(root, 'switch', '-qc', 'unexpected')
-    rejected(lambda: d.revision_inputs(root, plan))
+    assert d.revision_inputs(root, plan)['source']['branch'] == 'work'
     d.git(root, 'switch', '-q', 'work')
     d.git(root, 'commit', '--allow-empty', '-qm', 'unexpected')
     rejected(lambda: d.revision_inputs(root, plan))
@@ -119,7 +119,12 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.load(root, history / 'inputs.json') == evidence
     assert d.delivery_state(root, plan)[1]['format'] == 1
     assert (root / 'unfinished').read_text() == 'retained Mort work'
+    (root / 'mockup').write_bytes(b'conflicting destination')
+    rejected(lambda: d.start_delivery(root, plan))
+    assert (root / 'mockup').read_bytes() == b'conflicting destination'
+    (root / 'mockup').unlink()
     d.start_delivery(root, plan)
+    assert (root / 'mockup').read_bytes() == b'new prerequisite'
     rejected(lambda: d.revision_inputs_finish(root, plan, 'meeting'))
     rejected(lambda: d.revision_inputs_prepare(root, plan, 'meeting'))
     # A recorded controller commit may follow the content checkpoint.

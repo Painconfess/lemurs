@@ -102,7 +102,7 @@ Original requirement.
     d.store_delivery(root, plan, state)
     d.revision_begin(root, plan)
     (root / 'source').write_text('new concurrent edit\n')
-    rejected(lambda: d.revision_finish(root, plan, 'approve'), 'source changed')
+    d.revision_check(root, plan)  # Unrecorded checkout edits are not the selected source.
     assert (root / 'source').read_text() == 'new concurrent edit\n'
     d.revision_begin(root, plan)
     revised = original.replace('Original requirement.', 'Revised requirement.')
@@ -145,9 +145,13 @@ Original requirement.
     retained = d.revision_source(root)
     colleague = {'number': 2, 'headRefOid': head, 'url': 'colleague', 'state': 'OPEN', 'isDraft': True}
     d.gh_json = lambda root, state, *args: [colleague] if args[1] == 'list' else copy.deepcopy(remote[int(args[2])])
-    assert d.revision_resolve(root, plan) == plan.name
+    rejected(lambda: d.revision_resolve(root, plan), 'publication recovery requires branch activation')
+    assert d.revision_source(root) == retained
     recovered = d.delivery_state(root, plan)[1]
-    assert recovered['prs']['colleague'] == colleague and recovered['active_role'] == 'colleague'
+    assert recovered['prs']['colleague'] == colleague and recovered['active_role'] == 'work'
+    recovered['active_role'] = 'colleague'
+    recovered['pending'] = None
+    d.store_delivery(root, plan, recovered)
     assert recovered['pending'] is None
     assert d.revision_source(root)['content'] == retained['content']
     assert (root / '.git/index').read_bytes() == index
@@ -175,22 +179,24 @@ Original requirement.
     assert d.revision_resolve(root, plan) == plan.name
     assert d.git(root, 'rev-parse', 'HEAD') == current
     assert d.delivery_state(root, plan)[1]['publication_base'] == {'role': 'colleague', 'head': head, 'source_head': head}
-    # A meeting may inspect an unrecorded commit, but approval cannot adopt it.
+    # Unrecorded selected-branch commits are rejected before provider launch.
     (plan / 'plan.md').write_text(revised.replace('status: active', 'status: completed').replace('[pending]', '[done]'))
     continuation = root / '.lemurs/plans' / d.revision_resolve(root, plan)
     (root / 'unrecorded').write_text('external commit')
     d.git(root, 'add', 'unrecorded')
     d.git(root, 'commit', '-qm', 'unrecorded external work')
     unrecorded = d.git(root, 'rev-parse', 'HEAD')
+    rejected(lambda: d.revision_begin(root, continuation), 'unrecorded commits')
+    d.git(root, 'update-ref', 'refs/heads/work', current, unrecorded)
     d.revision_begin(root, continuation)
-    rejected(lambda: d.activate_delivery(root, continuation, continuation / 'plan.md'), 'unrecorded commits')
-    assert d.git(root, 'rev-parse', 'HEAD') == unrecorded
+    assert d.git(root, 'rev-parse', 'HEAD') == current
     d.revision_finish(root, continuation, 'abandon')
     # A push may reach GitHub before its response reaches the controller.
     d.git(root, 'branch', '-f', 'colleague', unrecorded)
     d.git(root, 'switch', 'colleague')
     (continuation / 'plan.md').write_text((continuation / 'plan.md').read_text().replace('status: draft', 'status: completed').replace('[pending]', '[done]'))
     lost = d.delivery_state(root, plan)[1]
+    lost['prs'] = {'colleague': colleague}
     lost.update(active_role='colleague', accepted={'plan': continuation.name, 'head': unrecorded},
                 pending={'operation': 'push', 'branch': 'colleague', 'head': unrecorded},
                 rounds=[{'plan': continuation.name, 'status': 'active', 'feedback': [], 'role': 'colleague'}])

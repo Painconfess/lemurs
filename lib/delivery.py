@@ -46,7 +46,18 @@ def save(root, path, value):
     atomic(root, path, (canonical(value) + "\n").encode())
 
 
-RETRO_AUDIT = '.lemurs/.lock/planning-audit.json'
+def retrospective_audit(name):
+    return f'.lemurs/.locks/plans/{name}/planning-audit.json'
+
+
+def retrospective_readers(root):
+    for path in safe(root, '.lemurs/.locks/plans').glob('*/planning-audit.json'):
+        audit = planning_audit_load(root, path)
+        try:
+            os.kill(audit['pid'], 0)
+        except ProcessLookupError:
+            continue
+        yield path, audit
 
 
 def planning_identity(root, name):
@@ -85,13 +96,15 @@ def planning_tree(root, name, excluded=()):
     return result
 
 
-def planning_audit_load(root):
-    value = load(root, RETRO_AUDIT)
-    require(isinstance(value.get('selected'), str) and
+def planning_audit_load(root, path):
+    value = load(root, path)
+    require(value.get('selected') == Path(path).parent.name and
+            type(value.get('pid')) is int and value['pid'] > 0 and
+            isinstance(value.get('token'), str) and re.fullmatch(r'[0-9a-f]{32}', value['token']) and
             all(isinstance(value.get(k), dict) for k in ('baseline', 'owners')) and
             all(isinstance(value.get(k), list) for k in ('errors', 'excluded', 'sessions')),
             'malformed retrospective planning audit; retain the report and reopen')
-    require(read(root, '.lemurs/.lock/pid').decode().strip() == str(value['pid']),
+    require(read(root, Path(path).parent / 'pid').decode().strip() == str(value['pid']),
             'retrospective audit owner mismatch')
     return value
 
@@ -106,7 +119,6 @@ def planning_session(root, name, operation, owner, token):
     directory = safe(root, f'.lemurs/.locks/plans/{name}')
     path = directory / 'planning-session.json'
     identity = {'format': FORMAT, 'pid': int(owner), 'token': token}
-    audit = planning_audit_load(root) if safe(root, RETRO_AUDIT).exists() else None
     if operation == 'start' and path.exists():
         require(planning_identity(root, name) == identity, f'planning session changed: {name}')
         return
@@ -114,24 +126,25 @@ def planning_session(root, name, operation, owner, token):
         require(planning_identity(root, name) == identity, f'planning session changed: {name}')
     else:
         require(read(root, directory / 'pid').decode().strip() == owner, 'planning lock is not owned')
-    if audit and name != audit['selected']:
-        current = planning_tree(root, name)
-        previous = audit['owners'].get(name)
-        if operation == 'start':
-            if previous:
-                audit['errors'].append(f'abandoned planning session for {name}: {previous}')
-            changes = planning_changes(audit['baseline'].get(name, {}), current)
-            audit['errors'].extend(changes)
-            if changes:
-                audit.setdefault('violations', []).append({'plan': name, 'before': audit['baseline'].get(name, {}), 'after': current})
-            audit['owners'][name] = identity
-            audit['sessions'].append({'plan': name, **identity})
-        elif previous == identity:
-            audit['baseline'][name] = current
-            del audit['owners'][name]
-        else:
-            audit['errors'].append(f'unregistered planning completion for {name}: {identity}')
-        save(root, RETRO_AUDIT, audit)
+    for audit_path, audit in retrospective_readers(root):
+        if name != audit['selected']:
+            current = planning_tree(root, name)
+            previous = audit['owners'].get(name)
+            if operation == 'start':
+                if previous:
+                    audit['errors'].append(f'abandoned planning session for {name}: {previous}')
+                changes = planning_changes(audit['baseline'].get(name, {}), current)
+                audit['errors'].extend(changes)
+                if changes:
+                    audit.setdefault('violations', []).append({'plan': name, 'before': audit['baseline'].get(name, {}), 'after': current})
+                audit['owners'][name] = identity
+                audit['sessions'].append({'plan': name, **identity})
+            elif previous == identity:
+                audit['baseline'][name] = current
+                del audit['owners'][name]
+            else:
+                audit['errors'].append(f'unregistered planning completion for {name}: {identity}')
+            save(root, audit_path, audit)
     if operation == 'start':
         save(root, path, identity)
     else:
@@ -141,10 +154,11 @@ def planning_session(root, name, operation, owner, token):
 def retrospective_planning(root, name, operation, owner, token, *excluded):
     require(read(root, '.lemurs/.knowledge.lock/pid').decode().strip() == owner,
             'retrospective audit requires publication lock')
-    require(read(root, '.lemurs/.lock/pid').decode().strip() == owner,
-            'retrospective audit requires execution lock')
+    audit_path = retrospective_audit(name)
+    require(read(root, f'.lemurs/.locks/plans/{name}/pid').decode().strip() == owner,
+            'retrospective audit requires plan ownership')
     if operation == 'begin':
-        require(not safe(root, RETRO_AUDIT).exists(), 'retrospective audit already exists')
+        require(not safe(root, audit_path).exists(), 'retrospective audit already exists')
         audit = {'format': FORMAT, 'pid': int(owner), 'token': token, 'selected': name,
                  'baseline': {}, 'owners': {}, 'sessions': [], 'errors': [],
                  'excluded': [str(safe(root, p).relative_to(root)) for p in excluded if p]}
@@ -161,13 +175,18 @@ def retrospective_planning(root, name, operation, owner, token, *excluded):
         for plan in sorted(safe(root, '.lemurs/plans').iterdir()):
             if plan.name not in audit['owners']:
                 audit['baseline'][plan.name] = planning_tree(root, plan.name, audit['excluded'])
-        save(root, RETRO_AUDIT, audit)
+        save(root, audit_path, audit)
         return
-    audit = planning_audit_load(root)
+    audit = planning_audit_load(root, audit_path)
     require(audit['pid'] == int(owner) and audit['token'] == token and audit['selected'] == name,
             'retrospective audit identity changed; retained for recovery')
+    if operation == 'ready':
+        audit['excluded'] = [str(safe(root, p).relative_to(root)) for p in excluded if p]
+        audit['baseline'][name] = planning_tree(root, name, audit['excluded'])
+        save(root, audit_path, audit)
+        return
     if operation == 'cleanup':
-        safe(root, RETRO_AUDIT).unlink()
+        safe(root, audit_path).unlink()
         return
     current = {}
     errors = list(audit['errors'])
@@ -183,7 +202,7 @@ def retrospective_planning(root, name, operation, owner, token, *excluded):
         errors.extend(planning_changes(audit['baseline'].get(peer, {}), current[peer]))
     audit['after'] = current
     audit['errors'] = errors
-    save(root, RETRO_AUDIT, audit)
+    save(root, audit_path, audit)
     require(not errors, 'Unexpected plan-data changes detected:\n' + '\n'.join(errors))
 
 
@@ -248,7 +267,7 @@ def worktree_path(root, path, plan=None, create=False, missing=False):
         relative = str(path.relative_to(base)) if path.is_relative_to(base) else ''
     parts = Path(relative).parts
     require(len(parts) == 2 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', parts[0]) and
-            re.fullmatch(r'(red|draft|colleague)-[a-f0-9]{32}', parts[1]), f'invalid retained worktree: {path}')
+            re.fullmatch(r'(red|draft|colleague|meeting)-[a-f0-9]{32}', parts[1]), f'invalid retained worktree: {path}')
     require(plan is None or parts[0] == plan.name, 'worktree is outside its retained plan')
     safe(base, path)
     if create:
@@ -602,6 +621,12 @@ def source_tree(root):
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
         run(root, 'git', 'read-tree', 'HEAD', env=env)
         run(root, 'git', 'add', '-A', env=env)
+        # Preserve explicitly staged ignored additions without including unrelated ignored files.
+        tracked = [p for p in run(root, 'git', 'ls-files', '-z', '--cached').split(b'\0')
+                   if p and os.path.lexists(root / os.fsdecode(p))]
+        if tracked:
+            run(root, 'git', 'add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul',
+                input=b'\0'.join(tracked) + b'\0', env=dict(env, GIT_LITERAL_PATHSPECS='1'))
         return run(root, 'git', 'write-tree', env=env).decode().strip()
 
 
@@ -915,24 +940,13 @@ def revision_resolve(root, plan):
             store_delivery(root, parent, state)
     role = 'colleague' if 'colleague' in state['prs'] else 'draft'
     if role in state['prs'] and state.get('active_role', 'work') != role:
-        before = revision_source(root)
         head = state['prs'][role]['headRefOid']
-        if before['head'] == state['accepted']['head'] and git(root, 'rev-parse', head + '^{tree}') == state['accepted']['tree']:
-            git(root, 'switch', '--no-guess', '--no-overwrite-ignore', state['branches'][role])
-            after = revision_source(root)
-            require(after['head'] == head and all(after[k] == before[k] for k in ('content', 'index')),
-                    'source changed during publication recovery')
-            if state.get('working', {}).get('head') == before['head']:
-                state['working']['head'] = head
-                state['working']['refs'] = git(root, 'show-ref')
-            state['accepted']['head'] = head
-            state['active_role'] = role
-            state['pending'] = None
-        else:
-            preparations = state.get('preparations', []) + ([state['preparation']] if state.get('preparation') else [])
-            prepared = next((p for p in reversed(preparations) if p['role'] == role and p['head'] == head), None)
-            require(prepared, 'published branch baseline is missing; retained work was preserved')
-            state['publication_base'] = {'role': role, 'head': head, 'source_head': prepared['source_head']}
+        require(git(root, 'rev-parse', head + '^{tree}') != state['accepted']['tree'],
+                'publication recovery requires branch activation; candidate retained; resume Mort on the recorded delivery before reopening Maurice')
+        preparations = state.get('preparations', []) + ([state['preparation']] if state.get('preparation') else [])
+        prepared = next((p for p in reversed(preparations) if p['role'] == role and p['head'] == head), None)
+        require(prepared, 'published branch baseline is missing; retained work was preserved')
+        state['publication_base'] = {'role': role, 'head': head, 'source_head': prepared['source_head']}
         store_delivery(root, parent, state)
     session_path = safe(root, parent / 'revision-session.json')
     if session_path.exists() and state['rounds']:
@@ -989,23 +1003,136 @@ def revision_source(root):
             'index': digest(run(root, 'git', 'diff', '--cached', '--binary'))}
 
 
+def capture_source(root, plan):
+    before = revision_source(root)
+    tree = source_tree(root)
+    index_tree = git(root, 'write-tree')
+    require(before == revision_source(root), 'source changed during checkpoint capture')
+    return {**before, 'execution': plan.name, 'tree': tree, 'index_tree': index_tree,
+            'patch': tdd_blob(root, plan, tdd_patch(root, before['head'], tree)),
+            'index_patch': tdd_blob(root, plan, tdd_patch(root, before['head'], index_tree))}
+
+
+def committed_content(root, head):
+    entries = []
+    for item in run(root, 'git', 'ls-tree', '-rz', head).split(b'\0'):
+        if not item:
+            continue
+        metadata, name = item.split(b'\t', 1)
+        mode, kind, oid = metadata.decode().split()
+        require(kind == 'blob', 'source snapshots do not support submodule contents')
+        entries.append([os.fsdecode(name), {'120000': 'link', '100755': 'executable'}.get(mode, 'file'),
+                        digest(run(root, 'git', 'cat-file', 'blob', oid))])
+    return digest(canonical(sorted(entries, key=lambda entry: os.fsencode(entry[0]))).encode())
+
+
+def restore_source_trees(root, source):
+    for tree, patch in (('tree', 'patch'), ('index_tree', 'index_patch')):
+        if patch not in source:
+            continue
+        data = tdd_read(root, source[patch], limit=None)
+        if subprocess.run(['git', 'cat-file', '-e', source[tree]], cwd=root, capture_output=True).returncode == 0:
+            continue
+        with tempfile.TemporaryDirectory(dir=git(root, 'rev-parse', '--absolute-git-dir')) as directory:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
+            run(root, 'git', 'read-tree', source['head'], env=env)
+            if data:
+                run(root, 'git', 'apply', '--cached', '--binary', '-', input=data, env=env)
+            require(run(root, 'git', 'write-tree', env=env).decode().strip() == source[tree],
+                    'retained source patch does not reconstruct its recorded tree')
+
+
+def selected_source(root, plan):
+    parent, state = delivery_state(root, plan)
+    head = state['start']
+    branch = None
+    if state.get('started'):
+        branch = state['branches'][state.get('active_role', 'work')]
+        head = (state.get('accepted') or {}).get('head', head)
+        if state['commits'] and state.get('active_role', 'work') == 'work':
+            head = state['commits'][-1]['head']
+        if state.get('rounds') and state['rounds'][-1]['status'] == 'active':
+            head = state.get('correction_head', head)
+        require(git(root, 'rev-parse', 'refs/heads/' + branch) == head,
+                'selected delivery branch changed; unrecorded commits require execution recovery')
+    source = {'head': head, 'tree': git(root, 'rev-parse', head + '^{tree}'), 'branch': branch,
+              'delivery': parent.name, 'execution': plan.name}
+    working = state.get('working', {})
+    if state.get('started') and working.get('head') == head:
+        retained = working.get('source')
+        require(retained is not None or working.get('content') == committed_content(root, head),
+                'missing reconstructable partial-work evidence; preserve the candidate and resume Mort on its recorded branch')
+        if retained:
+            require(retained['head'] == head, 'retained source checkpoint changed')
+            restore_source_trees(root, retained)
+            source.update({k: retained[k] for k in ('tree', 'index_tree', 'patch', 'index_patch')})
+    return source
+
+
+def completion_source(root, plan):
+    path = plan / 'history/completion-source.json'
+    if path.exists():
+        source = load(root, path)['source']
+        restore_source_trees(root, source)
+        return source
+    text = read(root, plan / 'history/completion.md').decode()
+    head = re.search(r'^- Git HEAD: `([0-9a-f]{40,64})`$', text, re.M)
+    require(head and '- Worktree: `clean`' in text,
+            'completion source evidence is unavailable; preserve the report and recover the completion checkpoint')
+    return {'head': head[1], 'tree': git(root, 'rev-parse', head[1] + '^{tree}'), 'execution': plan.name}
+
+
+def meeting_source(root, plan, operation, kind='planning'):
+    path = plan / 'meeting-source.json'
+    if operation == 'begin':
+        source = completion_source(root, plan) if kind == 'retrospective' else selected_source(root, plan)
+        directory = new_worktree(root, plan, 'meeting')
+        git(root, '-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', str(directory), source['head'])
+        if source.get('patch'):
+            patch = tdd_read(root, source['patch'], limit=None)
+            if patch:
+                run(directory, 'git', 'apply', '--binary', '-', input=patch)
+            patch = tdd_read(root, source['index_patch'], limit=None)
+            if patch:
+                run(directory, 'git', 'apply', '--cached', '--binary', '-', input=patch)
+        require(source_tree(directory) == source['tree'], 'reconstructed source tree differs from checkpoint')
+        value = {'format': FORMAT, 'kind': kind, 'source': source, 'path': str(directory),
+                 'owner': worktree_owner(root, directory), 'expected': revision_source(directory)}
+        save(root, path, value)
+        save(root, plan / 'history' / (directory.name + '.json'), value)
+        config = safe(root, '.lemurs/config')
+        if config.exists() and re.search(r'^worktree_setup=(?!none$).+', config.read_text(), re.M):
+            print('Meeting source inspection is available; worktree_setup is deferred to exclusive execution because it may access the controller checkout.', file=sys.stderr)
+        return str(directory)
+    value = load(root, path)
+    directory = worktree_path(root, value['path'], plan)
+    require(worktree_owner(root, directory) == value['owner'] and revision_source(directory) == value['expected'],
+            'meeting source view changed; retained for diagnosis: ' + str(directory))
+    source = completion_source(root, plan) if value['kind'] == 'retrospective' else selected_source(root, plan)
+    require(source == value['source'], 'selected meeting source changed; reopen Maurice for renewed review')
+    if operation == 'finish':
+        # Only an audited, controller-owned view may discard its reconstructed patch.
+        git(root, 'worktree', 'remove', '--force', str(directory))
+        path.unlink()
+    return str(directory)
+
+
 def revision_begin(root, plan):
-    """Freeze current code without staging it or accepting unexplained changes."""
+    """Freeze the recorded delivery checkpoint without touching the caller checkout."""
     parent, state = delivery_open(root, plan, revision=True)
     path = parent / 'revision-session.json'
     previous = load(root, path) if path.exists() else None
     require(not previous or previous['plan'] == plan.name, 'another delivery revision is pending')
-    source = revision_source(root)
+    source = selected_source(root, plan)
     started = state.get('started', False)
-    tree = source_tree(root) if started else git(root, 'rev-parse', state['start'] + '^{tree}')
-    require(not started or source == revision_source(root), 'source changed during revision capture; reopen Maurice')
+    tree = source['tree']
     directory = parent / 'history' / ('delivery-revision-' + uuid.uuid4().hex)
     decision = safe(root, plan / 'revision-decision.txt')
     if decision.exists():
         atomic(root, directory / 'previous-decision.txt', read(root, decision), immutable=True)
         decision.unlink()
     atomic(root, directory / 'source.patch', run(root, 'git', 'diff', '--binary', state['start'], tree), immutable=True, limit=None)
-    atomic(root, directory / 'index.patch', run(root, 'git', 'diff', '--cached', '--binary') if started else b'', immutable=True, limit=None)
+    atomic(root, directory / 'index.patch', tdd_read(root, source['index_patch'], limit=None) if source.get('index_patch') else b'', immutable=True, limit=None)
     atomic(root, directory / 'contract.md', current_contract(root, parent), immutable=True)
     if previous:
         baseline = previous['baseline']
@@ -1036,7 +1163,7 @@ def revision_begin(root, plan):
 def revision_check(root, plan, *, applied=False):
     parent, state = delivery_open(root, plan, revision=True)
     value = load(root, parent / 'revision-session.json')
-    require(value['plan'] == plan.name and (not state.get('started') or value['source'] == revision_source(root)),
+    require(value['plan'] == plan.name and value['source'] == selected_source(root, plan),
             'revision source changed; reopen Maurice and obtain fresh approval')
     require((applied and parent == plan and not state.get('contract')) or value['contract_hash'] == digest(current_contract(root, parent)),
             'revision contract changed; renewed approval required')
@@ -1178,10 +1305,7 @@ def activate_delivery(root, plan, candidate):
             expected = (prior.get('accepted') or {}).get('head') or (prior['commits'][-1]['head'] if prior['commits'] else prior['start'])
             if prior['rounds'] and prior['rounds'][-1]['plan'] == baseline['plan'] and prior['rounds'][-1]['status'] == 'active':
                 expected = prior.get('correction_head', expected)
-            if ((prior.get('pending') or {}).get('operation') == 'correction-compact' and
-                    git(root, 'rev-parse', 'HEAD') == prior['preparation']['head']):
-                expected = prior['preparation']['head']
-            require(git(root, 'rev-parse', 'HEAD') == expected, 'unexplained committed source changes; revision cannot authorize unrecorded commits')
+            require(selected_source(root, plan)['head'] == expected, 'unexplained committed source changes; revision cannot authorize unrecorded commits')
             state['rounds'][-1]['revision'] = True
             state['correction_head'] = expected
         if state['rounds'][-1].get('revision'):
@@ -1316,6 +1440,7 @@ def start_delivery(root, plan):
         if inflight.get('role') == 'mort':
             work_checkpoint(root, plan, 'finish')
             _, state = delivery_state(root, plan)
+        state = apply_revision_inputs(root, parent, state)
         retained = state.get('working', {})
         expected = state.get('correction_head', state['accepted']['head']) if parent != plan else (state['commits'][-1]['head'] if state['commits'] else state['start'])
         head = git(root, 'rev-parse', 'HEAD')
@@ -1342,16 +1467,13 @@ def revision_inputs(root, plan, revision=None, *, applied=False):
             'revision inputs require a started implementation delivery')
     require(re.search(r'^lemurs: 5$', read(root, plan / 'plan.md').decode(), re.M), 'revision inputs require schema 5')
     expected = state['commits'][-1]['head'] if state['commits'] else state['start']
-    retained = state.get('working', {})
-    require(git(root, 'branch', '--show-current') == state['branches']['work'], 'revision inputs require the delivery work branch')
-    require(git(root, 'rev-parse', 'HEAD') == expected, 'revision inputs require the recorded checkpoint HEAD')
+    source = selected_source(root, plan)
+    require(source['head'] == expected, 'revision inputs require the recorded checkpoint HEAD')
     pending = state.get('pending')
     require(not pending or pending.get('operation') == 'revision-inputs', 'delivery operation is pending')
     entries = candidate.get('files')
     require(isinstance(entries, list) and entries, 'revision inputs require explicitly selected files')
     untracked = {os.fsdecode(p) for p in run(root, 'git', 'ls-files', '-z', '--others', '--exclude-standard').split(b'\0') if p}
-    contents = source_content(root)
-    inventory = {entry[0]: entry[1:] for entry in contents}
     selected = set()
     for entry in entries:
         require(isinstance(entry, dict), 'invalid revision input entry')
@@ -1361,31 +1483,25 @@ def revision_inputs(root, plan, revision=None, *, applied=False):
         file = safe(root, path)
         require(file.is_file() and path in untracked and not path.startswith(('.git/', '.lemurs/')),
                 'revision inputs must be new non-ignored untracked regular files')
-        require(inventory.get(path) == [entry.get('mode'), entry.get('sha256')], 'revision input contents or mode changed')
+        require(('executable' if file.stat().st_mode & 0o111 else 'file') == entry.get('mode') and
+                digest(file.read_bytes()) == entry.get('sha256'), 'revision input contents or mode changed')
+        require(all(not git(root, 'ls-tree', tree, '--', path) for tree in
+                    {source['head'], source['tree'], source.get('index_tree', source['head'])}),
+                'revision input conflicts with selected delivery source')
         selected.add(path)
-    old = digest(canonical([entry for entry in contents if entry[0] not in selected]).encode())
-    require(old == retained.get('content'), 'unexplained source changes beyond selected revision inputs')
     return {'format': FORMAT, 'revision': identity, 'files': entries, 'head': expected,
-            'old_content': old, 'new_content': digest(canonical(contents).encode())}
+            'source': source}
 
 
 def revision_inputs_prepare(root, plan, revision):
     evidence = revision_inputs(root, plan, revision)
     parent, state = delivery_state(root, plan)
-    session_path = safe(root, parent / 'revision-session.json')
-    if session_path.exists():
-        session = load(root, session_path)
-        source = revision_source(root)
-        if session['source'] != source:
-            paths = {entry['path'] for entry in evidence['files']}
-            retained = [entry for entry in source_content(root) if entry[0] not in paths]
-            require(all(source[key] == session['source'][key] for key in ('head', 'branch', 'index')) and
-                    digest(canonical(retained).encode()) == session['source']['content'],
-                    'source changed beyond approved revision inputs')
-            session['source'] = source
-            save(root, session_path, session)
+    # shortcut: one queued input approval; use a journal if multiple approvals before execution are needed.
+    require(not state.get('approved_inputs'), 'previous approved inputs await Mort; resume execution before approving more additions')
     history = plan / 'history/revisions' / revision
     atomic(root, history / 'inputs.json', (canonical(evidence) + '\n').encode(), immutable=True)
+    for entry in evidence['files']:
+        atomic(root, history / 'inputs' / entry['path'], read(root, entry['path'], limit=None), immutable=True, limit=None)
     state['pending'] = {'operation': 'revision-inputs', 'revision': revision}
     store_delivery(root, parent, state)
 
@@ -1401,9 +1517,44 @@ def revision_inputs_finish(root, plan, revision):
     require(revision_inputs(root, plan, revision, applied=True) == frozen,
             'source changed during revision application; fresh approval required')
     approval_invalidate(root, plan)
-    state['working'].update(head=frozen['head'], refs=git(root, 'show-ref'), content=frozen['new_content'])
+    state['approved_inputs'] = {'history': str(history), 'evidence': frozen}
     state['pending'] = None
     store_delivery(root, parent, state)
+
+
+def apply_revision_inputs(root, parent, state):
+    approved = state.get('approved_inputs')
+    if not approved:
+        return state
+    evidence = approved['evidence']
+    require(git(root, 'rev-parse', 'HEAD') == evidence['head'], 'approved input checkpoint changed')
+    selected = {entry['path'] for entry in evidence['files']}
+    contents = [entry for entry in source_content(root) if entry[0] not in selected]
+    require(digest(canonical(contents).encode()) == state['working']['content'],
+            'unexplained source changes beyond approved revision inputs')
+    retained = []
+    for entry in evidence['files']:
+        destination = safe(root, entry['path'])
+        require(all(not ancestor.exists() or ancestor.is_dir() for ancestor in destination.parents if ancestor.is_relative_to(root)),
+                'conflicting approved input parent: ' + entry['path'])
+        data = read(root, Path(approved['history']) / 'inputs' / entry['path'], limit=None)
+        require(digest(data) == entry['sha256'], 'approved input evidence changed')
+        require(not git(root, 'ls-files', '--', entry['path']), 'approved input destination is tracked')
+        require(not destination.exists() or (destination.is_file() and destination.read_bytes() == data and
+                bool(destination.stat().st_mode & 0o111) == (entry['mode'] == 'executable')),
+                'conflicting approved input destination: ' + entry['path'])
+        retained.append((destination, data, entry['mode']))
+    for destination, data, mode in retained:
+        if not destination.exists():
+            atomic(root, destination, data, immutable=True, limit=None)
+            destination.chmod(0o755 if mode == 'executable' else 0o644)
+    state['working']['head'] = git(root, 'rev-parse', 'HEAD')
+    state['working']['refs'] = git(root, 'show-ref')
+    state['working']['source'] = capture_source(root, parent)
+    state['working']['content'] = state['working']['source']['content']
+    state.pop('approved_inputs')
+    store_delivery(root, parent, state)
+    return state
 
 
 def work_checkpoint(root, plan, phase):
@@ -1414,7 +1565,8 @@ def work_checkpoint(root, plan, phase):
     else:
         require(state['working']['head'] == head and state['working']['refs'] == refs,
                 'Mort changed Git history or refs; controller-only commits are required')
-        state['working']['content'] = digest(canonical(source_content(root)).encode())
+        state['working']['source'] = capture_source(root, parent)
+        state['working']['content'] = state['working']['source']['content']
     store_delivery(root, parent, state)
 
 
@@ -1439,6 +1591,8 @@ def task_commit(root, plan, task, approval):
     state['commits'][-1]['corrections'] = [key for key, record in tdd_state(root, plan)['tasks'].items() if record.get('deferred') == task]
     if parent != plan:
         state['correction_head'] = head
+    state['working'] = {'head': head, 'refs': git(root, 'show-ref'), 'source': capture_source(root, parent)}
+    state['working']['content'] = state['working']['source']['content']
     store_delivery(root, parent, state)
     tdd_complete(root, plan, task, approval, head)
 
@@ -2012,6 +2166,8 @@ def activate_published_branch(root, plan, role):
     git(root, 'switch', state['branches'][role])
     require(git(root, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'published source mismatch')
     state['accepted']['head'] = prep['head']
+    state['working'] = {'head': prep['head'], 'refs': git(root, 'show-ref'), 'source': capture_source(root, parent)}
+    state['working']['content'] = state['working']['source']['content']
     state['active_role'] = role
     state.setdefault('preparations', []).append(prep)
     state['preparation'] = None
@@ -2494,6 +2650,8 @@ def compact_correction(root, plan, role):
         require(state['accepted']['head'] == head or (state.get('pending') or {}).get('operation') == 'correction-compact', 'unrecorded correction history change')
     state['accepted']['head'] = head
     state['correction_head'] = head
+    state['working'] = {'head': head, 'refs': git(root, 'show-ref'), 'source': capture_source(root, parent)}
+    state['working']['content'] = state['working']['source']['content']
     state['pending'] = None
     assert_accepted(root, state)
     store_delivery(root, parent, state)
@@ -2683,8 +2841,19 @@ def guidance_session_audit(root, directory, expected):
 
 
 def instruction_proposal_publish(root, directory, expected, owner):
-    require(read(root, '.lemurs/.lock/pid', limit=None).decode().strip() == owner and
-            read(root, '.lemurs/.knowledge.lock/pid', limit=None).decode().strip() == owner, 'instruction proposal requires idle execution and publication locks')
+    require(read(root, '.lemurs/.knowledge.lock/pid', limit=None).decode().strip() == owner,
+            'instruction proposal requires publication lock')
+    execution = safe(root, '.lemurs/.lock/pid')
+    if safe(root, '.lemurs/.lock').exists():
+        pid = read(root, execution).decode().strip()
+        require(pid.isdigit(), 'invalid execution owner')
+        if pid != owner:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise Invalid('instruction proposal requires idle execution')
     directory = safe(root, directory)
     guidance_session_audit(root, directory, expected)
     before, after = read(root, directory / 'instructions.md', limit=None), read(root, directory / 'candidate.md', limit=None)
@@ -2944,6 +3113,17 @@ def main():
         planning_session(root, name, *args)
     elif command == 'retrospective-planning':
         retrospective_planning(root, name, *args)
+    elif command == 'execution-readers':
+        require(not list(retrospective_readers(root)), 'retrospective readers are active; retry execution after they finish')
+    elif command == 'meeting-source':
+        print(meeting_source(root, plan, *args))
+    elif command == 'completion-drift':
+        _, state = delivery_state(root, plan)
+        branch = state['branches'][state.get('active_role', 'work')]
+        print(f"Recorded delivery branch: {branch}\nCurrent branch commit: {git(root, 'rev-parse', 'refs/heads/' + branch)}")
+    elif command == 'completion-source':
+        atomic(root, plan / 'history/completion-source.json',
+               (canonical({'format': FORMAT, 'source': capture_source(root, plan)}) + '\n').encode(), immutable=True)
     elif command == 'worktrees-ready':
         worktrees_ready(root)
     elif command == 'worktree-path':
