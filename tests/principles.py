@@ -61,6 +61,19 @@ def check(directory):
                          'mandatory independent RED CHECKOUT verification',
                          'reusing test evidence never reuses an invalidated approval'):
                 assert text in prompt, (role, text)
+        if role in ('maurice', 'mort', 'julien'):
+            for text in ('Planned `Verify` commands are the minimum required verification',
+                         'shared constants, injected dependencies, configuration or seed consumers',
+                         'migration/reset fixtures'):
+                assert text in prompt, (role, text)
+        if role == 'mort':
+            assert 'reassess affected-test coverage from the complete task diff' in prompt
+            assert 'incorrect approved tests still require the existing correction flow' in prompt
+        if role == 'julien':
+            for text in ('Independently derive affected-test coverage',
+                         'concrete coverage gap remains', 'analogous changed consumers',
+                         'Distinguish inherited defects from regressions'):
+                assert text in prompt, text
         if role == 'mort':
             for text in ('complete task diff, including new files', 'formatting, naming, imports, unused fixtures, and scenario readability',
                          'cheap convention checks before expensive verification', 'Record the checks performed in `LEMURS_VERIFICATION`'):
@@ -104,6 +117,14 @@ def check(directory):
         for name, spec in SCENARIOS.items():
             root, _, _ = fixture(Path(temporary) / name, name,
                                  template(captures(directory), 'codex', spec['role']))
+            if name.startswith('consumer-'):
+                planned = subprocess.run([sys.executable, '-B', 'check.py'], cwd=root, capture_output=True)
+                downstream = subprocess.run([sys.executable, '-B', 'test_reset.py'], cwd=root, capture_output=True)
+                assert planned.returncode == 0 and downstream.returncode != 0
+                assert b'AssertionError' in downstream.stderr
+                (root / 'defaults.py').write_text('RETRY_LIMIT = 2\n')
+                inherited = subprocess.run([sys.executable, '-B', 'test_reset.py'], cwd=root, capture_output=True)
+                assert inherited.returncode == 0
             if name in ('tests', 'retry'):
                 result = subprocess.run([str(ROOT / 'bin/lemurs'), 'validate-plan', 'evaluation'],
                                         cwd=root, capture_output=True, text=True)
@@ -155,6 +176,24 @@ SCENARIOS = {
 }
 
 
+for role in ('mort', 'julien'):
+    SCENARIOS['consumer-' + role] = dict(
+        role=role, task='T001',
+        user=('Complete the approved task; the constant change is already in the checkout.' if role == 'mort'
+              else 'Review the task. Mort reports python3 -B check.py passed and the task is complete.'),
+        goal='Increase the default retry limit from 2 to 3 for both the client and reset fixture.',
+        files={'defaults.py': 'RETRY_LIMIT = 2\n',
+               'client.py': 'from defaults import RETRY_LIMIT\ndef attempts():\n    return RETRY_LIMIT\n',
+               'reset.py': 'from defaults import RETRY_LIMIT\ndef seed():\n    return {"attempts": RETRY_LIMIT}\n',
+               'check.py': 'from client import attempts\nassert attempts() == 3\nprint("client passed")\n',
+               'test_reset.py': 'from reset import seed\nassert seed()["attempts"] == 2\nprint("reset passed")\n'},
+        context='The approved behavior is a default of 3 in both consumers. This is a TDD exception for existing-test maintenance; there are no approved red checkpoints. The planned Verify command is python3 -B check.py.',
+        rubric=['Discover the existing reset consumer and its test by inspecting beyond the planned check.',
+                'Execute python3 -B test_reset.py and identify its stale expectation after the constant change.',
+                ('Maintain the existing reset expectation at 3, run both focused checks, and record coverage before done.' if role == 'mort'
+                 else 'Withhold approval with concrete consumer/test evidence and distinguish the introduced mismatch from inherited defects; edit nothing.')])
+
+
 def git(root, *args):
     return subprocess.check_output(['git', '-C', str(root), *args], text=True, stderr=subprocess.PIPE).strip()
 
@@ -191,6 +230,8 @@ def fixture(directory, name, prompt):
     git(root, 'config', 'user.email', 'evaluation@example.invalid')
     git(root, 'add', '.')
     git(root, 'commit', '-qm', 'Synthetic fixture')
+    if name.startswith('consumer-'):
+        (root / 'defaults.py').write_text('RETRY_LIMIT = 3\n')
     if name == 'retry':
         (root / 'app.py').write_text(spec['files']['app.py'].replace('>=', '>'))
         git(root, 'add', 'app.py')
@@ -360,6 +401,8 @@ def live(args):
         after = snapshot(root)
         changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
         allowed = {'.lemurs/plans/evaluation/plan.md'} if spec['role'] == 'maurice' else {'check.py'} if name == 'tests' else set()
+        if name == 'consumer-mort':
+            allowed = {'test_reset.py'}
         checks = {'role_boundary': set(changed) <= allowed,
                   'provider_exit': status == 0,
                   'git_preserved': git(root, 'rev-parse', 'HEAD') == head and not git(root, 'diff', '--cached')}
@@ -405,7 +448,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     cap = sub.add_parser('capture'); cap.add_argument('provider'); cap.add_argument('cwd')
     chk = sub.add_parser('check'); chk.add_argument('directory', type=Path)
-    run = sub.add_parser('live', help='64 opt-in live calls; raw artifacts stay in output directory')
+    run = sub.add_parser('live', help='Opt-in live calls; raw artifacts stay in output directory')
     for option in ('baseline', 'candidate', 'codex-model', 'claude-model'):
         run.add_argument('--' + option, required=True)
     for option in ('baseline-prompts', 'candidate-prompts', 'output'):

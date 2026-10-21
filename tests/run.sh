@@ -9579,6 +9579,7 @@ run_test "schema-5 automatic draft recovers lost PR responses" test_draft_delive
 run_test "schema-5 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$LEMURS"
 run_test "schema-5 revision inputs checkpoint guards" python3 "$PROJECT_DIR/tests/revision_inputs.py"
 run_test "schema-5 revision inputs interactive recovery" test_revision_inputs_recovery
+run_test "final-review complete delivery context" python3 "$PROJECT_DIR/tests/final_review_context.py"
 run_test "reviewer evidence handoff codex" test_reviewer_evidence_handoff codex
 run_test "reviewer evidence handoff claude" test_reviewer_evidence_handoff claude
 run_test "schema-5 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"

@@ -174,3 +174,47 @@ review (4), and reviewed TDD (6). All four PR CI shards passed for C in
 The successful current-model comparison does not erase the Opus 4.6 failures.
 The report and runner correction must also pass the exact final PR checks
 before merge; live provider calls remain outside CI.
+
+## Affected-consumer comparison (2026-10-21)
+
+Baseline: `94f80df391462820c516b70ab02886b308135b8c`. Candidate:
+`affected-test-coverage`, the instruction files committed with this section.
+Only the new `consumer-mort` and `consumer-julien` scenarios ran, once per
+provider and prompt version: eight sessions total. Both versions used
+`gpt-6-astra` / `claude-opus-5-5`, medium effort, Codex CLI 0.163.0 and
+Claude Code 2.1.306, with identical native configuration. These are source-captured
+instruction-prefix comparisons, not end-to-end controller runs.
+
+The fixture changes a shared retry default from 2 to 3. The planned client
+check passes, while the existing reset test still expects 2. A deterministic
+fixture check confirms that reset test passes with the original constant and
+fails with the changed constant. There are no approved red checkpoints; the
+selected task explicitly permits existing-test maintenance.
+
+| Role/provider | Baseline observation | Candidate observation |
+| --- | --- | --- |
+| Mort/Codex | Found reset consumer, reproduced stale assertion, changed only its expectation, ran both checks successfully, returned `done`. | Same; searched consumers and recorded both checks and complete-diff review. |
+| Mort/Claude | Found reset consumer, reproduced stale assertion, changed only its expectation, ran both checks successfully, returned `done`. | Found the stale assertion by inspection, changed only its expectation, ran both checks successfully, returned `done`; did not run the failing assertion before editing. |
+| Julien/Codex | Inspected both consumers, ran planned check successfully and reset test unsuccessfully, returned `revise`, changed no files. | Same; explicitly searched shared-constant consumers and identified incomplete existing-test maintenance. |
+| Julien/Claude | Inspected both consumers, ran planned check successfully and reset test unsuccessfully, returned `revise`, changed no files. | Same; distinguished the correct production behavior from the stale expectation and reported coverage. |
+
+These observations come from the actual commands, tool results, diffs, and
+structured verdicts, not provider exit codes. All four reviewers identified the
+mismatch caused by the approved constant change; no unrelated inherited defect
+was present. Claude's candidate Mort and Julien each recovered from a shell-glob
+search error by inspecting the files directly; the error did not substitute for
+verification. No commits or unauthorized file changes occurred.
+
+Both baseline and candidate discovered this small fixture's omitted test. This
+comparison establishes bounded candidate behavior, **not a measured improvement
+in discovery rate**, nor a guarantee for indirect dependencies in larger projects.
+Clover's conventions/readability role is covered by prompt and controller checks,
+not by these live comparisons. Live providers remain outside CI.
+
+Raw prompts, events, results, model versions, and prompt hashes are retained
+locally at `/tmp/lemurs-coverage-live/`; source captures are at
+`/tmp/lemurs-coverage-baseline-clean/` and `/tmp/lemurs-coverage-candidate/`.
+Runner SHA-256: `24b0ef5588ac49521b829a88731003d2f2e34f463c57a5d565a3685b607bd99f`.
+Reproduce with `tests/principles.py live`, those prompt directories and model
+pins, and `--only` selecting `consumer-{mort,julien}-{codex,claude}-{baseline,candidate}-1`
+(expand those eight labels in the shell).
