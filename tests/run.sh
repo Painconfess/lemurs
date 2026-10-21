@@ -6905,12 +6905,19 @@ test_retrospective_immutability_changes_and_locks() {
   assert_contains "$TEST_REPO/tracked.txt" "unexpected retrospective source mutation" || return 1
 
   followup_dir="$TEST_REPO/.lemurs/plans/unapproved-followup"
-  if env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_FOLLOWUP_DIR="$followup_dir" \
-    "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1; then
+  local diagnostic_output diagnostic_dir
+  if diagnostic_output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_RETROSPECTIVE_FOLLOWUP_DIR="$followup_dir" \
+    "$LEMURS" maurice locked-retro --retro 2>&1); then
     fail "unexpected follow-up plan creation was accepted"
     return 1
   fi
   assert_file "$followup_dir/plan.md" || return 1
+  assert_output_contains "$diagnostic_output" 'Unexpected plan-data changes detected' || return 1
+  assert_output_contains "$diagnostic_output" '.lemurs/plans/unapproved-followup/plan.md' || return 1
+  diagnostic_dir=$(printf '%s\n' "$diagnostic_output" | sed -n 's/.*Before\/after integrity evidence retained: //p')
+  assert_file "$diagnostic_dir/planning-audit.json" || return 1
+  assert_contains "$diagnostic_dir/planning-audit.json" '"after"' || return 1
+  assert_contains "$diagnostic_dir/planning-audit.json" '"baseline"' || return 1
 
   ready="$TEST_HOME/retrospective-ready"
   release="$TEST_HOME/retrospective-release"
@@ -6936,7 +6943,82 @@ test_retrospective_immutability_changes_and_locks() {
   trap - EXIT
   [ ! -e "$TEST_REPO/.lemurs/.lock" ] || fail "retrospective retained repository lock" || return 1
   [ ! -e "$TEST_REPO/.lemurs/.locks/plans/locked-retro" ] || fail "retrospective retained plan lock" || return 1
+  mkdir -p .lemurs/.locks/plans/stale-peer .lemurs/.lock
+  printf '2147483647\n' >.lemurs/.locks/plans/stale-peer/pid
+  printf '2147483647\n' >.lemurs/.lock/pid
+  printf 'abandoned\n' >.lemurs/.locks/plans/stale-peer/planning-session.json
+  printf 'abandoned\n' >.lemurs/.lock/planning-audit.json
+  # Reclaim the execution lock first; the abandoned audit must not affect a new session.
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice locked-retro --retro >/dev/null 2>&1 && {
+    fail "stale planning ownership received an exemption"; return 1;
+  }
+  [ ! -d .lemurs/.lock ] || fail "reclaimed retrospective lock retained" || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new stale-peer >/dev/null || return 1
+  [ ! -d .lemurs/.locks/plans/stale-peer ] || fail "stale planning metadata retained" || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice locked-retro --retro >/dev/null || return 1
 }
+
+test_retrospective_planning_overlap() (
+  local timing=$1 ending=$2 retro_pid="" peer_pid="" result=0
+  new_repo "retro-overlap-$timing-$ending"
+  cd "$TEST_REPO" || return 1
+  init_repo && complete_plan audited && complete_plan unrelated || return 1
+  local rr="$TEST_HOME/retro-ready" rx="$TEST_HOME/retro-release"
+  local pr="$TEST_HOME/peer-ready" px="$TEST_HOME/peer-release"
+  trap ': >"$rx"; : >"$rx-interrupt"; : >"$px"; [ -z "$retro_pid" ] || wait "$retro_pid" 2>/dev/null; [ -z "$peer_pid" ] || wait "$peer_pid" 2>/dev/null' EXIT
+  start_peer() {
+    local -a args=(--new peer)
+    [ "$ending" != followup ] || args=(unrelated --follow-up)
+    local action=save code=0
+    [ "$ending" != approve ] || action=activate
+    [ "$ending" != fail ] || code=7
+    env HOME="$TEST_HOME" MOCK_ACTION="$action" MOCK_EXIT="$code" MOCK_WAIT_ROLE=maurice \
+      MOCK_READY_FILE="$pr" MOCK_RELEASE_FILE="$px" "$LEMURS" maurice "${args[@]}" >"$TEST_HOME/peer.log" 2>&1 &
+    peer_pid=$!
+    wait_for_file "$pr"
+  }
+  finish_peer() {
+    [ "$ending" != signal ] || kill -TERM "$peer_pid" || return 1
+    : >"$px"
+    result=0
+    wait "$peer_pid" || result=$?
+    peer_pid=""
+    case "$ending" in fail) assert_equals "$result" 7 ;; signal) assert_equals "$result" 130 ;; *) assert_equals "$result" 0 ;; esac || { cat "$TEST_HOME/peer.log"; return 1; }
+  }
+  if [ "$timing" = before ]; then start_peer || return 1; fi
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_WAIT_ROLE=retrospective \
+    MOCK_READY_FILE="$rr" MOCK_RELEASE_FILE="$rx" "$LEMURS" maurice audited --retro >"$TEST_HOME/retro.log" 2>&1 &
+  retro_pid=$!
+  wait_for_file "$rr" || return 1
+  if [ "$timing" != before ]; then start_peer || return 1; fi
+  if [ "$timing" != open ]; then
+    finish_peer || return 1
+    if [ "$ending" = save ]; then
+      env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice peer >"$TEST_HOME/second.log" 2>&1 || { cat "$TEST_HOME/second.log"; return 1; }
+    fi
+  fi
+  : >"$rx"
+  wait "$retro_pid" || { cat "$TEST_HOME/retro.log"; return 1; }
+  retro_pid=""
+  if [ "$timing" = open ]; then
+    env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save MOCK_WAIT_ROLE=retrospective \
+      MOCK_READY_FILE="$rr-interrupt" MOCK_RELEASE_FILE="$rx-interrupt" "$LEMURS" maurice audited --retro >"$TEST_HOME/interrupted-retro.log" 2>&1 &
+    retro_pid=$!
+    wait_for_file "$rr-interrupt" || return 1
+    kill -TERM "$retro_pid" || return 1
+    : >"$rx-interrupt"
+    result=0
+    wait "$retro_pid" || result=$?
+    retro_pid=""
+    assert_equals "$result" 130 || return 1
+    [ ! -d .lemurs/.lock ] || fail 'interrupted retrospective retained audit metadata' || return 1
+    finish_peer || return 1
+  fi
+  [ ! -d .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/peer ] || return 1
+  assert_contains .lemurs/plans/audited/retrospective.md 'status: draft' || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete "$LEMURS" maurice audited --retro >/dev/null || return 1
+  trap - EXIT
+)
 
 test_maurice_followup_selection_and_prompt() {
   new_repo "maurice-followup-selection"
@@ -9542,6 +9624,13 @@ run_test "retrospective selection, option conflicts, overrides, chooser, and evi
 run_test "retrospectives inventory repository friction without crossing the selected execution verdict boundary" test_retrospective_repository_friction_inventory_and_guidance
 run_test "Mort report consumers reject missing identity, outcome, telemetry, and learnings" test_mort_report_current_contract_rejections
 run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
+run_test "retrospective planning ownership transitions reject unowned writes" python3 "$PROJECT_DIR/tests/planning_ownership.py"
+run_test "retrospective planning overlaps already running and consecutive sessions" test_retrospective_planning_overlap before save
+run_test "retrospective planning overlaps new plan approval" test_retrospective_planning_overlap during approve
+run_test "retrospective planning overlaps a peer remaining open" test_retrospective_planning_overlap open save
+run_test "retrospective planning overlaps provider failure" test_retrospective_planning_overlap during fail
+run_test "retrospective planning overlaps handled interruption" test_retrospective_planning_overlap during signal
+run_test "retrospective planning overlaps unrelated follow-up creation" test_retrospective_planning_overlap during followup
 run_test "retrospective restores plans, preserves unexpected changes, and holds both locks" test_retrospective_immutability_changes_and_locks
 run_test "Maurice follow-up selects completed parents with standard task sizing" test_maurice_followup_selection_and_prompt
 run_test "Maurice follow-up records siblings and causal children and resumes drafts" test_maurice_followup_lineage_activation_and_resumption

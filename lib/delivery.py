@@ -46,6 +46,147 @@ def save(root, path, value):
     atomic(root, path, (canonical(value) + "\n").encode())
 
 
+RETRO_AUDIT = '.lemurs/.lock/planning-audit.json'
+
+
+def planning_identity(root, name):
+    directory = safe(root, f'.lemurs/.locks/plans/{name}')
+    value = load(root, directory / 'planning-session.json')
+    require(type(value.get('pid')) is int and value['pid'] > 0 and
+            isinstance(value.get('token'), str) and re.fullmatch(r'[0-9a-f]{32}', value['token']),
+            f'invalid planning owner for {name}; reopen the planning session')
+    require(read(root, directory / 'pid').decode().strip() == str(value['pid']),
+            f'planning lock owner mismatch for {name}; reopen the planning session')
+    os.kill(value['pid'], 0)
+    return value
+
+
+def planning_tree(root, name, excluded=()):
+    directory = root / '.lemurs/plans' / name
+    result = {}
+
+    def visit(path):
+        relative = str(path.relative_to(root))
+        if any(relative == item or relative.startswith(item + '/') for item in excluded):
+            return
+        info = path.lstat()
+        if path.is_symlink():
+            result[relative] = ['link', info.st_mode, os.readlink(path)]
+        elif path.is_dir():
+            result[relative] = ['directory']
+            for child in sorted(path.iterdir()):
+                visit(child)
+        else:
+            require(path.is_file(), f'unsupported plan data: {relative}')
+            result[relative] = ['file', info.st_mode, digest(path.read_bytes())]
+
+    if directory.exists() or directory.is_symlink():
+        visit(directory)
+    return result
+
+
+def planning_audit_load(root):
+    value = load(root, RETRO_AUDIT)
+    require(isinstance(value.get('selected'), str) and
+            all(isinstance(value.get(k), dict) for k in ('baseline', 'owners')) and
+            all(isinstance(value.get(k), list) for k in ('errors', 'excluded', 'sessions')),
+            'malformed retrospective planning audit; retain the report and reopen')
+    require(read(root, '.lemurs/.lock/pid').decode().strip() == str(value['pid']),
+            'retrospective audit owner mismatch')
+    return value
+
+
+def planning_changes(before, after):
+    return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+
+
+def planning_session(root, name, operation, owner, token):
+    require(read(root, '.lemurs/.knowledge.lock/pid').decode().strip() == owner,
+            'planning ownership requires publication lock')
+    directory = safe(root, f'.lemurs/.locks/plans/{name}')
+    path = directory / 'planning-session.json'
+    identity = {'format': FORMAT, 'pid': int(owner), 'token': token}
+    audit = planning_audit_load(root) if safe(root, RETRO_AUDIT).exists() else None
+    if operation == 'start' and path.exists():
+        require(planning_identity(root, name) == identity, f'planning session changed: {name}')
+        return
+    if operation == 'finish':
+        require(planning_identity(root, name) == identity, f'planning session changed: {name}')
+    else:
+        require(read(root, directory / 'pid').decode().strip() == owner, 'planning lock is not owned')
+    if audit and name != audit['selected']:
+        current = planning_tree(root, name)
+        previous = audit['owners'].get(name)
+        if operation == 'start':
+            if previous:
+                audit['errors'].append(f'abandoned planning session for {name}: {previous}')
+            changes = planning_changes(audit['baseline'].get(name, {}), current)
+            audit['errors'].extend(changes)
+            if changes:
+                audit.setdefault('violations', []).append({'plan': name, 'before': audit['baseline'].get(name, {}), 'after': current})
+            audit['owners'][name] = identity
+            audit['sessions'].append({'plan': name, **identity})
+        elif previous == identity:
+            audit['baseline'][name] = current
+            del audit['owners'][name]
+        else:
+            audit['errors'].append(f'unregistered planning completion for {name}: {identity}')
+        save(root, RETRO_AUDIT, audit)
+    if operation == 'start':
+        save(root, path, identity)
+    else:
+        path.unlink()
+
+
+def retrospective_planning(root, name, operation, owner, token, *excluded):
+    require(read(root, '.lemurs/.knowledge.lock/pid').decode().strip() == owner,
+            'retrospective audit requires publication lock')
+    require(read(root, '.lemurs/.lock/pid').decode().strip() == owner,
+            'retrospective audit requires execution lock')
+    if operation == 'begin':
+        require(not safe(root, RETRO_AUDIT).exists(), 'retrospective audit already exists')
+        audit = {'format': FORMAT, 'pid': int(owner), 'token': token, 'selected': name,
+                 'baseline': {}, 'owners': {}, 'sessions': [], 'errors': [],
+                 'excluded': [str(safe(root, p).relative_to(root)) for p in excluded if p]}
+        locks = safe(root, '.lemurs/.locks/plans')
+        for lock in sorted(locks.iterdir()):
+            if lock.name == name or not (lock / 'planning-session.json').exists():
+                continue
+            try:
+                identity = planning_identity(root, lock.name)
+                audit['owners'][lock.name] = identity
+                audit['sessions'].append({'plan': lock.name, **identity})
+            except (Invalid, OSError, ValueError, KeyError) as error:
+                audit['errors'].append(f'planning session {lock.name} needs recovery: {error}')
+        for plan in sorted(safe(root, '.lemurs/plans').iterdir()):
+            if plan.name not in audit['owners']:
+                audit['baseline'][plan.name] = planning_tree(root, plan.name, audit['excluded'])
+        save(root, RETRO_AUDIT, audit)
+        return
+    audit = planning_audit_load(root)
+    require(audit['pid'] == int(owner) and audit['token'] == token and audit['selected'] == name,
+            'retrospective audit identity changed; retained for recovery')
+    if operation == 'cleanup':
+        safe(root, RETRO_AUDIT).unlink()
+        return
+    current = {}
+    errors = list(audit['errors'])
+    for peer, identity in audit['owners'].items():
+        try:
+            require(peer != name and planning_identity(root, peer) == identity,
+                    f'planning session identity changed: {peer}')
+        except (Invalid, OSError, ValueError, KeyError) as error:
+            errors.append(f'planning session {peer} needs recovery: {error}')
+    names = set(audit['baseline']) | {p.name for p in safe(root, '.lemurs/plans').iterdir()}
+    for peer in sorted(names - audit['owners'].keys()):
+        current[peer] = planning_tree(root, peer, audit['excluded'])
+        errors.extend(planning_changes(audit['baseline'].get(peer, {}), current[peer]))
+    audit['after'] = current
+    audit['errors'] = errors
+    save(root, RETRO_AUDIT, audit)
+    require(not errors, 'Unexpected plan-data changes detected:\n' + '\n'.join(errors))
+
+
 STORAGE = '.lemurs/worktree-storage.json'
 LEGACY = '.lemurs/.delivery-worktrees'
 
@@ -713,6 +854,20 @@ def revision_route(root, plan):
     return unfinished[-1]['plan'] if unfinished else parent.name
 
 
+def revision_lock_target(root, plan):
+    name = revision_route(root, plan)
+    selected = safe(root, f'.lemurs/plans/{name}')
+    if not (selected / 'plan.md').exists() or not re.search(r'^status: completed$', read(root, selected / 'plan.md').decode(), re.M):
+        return name
+    parent, state = delivery_state(root, selected)
+    number = len(state['rounds']) + 1
+    child = safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}')
+    while child.exists():
+        number += 1
+        child = safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}')
+    return child.name
+
+
 def revision_resolve(root, plan):
     parent, state = delivery_open(root, plan, revision=True)
     if state['rounds'] and state['rounds'][-1]['status'] == 'activating':
@@ -801,11 +956,8 @@ def revision_resolve(root, plan):
     parent, state = delivery_state(root, selected)
     if not safe(root, parent / 'revision-session.json').exists():
         revision_begin(root, selected)
-    number = len(state['rounds']) + 1
-    child = safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}')
-    while child.exists():
-        number += 1
-        child = safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}')
+    child = safe(root, f'.lemurs/plans/{revision_lock_target(root, selected)}')
+    number = int(child.name.rsplit('-', 1)[1])
     created = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     role = state.get('active_role', 'work')
     round = {'number': number, 'plan': child.name, 'feedback': [], 'status': 'planning',
@@ -2788,7 +2940,11 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == 'worktrees-ready':
+    if command == 'planning-session':
+        planning_session(root, name, *args)
+    elif command == 'retrospective-planning':
+        retrospective_planning(root, name, *args)
+    elif command == 'worktrees-ready':
         worktrees_ready(root)
     elif command == 'worktree-path':
         print(worktree_path(root, args[0]))
@@ -2796,6 +2952,8 @@ def main():
         migrate_worktrees(root, bool(args), args[0] if args else None)
     elif command == 'revision-route':
         print(revision_route(root, plan))
+    elif command == 'revision-lock-target':
+        print(revision_lock_target(root, plan))
     elif command == 'revision-resolve':
         print(revision_resolve(root, plan))
     elif command == 'revision-begin':
