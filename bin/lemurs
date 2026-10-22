@@ -216,10 +216,11 @@ Commands:
   pr           Show status, correct feedback, or hand off a reviewed PR.
   follow       Follow autonomous Mort runs and their reviews.
   validate-plan Check a plan candidate before approval (read-only).
+  cleanup-worktrees  Preview or remove worktrees for verified merged plans.
   migrate-worktrees  Preview or apply migration to external worktree storage.
   list-plans   List plans and optionally filter them by status.
   restart-plan Restart an active or completed plan with fresh task state.
-  delete-plan  Permanently delete a plan and its retained data.
+  delete-plan  Permanently delete a plan, safe worktrees, and retained data.
 
 Global options:
   -h, --help     Show this command catalog.
@@ -682,7 +683,10 @@ Options:
 Accepted values and defaults:
   An explicit PLAN may be supported or unsupported. The chooser exposes both,
   while --latest considers current-contract plans only. Without --yes,
-  deletion requires confirmation.
+  deletion requires confirmation. Associated worktrees and estimated space are
+  shown first. Deletion may abandon an unmerged plan, but unsafe worktrees block
+  deletion. Worktrees (including ignored files) are removed before plan history;
+  failures retain history for retry. Other execution/planning sessions must be idle.
 
 Examples:
   lemurs delete-plan email-registration
@@ -5615,8 +5619,15 @@ cmd_restart_plan() {
 remove_plan_directory() {
   removal_name=$1
   removal_dir="$ROOT/.lemurs/plans/$removal_name"
+  lock_repository_knowledge || die "cannot lock planning for deletion"
+  if ! delivery delete-worktrees "$removal_name" "$$"; then
+    release_repository_knowledge_lock
+    warn "worktree deletion failed; plan history retained"
+    return 1
+  fi
   rm -rf "$removal_dir" || die "cannot delete plan: $removal_name"
   [ ! -e "$removal_dir" ] && [ ! -L "$removal_dir" ] || die "cannot delete plan: $removal_name"
+  release_repository_knowledge_lock
 }
 
 cmd_delete_plan() {
@@ -5649,12 +5660,13 @@ cmd_delete_plan() {
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$delete_plan"
   [ -d "$delete_plan_dir" ] || die "plan not found: $delete_plan"
+  delivery delete-worktrees "$delete_plan" || return 1
   if [ "$delete_yes" -ne 1 ] && ! confirm "Delete plan '$delete_plan' and all of its retained data? This cannot be undone."; then
     release_lock
     say "Plan kept: $delete_plan"
     return
   fi
-  remove_plan_directory "$delete_plan"
+  remove_plan_directory "$delete_plan" || return 1
   release_lock
   say "Plan deleted: $delete_plan"
 }
@@ -5759,6 +5771,32 @@ confirm() {
   IFS= read -e -r answer || answer=""
   case "$answer" in y|Y|yes|YES|Yes) return 0 ;; esac
   return 1
+}
+
+cmd_cleanup_worktrees() {
+  local cleanup_plan=all cleanup_yes=0 cleanup_selected=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) say "Usage: lemurs cleanup-worktrees [PLAN] [--yes]
+Preview space and skipped worktrees. --yes removes eligible worktrees only after
+GitHub verifies a completed plan's delivery PR has merged. Ignored files are lost;
+plans, approvals, patches, branches, reports, and execution history remain.
+Execution and other planning sessions must be idle; finish legacy migration first."; return ;;
+      --yes) cleanup_yes=1 ;;
+      --*) die "unknown cleanup-worktrees option: $1" ;;
+      *) [ "$cleanup_selected" -eq 0 ] || die "only one plan may be selected"
+         validate_plan_name "$1"; cleanup_plan=$1; cleanup_selected=1 ;;
+    esac
+    shift
+  done
+  require_initialized
+  if [ "$cleanup_yes" -eq 0 ]; then
+    delivery cleanup-worktrees "$cleanup_plan" "$cleanup_selected"
+  else
+    acquire_lock "$ROOT/.lemurs/.lock"
+    lock_repository_knowledge || die "cannot lock planning for cleanup"
+    delivery cleanup-worktrees "$cleanup_plan" "$cleanup_selected" "$$"
+  fi
 }
 
 cmd_migrate_worktrees() {
@@ -6064,6 +6102,7 @@ cmd_config() {
 }
 
 finish_maurice_deletion() {
+  delivery delete-worktrees "$maurice_plan" || return 1
   if confirm "Delete plan '$maurice_plan' and all of its retained data? This cannot be undone."; then
     if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
@@ -6074,9 +6113,15 @@ finish_maurice_deletion() {
       return 1
     fi
     retain_repository_knowledge_candidate "$meeting_file"
-    MEETING_SOURCE_SUCCESS=1
-    cleanup_meeting_source
-    remove_plan_directory "$maurice_plan"
+    MEETING_SOURCE_SUCCESS=0
+    if ! remove_plan_directory "$maurice_plan"; then
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
+      [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
+      release_lock
+      say "Plan kept: $maurice_plan"
+      return 1
+    fi
+    MEETING_SOURCE_ROOT=""
     release_lock
     say "Plan deleted: $maurice_plan"
     return
@@ -9878,6 +9923,7 @@ main() {
   case "$command_name" in
     --version|-V) say "lemurs $LEMURS_VERSION" ;;
     --help|-h|help|"") usage ;;
+    cleanup-worktrees) shift; cmd_cleanup_worktrees "$@" ;;
     migrate-worktrees) shift; cmd_migrate_worktrees "$@" ;;
     validate-plan) shift; cmd_validate_plan "$@" ;;
     init) shift; cmd_init "$@" ;;

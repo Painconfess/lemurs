@@ -181,6 +181,18 @@ with tempfile.TemporaryDirectory() as temporary:
     (migrated / '.git').write_text('gitdir: ' + str(wrong / '.git') + '\n')
     rejected(lambda: d.worktree_path(root, legacy), 'another repository')
     original_git(root, 'worktree', 'repair', str(migrated))
+    # Cleanup resolves legacy evidence without rewriting sealed approvals.
+    (plan / 'plan.md').write_text('status: completed\n' + (plan / 'plan.md').read_text())
+    d.save(root, plan / 'delivery.json', {'format': 1, 'checkout': str(root),
+           'repository': 'test/repo', 'prs': {'draft': {'number': 1}}, 'rounds': []})
+    d.gh_json = lambda *args: {'state': 'MERGED', 'mergedAt': '2026-01-01'}
+    for lock in ('.lemurs/.lock', '.lemurs/.knowledge.lock'):
+        (root / lock).mkdir()
+        (root / lock / 'pid').write_text(str(os.getpid()))
+    d.cleanup_worktrees(root, plan.name, True, str(os.getpid()))
+    assert not external_red.exists() and migrated.exists()
+    d.tdd_evidence(root, plan)
+    assert Path(approval_path).read_bytes() == sealed
     # A fresh checkout must reject XDG storage beneath any Git checkout.
     (root / d.STORAGE).unlink()
     os.environ['XDG_STATE_HOME'] = str(wrong / 'state')

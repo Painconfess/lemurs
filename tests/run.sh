@@ -3447,6 +3447,20 @@ test_restart_plan_respects_execution_lock() {
   trap - EXIT
 }
 
+create_cleanup_test_worktree() {
+  python3 - "$PROJECT_DIR" "$TEST_REPO" "$1" <<'PYTEST'
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(sys.argv[1]) / 'lib'))
+import delivery as d
+root = Path(sys.argv[2])
+path = d.new_worktree(root, root / '.lemurs/plans' / sys.argv[3], 'draft')
+d.git(root, 'worktree', 'add', '--detach', str(path), 'HEAD')
+print(path)
+PYTEST
+}
+
 test_delete_plans() {
   new_repo "delete-plans"
   cd "$TEST_REPO" || return 1
@@ -3456,12 +3470,21 @@ test_delete_plans() {
     fail "legacy delete command was still accepted"
     return 1
   fi
+  deletion_worktree=$(create_cleanup_test_worktree delete-me) || return 1
   printf '%s\n' retained >"$TEST_REPO/.lemurs/plans/delete-me/revision.md"
   printf '%s\n' retained >"$TEST_REPO/.lemurs/plans/delete-me/runs/report.md"
   cancel_output=$(printf 'n\n' | HOME="$TEST_HOME" "$LEMURS" delete-plan delete-me) || return 1
   assert_dir "$TEST_REPO/.lemurs/plans/delete-me" || return 1
   case "$cancel_output" in *"Plan kept: delete-me"*) ;; *) fail "delete cancellation was not reported"; return 1 ;; esac
+  assert_dir "$deletion_worktree" || return 1
+  printf '%s\n' keep >"$deletion_worktree/unexpected.txt"
+  if HOME="$TEST_HOME" "$LEMURS" delete-plan delete-me --yes >/dev/null 2>&1; then
+    fail "unsafe worktree did not block deletion"; return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/plans/delete-me" || return 1
+  rm "$deletion_worktree/unexpected.txt"
   delete_output=$(printf 'y\n' | HOME="$TEST_HOME" "$LEMURS" delete-plan delete-me) || return 1
+  [ ! -e "$deletion_worktree" ] || fail "deletion retained associated worktree" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/delete-me" ] || fail "confirmed plan deletion retained plan data" || return 1
   case "$delete_output" in *"Plan deleted: delete-me"*) ;; *) fail "confirmed deletion was not reported"; return 1 ;; esac
 
@@ -4750,7 +4773,16 @@ test_maurice_plan_deletion_request() {
   assert_not_contains "$TEST_REPO/.lemurs/plans/keep-draft/plan.md" "status: delete-requested" || return 1
   case "$cancelled_output" in *"Plan kept: keep-draft"*) ;; *) fail "cancelled Maurice deletion was not reported"; return 1 ;; esac
 
+  maurice_worktree=$(create_cleanup_test_worktree keep-draft) || return 1
+  printf '%s\n' keep >"$maurice_worktree/unexpected.txt"
+  if printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice keep-draft >/dev/null 2>&1; then
+    fail "Maurice deleted a plan with unsafe worktree contents"; return 1
+  fi
+  assert_dir "$TEST_REPO/.lemurs/plans/keep-draft" || return 1
+  assert_file "$maurice_worktree/unexpected.txt" || return 1
+  rm "$maurice_worktree/unexpected.txt"
   deleted_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice keep-draft) || return 1
+  [ ! -e "$maurice_worktree" ] || fail "Maurice retained associated worktree" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/keep-draft" ] || fail "Maurice deletion request retained the draft" || return 1
   case "$deleted_output" in *"Plan deleted: keep-draft"*) ;; *) fail "confirmed Maurice deletion was not reported"; return 1 ;; esac
 
@@ -9540,6 +9572,7 @@ run_test "Maurice terminal recovery retains revisions failures and locked drafts
 run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration
 run_test "principles installation ordering and every role prompt" test_principles
 run_test "worktree setup live progress cancellation and recovery" test_delivery_live_progress setup
+run_test "safe worktree cleanup receipts and deletion" python3 "$PROJECT_DIR/tests/worktree_cleanup.py"
 run_test "external worktree migration and traversal isolation" python3 "$PROJECT_DIR/tests/external_worktrees.py"
 run_test "worktree setup integrity TDD reuse and delivery eligibility" python3 "$PROJECT_DIR/tests/worktree_setup.py"
 run_test "worktree setup CLI configuration failure and completed recovery" test_worktree_setup_recovery

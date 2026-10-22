@@ -737,3 +737,30 @@ Install 3.0.1 from the release checkout using `bash install.sh` (or the same `--
 Resume schema-5 work in its existing project checkout with `lemurs mort PLAN`, `lemurs pr PLAN --fix`, or `lemurs pr PLAN --handoff` as appropriate. Preserve its `.lemurs/` directory and recorded local branches; do not copy plans, delivery records, connections, or execution locks into another checkout. No new `init` or state migration is required. Delivery format 1 remains supported. Only plan schema 5 with reviewed TDD is supported. Plan schemas are independent of the software version. Unknown newer formats are rejected without mutation. Active v3 work is not supported by older binaries.
 
 Initial delivery requires a GitHub repository where the configured Git/`gh` identity can push branches to the target repository. Fork automation, migration of an existing delivery to another checkout, and arbitrary VCS platforms are unsupported. Additional review sessions increase execution time and provider cost. Logical commits improve review structure; they do not make an oversized feature small.
+
+### Manual worktree cleanup
+
+`lemurs cleanup-worktrees [PLAN]` previews eligible worktrees, estimated bytes,
+and reasons for keeping others in the current repository. Add `--yes` to recheck
+and remove them. The plan must be completed and GitHub must verify that its
+colleague PR (or author draft PR when no colleague PR exists) merged. Correction
+plans use their parent delivery. Open or closed unmerged PRs, unavailable GitHub,
+unfinished corrections, pending preparation, and publication recovery block cleanup.
+
+Cleanup retains plans, reports, approvals, patches, branches, and execution history.
+Separate durable receipts allow historical evidence validation after removal without
+rewriting approvals. Operations needing a checkout still require one. A missing
+checkout without a receipt needs recovery; cleanup does not recreate or certify it.
+
+Both cleanup and `delete-plan` preserve locked, foreign, unregistered, symlinked,
+submodule, unexpectedly changed, or unverifiable worktrees, and commits without
+surviving Git refs. Other execution and planning sessions must be idle. Complete
+legacy worktree migration first. There is no automatic cleanup or broad Git pruning.
+
+`delete-plan` (including Maurice's deletion prompt) shows associated worktrees and
+space before confirmation. It may explicitly abandon an unmerged plan. `--yes`
+accepts removal of those worktrees as well as plan history. Every worktree must
+pass preflight before any removal; removal failures retain history and report
+partial progress for retry. Branches are retained. Ignored dependencies, build
+output, and generated images inside removed worktrees are permanently lost unless
+another copy exists. Uncertain worktrees remain and may continue using storage.
