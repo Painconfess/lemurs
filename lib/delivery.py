@@ -362,6 +362,232 @@ def migrate_worktrees(root, apply=False, owner=None):
     print('Worktree migration complete.')
 
 
+def cleanup_idle(root, owner, selected=None):
+    for lock in ('.lemurs/.lock/pid', '.lemurs/.knowledge.lock/pid'):
+        require(read(root, lock).decode().strip() == owner, 'cleanup requires execution and planning locks')
+    for lock in safe(root, '.lemurs/.locks/plans').glob('*/pid'):
+        pid = read(root, lock).decode().strip()
+        require(pid.isdigit(), 'invalid plan lock owner')
+        if pid == owner and lock.parent.name == selected:
+            continue
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            continue
+        raise Invalid('another plan session is active; cleanup requires idle planning')
+
+
+def cleanup_receipt(root, directory):
+    return safe(root, '.lemurs/worktree-cleanups/' + digest(os.fsencode(directory)) + '.json')
+
+
+def cleanup_save(root, receipt, value):
+    save(root, receipt, value)
+    descriptor = os.open(receipt.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def cleanup_removed(root, directory, red=None):
+    receipt = cleanup_receipt(root, directory)
+    require(receipt.exists(), f'missing worktree without cleanup receipt; recovery required: {directory}')
+    value = load(root, receipt)
+    require(value.get('checkout') == str(root) and value.get('path') == str(directory) and
+            value.get('removed') is True and (red is None or value.get('red') == red),
+            f'cleanup receipt is incomplete or evidence changed: {directory}')
+    require(not directory.exists() and str(directory) not in worktree_registrations(root),
+            f'cleaned worktree reappeared: {directory}')
+
+
+def cleanup_records(root, plan):
+    """Include archived executions and sealed approvals, without modifying their bytes."""
+    def records(value):
+        if isinstance(value, dict):
+            if isinstance(value.get('red'), dict):
+                yield value
+            for child in value.values():
+                yield from records(child)
+        elif isinstance(value, list):
+            for child in value:
+                yield from records(child)
+    for path in sorted(plan.rglob('*.json')):
+        yield from records(json.loads(read(root, path)))
+
+
+def cleanup_delivery(root, plan):
+    require(re.search(r'^status: completed$', read(root, plan / 'plan.md').decode(), re.M), 'plan is not completed')
+    parent, state = delivery_state(root, plan)
+    require(re.search(r'^status: completed$', read(root, parent / 'plan.md').decode(), re.M), 'parent plan is not completed')
+    require(not state.get('pending') and not state.get('preparation'), 'publication recovery or preparation is pending')
+    require(all(r['status'] in ('completed', 'noop', 'superseded') for r in state.get('rounds', [])),
+            'unfinished corrections require worktrees')
+    pr = state.get('prs', {}).get('colleague') or state.get('prs', {}).get('draft')
+    require(pr, 'no delivery PR to verify')
+    remote = gh_json(root, state, 'pr', 'view', str(pr['number']), '--json', 'state,mergedAt')
+    require(remote.get('state') == 'MERGED' and remote.get('mergedAt'), 'delivery PR has not merged')
+
+
+def cleanup_index_tree(directory):
+    with tempfile.TemporaryDirectory() as temporary:
+        index = Path(temporary) / 'index'
+        index.write_bytes(Path(git(directory, 'rev-parse', '--path-format=absolute', '--git-path', 'index')).read_bytes())
+        return run(directory, 'git', 'write-tree', env=dict(os.environ, GIT_INDEX_FILE=str(index))).decode().strip()
+
+
+def cleanup_check(root, plan, directory, records):
+    directory = worktree_path(root, directory, plan, missing=True)
+    receipt = cleanup_receipt(root, directory)
+    previous = load(root, receipt) if receipt.exists() else None
+    red = None
+    for record in records:
+        candidate = record['red']
+        if worktree_path(root, candidate['path'], plan, missing=True) != directory:
+            continue
+        require(record.get('entry') and record.get('patch'), 'red verification lacks retained patches')
+        for key in ('entry', 'patch'):
+            tdd_read(root, record[key], limit=None)
+        for prior in record.get('prior', []):
+            approval = json.loads(tdd_read(root, prior))
+            for task in approval.get('tdd', {}).values():
+                if task.get('patch'):
+                    tdd_read(root, task['patch'], limit=None)
+        if record.get('approval'):
+            tdd_approved(root, record)
+        require(red is None or red == candidate, 'conflicting retained red evidence')
+        red = candidate
+    if not directory.exists():
+        if previous and not previous.get('removed'):
+            require(previous.get('checkout') == str(root) and previous.get('path') == str(directory) and
+                    str(directory) not in worktree_registrations(root) and previous.get('red') == red,
+                    'interrupted cleanup needs recovery')
+            return {**previous, 'removed': True}
+        cleanup_removed(root, directory, red)
+        return previous
+    require(not (directory / '.git').is_symlink(), 'symlinked worktree metadata')
+    metadata = worktree_owner(root, directory)
+    registration = worktree_registrations(root)[str(directory)]
+    require('locked' not in registration and 'prunable' not in registration, 'locked or stale worktree')
+    require(not any(line.startswith(b'160000 ') for line in run(directory, 'git', 'ls-files', '--stage').splitlines()) and
+            not (Path(metadata) / 'modules').exists(), 'submodule worktree')
+    require(not run(directory, 'git', 'ls-files', '--others', '--exclude-standard', '-z'), 'unexpected untracked files')
+    require(not any(line[:1].islower() or line.startswith(b'S ') for line in
+                    run(directory, 'git', 'ls-files', '-v').splitlines()), 'hidden index changes require recovery')
+    head = git(directory, 'rev-parse', 'HEAD')
+    require(git(root, 'for-each-ref', '--format=%(refname)', '--contains=' + head, 'refs/heads', 'refs/remotes', 'refs/tags'),
+            'worktree commits are not retained by surviving Git refs')
+    tree = cleanup_index_tree(directory)
+    if red is not None:
+        require(head == red['head'] and tree == red['tree'] and
+                digest(canonical(source_content(directory)).encode()) == red['content'],
+                'red verification checkout was modified')
+    require(red is not None or not directory.name.startswith('red-'), 'unverifiable red verification attempt')
+    require(red is not None or not run(directory, 'git', 'status', '--porcelain', env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')), 'unexpected source changes')
+    value = {'format': FORMAT, 'checkout': str(root), 'path': str(directory), 'owner': metadata,
+             'head': head, 'tree': tree, 'red': red, 'removed': False}
+    require(previous is None or previous == value, 'cleanup receipt conflicts with current worktree')
+    return value
+
+
+def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False):
+    worktrees_ready(root)
+    if apply:
+        cleanup_idle(root, owner, name if deleting else None)
+    base = Path(worktree_storage(root)['path'])
+    plans = safe(root, '.lemurs/plans')
+    selected = [safe(root, plans / name)] if name else sorted(plans.iterdir())
+    if name is None:
+        names = {p.name for p in selected}
+        if base.exists():
+            names.update(p.name for p in base.iterdir())
+        names.update(Path(p).relative_to(base).parts[0] for p in worktree_registrations(root)
+                     if Path(p).is_relative_to(base) and Path(p) != base)
+        selected = [plans / item for item in sorted(names)]
+    registrations = worktree_registrations(root)
+    removable, blockers = [], []
+    for plan in selected:
+        try:
+            safe(root, plan)
+            require((plan / 'plan.md').is_file(), 'plan records are missing; recovery required')
+            records = list(cleanup_records(root, plan))
+            directories = {Path(p) for p in registrations if Path(p).parent == base / plan.name}
+            storage = safe(base, base / plan.name)
+            if storage.exists():
+                directories.update(storage.iterdir())
+            delivery_file = safe(root, plan / 'delivery.json')
+            if delivery_file.exists():
+                preparation = load(root, delivery_file).get('preparation')
+                if preparation:
+                    directories.add(worktree_path(root, preparation['path'], plan, missing=True))
+            meeting_file = safe(root, plan / 'meeting-source.json')
+            if meeting_file.exists():
+                directories.add(worktree_path(root, load(root, meeting_file)['path'], plan, missing=True))
+            # Red evidence must never silently bless a checkout that disappeared.
+            directories.update(worktree_path(root, r['red']['path'], plan, missing=True) for r in records)
+            for receipt in safe(root, '.lemurs/worktree-cleanups').glob('*.json'):
+                value = load(root, receipt)
+                path = Path(value['path'])
+                if path.parent == base / plan.name:
+                    directories.add(path)
+            if not deleting:
+                cleanup_delivery(root, plan)
+            for peer in plans.iterdir():
+                if peer == plan or not (peer / 'plan.md').exists():
+                    continue
+                peer_delivery = safe(root, peer / 'delivery.json')
+                peer_state = load(root, peer_delivery) if peer_delivery.exists() else {}
+                if (re.search(r'^status: completed$', read(root, peer / 'plan.md').decode(), re.M) and
+                        not peer_state.get('pending') and not peer_state.get('preparation') and
+                        all(r['status'] in ('completed', 'noop', 'superseded') for r in peer_state.get('rounds', []))):
+                    continue
+                require(not any(r.get('plan') == plan.name for r in peer_state.get('rounds', [])),
+                        f'live delivery requires correction plan: {peer.name}')
+                link = safe(root, peer / 'delivery-link.json')
+                require(not link.exists() or load(root, link).get('parent') != plan.name,
+                        f'live correction plan requires delivery: {peer.name}')
+                for file in peer.rglob('*.json'):
+                    data = read(root, file).decode()
+                    require(not any(str(p) in data or str(Path(LEGACY) / plan.name / p.name) in data for p in directories),
+                            f'worktree required by live plan: {peer.name}')
+            for directory in sorted(directories):
+                try:
+                    value = cleanup_check(root, plan, directory, records)
+                    size = sum(p.lstat().st_size for p in directory.rglob('*') if not p.is_symlink() and p.is_file()) if directory.exists() else 0
+                    print(f"{'REMOVED' if value['removed'] else 'REMOVE'} {directory} (~{size} bytes)")
+                    removable.append((plan, directory, records, value))
+                except (Invalid, OSError, ValueError, KeyError) as error:
+                    blockers.append(str(error))
+                    print(f'KEEP {directory}: {error}')
+        except (Invalid, OSError, ValueError, KeyError) as error:
+            blockers.append(str(error))
+            print(f'KEEP {plan.name}: {error}')
+    if not apply:
+        print('Preview only; ignored files in removed worktrees will be permanently lost.')
+        return
+    require(not deleting or not blockers, 'deletion blocked; no worktrees removed; plan history retained')
+    removed = 0
+    try:
+        for plan, directory, records, expected in removable:
+            cleanup_idle(root, owner, name if deleting else None)
+            if not deleting:
+                cleanup_delivery(root, plan)
+            value = cleanup_check(root, plan, directory, records)
+            require(value == expected, 'worktree changed after preflight')
+            receipt = cleanup_receipt(root, directory)
+            cleanup_save(root, receipt, value)
+            if not value['removed']:
+                # Force is limited to verified staged tests and disposable ignored files.
+                force = value['red'] is not None or bool(run(directory, 'git', 'ls-files', '--others', '--ignored', '--exclude-standard', '-z'))
+                git(root, 'worktree', 'remove', *(['--force'] if force else []), str(directory))
+                value['removed'] = True
+                cleanup_save(root, receipt, value)
+                removed += 1
+            print(f'Cleaned: {directory}')
+    except (Invalid, OSError) as error:
+        raise Invalid(f'cleanup stopped after {removed} removals; plan history retained; retry safely: {error}') from error
+
+
 def source_content(root):
     """Read-only source identity, independent of commit boundaries."""
     paths = set(run(root, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"))
@@ -752,7 +978,11 @@ def tdd_evidence(root, plan):
             tdd_approved(root, record)
         red = record.get('red')
         if red:
-            directory = worktree_path(root, red['path'], plan)
+            directory = worktree_path(root, red['path'], plan, missing=True)
+            if not directory.exists():
+                cleanup_removed(root, directory, red)
+                evidence[task] = {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}
+                continue
             require(git(directory, 'rev-parse', 'HEAD') == red['head'] and git(directory, 'write-tree') == red['tree'] and digest(canonical(source_content(directory)).encode()) == red['content'], 'red verification checkout was modified')
         evidence[task] = {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}
     return evidence
@@ -3128,6 +3358,11 @@ def main():
         worktrees_ready(root)
     elif command == 'worktree-path':
         print(worktree_path(root, args[0]))
+    elif command == 'cleanup-worktrees':
+        selected, *owners = args
+        cleanup_worktrees(root, name if selected == '1' else None, bool(owners), owners[0] if owners else None)
+    elif command == 'delete-worktrees':
+        cleanup_worktrees(root, name, bool(args), args[0] if args else None, True)
     elif command == 'migrate-worktrees':
         migrate_worktrees(root, bool(args), args[0] if args else None)
     elif command == 'revision-route':
