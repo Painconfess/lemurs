@@ -1879,7 +1879,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "follow       Follow autonomous Mort runs and their reviews." || return 1
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
   assert_output_contains "$root_help" "restart-plan Restart an active or completed plan with fresh task state." || return 1
-  assert_output_contains "$root_help" "delete-plan  Permanently delete a plan and its retained data." || return 1
+  assert_output_contains "$root_help" "delete-plan  Permanently delete a plan, safe worktrees, and retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
   assert_output_contains "$root_help" "-V, --version" || return 1
   assert_output_contains "$root_help" "lemurs COMMAND --help" || return 1
@@ -1922,7 +1922,7 @@ test_command_specific_help() {
         ;;
       delete-plan)
         help_purpose="Permanently delete a plan and its retained data."
-        help_usage="lemurs delete-plan [PLAN] [--yes]"
+        help_usage="lemurs delete-plan [PLAN] [--force] [--yes]"
         ;;
     esac
     long_help=$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" "$help_command" --help) || return 1
@@ -3459,6 +3459,40 @@ path = d.new_worktree(root, root / '.lemurs/plans' / sys.argv[3], 'draft')
 d.git(root, 'worktree', 'add', '--detach', str(path), 'HEAD')
 print(path)
 PYTEST
+}
+
+test_delete_plan_force() {
+  new_repo "delete-plan-force"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan abandon-me 2026-07-17T11:00:00Z
+  archive="$TEST_REPO/.lemurs/plans/abandon-me/executions/1"
+  mkdir -p "$archive"
+  python3 - "$TEST_REPO" "$archive" <<'PYTHON'
+import json, sys
+from pathlib import Path
+root, archive = map(Path, sys.argv[1:])
+(archive / 'delivery.json').write_text(json.dumps(dict(format=1, checkout=str(root), repository='example/project', prs={'draft': {'number': 1}})))
+PYTHON
+  # No mock PR exists, so lookup fails without accessing GitHub.
+  if output=$(HOME="$TEST_HOME" "$LEMURS" delete-plan abandon-me --yes 2>&1); then
+    fail "unverifiable archived PR allowed deletion"; return 1
+  fi
+  assert_output_contains "$output" 'lemurs delete-plan abandon-me --force' || return 1
+  output=$(printf 'n\n' | HOME="$TEST_HOME" "$LEMURS" delete-plan abandon-me --force) || return 1
+  assert_output_contains "$output" 'Plan kept: abandon-me' || return 1
+  assert_file "$archive/delivery.json" || return 1
+  if output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice abandon-me 2>&1); then
+    fail "Maurice deleted an unmerged archived delivery"; return 1
+  fi
+  assert_output_contains "$output" 'lemurs delete-plan abandon-me --force' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/abandon-me/revision.md" 'status: draft' || return 1
+  assert_file "$archive/delivery.json" || return 1
+  HOME="$TEST_HOME" "$LEMURS" delete-plan --latest --force --yes >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/abandon-me" ] || fail "forced latest deletion retained plan" || return 1
+  write_active_plan named-force 2026-07-17T12:00:00Z
+  HOME="$TEST_HOME" "$LEMURS" delete-plan named-force --force --yes >/dev/null || return 1
+  [ ! -e "$TEST_REPO/.lemurs/plans/named-force" ] || fail "forced named deletion retained plan"
 }
 
 test_delete_plans() {
@@ -9675,6 +9709,7 @@ run_test "restart-plan refreshes the pinned base with fresh approval and failure
 run_test "restart-plan archives immutable executions and resets current task state" test_restart_plan_archives_and_resets_executions
 run_test "restart-plan preserves follow-up lineage and archived retrospective sources" test_restart_plan_preserves_followup_lineage
 run_test "restart-plan respects repository execution locks" test_restart_plan_respects_execution_lock
+run_test "forced plan deletion and blocked Maurice retention" test_delete_plan_force
 run_test "confirmed, cancelled, and latest plan deletion" test_delete_plans
 run_test "Maurice activation and repository instructions" test_maurice_activation_and_instruction_order
 run_test "private repository guidance is idempotent, ordered, shared by every role, and protected" test_private_instructions_prompts_and_protection

@@ -669,14 +669,15 @@ help_delete_plan() {
 Permanently delete a plan and its retained data.
 
 Usage:
-  lemurs delete-plan [PLAN] [--yes]
-  lemurs delete-plan --latest [--yes]
+  lemurs delete-plan [PLAN] [--force] [--yes]
+  lemurs delete-plan --latest [--force] [--yes]
 
 Arguments:
   PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
 
 Options:
   --latest   Select the most recently updated current-contract plan.
+  --force    Abandon a plan without verifying that its delivery PRs merged.
   --yes, -y  Skip the deletion confirmation.
   -h, --help Show this help page.
 
@@ -684,14 +685,15 @@ Accepted values and defaults:
   An explicit PLAN may be supported or unsupported. The chooser exposes both,
   while --latest considers current-contract plans only. Without --yes,
   deletion requires confirmation. Associated worktrees and estimated space are
-  shown first. Deletion may abandon an unmerged plan, but unsafe worktrees block
-  deletion. Worktrees (including ignored files) are removed before plan history;
+  shown first. Recorded delivery PRs must be verified as merged unless --force
+  is supplied. Unsafe worktrees and active dependencies still block deletion.
+  Worktrees (including ignored files) are removed before plan history;
   failures retain history for retry. Other execution/planning sessions must be idle.
 
 Examples:
   lemurs delete-plan email-registration
   lemurs delete-plan --latest
-  lemurs delete-plan email-registration --yes
+  lemurs delete-plan email-registration --force --yes
 EOF
 }
 
@@ -5618,9 +5620,10 @@ cmd_restart_plan() {
 
 remove_plan_directory() {
   removal_name=$1
+  removal_force=${2:-0}
   removal_dir="$ROOT/.lemurs/plans/$removal_name"
   lock_repository_knowledge || die "cannot lock planning for deletion"
-  if ! delivery delete-worktrees "$removal_name" "$$"; then
+  if ! delivery delete-worktrees "$removal_name" "$removal_force" "$$"; then
     release_repository_knowledge_lock
     warn "worktree deletion failed; plan history retained"
     return 1
@@ -5635,10 +5638,12 @@ cmd_delete_plan() {
   delete_plan=""
   delete_latest=0
   delete_yes=0
+  delete_force=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --latest) delete_latest=1; shift ;;
       --yes|-y) delete_yes=1; shift ;;
+      --force) delete_force=1; shift ;;
       --*) die "unknown delete-plan option: $1" ;;
       *)
         [ -z "$delete_plan" ] || die "only one plan may be selected"
@@ -5660,13 +5665,13 @@ cmd_delete_plan() {
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$delete_plan"
   [ -d "$delete_plan_dir" ] || die "plan not found: $delete_plan"
-  delivery delete-worktrees "$delete_plan" || return 1
+  delivery delete-worktrees "$delete_plan" "$delete_force" || return 1
   if [ "$delete_yes" -ne 1 ] && ! confirm "Delete plan '$delete_plan' and all of its retained data? This cannot be undone."; then
     release_lock
     say "Plan kept: $delete_plan"
     return
   fi
-  remove_plan_directory "$delete_plan" || return 1
+  remove_plan_directory "$delete_plan" "$delete_force" || return 1
   release_lock
   say "Plan deleted: $delete_plan"
 }
@@ -6102,7 +6107,13 @@ cmd_config() {
 }
 
 finish_maurice_deletion() {
-  delivery delete-worktrees "$maurice_plan" || return 1
+  if ! delivery delete-worktrees "$maurice_plan" 0; then
+    rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
+    [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
+    release_lock
+    say "Plan kept: $maurice_plan"
+    return 1
+  fi
   if confirm "Delete plan '$maurice_plan' and all of its retained data? This cannot be undone."; then
     if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
