@@ -429,6 +429,24 @@ def cleanup_delivery(root, plan):
     require(remote.get('state') == 'MERGED' and remote.get('mergedAt'), 'delivery PR has not merged')
 
 
+def deletion_delivery(root, plan, force=False):
+    if force:
+        return
+    try:
+        executions = {path.parent for name in ('delivery.json', 'delivery-link.json')
+                      for path in plan.rglob(name)}
+        for execution in sorted(executions):
+            _, state = delivery_state(root, execution)
+            pr = state.get('prs', {}).get('colleague') or state.get('prs', {}).get('draft')
+            if pr:
+                remote = gh_json(root, state, 'pr', 'view', str(pr['number']), '--json', 'state,mergedAt')
+                require(remote.get('state') == 'MERGED' and remote.get('mergedAt'),
+                        f"delivery PR #{pr['number']} has not merged ({remote.get('state', 'unknown')})")
+    except (Invalid, OSError, ValueError, KeyError, TypeError) as error:
+        raise Invalid(f"cannot verify merged delivery: {error}; to abandon this plan, run: "
+                      f"lemurs delete-plan {shlex.quote(plan.name)} --force") from error
+
+
 def cleanup_index_tree(directory):
     with tempfile.TemporaryDirectory() as temporary:
         index = Path(temporary) / 'index'
@@ -490,7 +508,7 @@ def cleanup_check(root, plan, directory, records):
     return value
 
 
-def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False):
+def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False, force=False):
     worktrees_ready(root)
     if apply:
         cleanup_idle(root, owner, name if deleting else None)
@@ -510,6 +528,8 @@ def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False):
         try:
             safe(root, plan)
             require((plan / 'plan.md').is_file(), 'plan records are missing; recovery required')
+            if deleting:
+                deletion_delivery(root, plan, force)
             records = list(cleanup_records(root, plan))
             directories = {Path(p) for p in registrations if Path(p).parent == base / plan.name}
             storage = safe(base, base / plan.name)
@@ -562,10 +582,10 @@ def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False):
         except (Invalid, OSError, ValueError, KeyError) as error:
             blockers.append(str(error))
             print(f'KEEP {plan.name}: {error}')
+    require(not deleting or not blockers, 'deletion blocked; no worktrees removed; plan history retained')
     if not apply:
         print('Preview only; ignored files in removed worktrees will be permanently lost.')
         return
-    require(not deleting or not blockers, 'deletion blocked; no worktrees removed; plan history retained')
     removed = 0
     try:
         for plan, directory, records, expected in removable:
@@ -3362,7 +3382,8 @@ def main():
         selected, *owners = args
         cleanup_worktrees(root, name if selected == '1' else None, bool(owners), owners[0] if owners else None)
     elif command == 'delete-worktrees':
-        cleanup_worktrees(root, name, bool(args), args[0] if args else None, True)
+        force, *owners = args
+        cleanup_worktrees(root, name, bool(owners), owners[0] if owners else None, True, force == '1')
     elif command == 'migrate-worktrees':
         migrate_worktrees(root, bool(args), args[0] if args else None)
     elif command == 'revision-route':

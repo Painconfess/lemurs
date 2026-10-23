@@ -48,8 +48,8 @@ with tempfile.TemporaryDirectory() as temporary:
         d.git(root, 'worktree', 'add', '--detach', str(path), 'HEAD')
         return path
 
-    def apply(deleting=False):
-        d.cleanup_worktrees(root, plan.name, True, owner, deleting)
+    def apply(deleting=False, force=False):
+        d.cleanup_worktrees(root, plan.name, True, owner, deleting, force)
 
     path = create()
     (path / 'ignored').mkdir()
@@ -192,24 +192,60 @@ with tempfile.TemporaryDirectory() as temporary:
     rejected(lambda: apply(True), 'deletion blocked')
     d.git(path, 'update-index', '--no-assume-unchanged', 'source')
     apply(True)
+    # The deletion guard also protects plans without worktrees, in preview and apply.
+    refs = d.git(root, 'show-ref')
+    for status in ('OPEN', 'CLOSED', 'MERGED'):
+        remote.update(state=status, mergedAt=None)
+        for apply_now in (False, True):
+            rejected(lambda: d.cleanup_worktrees(root, plan.name, apply_now, owner, True), 'deletion blocked')
+        rejected(lambda: d.deletion_delivery(root, plan), '--force')
+    remote.update(state='MERGED', mergedAt='2026-01-01')
+    d.deletion_delivery(root, child)
+    archive_delivery = archived / 'delivery.json'
+    d.save(root, archive_delivery, dict(state, prs={'draft': {'number': 3}}))
+    def archived_open(*args):
+        assert args[2:4] == ('pr', 'view')
+        return dict(state='OPEN', mergedAt=None) if args[4] == '3' else remote
+    d.gh_json = archived_open
+    rejected(lambda: d.deletion_delivery(root, plan), '#3')
+    archive_delivery.unlink()
+    d.save(root, archived / 'delivery-link.json', {'format': 1, 'parent': plan.name})
+    remote['state'] = 'OPEN'
+    rejected(lambda: d.deletion_delivery(root, archived), '#2')
+    (archived / 'delivery-link.json').unlink()
+    remote['state'] = 'MERGED'
+    d.gh_json = offline
+    rejected(lambda: d.deletion_delivery(root, plan), 'GitHub unavailable')
+    d.deletion_delivery(root, plan, True)
+    no_pr = root / '.lemurs/plans/no-pr'
+    no_pr.mkdir()
+    (no_pr / 'plan.md').write_text('lemurs: 5\nstatus: completed\n')
+    d.deletion_delivery(root, no_pr)
+    d.save(root, no_pr / 'delivery.json', dict(state, prs={}))
+    d.deletion_delivery(root, no_pr)
+    # Force cannot bypass dependencies, even without worktrees.
+    (child / 'plan.md').write_text('lemurs: 5\nstatus: active\n')
+    rejected(lambda: apply(True, True), 'deletion blocked')
+    (child / 'plan.md').write_text('lemurs: 5\nstatus: completed\n')
+    assert d.git(root, 'show-ref') == refs
     # Explicit abandonment does not need GitHub.
     path = create()
     d.gh_json = offline
-    apply(True)
+    apply(True, True)
     assert not path.exists()
     # Foreign/unregistered storage entries block the whole deletion preflight.
     path = create()
     foreign = path.parent / ('draft-' + 'a' * 32)
     foreign.mkdir()
-    rejected(lambda: apply(True), 'deletion blocked')
+    rejected(lambda: apply(True, True), 'deletion blocked')
     assert path.exists()
     foreign.rmdir()
     # Detached commits must be reachable from a retained ref.
     (path / 'source').write_text('new commit\n')
     d.git(path, 'commit', '-am', 'unretained')
-    rejected(lambda: apply(True), 'deletion blocked')
+    rejected(lambda: apply(True, True), 'deletion blocked')
     d.git(root, 'branch', 'retained', d.git(path, 'rev-parse', 'HEAD'))
-    apply(True)
+    apply(True, True)
     assert not path.exists()
     d.gh_json = original_gh
 print('worktree cleanup checks passed')

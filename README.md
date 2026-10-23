@@ -581,7 +581,7 @@ New meetings advertise support for concurrent publication. Reopen older live Mau
 
 The underlying coding agent identifies itself as Maurice during planning and replanning, Mort during implementation, and Julien or Clover during review; Lemurs does not assign a role name or persona to the user. Maurice opens without a synthetic user message while its workflow and plan context remain in the provider's session instructions. A new placeholder draft asks you for the problem and desired outcome before inspecting the repository; the plan name is never treated as the goal. Maurice saves unfinished meetings as drafts and asks for approval inside the meeting. Once Maurice marks a plan or interactive revision active, Lemurs validates and applies it without a duplicate CLI approval prompt. Active-plan candidates use `revision.md`, retained candidates are normalized to draft, and completed task sections remain immutable. Mort treats each approved approach as binding for behavior, architecture, interfaces, and constraints, while adapting harmless repository drift in names, paths, or local mechanics and reporting that adaptation. Material divergence requiring a consequential decision is a blocker. Review-driven Maurice proposals remain drafts until Julien approves them. If you explicitly ask Maurice to delete the current plan, Lemurs retains the separate destructive confirmation. Mort accepts active plans only and never skips a blocked task.
 
-`delete-plan` removes a plan created in collaboration with Maurice. Explicit names may identify supported or unsupported plans, and its chooser exposes both; `delete-plan --latest` considers current-contract plans only. Deletion asks for confirmation before permanently removing the plan, its live data, and every archived execution; pass `--yes` (or `-y`) to skip confirmation in scripts. Follow-up plans remain independently named plans, so delete a lineage in the order you intend.
+`delete-plan` removes a plan created in collaboration with Maurice. Explicit names may identify supported or unsupported plans, and its chooser exposes both; `delete-plan --latest` considers current-contract plans only. Deletion asks for confirmation before permanently removing the plan, its live data, and every archived execution; pass `--yes` (or `-y`) to skip confirmation in scripts. Recorded delivery PRs, including archived executions and correction-parent deliveries, must be verified as merged. Open, closed-but-unmerged, or unverifiable PRs block deletion; use `lemurs delete-plan PLAN --force` to abandon them, or add `--yes` for scripts. Plans without recorded PRs need no GitHub access. Follow-up plans remain independently named plans, so delete a lineage in the order you intend.
 
 ## Test
 
@@ -758,7 +758,8 @@ surviving Git refs. Other execution and planning sessions must be idle. Complete
 legacy worktree migration first. There is no automatic cleanup or broad Git pruning.
 
 `delete-plan` (including Maurice's deletion prompt) shows associated worktrees and
-space before confirmation. It may explicitly abandon an unmerged plan. `--yes`
+space before confirmation. `--force` explicitly abandons an unmerged plan and its
+local recovery history without checking GitHub. PRs and branches remain unchanged. `--yes`
 accepts removal of those worktrees as well as plan history. Every worktree must
 pass preflight before any removal; removal failures retain history and report
 partial progress for retry. Branches are retained. Ignored dependencies, build
