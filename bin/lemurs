@@ -7474,7 +7474,7 @@ Terminal output is not a result."
       coordination snapshot "$COORDINATION_PLAN" >"$captures/mailbox-before" || return 1
     fi
     capture_tracked_worktree_state "$captures/source-before" || return 1
-    git -C "$ROOT" show-ref >"$captures/refs-before" || return 1
+    delivery protected-refs "$mort_plan" >"$captures/refs-before" || return 1
     capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
     cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-before" || return 1
     ROLE_OUTPUT_FILE="$captures/output"
@@ -7496,7 +7496,7 @@ Terminal output is not a result."
       coordination audit "$COORDINATION_PLAN" "$captures/mailbox-before" || die "feedback planning changed protected mailbox evidence; inspect $captures"
     fi
     capture_tracked_worktree_state "$captures/source-after" || return 1
-    git -C "$ROOT" show-ref >"$captures/refs-after" || return 1
+    delivery protected-refs "$mort_plan" >"$captures/refs-after" || return 1
     capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
     if ! cmp -s "$captures/source-before" "$captures/source-after" || ! cmp -s "$captures/refs-before" "$captures/refs-after" ||
        ! cmp -s "$captures/control-before" "$captures/control-after" || [ -n "$(git -C "$ROOT" ls-files --others --exclude-standard)" ]; then
@@ -7667,7 +7667,7 @@ $context"
       coordination snapshot "$COORDINATION_PLAN" >"$captures/mailbox-before" || return 1
     fi
     capture_tracked_worktree_state "$captures/source-before" || return 1
-    git -C "$ROOT" show-ref >"$captures/refs-before" || return 1
+    delivery protected-refs "$mort_plan" >"$captures/refs-before" || return 1
     capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
     cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-before" || return 1
     protect_private_instructions || return 1
@@ -7676,7 +7676,7 @@ $context"
     private_instructions_changed && die "guidance meeting changed protected instructions"
     forget_private_instructions_snapshot
     capture_tracked_worktree_state "$captures/source-after" || return 1
-    git -C "$ROOT" show-ref >"$captures/refs-after" || return 1
+    delivery protected-refs "$mort_plan" >"$captures/refs-after" || return 1
     capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
     cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-after" || return 1
     review_snapshot="$captures" audit_repository_knowledge || die "planning knowledge publication audit failed; inspect $captures"
@@ -9358,7 +9358,7 @@ cmd_mort_impl() {
       discard_repository_knowledge_candidate
       die "Mort changed protected Lemurs control state, or its state could not be audited. Inspect $mort_integrity_snapshot. Unexpected changes were retained; no retry or review was started."
     fi
-    delivery work-checkpoint "$mort_plan" finish || die "implementation changed protected Git history"
+    delivery work-checkpoint "$mort_plan" finish || die "implementation Git checkpoint validation failed"
     rm -rf "$mort_integrity_snapshot"
     if [ "$mort_interrupted" -eq 1 ]; then
       agent_status=130

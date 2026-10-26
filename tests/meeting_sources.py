@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert (cm_view / 'source').read_text() == 'dirty CM\n'
     assert not (root / 'unexpected-hook-write').exists()
     assert d.revision_source(root) == before and (root / '.git/index').read_bytes() == index
+    d.git(root, 'update-ref', 'refs/remotes/origin/prod', head)
     (root / 'unrelated').write_text('later unrelated edit\n')
     for current in (plan, other):
         d.meeting_source(root, current, 'audit')
