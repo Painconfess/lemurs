@@ -1807,14 +1807,25 @@ def apply_revision_inputs(root, parent, state):
     return state
 
 
+def protected_refs(refs):
+    return {ref: head for head, ref in (line.split() for line in refs.splitlines())
+            if not ref.startswith('refs/remotes/')}
+
+
 def work_checkpoint(root, plan, phase):
     parent, state = delivery_state(root, plan)
     head, refs = git(root, 'rev-parse', 'HEAD'), git(root, 'show-ref')
+    branch = state['branches'][state.get('active_role', 'work')]
+    current = git(root, 'branch', '--show-current')
+    require(current == branch, f'checkpoint branch mismatch: expected {branch}, found {current or "detached HEAD"}')
     if phase == 'begin':
         state['working'] = {'head': head, 'refs': refs}
     else:
-        require(state['working']['head'] == head and state['working']['refs'] == refs,
-                'Mort changed Git history or refs; controller-only commits are required')
+        require(state['working']['head'] == head,
+                f"checkpoint HEAD mismatch: expected {state['working']['head']}, found {head}")
+        before, after = protected_refs(state['working']['refs']), protected_refs(refs)
+        changed = sorted(ref for ref in before.keys() | after.keys() if before.get(ref) != after.get(ref))
+        require(not changed, 'checkpoint protected refs changed: ' + ', '.join(changed))
         state['working']['source'] = capture_source(root, parent)
         state['working']['content'] = state['working']['source']['content']
     store_delivery(root, parent, state)
@@ -3359,7 +3370,9 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == 'planning-session':
+    if command == 'protected-refs':
+        print('\n'.join(f'{head} {ref}' for ref, head in sorted(protected_refs(git(root, 'show-ref')).items())))
+    elif command == 'planning-session':
         planning_session(root, name, *args)
     elif command == 'retrospective-planning':
         retrospective_planning(root, name, *args)

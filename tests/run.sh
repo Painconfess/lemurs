@@ -396,6 +396,7 @@ PYGROUPING
 fi
 
 if [[ "$prompt" == *"--- Guidance decision meeting ---"* ]]; then
+  git update-ref "refs/remotes/origin/meeting-$RANDOM" HEAD || exit 97
   candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Edit only the candidate directory: //p')
   printf '%s\n' 'User decision: apply verification rules; except naming in feature.txt for this delivery only. No unresolved questions.' >"$candidate/decision.md"
   printf '%s\n' "${MOCK_GUIDANCE_RESULT:-resolved}" >"$candidate/result.txt"
@@ -403,6 +404,7 @@ if [[ "$prompt" == *"--- Guidance decision meeting ---"* ]]; then
 fi
 
 if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
+  git update-ref "refs/remotes/origin/meeting-$RANDOM" HEAD || exit 97
   mock_pause feedback
   if [ -n "${MOCK_FEEDBACK_BIN:-}" ]; then
     python3 -B - "$MOCK_FEEDBACK_LIB" "$MOCK_FEEDBACK_PEER" <<'PYINCOMING' || exit 97
@@ -9794,6 +9796,8 @@ run_test "review loop applies bounded replans after candidate review" test_revie
 run_test "review loop escalates exhausts retries and resumes interrupted review" test_review_loop_escalation_retry_exhaustion_and_resume
 run_test "review loop final review adds in-scope tasks or leaves escalation resumable" test_review_loop_final_replan_and_escalation
 run_test "test runner sharding validates settings and preserves filtering and failures" python3 "$PROJECT_DIR/tests/runner.py" "$PROJECT_DIR/tests/run.sh"
+
+run_test "remote ref checkpoint protection and recovery" python3 "$PROJECT_DIR/tests/remote_refs.py"
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
