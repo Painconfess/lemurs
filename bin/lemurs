@@ -7330,6 +7330,9 @@ write_review_report() {
     printf '\n## Feedback\n\n%s\n' "$review_feedback"
     printf '\n## Evidence\n\n%s\n' "$review_evidence"
     printf '\n## User Decision\n\n%s\n' "$review_decision"
+    if [ "$review_kind" = history ]; then
+      printf '\n## PR Summary\n\nLEMURS_PR_GOAL: %s\nLEMURS_PR_SOLUTION: %s\nLEMURS_PR_VALIDATION: %s\nLEMURS_PR_LIMITATIONS: %s\n' "${PR_GOAL:-}" "${PR_SOLUTION:-}" "${PR_VALIDATION:-}" "${PR_LIMITATIONS:-}"
+    fi
     write_quota_wait_history "$SESSION_QUOTA_WAITS"
     if [ "$AUTOMATIC_COMMIT_ENABLED" -eq 1 ]; then
       printf '\n## Automatic Commit\n\n'
@@ -7793,7 +7796,7 @@ revalidate_delivery_guidance() {
 }
 
 finish_delivery() {
-  local stage published prepared preparation_feedback attempt=0 delivery_role=draft
+  local stage published prepared preparation_feedback history_prior="" attempt=0 delivery_role=draft
   if [ ! -f "$plan_dir/delivery-link.json" ] && [ "$(delivery field "$mort_plan" stage)" = corrections ]; then
     fix_delivery
     return "$?"
@@ -7816,8 +7819,13 @@ finish_delivery() {
           review_attempt=1
           review_attempt_total=$((mort_max_retries + 1))
           run_lifecycle "Reviewing prepared $delivery_role history with Clover."
-          run_reviewer_review history
-          write_review_report "$plan_dir" "$mort_plan" history history "Append-only correction commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+          while [ "$review_attempt" -le "$review_attempt_total" ]; do
+            run_reviewer_review history "" "" "$history_prior"
+            write_review_report "$plan_dir" "$mort_plan" history history "Append-only correction commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+            history_prior=$LAST_REVIEW_REPORT
+            [ "$REVIEW_RESULT" = retry ] || break
+            review_attempt=$((review_attempt + 1))
+          done
           [ "$REVIEW_RESULT" = approve ] || return 1
           delivery preparation-review "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
         fi
@@ -7859,7 +7867,7 @@ finish_delivery() {
     return
   fi
   published=$(delivery field "$mort_plan" prs "$delivery_role" url) || return 1
-  if [ "$published" != null ] && { [ "$(delivery field "$mort_plan" preparation)" = null ] || [ "$(delivery field "$mort_plan" preparation review path)" != null ]; }; then
+  if [ "$published" != null ] && [ "$(delivery field "$mort_plan" preparation)" = null ]; then
     if [ "$delivery_role" = colleague ]; then
       finish_delivery_publication
     else
@@ -7872,6 +7880,7 @@ finish_delivery() {
   REVIEW_SNAPSHOT=""
   REVIEW_APPROVAL_SET=""
   while [ "$attempt" -le "$mort_max_retries" ]; do
+    REVIEW_RESULT=""
     run_lifecycle "Delivery preparation attempt $((attempt + 1))."
     if prepare_delivery; then
       if [ "$(delivery field "$mort_plan" preparation review path)" != null ]; then
@@ -7882,8 +7891,9 @@ finish_delivery() {
       review_attempt=$((attempt + 1))
       review_attempt_total=$((mort_max_retries + 1))
       run_lifecycle "Reviewing prepared $delivery_role history with Clover."
-      run_reviewer_review history
+      run_reviewer_review history "" "" "$history_prior"
       write_review_report "$plan_dir" "$mort_plan" history history "Logical review commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+      history_prior=$LAST_REVIEW_REPORT
       if [ "$REVIEW_RESULT" = approve ]; then
         delivery preparation-review "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
         finish_delivery_publication
@@ -7901,6 +7911,10 @@ finish_delivery() {
       printf '%s\n' "$prepared" >&2
     fi
     [ "$attempt" -lt "$mort_max_retries" ] || break
+    if [ "${REVIEW_RESULT:-}" = retry ]; then
+      attempt=$((attempt + 1))
+      continue
+    fi
     if ! run_mort_grouping "$preparation_feedback"; then
       [ -n "$PREPARATION_CODE_ISSUE" ] || return 1
       correct_preparation_issue "$PREPARATION_CODE_ISSUE"
@@ -8106,6 +8120,7 @@ run_reviewer_review() {
   local review_before review_after review_contract_status review_outcomes
   local review_start review_head review_delivery_diff
   while :; do
+  PR_GOAL="" PR_SOLUTION="" PR_VALIDATION="" PR_LIMITATIONS=""
   review_kind=$1
   if [ "$review_kind" != prerequisites ] && [ "$review_kind" != feedback ]; then
     coordination_boundary "${TASK_ID:-all}" || exit 2
@@ -8195,7 +8210,7 @@ $(sed -n '1,$p' "$review_candidate")"
       review_heading="${REVIEWER_NAME} compact history review"
       review_target=history
       review_title="Logical review commits"
-      review_evidence_block="$(delivery preparation-context "$mort_plan")"
+      review_evidence_block="$(delivery preparation-context "$mort_plan")" || die "cannot read prepared history context"
       review_instruction="Inspect the supplied temporary worktree and each logical commit from the recorded base. Assess coherent purpose, reading order, meaningful planned verification, and readable titles. Compare each prepared commit title with its actual diff; a mismatch is blocking and requires revise, including provisional headings or inherited feature titles that misdescribe corrections. The final tree must match the accepted implementation. Do not change source or history. Use revise for grouping corrections and replan for a code defect that needs implementation and fresh reviews."
       ;;
     final)
@@ -8265,6 +8280,15 @@ LEMURS_REVIEW: $review_outcomes
 LEMURS_FEEDBACK: concise required action or approval reason
 LEMURS_EVIDENCE: concise repository and verification evidence
 LEMURS_USER_DECISION: exact decision required for escalation, or none"
+  if [ "$review_kind" = history ]; then
+    PROMPT="$PROMPT
+Also return these four history-only single-line fields, at most 150 words total:
+LEMURS_PR_GOAL: one sentence explaining the problem
+LEMURS_PR_SOLUTION: one short paragraph describing the implemented behavior and approach
+LEMURS_PR_VALIDATION: one line naming relevant checks observed to pass in retained evidence
+LEMURS_PR_LIMITATIONS: material limitation affecting use or review, or none
+Summarize the whole resulting feature against the current approved contract and complete feature diff, including during corrections. Omit acceptance checklists, commit reading order, repeated commands and internal workflow boilerplate. Never claim unobserved CI success. Keep this reviewer narrative separate from the review verdict and evidence."
+  fi
   if [ "$review_kind" = task ]; then
     PROMPT="$PROMPT
 $(delivery tdd-context "$mort_plan" "$TASK_ID")" || die "cannot read TDD review evidence"
@@ -8301,6 +8325,16 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
       else
         REVIEW_EVIDENCE="Reviewed red verification: $REVIEW_EVIDENCE"
       fi
+    fi
+  fi
+  if [ "$review_kind" = history ]; then
+    PR_GOAL=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_GOAL:' 2>/dev/null || true)
+    PR_SOLUTION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_SOLUTION:' 2>/dev/null || true)
+    PR_VALIDATION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_VALIDATION:' 2>/dev/null || true)
+    PR_LIMITATIONS=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_LIMITATIONS:' 2>/dev/null || true)
+    if ! delivery pr-summary-check "$mort_plan" "$PR_GOAL" "$PR_SOLUTION" "$PR_VALIDATION" "$PR_LIMITATIONS"; then
+      REVIEW_RESULT=retry
+      REVIEW_FEEDBACK="History review needs four valid PR summary fields totaling at most 150 words."
     fi
   fi
   rm -f "$ROLE_OUTPUT_FILE"
