@@ -663,6 +663,12 @@ case "$prompt" in
       printf 'LEMURS_FEEDBACK: conventions and readability reviewed\n'
       printf 'LEMURS_EVIDENCE: shared guidance and current diff\n'
       printf 'LEMURS_USER_DECISION: none\n'
+      if [[ "$prompt" == *'--- Clover compact history review ---'* ]]; then
+        printf 'LEMURS_PR_GOAL: %s\n' "$(sequence_value MOCK_PR_GOAL_SEQUENCE "${MOCK_PR_GOAL:-Make the requested feature available.}")"
+        printf 'LEMURS_PR_SOLUTION: %s\n' "${MOCK_PR_SOLUTION:-Implement the complete approved feature with reviewed corrections.}"
+        printf 'LEMURS_PR_VALIDATION: Planned focused checks passed in the prepared worktree.\n'
+        printf 'LEMURS_PR_LIMITATIONS: %s\n' "${MOCK_PR_LIMITATIONS:-none}"
+      fi
     } | mock_review_output
     exit "${MOCK_CLOVER_EXIT:-0}"
     ;;
@@ -8250,8 +8256,34 @@ def git(*args): return subprocess.check_output(['git', '-C', str(root), *args], 
 assert git('branch', '--show-current') == state['branches']['draft']
 assert git('rev-parse', state['branches']['work'] + '^{tree}') == git('rev-parse', 'HEAD^{tree}') == state['accepted']['tree']
 assert git('rev-list', '--count', state['start'] + '..HEAD') == '1'
-assert 'Commit reading order:' in remote['prs'][0]['body']
+assert '## Goal' in remote['prs'][0]['body']
+assert 'Commit reading order:' not in remote['prs'][0]['body']
 PYDRAFT
+)
+
+test_pr_summary_retry() (
+  local output oversized
+  new_repo pr-summary-retry
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  oversized=$(python3 -c 'print("word " * 151)')
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_STATE_DIR="$TEST_HOME/summary-sequence" \
+    MOCK_PR_GOAL_SEQUENCE=",$oversized,Complete feature goal." "$LEMURS" mort feature --max-retries 2 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'PR summary exceeds 150 words' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Logical commit grouping adjustment ---' || return 1
+  python3 - "$TEST_HOME/mock-github.json" <<'PYSUMMARY' || return 1
+import json, pathlib
+import sys
+body = json.loads(pathlib.Path(sys.argv[1]).read_text())['prs'][0]['body']
+assert '## Goal\n\nComplete feature goal.' in body
+assert '## Solution' in body and '## Validation' in body
+assert all(text not in body for text in ('## Limitations', 'Acceptance Criteria', 'reading order', 'final tree'))
+reports = list(pathlib.Path('.lemurs/plans/feature/reviews').glob('*.md'))
+history = [p for p in reports if p.read_text().startswith('# Clover history review')]
+assert len(history) == 3
+assert sum('## Outcome\n\nretry' in p.read_text() for p in history) == 2
+assert all('LEMURS_PR_GOAL:' not in p.read_text() for p in reports if p not in history)
+PYSUMMARY
 )
 
 test_clover_preflight() (
@@ -8864,6 +8896,7 @@ PYCLOSED
   HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice feature >"$TEST_HOME/meeting.log" 2>&1 ||
     { cat "$TEST_HOME/meeting.log"; return 1; }
   [ ! -f "$parent/revision-session.json" ] || return 1
+  export MOCK_PR_GOAL="Solve the revised requirement." MOCK_PR_SOLUTION="Implement the newly approved behavior."
   HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/revised.txt" "$LEMURS" mort feature >"$TEST_HOME/mort.log" 2>&1 ||
     { cat "$TEST_HOME/mort.log"; return 1; }
   HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/handoff.log" 2>&1 ||
@@ -8886,6 +8919,10 @@ import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 s = json.loads(p.read_text())
 assert len(s['prs']) == 2 and not s['prs'][1]['isDraft']
+assert 'Solve the revised requirement.' in s['prs'][1]['body']
+assert 'Implement the newly approved behavior.' in s['prs'][1]['body']
+assert 'Make the requested feature available.' not in s['prs'][1]['body']
+assert s['prs'][1]['body'].count('Related author draft:') == 1
 s['prs'][0]['state'] = 'MERGED'
 p.write_text(json.dumps(s))
 PYREVISION
@@ -8934,6 +8971,7 @@ test_feedback_delivery() (
   [ ! -s "$MOCK_LOG" ] || { fail 'status launched a provider'; return 1; }
   cp .lemurs/plans/feature/plan.md "$TEST_HOME/original-plan"
   local round published_head
+  export MOCK_PR_SOLUTION="The complete feature includes reviewed feedback corrections."
   for round in 1 2; do
     published_head=$(git rev-parse HEAD)
     for publication in 1 2; do
@@ -8971,6 +9009,13 @@ PYCOMMENT
     assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
     assert_contains "$MOCK_LOG" 'Reject provisional headings and misleading inherited feature titles' || return 1
     assert_contains "$MOCK_LOG" 'Compare each prepared commit title with its actual diff; a mismatch is blocking' || return 1
+    assert_contains "$MOCK_LOG" '--- Current approved delivery contract ---' || return 1
+    assert_contains "$MOCK_LOG" '--- Complete feature diff:' || return 1
+    python3 - "$TEST_HOME/mock-github.json" <<'PYSUMMARY' || return 1
+import json, pathlib, sys
+body = json.loads(pathlib.Path(sys.argv[1]).read_text())['prs'][0]['body']
+assert 'The complete feature includes reviewed feedback corrections.' in body
+PYSUMMARY
     cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
     output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'No new actionable feedback' || return 1
@@ -9658,6 +9703,7 @@ run_test "schema-5 interrupted review reuses only matching approval" test_schema
 run_test "schema-5 commit failures prevent completion" test_schema5_approval_gate commit-failure
 run_test "Clover preflight rejects missing and invalid settings before launch" test_clover_preflight
 run_test "Clover configuration aliases defaults and precedence" test_clover_config
+run_test "PR summary malformed results retry without regrouping or session leakage" test_pr_summary_retry
 run_test "Clover mixed providers route reviews reports history and retrospectives" test_clover_mixed_providers
 run_test "Clover independent reviewer execution rejects mutations" test_clover_role_foundation
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names

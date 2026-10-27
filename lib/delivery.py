@@ -2251,6 +2251,13 @@ def prepare_history(root, plan, role):
         require(previous['role'] == role, 'another preparation is pending')
         directory = worktree_path(root, previous['path'], parent)
         require(git(directory, 'rev-parse', 'HEAD') == previous['head'] and not git(directory, 'status', '--porcelain'), 'prepared history changed')
+        if previous.get('review'):
+            try:
+                prepared_pr_summary(root, parent, state)
+            except Invalid:
+                previous.setdefault('review_history', []).append(previous['review'])
+                previous['review'] = None
+                store_delivery(root, parent, state)
         progress(f'Resuming prepared {role} history: {directory}')
         return str(directory)
     if previous:
@@ -2338,7 +2345,9 @@ def preparation_review(root, plan, report):
     require(git(directory, 'rev-parse', 'HEAD') == prep['head'], 'compact head changed during review')
     require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compact content changed during review')
     require(not git(directory, 'status', '--porcelain'), 'compact source changed during review')
-    prep['review'] = {'path': report, 'hash': digest(read(root, report))}
+    report_pr_summary(root, report)
+    prep['review'] = {'path': report, 'hash': digest(read(root, report)),
+                      'head': prep['head'], 'contract_hash': digest(current_contract(root, parent))}
     store_delivery(root, parent, state)
 
 
@@ -2373,6 +2382,7 @@ def publish_pr(root, plan, role):
         state.update(stage='no-changes', pending=None)
         store_delivery(root, parent, state)
         return 'No changes to publish.'
+    describe_pr(root, parent, state)
     branch = state['branches'][role]
     exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], cwd=root).returncode == 0
     if exists:
@@ -2393,7 +2403,6 @@ def publish_pr(root, plan, role):
     require(len(matches) <= 1, 'multiple PRs for the delivery branch; inspect before resuming')
     if not matches:
         title = re.search(r'^# (.+)$', read(root, parent / 'plan.md').decode(), re.M)[1]
-        describe_pr(root, parent, state)
         body = read(root, parent / 'pr-description.md')
         require(body.strip(), 'compact PR description is missing')
         gh(root, state, 'pr', 'create', '--draft', '--base', state['base'], '--head', branch,
@@ -2401,6 +2410,7 @@ def publish_pr(root, plan, role):
         matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--base', state['base'], '--head', branch,
                           '--json', 'number,url,headRefOid,state,isDraft', '--limit', '100')
     require(len(matches) == 1 and matches[0]['headRefOid'] == head and matches[0]['state'] == 'OPEN', 'PR does not match intended open snapshot')
+    gh(root, state, 'pr', 'edit', str(matches[0]['number']), '--body-file', str(parent / 'pr-description.md'))
     state['prs'][role] = matches[0]
     state.pop('publication_base', None)
     state['pending'] = None
@@ -2436,20 +2446,44 @@ def activate_published_branch(root, plan, role):
 
 
 
+PR_FIELDS = ('GOAL', 'SOLUTION', 'VALIDATION', 'LIMITATIONS')
+
+
+def validate_pr_summary(values):
+    require(len(values) == 4 and all(value.strip() and '\n' not in value for value in values),
+            'PR summary requires four nonempty single-line fields')
+    require(all(value.strip().lower() != 'none' for value in values[:3]), 'PR summary requires goal, solution and validation')
+    require(sum(len(value.split()) for value in values if value != 'none') <= 150, 'PR summary exceeds 150 words')
+    return dict(zip(PR_FIELDS, values))
+
+
+def report_pr_summary(root, report):
+    text = read(root, report).decode()
+    values = []
+    for field in PR_FIELDS:
+        matches = re.findall(rf'^LEMURS_PR_{field}: ([^\n]*)$', text, re.M)
+        require(len(matches) == 1, f'PR summary requires one LEMURS_PR_{field}')
+        values.append(matches[0])
+    return validate_pr_summary(values)
+
+
+def prepared_pr_summary(root, plan, state):
+    prep = state.get('preparation') or {}
+    review = prep.get('review') or {}
+    require(review.get('contract_hash') == digest(current_contract(root, plan)), 'PR summary needs history review for the current contract')
+    require(review.get('head') == prep.get('head'), 'PR summary prepared head changed')
+    require(digest(read(root, review['path'])) == review['hash'], 'history approval was modified')
+    return report_pr_summary(root, review['path'])
+
+
 def describe_pr(root, plan, state):
-    text = current_contract(root, plan).decode()
-    def section(name):
-        found = re.search(rf'^## {name}\n(.*?)(?=^## |\Z)', text, re.M | re.S)
-        return found[1].strip() if found else ''
-    reading = (state.get('preparation') or {}).get('verified', state['groups'])
-    order = '\n'.join(f"{i + 1}. {item['title']}" for i, item in enumerate(item for item in reading if not item.get('empty', False)))
-    checks = '\n'.join(f'- `{command}`' for item in state['groups'] for command in item.get('checks', [item['verify']]))
-    body = section('Goal') + '\n\n' + section('Acceptance Criteria')
-    body += '\n\nCommit reading order:\n\n' + order
-    body += '\n\nValidation (passed for every logical group, including groups with no changes):\n\n' + checks
-    body += '\n\nThe final tree matches the internally accepted implementation. CI results are reported separately by GitHub.'
-    if section('Limitations'):
-        body += '\n\nLimitations:\n\n' + section('Limitations')
+    summary = prepared_pr_summary(root, plan, state)
+    body = '\n\n'.join(f"## {field.title()}\n\n{summary[field]}" for field in PR_FIELDS
+                       if field != 'LIMITATIONS' or summary[field] != 'none')
+    role = state['preparation']['role']
+    other = 'colleague' if role == 'draft' else 'draft'
+    if other in state.get('prs', {}):
+        body += f"\n\nRelated {'author draft' if other == 'draft' else 'colleague PR'}: {state['prs'][other]['url']}"
     atomic(root, plan / 'pr-description.md', (body + '\n').encode())
 
 
@@ -2486,7 +2520,17 @@ def preparation_context(root, plan):
     parent, state = delivery_state(root, plan)
     if state.get('preparation'):
         state['preparation']['path'] = str(worktree_path(root, state['preparation']['path'], parent, missing=True))
-    return canonical({'accepted': state['accepted'], 'preparation': state.get('preparation'), 'groups': state['groups'], 'grouping': state.get('grouping')})
+    prep = state.get('preparation')
+    context = canonical({'accepted': state['accepted'], 'preparation': prep, 'groups': state['groups'], 'grouping': state.get('grouping')})
+    if not prep or not prep.get('complete'):
+        return context
+    retained = {item['evidence']: item for prepared in [*state.get('preparations', []), prep]
+                for item in prepared.get('verified', [])}
+    evidence = '\n'.join(read(root, path).decode(errors='replace') for path in retained)
+    return (context + '\n--- Current approved delivery contract ---\n' + current_contract(root, parent).decode()
+            + f"\n--- Complete feature diff: {state['start']}..{prep['head']} ---\n"
+            + git(root, 'diff', '--no-ext-diff', '--no-textconv', state['start'], prep['head'], '--')
+            + '\n--- Retained verification evidence ---\n' + evidence)
 
 
 def is_collaborator(root, state, username):
@@ -2926,6 +2970,8 @@ def finish_correction(root, plan):
     require(round['plan'] == plan.name and round['status'] in ('active', 'completed'), 'unexpected completed correction plan')
     require(re.search(r'^status: completed$', read(root, plan / 'plan.md').decode(), re.M), 'correction implementation is unfinished')
     role, head = round['role'], state['accepted']['head']
+    if round['status'] == 'completed':
+        return state['prs'][role]['url'] if role != 'work' else 'Internal preparation corrections accepted'
     if role != 'work':
         if round.get('revision'):
             remote = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'state')
@@ -2935,10 +2981,9 @@ def finish_correction(root, plan):
         pr = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,state')
         require(pr['state'] == 'OPEN' and pr['headRefOid'] == head, 'correction push does not match the open PR')
         state['prs'][role]['headRefOid'] = head
-        if state.get('contract'):
-            describe_pr(root, parent, state)
-            gh(root, state, 'pr', 'edit', str(state['prs'][role]['number']),
-               '--body-file', str(parent / 'pr-description.md'))
+        describe_pr(root, parent, state)
+        gh(root, state, 'pr', 'edit', str(state['prs'][role]['number']),
+           '--body-file', str(parent / 'pr-description.md'))
     if not round.get('revision'):
         for entry in round['feedback']:
             state['feedback'][entry['id']] = entry['hash']
@@ -3592,6 +3637,8 @@ def main():
         print(guidance_findings(root, plan))
     elif command == "prepare":
         print(prepare_history(root, plan, *args))
+    elif command == "pr-summary-check":
+        validate_pr_summary(args)
     elif command == "preparation-review":
         preparation_review(root, plan, *args)
     elif command == "publish":

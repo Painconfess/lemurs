@@ -21,6 +21,15 @@ def rejected(call, diagnostic):
     raise AssertionError('unsafe preparation accepted')
 
 
+
+def summary_report(plan, goal='Make data available.', limitations='none'):
+    report = plan / 'history-summary.md'
+    report.write_text('# Clover history review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n\n'
+                      f'LEMURS_PR_GOAL: {goal}\nLEMURS_PR_SOLUTION: Add data and finish the file.\n'
+                      'LEMURS_PR_VALIDATION: Planned file checks passed.\n'
+                      f'LEMURS_PR_LIMITATIONS: {limitations}\n')
+    return str(report)
+
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary) / 'project'
     root.mkdir()
@@ -76,6 +85,43 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(directory, 'rev-list', '--count', start + '..HEAD') == '2'
     assert d.git(root, 'rev-parse', 'HEAD') == third
     assert d.prepare_history(root, plan, 'draft') == str(directory)
+    report = summary_report(plan, limitations='Requires a local checkout.')
+    d.preparation_review(root, plan, report)
+    state = d.delivery_state(root, plan)[1]
+    d.describe_pr(root, plan, state)
+    assert '## Limitations\n\nRequires a local checkout.' in (plan / 'pr-description.md').read_text()
+    assert d.prepare_history(root, plan, 'draft') == str(directory)
+    assert d.delivery_state(root, plan)[1]['preparation']['review'] == state['preparation']['review']
+    changed = copy.deepcopy(state)
+    changed['preparation']['head'] = first
+    rejected(lambda: d.describe_pr(root, plan, changed), 'prepared head changed')
+    changed = copy.deepcopy(state)
+    changed['preparation']['review']['contract_hash'] = 'old'
+    rejected(lambda: d.describe_pr(root, plan, changed), 'current contract')
+    d.store_delivery(root, plan, changed)
+    d.prepare_history(root, plan, 'draft')
+    assert d.delivery_state(root, plan)[1]['preparation']['review'] is None
+    d.preparation_review(root, plan, report)
+    state = d.delivery_state(root, plan)[1]
+    state['prs'] = {'colleague': {'url': 'https://example.invalid/2'}}
+    d.describe_pr(root, plan, state)
+    d.describe_pr(root, plan, state)
+    assert (plan / 'pr-description.md').read_text().count('Related colleague PR:') == 1
+    Path(report).write_text(Path(report).read_text().split('LEMURS_PR_GOAL:')[0])
+    rejected(lambda: d.preparation_review(root, plan, report), 'LEMURS_PR_GOAL')
+    rejected(lambda: d.describe_pr(root, plan, state), 'history approval was modified')
+    # Old retained reports require a new review, while preserving preparation checks.
+    state['preparation']['review'] = {'path': report, 'hash': d.digest(d.read(root, report))}
+    state.pop('prs')
+    d.store_delivery(root, plan, state)
+    d.prepare_history(root, plan, 'draft')
+    assert d.delivery_state(root, plan)[1]['preparation']['review'] is None
+    rejected(lambda: d.validate_pr_summary(['', 'solution', 'checks', 'none']), 'nonempty')
+    rejected(lambda: d.validate_pr_summary(['word ' * 149, 'solution', 'checks', 'limit']), '150 words')
+    d.validate_pr_summary(['word ' * 148, 'solution', 'checks', 'none'])
+    context = d.preparation_context(root, plan)
+    assert 'Current approved delivery contract' in context and 'Complete feature diff:' in context
+    assert start in context and '+final' in context and 'Retained verification evidence' in context
     value = reset()
     value['publication_base'] = {'role': 'draft', 'head': first, 'source_head': first}
     d.store_delivery(root, plan, value)
@@ -104,9 +150,13 @@ with tempfile.TemporaryDirectory() as temporary:
         assert all(Path(item['evidence']).read_text().startswith('$ ') for item in verified)
         assert d.git(directory, 'rev-list', '--count', start + '..HEAD') == '2'
         assert d.git(directory, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
+        d.preparation_review(root, plan, summary_report(plan))
+        state = d.delivery_state(root, plan)[1]
         d.describe_pr(root, plan, state)
         body = (plan / 'pr-description.md').read_text()
-        assert '1. Add the data\n2. Rename and finish' in body
+        assert '## Goal\n\nMake data available.' in body
+        assert '## Solution' in body and '## Validation' in body
+        assert '## Limitations' not in body and 'reading order' not in body
         assert 'Already satisfied' not in body and 'Cancel temporary changes' not in body
     mixed['groups'][0]['verify'] = 'false'
     d.store_delivery(root, plan, mixed)
@@ -252,7 +302,9 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(prepared, 'rev-parse', 'HEAD^{tree}') == value['accepted']['tree']
     history = child / 'history-review.md'
     history.write_text('# Clover history review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n'
-                       '## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+                       '## Evidence\n\nChecked\n\n## User Decision\n\nnone\n'
+                       'LEMURS_PR_GOAL: Make data available.\nLEMURS_PR_SOLUTION: Add the complete feature.\n'
+                       'LEMURS_PR_VALIDATION: File checks passed.\nLEMURS_PR_LIMITATIONS: none\n')
     d.preparation_review(root, child, str(history))
     store = d.store_delivery
     def lost_compact(root, plan, state):
@@ -296,7 +348,13 @@ with tempfile.TemporaryDirectory() as temporary:
         return real_run(root, *args, **kwargs)
     d.run = no_push
     d.gh_json = lambda *args: {'state': 'OPEN', 'baseRefName': 'master', 'headRefOid': compact_head}
+    edits = []
+    d.gh = lambda root, state, *args: edits.append(args)
     d.finish_correction(root, child)
+    assert len(edits) == 1 and edits[0][:2] == ('pr', 'edit')
+    assert 'Make data available.' in (plan / 'pr-description.md').read_text()
+    d.finish_correction(root, child)
+    assert len(edits) == 1
     state = d.delivery_state(root, child)[1]
     assert state['rounds'][-1]['status'] == 'completed'
     assert state['feedback'] == {'comment': 'processed'}

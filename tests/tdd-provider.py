@@ -47,6 +47,11 @@ elif re.search(r'--- (Julien|Clover) .*review ---', prompt):
     if '--- Clover task review ---' in prompt and mode == 'cancel':
         raise SystemExit(130)
     result = f'LEMURS_REVIEW: {outcome}\nLEMURS_FEEDBACK: {outcome} selected work\nLEMURS_EVIDENCE: {evidence}\nLEMURS_USER_DECISION: none{extra}'
+    if '--- Clover compact history review ---' in prompt:
+        result += ('\nLEMURS_PR_GOAL: Return the approved answer.\n'
+                   'LEMURS_PR_SOLUTION: Correct the answer and retain behavioral coverage.\n'
+                   'LEMURS_PR_VALIDATION: python3 -B check.py passed during preparation.\n'
+                   'LEMURS_PR_LIMITATIONS: none')
 else:
     task = re.search(r'--- Selected task ---\n### (T\d{3})', prompt)[1]
     outcome = 'done'

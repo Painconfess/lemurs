@@ -165,8 +165,7 @@ Original requirement.
     d.feedback_validate(root, child, {'actionable': []})
     candidate.write_text(candidate.read_text().replace('Revised requirement.', 'Original requirement.'))
     rejected(lambda: d.feedback_validate(root, child, {'actionable': []}), 'cannot alter the approved goal')
-    d.describe_pr(root, plan, recovered)
-    assert 'Revised requirement.' in (plan / 'pr-description.md').read_text()
+    rejected(lambda: d.describe_pr(root, plan, recovered), 'current contract')
     # New retained source must be appended to an already-published colleague head.
     d.git(root, 'switch', 'work')
     d.git(root, 'add', '-A')

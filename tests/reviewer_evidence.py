@@ -11,6 +11,10 @@ if len(sys.argv) == 1:
     marker = '--- Julien review for this snapshot ---'
     if '--- Clover compact history review ---' in prompt:
         assert marker not in prompt
+        assert '--- Current approved delivery contract ---' in prompt
+        assert '--- Complete feature diff:' in prompt
+        assert '--- Retained verification evidence ---' in prompt
+        assert 'LEMURS_PR_GOAL:' in prompt
     else:
         assert prompt.count(marker) == 1
         current = prompt.split(marker)[1].split('--- Prior review feedback ---')[0]
