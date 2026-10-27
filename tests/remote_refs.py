@@ -1,4 +1,4 @@
-"""Remote tracking is mutable; execution identity and every other ref are protected."""
+"""Remote tracking and new tags are allowed; baseline refs stay protected."""
 from pathlib import Path
 import subprocess
 import sys
@@ -57,10 +57,28 @@ with tempfile.TemporaryDirectory() as temporary:
         assert source() == edits
         assert d.load(root, plan / 'delivery.json')['working']['refs'] == saved['refs']
 
+    # Fetch both tag kinds after the old-format baseline, retaining partial work.
+    for phase in ('finish', 'recover'):
+        d.work_checkpoint(root, plan, 'begin')
+        saved = d.load(root, plan / 'delivery.json')['working']
+        for kind in ('lightweight', 'annotated'):
+            tag = f'{phase}-{kind}'
+            d.git(root, 'tag', *(['-a', '-m', tag] if kind == 'annotated' else []), tag)
+            d.git(root, 'push', 'origin', 'refs/tags/' + tag)
+            d.git(root, 'tag', '-d', tag)
+        d.git(root, 'fetch', 'origin', '--tags')
+        if phase == 'finish':
+            d.work_checkpoint(root, plan, 'finish')
+        else:
+            d.start_delivery(root, plan)
+        assert source() == edits
+        assert d.load(root, plan / 'delivery.json')['working']['refs'] == saved['refs']
+
     def rejected(change, diagnostic, restore):
         d.work_checkpoint(root, plan, 'begin')
         baseline = (plan / 'delivery.json').read_bytes()
         change()
+        d.git(root, 'tag', 'allowed-addition')
         for call in (lambda: d.work_checkpoint(root, plan, 'finish'), lambda: d.start_delivery(root, plan)):
             try:
                 call()
@@ -71,15 +89,38 @@ with tempfile.TemporaryDirectory() as temporary:
             assert (plan / 'delivery.json').read_bytes() == baseline
             assert source() == edits
         restore()
+        d.git(root, 'tag', '-d', 'allowed-addition')
 
     for ref in ('refs/heads/other', 'refs/tags/v1', 'refs/stash', 'refs/lemurs/history', 'refs/remotes-other/prod'):
         for old, new in ((None, start), (start, head), (head, None)):
+            if ref.startswith('refs/tags/') and old is None:
+                continue
             if old:
                 d.git(root, 'update-ref', ref, old)
             def change():
                 d.git(root, 'update-ref', 'refs/remotes/origin/concurrent', head)
                 d.git(root, 'update-ref', *(['-d', ref] if new is None else [ref, new]))
             rejected(change, ref, lambda: d.git(root, 'update-ref', '-d', ref))
+    d.git(root, 'tag', '-a', '-m', 'original', 'baseline-annotated')
+    rejected(lambda: d.git(root, 'tag', '-f', '-a', '-m', 'replacement', 'baseline-annotated'),
+             'refs/tags/baseline-annotated', lambda: d.git(root, 'tag', '-d', 'baseline-annotated'))
+    # A tag accepted above is protected by the next captured baseline.
+    rejected(lambda: d.git(root, 'tag', '-d', 'finish-lightweight'),
+             'refs/tags/finish-lightweight', lambda: d.git(root, 'tag', 'finish-lightweight'))
+    before_path, after_path = Path(temporary) / 'before', Path(temporary) / 'after'
+    before_path.write_text(d.git(root, 'show-ref'))
+    after_path.write_text(before_path.read_text())
+    command = [sys.executable, '-B', d.__file__, str(root), 'check-protected-refs', 'feature',
+               str(before_path), str(after_path)]
+    assert subprocess.run(command, capture_output=True).returncode == 0
+    for path in (before_path, after_path):
+        original = path.read_text()
+        path.unlink()
+        assert subprocess.run(command, capture_output=True).returncode != 0
+        path.mkdir()
+        assert subprocess.run(command, capture_output=True).returncode != 0
+        path.rmdir()
+        path.write_text(original)
     d.git(root, 'branch', 'same', head)
     rejected(lambda: d.git(root, 'switch', 'same'), 'branch mismatch', lambda: d.git(root, 'switch', 'work'))
     rejected(lambda: d.git(root, 'switch', '--detach', head), 'branch mismatch', lambda: d.git(root, 'switch', 'work'))

@@ -1812,6 +1812,14 @@ def protected_refs(refs):
             if not ref.startswith('refs/remotes/')}
 
 
+def check_protected_refs(before, after):
+    before, after = protected_refs(before), protected_refs(after)
+    changed = sorted(ref for ref in before.keys() | after.keys()
+                     if before.get(ref) != after.get(ref)
+                     and not (ref.startswith('refs/tags/') and ref not in before))
+    require(not changed, 'checkpoint protected refs changed: ' + ', '.join(changed))
+
+
 def work_checkpoint(root, plan, phase):
     parent, state = delivery_state(root, plan)
     head, refs = git(root, 'rev-parse', 'HEAD'), git(root, 'show-ref')
@@ -1823,9 +1831,7 @@ def work_checkpoint(root, plan, phase):
     else:
         require(state['working']['head'] == head,
                 f"checkpoint HEAD mismatch: expected {state['working']['head']}, found {head}")
-        before, after = protected_refs(state['working']['refs']), protected_refs(refs)
-        changed = sorted(ref for ref in before.keys() | after.keys() if before.get(ref) != after.get(ref))
-        require(not changed, 'checkpoint protected refs changed: ' + ', '.join(changed))
+        check_protected_refs(state['working']['refs'], refs)
         state['working']['source'] = capture_source(root, parent)
         state['working']['content'] = state['working']['source']['content']
     store_delivery(root, parent, state)
@@ -3417,6 +3423,9 @@ def main():
     plan = safe(root, f".lemurs/plans/{name}")
     if command == 'protected-refs':
         print('\n'.join(f'{head} {ref}' for ref, head in sorted(protected_refs(git(root, 'show-ref')).items())))
+    elif command == 'check-protected-refs':
+        before, after = args
+        check_protected_refs(Path(before).read_text(), Path(after).read_text())
     elif command == 'planning-session':
         planning_session(root, name, *args)
     elif command == 'retrospective-planning':
