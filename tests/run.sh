@@ -397,6 +397,12 @@ fi
 
 if [[ "$prompt" == *"--- Guidance decision meeting ---"* ]]; then
   git update-ref "refs/remotes/origin/meeting-$RANDOM" HEAD || exit 97
+  git tag "meeting-lightweight-$RANDOM-$$" || exit 97
+  git -c tag.gpgSign=false tag -a -m meeting "meeting-annotated-$RANDOM-$$" || exit 97
+  case "${MOCK_MEETING_TAG_CHANGE:-${MOCK_FEEDBACK_DEFECT:-}}" in
+    tag-move) git -c tag.gpgSign=false tag -f -a -m replaced meeting-baseline || exit 97 ;;
+    tag-delete) git tag -d meeting-baseline || exit 97 ;;
+  esac
   candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Edit only the candidate directory: //p')
   printf '%s\n' 'User decision: apply verification rules; except naming in feature.txt for this delivery only. No unresolved questions.' >"$candidate/decision.md"
   printf '%s\n' "${MOCK_GUIDANCE_RESULT:-resolved}" >"$candidate/result.txt"
@@ -405,6 +411,12 @@ fi
 
 if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
   git update-ref "refs/remotes/origin/meeting-$RANDOM" HEAD || exit 97
+  git tag "meeting-lightweight-$RANDOM-$$" || exit 97
+  git -c tag.gpgSign=false tag -a -m meeting "meeting-annotated-$RANDOM-$$" || exit 97
+  case "${MOCK_MEETING_TAG_CHANGE:-${MOCK_FEEDBACK_DEFECT:-}}" in
+    tag-move) git -c tag.gpgSign=false tag -f -a -m replaced meeting-baseline || exit 97 ;;
+    tag-delete) git tag -d meeting-baseline || exit 97 ;;
+  esac
   mock_pause feedback
   if [ -n "${MOCK_FEEDBACK_BIN:-}" ]; then
     python3 -B - "$MOCK_FEEDBACK_LIB" "$MOCK_FEEDBACK_PEER" <<'PYINCOMING' || exit 97
@@ -8497,12 +8509,13 @@ c.publish_record(root, c.new_record(root, 'feature', 'maurice', peer, 'peer', 'm
 PYIDENTITY
     cp -R .lemurs "$TEST_HOME/baseline"
     cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
-    for scenario in no eof yes revise summary.md result.txt reopen autonomous failure interrupt escalate none malformed symlink questions source control guidance mailbox mailbox-edit mailbox-delete mailbox-forge; do
+    for scenario in no eof yes revise summary.md result.txt reopen autonomous failure interrupt escalate none malformed symlink questions source control guidance tag-move tag-delete mailbox mailbox-edit mailbox-delete mailbox-forge; do
       # Restore only this disposable fixture between independent conversations.
       rm -rf .lemurs
       cp -R "$TEST_HOME/baseline" .lemurs
       cp "$TEST_HOME/github-baseline" "$TEST_HOME/mock-github.json"
       rm -rf "$MOCK_FEEDBACK_PEER/.lemurs/messages"
+      git -c tag.gpgSign=false tag -f -a -m baseline meeting-baseline "$feedback_head" || return 1
       git reset --hard -q "$feedback_head" || return 1
       git update-ref -d refs/lemurs/delivery/feature/feature-fix-001 || return 1
       git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$feedback_branch" "$feedback_head" || return 1
@@ -8528,7 +8541,7 @@ PYCOMMENT
         failure) provider_exit=1 ;;
         interrupt) defect=signal ;;
         escalate) outcome=escalate ;;
-        malformed|symlink|questions|source|control|guidance|mailbox|mailbox-edit|mailbox-delete|mailbox-forge) defect=$scenario ;;
+        malformed|symlink|questions|source|control|guidance|tag-move|tag-delete|mailbox|mailbox-edit|mailbox-delete|mailbox-forge) defect=$scenario ;;
       esac
       git switch -q master || return 1
       status=0
@@ -8595,6 +8608,7 @@ subprocess.run(["bash", "-ec", "\n".join(commands)], check=True)' || return 1
           [ "$scenario" != interrupt ] || assert_equals "$status" 130 || return 1
           assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
           case "$scenario" in
+            tag-*) assert_output_contains "$output" 'checkpoint protected refs changed: refs/tags/meeting-baseline' || return 1 ;;
             mailbox*) assert_output_contains "$output" 'feedback planning changed protected mailbox evidence' || return 1 ;;
           esac
           case "$output" in *'Continue autonomously'*) fail "$scenario offered continuation"; return 1 ;; esac
@@ -9222,9 +9236,13 @@ import json
 r = json.load(open('.lemurs/plans/feature/delivery.json'))['guidance_revalidation']
 assert r['status'] == 'awaiting-decision' and r['attempts'] == 1
 PYBLOCK
-  for scenario in unresolved failure no eof; do
+  for scenario in tag-move tag-delete unresolved failure no eof; do
     : >"$MOCK_LOG"
-    if [ "$scenario" = unresolved ]; then
+    if [[ "$scenario" == tag-* ]]; then
+      git -c tag.gpgSign=false tag -f -a -m baseline meeting-baseline || return 1
+      output=$(HOME="$TEST_HOME" MOCK_MEETING_TAG_CHANGE="$scenario" feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1
+      assert_output_contains "$output" 'checkpoint protected refs changed: refs/tags/meeting-baseline' || { fail "$output"; return 1; }
+    elif [ "$scenario" = unresolved ]; then
       output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_RESULT=unresolved feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1
     elif [ "$scenario" = failure ]; then
       output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_EXIT=130 feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1

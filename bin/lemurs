@@ -7501,7 +7501,7 @@ Terminal output is not a result."
     capture_tracked_worktree_state "$captures/source-after" || return 1
     delivery protected-refs "$mort_plan" >"$captures/refs-after" || return 1
     capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
-    if ! cmp -s "$captures/source-before" "$captures/source-after" || ! cmp -s "$captures/refs-before" "$captures/refs-after" ||
+    if ! cmp -s "$captures/source-before" "$captures/source-after" || ! delivery check-protected-refs "$mort_plan" "$captures/refs-before" "$captures/refs-after" ||
        ! cmp -s "$captures/control-before" "$captures/control-after" || [ -n "$(git -C "$ROOT" ls-files --others --exclude-standard)" ]; then
       die "feedback planning changed protected source or controller evidence; inspect $captures"
     fi
@@ -7683,7 +7683,7 @@ $context"
     capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
     cksum "$ROOT/.lemurs/instructions.md" >"$captures/guidance-after" || return 1
     review_snapshot="$captures" audit_repository_knowledge || die "planning knowledge publication audit failed; inspect $captures"
-    if ! cmp -s "$captures/source-before" "$captures/source-after" || ! cmp -s "$captures/refs-before" "$captures/refs-after" ||
+    if ! cmp -s "$captures/source-before" "$captures/source-after" || ! delivery check-protected-refs "$mort_plan" "$captures/refs-before" "$captures/refs-after" ||
        ! cmp -s "$captures/control-before" "$captures/control-after" || ! cmp -s "$captures/guidance-before" "$captures/guidance-after"; then
       die "guidance meeting changed protected source or controller evidence; inspect $captures"
     fi
