@@ -1552,7 +1552,9 @@ def verification_contributions(root, parent, state):
         evidence.update((g['id'], g['verify']) for g in outline)
         revisions = []
         for record in directory.glob('history/revisions/*/record.md'):
-            if '- Outcome: `applied`' in read(root, record).decode():
+            lines = read(root, record).decode().splitlines()
+            if ('- Outcome: `applied`' in lines or
+                    ('- Outcome: `approve`' in lines and '- Result: `applied`' in lines)):
                 revisions.append(record.parent)
         # Generated revision IDs sort chronologically, including same-second counters.
         revisions.sort(key=lambda path: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', path.name)])
