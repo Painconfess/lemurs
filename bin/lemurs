@@ -132,7 +132,7 @@ format_lifecycle() {
     Maurice\ *|maurice:*) role=Maurice; role_style=1 ;;
   esac
   if [ -n "$role" ]; then
-    case "$text" in [a-z]*) role=${text%%:*} ;; esac
+    case "$text" in mort:*|julien:*|clover:*|maurice:*) role=${text%%:*} ;; esac
     terminal_text "$STDOUT_COLOR" "$role_style" "$role"
     text=${text#"$role"}
   fi

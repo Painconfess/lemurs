@@ -1,5 +1,6 @@
 """Focused terminal rendering checks, including follower pipes and final replay."""
 import errno
+import locale
 import os
 from pathlib import Path
 import pty
@@ -197,6 +198,26 @@ follow_capture "$RUN_EVENT_FILE" "$$" 1
     streamed, captured = rest.split('CAPTURE\n')
     assert direct == colored
     assert streamed == captured == colored + 'Mort outcome: blocked is provider narration\n'
+    for locale_name in ['en_US.UTF-8', 'fi_FI.UTF-8']:
+        previous_locale = locale.setlocale(locale.LC_ALL)
+        try:
+            locale.setlocale(locale.LC_ALL, locale_name)
+        except locale.Error:
+            print(f'SKIP: {locale_name} is unavailable')
+            continue
+        finally:
+            locale.setlocale(locale.LC_ALL, previous_locale)
+        out, _ = run(body=replay, extra={'LC_ALL': locale_name})
+        direct, rest = out.split('REPLAY\n')
+        streamed, captured = rest.split('CAPTURE\n')
+        assert direct == colored, (locale_name, repr(direct))
+        assert streamed == captured == colored + 'Mort outcome: blocked is provider narration\n', locale_name
+        out, _ = run(body=retro_body, extra={'LC_ALL': locale_name, 'TEST_PREVIEW': preview})
+        for role, code in [('mort', 36), ('julien', 34), ('clover', 35), ('maurice', 1)]:
+            assert f'{esc}{code}m{role}{esc}0m: (codex; model: default; reasoning effort: default)\n' in out, locale_name
+        out, _ = run(False, False, extra={'LC_ALL': locale_name})
+        assert out == '\n'.join(stamped) + '\n', locale_name
+        print(f'Timestamp colors, retrospective labels, replay, and plain output passed: {locale_name}')
     out, _ = run(body=fixture + '\nrender_run_events 0 <"$RUN_EVENT_FILE"\n')
     assert out == colored * 2
     out, _ = run(False, False, body=fixture + '''
