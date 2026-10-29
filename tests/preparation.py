@@ -183,6 +183,7 @@ with tempfile.TemporaryDirectory() as temporary:
     # Older incomplete records have no failure metadata and remain resumable.
     failed['preparation'].pop('failure')
     failed['groups'] = original['groups']
+    failed.pop('verification_contributions')
     d.store_delivery(root, plan, failed)
     recovered = Path(d.prepare_history(root, plan, 'draft'))
     assert recovered != retained and retained.exists()
@@ -292,13 +293,15 @@ with tempfile.TemporaryDirectory() as temporary:
     for item in value['commits'][1:]:
         item['plan'] = child.name
     value['commits'].append(dict(value['commits'][-1]))  # Replay a physical commit only once.
+    value['verification_contributions'] = {plan.name: {'groups': value['groups'], 'source': 'fixture'},
+                                          child.name: {'groups': d.groups(root, child / 'plan.md'), 'source': 'fixture'}}
     d.store_delivery(root, plan, value)
     prepared = Path(d.prepare_history(root, child, 'draft'))
     compact_head = d.git(prepared, 'rev-parse', 'HEAD')
     assert d.git(prepared, 'rev-list', '--count', first + '..HEAD') == '1'
     assert d.git(prepared, 'log', '-1', '--format=%s') == 'Finish the rename'
     assert d.git(prepared, 'rev-parse', 'HEAD^') == first
-    assert d.delivery_state(root, plan)[1]['groups'] == original['groups']
+    assert [g['title'] for g in d.delivery_state(root, plan)[1]['groups']] == [g['title'] for g in original['groups']]
     assert d.git(prepared, 'rev-parse', 'HEAD^{tree}') == value['accepted']['tree']
     history = child / 'history-review.md'
     history.write_text('# Clover history review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n'

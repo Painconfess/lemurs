@@ -460,6 +460,9 @@ if os.environ.get('MOCK_FEEDBACK_LESSON') == 'fact':
     lessons = [{'kind': 'fact', 'text': 'The feature behavior is recorded in feature.txt.', 'sources': ids, 'evidence': 'cat feature.txt'}]
 pathlib.Path(sys.argv[2]).write_text(json.dumps({'actionable': ids if action == 'proposed' else [], 'ignored': [] if action == 'proposed' else ids, 'lessons': lessons}))
 s = p.read_text()
+if os.environ.get('MOCK_FEEDBACK_VERIFY'):
+    import re
+    s = re.sub(r'^- Verify: .+$', lambda _: '- Verify: ' + os.environ['MOCK_FEEDBACK_VERIFY'], s, flags=re.M)
 title = 'Correct feature behavior for ' + p.parent.parent.name
 s = s.replace('Describe this group’s requested fixes', title).replace('Address submitted review feedback', title)
 if '- Feedback:' not in s:
@@ -9510,6 +9513,72 @@ PYSETUP
   assert_output_contains "$output" 'no active plans or unfinished deliveries' || return 1
 )
 
+test_correction_preparation_recovery() (
+  local scenario=$1 output status=0 published
+  new_repo "correction-preparation-$scenario"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  setup_delivery_remote || return 1
+  activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  published=$(git rev-parse HEAD)
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Correct the feature', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+  export MOCK_STATE_DIR="$TEST_HOME/correction-sequence" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt"
+  export MOCK_IMPLEMENT_SEQUENCE=first-correction,second-correction
+  case "$scenario" in
+    history) export MOCK_CLOVER_SEQUENCE=approve,approve,revise,approve MOCK_GROUPING_ACTION=title ;;
+    defect) export MOCK_CLOVER_SEQUENCE=approve,approve,replan,approve ;;
+    grouping-defect)
+      export MOCK_FEEDBACK_VERIFY='test "$(cat feature.txt)" = second-correction'
+      export MOCK_GROUPING_RESULT=blocked MOCK_GROUPING_DETAILS='Correct feature.txt before publication' ;;
+    verification) export MOCK_FEEDBACK_VERIFY='echo correction-check-failed >&2; exit 23' MOCK_GROUPING_RESULT=escalate ;;
+    setup)
+      printf 'exit 28\n' >.lemurs/setup.sh
+      HOME="$TEST_HOME" "$LEMURS" config set worktree-setup .lemurs/setup.sh >/dev/null || return 1 ;;
+  esac
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || status=$?
+  case "$scenario" in
+    history|defect|grouping-defect)
+      [ "$status" -eq 0 ] || { fail "$output"; return 1; }
+      assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+      git merge-base --is-ancestor "$published" HEAD || return 1
+      if [ "$scenario" = history ]; then
+        assert_contains "$TEST_HOME/grouping-prompt" 'Preparation feedback: conventions and readability reviewed' || return 1
+        assert_equals "$(git log -1 --format=%s)" 'Clarify the delivered behavior' || return 1
+      else
+        assert_output_contains "$output" 'Preparation found a code defect' || return 1
+        assert_equals "$(cat feature.txt)" second-correction || return 1
+        python3 - <<'PYCARRY' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert [r['status'] for r in s['rounds']] == ['superseded', 'completed']
+assert s['rounds'][1]['carried'] == [s['rounds'][0]['plan']]
+assert s['preparations'][-1]['specification']['scope'] == [r['plan'] for r in s['rounds']]
+PYCARRY
+      fi ;;
+    *)
+      [ "$status" -ne 0 ] || { fail 'failed correction published'; return 1; }
+      if [ "$scenario" = verification ]; then
+        assert_contains "$TEST_HOME/grouping-prompt" 'correction-check-failed' || return 1
+      else
+        [ ! -f "$TEST_HOME/grouping-prompt" ] || { fail 'setup failure reached regrouping'; return 1; }
+      fi
+      python3 - "$published" <<'PYHEAD' || return 1
+import json, pathlib, sys
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['prs']['draft']['headRefOid'] == sys.argv[1]
+PYHEAD
+      ;;
+  esac
+)
+
 test_preparation_recovery() (
   local scenario=$1 output status=0 command='printf "preparation diagnostic\n" >&2; exit 23'
   new_repo "preparation-$scenario"
@@ -9706,6 +9775,12 @@ run_test "meeting sources isolate revisions completion and concurrent audits" py
 run_test "delivery revision dirty snapshots and approval guards" python3 "$PROJECT_DIR/tests/delivery_revisions.py"
 run_test "delivery revision stops execution children before checkpointing" test_delivery_revision_interrupt
 run_test "schema-5 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
+run_test "correction preparation CLI history" test_correction_preparation_recovery history
+run_test "correction preparation CLI defect" test_correction_preparation_recovery defect
+run_test "correction preparation CLI grouping-defect" test_correction_preparation_recovery grouping-defect
+run_test "correction preparation CLI verification" test_correction_preparation_recovery verification
+run_test "correction preparation CLI setup" test_correction_preparation_recovery setup
+run_test "correction preparation ownership grouping and recovery" python3 "$PROJECT_DIR/tests/correction_preparation.py"
 run_test "reviewed TDD and schema-5 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-5 automatic draft recovers lost PR responses" test_draft_delivery_recovery
 run_test "schema-5 targets precedence pinning and read-only status" python3 "$PROJECT_DIR/tests/targets.py" "$LEMURS"
