@@ -94,7 +94,7 @@ for argument in "$@"; do
     continue
   fi
   case "$argument" in
-    --permission-mode|--sandbox|--add-dir|--model|--effort) permission_mode_next=1; continue ;;
+    --settings|--permission-mode|--sandbox|--add-dir|--model|--effort) permission_mode_next=1; continue ;;
     -c|--append-system-prompt|--append-system-prompt-file|--profile)
       hidden_prompt_next=1
       hidden_prompt_option=$argument
@@ -168,6 +168,11 @@ if [ -n "${MOCK_EXPECT_ROOTS:-}" ]; then
   previous_argument=""
   for argument in "$@"; do
     if [ "$previous_argument" = --add-dir ]; then
+      if [[ "$prompt" == *$'\n'"Repository root: $argument"$'\n'* &&
+            "$prompt" == *"Selected source view and provider working directory: $PWD"$'\n'* ]]; then
+        previous_argument=$argument
+        continue
+      fi
       case "$argument" in
         "$XDG_STATE_HOME"/lemurs/worktrees/*)
           [[ "$prompt" == *'--- Julien '*review* || "$prompt" == *'--- Clover '*review* ]] || exit 93
@@ -179,7 +184,7 @@ if [ -n "${MOCK_EXPECT_ROOTS:-}" ]; then
     fi
     previous_argument=$argument
   done
-  [ "$actual_roots" = "$MOCK_EXPECT_ROOTS" ] || { printf '%s\n' 'wrong writable root arguments' >&2; exit 93; }
+  [ "$actual_roots" = "$MOCK_EXPECT_ROOTS" ] || { printf 'wrong writable root arguments: expected %s; got %s\n' "$MOCK_EXPECT_ROOTS" "$actual_roots" >&2; exit 93; }
   [[ "$prompt" == *"Project writable_roots: $MOCK_EXPECT_ROOTS"* ]] || exit 94
   [[ "$prompt" == *'Configuration source:'* ]] || exit 94
   [[ "$prompt" == *'Launch permission mode:'* ]] || exit 94
@@ -2428,6 +2433,94 @@ test_repository_knowledge_maurice_workflows() {
 
 
 
+assert_launch_speed() {
+  python3 - "$MOCK_LOG" "$1" <<'PY'
+import re, sys
+from pathlib import Path
+launches = re.findall(r'^PROVIDER=(codex|claude)\nARGS=(.*)$', Path(sys.argv[1]).read_text(), re.M)
+assert launches, 'no provider launches'
+for provider, args in launches:
+    if args.startswith(('doctor ', 'debug ')) or 'debug prompt-input' in args:
+        continue
+    speed = sys.argv[2]
+    if speed == 'unspecified':
+        assert 'service_tier=' not in args and 'fast_mode=' not in args and 'fastMode' not in args, args
+    elif provider == 'codex':
+        assert 'service_tier="' + ('fast' if speed == 'fast' else 'default') + '"' in args, args
+        assert ('features.fast_mode=true' in args) == (speed == 'fast'), args
+    else:
+        assert '--settings {"fastMode":' + ('true' if speed == 'fast' else 'false') + '}' in args, args
+PY
+}
+
+test_whole_run_speed() (
+  local provider mode speed output plan
+  local -a flags
+  for provider in codex claude; do
+    for mode in autonomous interactive; do
+      for speed in fast standard unspecified; do
+        new_repo "speed-$provider-$mode-$speed"
+        cd "$TEST_REPO" || return 1
+        init_repo || return 1
+        HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+        write_active_plan speed || return 1
+        cp .lemurs/config "$TEST_HOME/config-before"
+        flags=()
+        case "$speed" in fast) flags=(--fast) ;; standard) flags=(--no-fast) ;; esac
+        : >"$MOCK_LOG"
+        if [ "$mode" = interactive ]; then
+          output=$(send_interactive_confirmations 1 "$(mock_provider_done_count)" |
+            blocked_mort speed --interactive ${flags[@]+"${flags[@]}"}) || return 1
+        else
+          output=$(blocked_mort speed --autonomous ${flags[@]+"${flags[@]}"}) || return 1
+        fi
+        assert_launch_speed "$speed" || return 1
+        cmp .lemurs/config "$TEST_HOME/config-before" || return 1
+        if [ "$speed" = unspecified ]; then
+          assert_output_not_contains "$output" 'requested speed:' || return 1
+        else
+          assert_output_contains "$output" "requested speed: $speed" || return 1
+        fi
+      done
+    done
+  done
+)
+
+test_removed_runtime_settings() (
+  new_repo removed-runtime-settings
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local role option form mode output
+  local -a args
+  for role in mort maurice; do
+    for option in model reasoning-effort; do
+      for form in separated equals; do
+        for mode in normal follow-up retro; do
+          [ "$role" = maurice ] || [ "$mode" = normal ] || continue
+          args=("$role" nonexistent)
+          [ "$mode" = normal ] || args+=("--$mode")
+          case "$form" in separated) args+=("--$option" high) ;; equals) args+=("--$option=high") ;; esac
+          : >"$MOCK_LOG"
+          if output=$(HOME="$TEST_HOME" "$LEMURS" "${args[@]}" 2>&1); then
+            fail 'removed option accepted'; return 1
+          fi
+          assert_output_contains "$output" "lemurs config set $role-$option" || return 1
+          [ ! -s "$MOCK_LOG" ] || return 1
+        done
+      done
+    done
+  done
+  for mode in autonomous interactive; do
+    for form in fast no-fast; do
+      if output=$(HOME="$TEST_HOME" "$LEMURS" mort nonexistent "--$mode" "--$form" --fast --no-fast 2>&1); then
+        fail 'conflicting speed accepted'; return 1
+      fi
+      assert_output_contains "$output" '--fast and --no-fast cannot be combined' || return 1
+      [ ! -s "$MOCK_LOG" ] || return 1
+    done
+  done
+)
+
 test_mort_model_config_and_precedence() {
   new_repo "model precedence"
   cd "$TEST_REPO" || return 1
@@ -2466,7 +2559,8 @@ test_mort_model_config_and_precedence() {
 
   write_active_plan invocation-model 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
-  invocation_output=$(blocked_mort invocation-model --model invocation/model) || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-model invocation/model >/dev/null || return 1
+  invocation_output=$(blocked_mort invocation-model) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/model" || return 1
   case "$invocation_output" in *"model: invocation/model"*) ;; *) fail "invocation model was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-model/runs" -type f -name '*.md' | sed -n '1p')
@@ -2488,13 +2582,15 @@ test_mort_model_launch_paths_and_maurice_isolation() {
     HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
     write_active_plan "launch-$provider-$mode" || return 1
     : >"$MOCK_LOG"
+    HOME="$TEST_HOME" "$LEMURS" config set mort-model "$model" >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort "$effort" >/dev/null || return 1
     expected_status=success
     if [ "$mode" = interactive ]; then
       expected_status=unavailable
       send_interactive_confirmations 1 "$(mock_provider_done_count)" |
-        blocked_mort "launch-$provider-$mode" --interactive --model "$model" --reasoning-effort "$effort" >/dev/null || return 1
+        blocked_mort "launch-$provider-$mode" --interactive >/dev/null || return 1
     else
-      blocked_mort "launch-$provider-$mode" --autonomous --model "$model" --reasoning-effort "$effort" >/dev/null || return 1
+      blocked_mort "launch-$provider-$mode" --autonomous >/dev/null || return 1
     fi
     case "$provider:$mode" in
       codex:autonomous) launch_prefix="ARGS=exec --json --model $model -c model_reasoning_effort=$effort" ;;
@@ -3036,11 +3132,12 @@ test_mort_model_default_and_validation() {
 
   HOME="$TEST_HOME" "$LEMURS" config set mort_model configured/model >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-model default >/dev/null || return 1
   write_active_plan invocation-default 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    blocked_mort invocation-default --interactive --model default >/dev/null || return 1
+    blocked_mort invocation-default --interactive >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `provider default`' || return 1
@@ -3065,7 +3162,7 @@ test_mort_model_default_and_validation() {
   mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
   config_help=$(HOME="$TEST_HOME" "$LEMURS" config --help) || return 1
   assert_output_contains "$init_help" "--mort-model MODEL" || return 1
-  assert_output_contains "$mort_help" "--model MODEL" || return 1
+  assert_output_contains "$mort_help" "--fast" || return 1
   assert_output_contains "$config_help" "mort_model, mort-model" || return 1
   assert_output_contains "$mort_help" "provider model name or default"
 }
@@ -3108,7 +3205,8 @@ test_mort_reasoning_effort_config_and_precedence() {
 
   write_active_plan invocation-reasoning 2026-07-17T12:00:00Z
   : >"$MOCK_LOG"
-  invocation_output=$(blocked_mort invocation-reasoning --reasoning-effort low) || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort low >/dev/null || return 1
+  invocation_output=$(blocked_mort invocation-reasoning) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   case "$invocation_output" in *"reasoning effort: low"*) ;; *) fail "invocation reasoning effort was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-reasoning/runs" -type f -name '*.md' | sed -n '1p')
@@ -3146,22 +3244,24 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
     blocked_mort interactive-model-default-reasoning --interactive >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=low --profile lemurs-interactive-" || return 1
 
+  HOME="$TEST_HOME" "$LEMURS" config set mort-model mock-high-model >/dev/null || return 1
   write_active_plan selected-model-default-reasoning 2026-07-17T14:30:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    blocked_mort selected-model-default-reasoning --interactive --model mock-high-model >/dev/null || return 1
+    blocked_mort selected-model-default-reasoning --interactive >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model mock-high-model -c model_reasoning_effort=high --profile lemurs-interactive-" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/selected-model-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `model default (high)`' || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort default >/dev/null || return 1
   write_active_plan invocation-default-reasoning 2026-07-17T15:00:00Z
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    blocked_mort invocation-default-reasoning --interactive --reasoning-effort default >/dev/null || return 1
+    blocked_mort invocation-default-reasoning --interactive >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `provider default`'
@@ -3200,7 +3300,7 @@ test_mort_reasoning_effort_validation_and_help() {
   mort_help=$(HOME="$TEST_HOME" "$LEMURS" mort --help) || return 1
   config_help=$(HOME="$TEST_HOME" "$LEMURS" config --help) || return 1
   assert_output_contains "$init_help" "--mort-reasoning-effort EFFORT" || return 1
-  assert_output_contains "$mort_help" "--reasoning-effort EFFORT" || return 1
+  assert_output_contains "$mort_help" "--no-fast" || return 1
   assert_output_contains "$config_help" "mort_reasoning_effort, mort-reasoning-effort" || return 1
   assert_output_contains "$mort_help" "default, none, minimal, low, medium, high, xhigh, max, ultra"
 }
@@ -4313,12 +4413,15 @@ test_quota_mort_waits() {
     activate_plan "quota-$provider" || return 1
     : >"$MOCK_LOG"
     : >"$QUOTA_SLEEP_LOG"
+    HOME="$TEST_HOME" "$LEMURS" config set mort-model mock-high-model >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
     quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
       MOCK_STATE_DIR="$TEST_HOME/state-$provider" MOCK_COMPACTIONS=1 MOCK_QUOTA_MORT=known,weekly,fallback,invalid,expired,assistant,none \
       MOCK_QUOTA_PARTIAL_FILE="$TEST_REPO/partial-$provider.txt" \
       MOCK_QUOTA_EXIT=0 \
-      "$LEMURS" mort "quota-$provider" --model mock-high-model --reasoning-effort high --max-retries 0) || return 1
+      "$LEMURS" mort "quota-$provider" --fast --max-retries 0) || return 1
     assert_equals "$(sed -n 's/^SLEEP=//p' "$QUOTA_SLEEP_LOG" | tr '\n' ',')" '180,604860,900,900,900,900,' || return 1
+    assert_launch_speed fast || return 1
     assert_output_contains "$quota_output" "Mort ($provider) usage limit; waiting until" || return 1
     assert_output_contains "$quota_output" "Mort ($provider) resuming after usage limit" || return 1
     assert_output_contains "$quota_output" 'sessions: 12;' || return 1
@@ -4368,7 +4471,8 @@ test_quota_reviews_and_replan() {
     : >"$MOCK_LOG"
     quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
       MOCK_COMPACTIONS=1 MOCK_STATE_DIR="$TEST_HOME/review-state-$provider" MOCK_QUOTA_TASK=known,none MOCK_QUOTA_FINAL=fallback,none \
-      "$LEMURS" mort "review-quota-$provider" --max-retries 0) || return 1
+      "$LEMURS" mort "review-quota-$provider" --fast --max-retries 0) || return 1
+    assert_launch_speed fast || return 1
     assert_output_contains "$quota_output" 'sessions: 8;' || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
     for review in "$TEST_REPO/.lemurs/plans/review-quota-$provider/reviews/"*.md; do
@@ -4383,7 +4487,8 @@ test_quota_reviews_and_replan() {
     quota_output=$(env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" MOCK_QUOTA_TEST=1 \
       MOCK_STATE_DIR="$TEST_HOME/replan-state-$provider" MOCK_REVIEW_SEQUENCE=replan,approve MOCK_QUOTA_MAURICE=known,none \
       MOCK_QUOTA_REVISION=weekly,none MOCK_QUOTA_RETAIN_REVISION=1 \
-      "$LEMURS" mort "replan-quota-$provider" --max-retries 1) || return 1
+      "$LEMURS" mort "replan-quota-$provider" --fast --max-retries 1) || return 1
+    assert_launch_speed fast || return 1
     assert_output_contains "$quota_output" 'sessions: 12;' || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MAURICE:' "$MOCK_LOG")" 2 || return 1
@@ -5051,8 +5156,10 @@ test_mort_one_task_composes_with_execution_options() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
+  HOME="$TEST_HOME" "$LEMURS" config set mort-model sonnet >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort high >/dev/null || return 1
   one_task_output=$(send_interactive_confirmations 1 "$confirmation_baseline" |
-    env HOME="$TEST_HOME" "$LEMURS" mort --latest --one-task --interactive --model sonnet --reasoning-effort high) || return 1
+    env HOME="$TEST_HOME" "$LEMURS" mort --latest --one-task --interactive) || return 1
   plan_file="$TEST_REPO/.lemurs/plans/single-step/plan.md"
   assert_contains "$plan_file" "status: active" || return 1
   assert_contains "$plan_file" "### T001 [done]" || return 1
@@ -5832,7 +5939,8 @@ test_retry_malformed_and_interruption() {
   assert_contains "$plan_file" "### T001 [pending]" || return 1
   first_report=$(find "$TEST_REPO/.lemurs/plans/retryable/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$first_report" "## Retry Details" || return 1
-  if env HOME="$TEST_HOME" MOCK_EXIT=130 "$LEMURS" mort retryable --model unavailable/model >/dev/null 2>&1; then
+  HOME="$TEST_HOME" "$LEMURS" config set mort-model unavailable/model >/dev/null || return 1
+  if env HOME="$TEST_HOME" MOCK_EXIT=130 "$LEMURS" mort retryable >/dev/null 2>&1; then
     fail "interrupted agent result succeeded"
     return 1
   fi
@@ -6753,8 +6861,9 @@ test_retrospective_selection_options_and_prompt() {
 
   HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice --latest --retro \
-    --model retrospective/model --reasoning-effort high >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-model retrospective/model >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-reasoning-effort high >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice --latest --retro >/dev/null || return 1
   assert_file "$TEST_REPO/.lemurs/plans/completed-latest/retrospective.md" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/completed-old/retrospective.md" ] || fail "retrospective --latest selected the wrong completed plan" || return 1
   assert_contains "$MOCK_LOG" "PROVIDER=claude" || return 1
@@ -7202,8 +7311,9 @@ test_maurice_followup_selection_and_prompt() {
 
   HOME="$TEST_HOME" "$LEMURS" config set maurice-agent claude >/dev/null || return 1
   : >"$MOCK_LOG"
-  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice follow-root --follow-up \
-    --model follow/model --reasoning-effort high >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-model follow/model >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-reasoning-effort high >/dev/null || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice follow-root --follow-up >/dev/null || return 1
   child_dir="$TEST_REPO/.lemurs/plans/follow-root-followup-2"
   assert_contains "$MOCK_LOG" 'validate-plan follow-root-followup-2' || return 1
   assert_contains "$child_dir/plan.md" 'status: draft' || return 1
@@ -8331,7 +8441,9 @@ test_clover_preflight() (
     [ ! -s "$MOCK_LOG" ] || fail 'preflight launched a provider' || return 1
   done
   # Direct Maurice remains independent of Clover.
-  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new independent --model maurice/override --reasoning-effort low >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-model maurice/override >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-reasoning-effort low >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new independent >/dev/null || return 1
 )
 
 test_clover_config() (
@@ -8395,7 +8507,9 @@ test_clover_mixed_providers() (
     git add AGENTS.md CLAUDE.md && git commit -qm guidance || return 1
     write_active_plan mixed 2026-09-28T10:00:00Z
     : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort mixed --model mort/override --reasoning-effort low 2>&1) || { fail "$output"; return 1; }
+    HOME="$TEST_HOME" "$LEMURS" config set mort-model mort/override >/dev/null || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort low >/dev/null || return 1
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort mixed 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$(sed -E 's/ \[[0-9]{2}:[0-9]{2}:[0-9]{2}\]//' <<<"$output")" "Clover session started: $provider (model: clover/custom, reasoning effort: medium)" || return 1
     python3 - "$MOCK_LOG" "$TEST_REPO/.lemurs/plans/mixed/reviews" "$provider" "$julien" <<'CHECK' || return 1
 import re, sys
@@ -9610,7 +9724,9 @@ CHECK
       export MOCK_IMPLEMENT_SEQUENCE=initial,corrected ;;
   esac
   MOCK_GROUP_VERIFY="$command" activate_plan feature || return 1
-  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature --no-fast 2>&1) || status=$?
+  assert_launch_speed standard || return 1
   case "$scenario" in
     inherited|history|blocked)
       [ "$status" -eq 0 ] || { fail "$output"; return 1; }
@@ -9833,6 +9949,8 @@ run_test "repository knowledge retains valid blocked and retry outcomes but reje
 run_test "repository knowledge rejects unsafe candidates and protects concurrent winners" test_repository_knowledge_unsafe_candidates_and_conflicts
 run_test "repository knowledge publications during Julien task revision and final reviews" test_repository_knowledge_during_julien
 run_test "repository knowledge spans direct and autonomous Maurice workflows" test_repository_knowledge_maurice_workflows
+run_test "whole-run speed provider and execution matrix" test_whole_run_speed
+run_test "whole-run speed conflicts and removed runtime settings" test_removed_runtime_settings
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence
 run_test "Mort launch matrix covers models reasoning roots and Maurice isolation" test_mort_model_launch_paths_and_maurice_isolation
 run_test "shared writable roots are project-local and reach every role" test_mort_writable_roots_configuration_and_launch_paths
@@ -9910,7 +10028,7 @@ run_test "concurrent planning keeps instruction publication journal protected du
 run_test "concurrent planning guidance conflict stops execution and requires renewed approval" test_planning_compatibility_conflict
 run_test "Maurice meetings lock only their target plans" test_maurice_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
-run_test "retrospective selection, option conflicts, overrides, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
+run_test "retrospective selection, option conflicts, configuration, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
 run_test "retrospectives inventory repository friction without crossing the selected execution verdict boundary" test_retrospective_repository_friction_inventory_and_guidance
 run_test "Mort report consumers reject missing identity, outcome, telemetry, and learnings" test_mort_report_current_contract_rejections
 run_test "retrospective drafts, verdicts, validation, and immutable collision-safe archives" test_retrospective_drafts_verdicts_and_archives
