@@ -1532,6 +1532,87 @@ def target(root, plan, base):
     return state
 
 
+def verification_contributions(root, parent, state):
+    if 'verification_contributions' in state:
+        return state['verification_contributions']
+    owners = list(dict.fromkeys([parent.name] + [r['plan'] for r in state.get('rounds', [])
+        if r['status'] in ('active', 'completed', 'activating') or
+        (r['status'] == 'superseded' and safe(root, f".lemurs/plans/{r['plan']}/history/activation.md").exists())] +
+        [c['plan'] for c in state['commits']]))
+    contributions, evidence = {}, set()
+    for owner in owners:
+        directory = safe(root, f'.lemurs/plans/{owner}')
+        activation = directory / 'history/activation.md'
+        if not activation.exists():
+            require(owners == [parent.name] and not any('checks' in g for g in state['groups']),
+                    f'verification ownership recovery requires activation evidence for {owner}')
+            outline, source = state['groups'], 'delivery record (single plan)'
+        else:
+            outline, source = groups(root, activation), str(activation)
+        evidence.update((g['id'], g['verify']) for g in outline)
+        revisions = []
+        for record in directory.glob('history/revisions/*/record.md'):
+            if '- Outcome: `applied`' in read(root, record).decode():
+                revisions.append(record.parent)
+        # Generated revision IDs sort chronologically, including same-second counters.
+        revisions.sort(key=lambda path: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', path.name)])
+        for revision in revisions:
+            require(all(safe(root, revision / name).is_file() for name in ('before.md', 'applied.md')),
+                    f'verification ownership recovery requires applied revision evidence for {owner}')
+            require(groups(root, revision / 'before.md') == outline,
+                    f'verification ownership recovery has missing or ambiguous revision evidence for {owner}')
+            outline, source = groups(root, revision / 'applied.md'), str(revision / 'applied.md')
+            evidence.update((g['id'], g['verify']) for g in outline)
+        contributions[owner] = {'groups': outline, 'source': source}
+    retained = {(g['id'], command) for g in state['groups'] for command in g.get('checks', [g['verify']])}
+    require(retained <= evidence, 'verification ownership recovery cannot account for retained checks; restore approved history')
+    return contributions
+
+
+def reconcile_verification(root, parent, state, plan=None, outline=None):
+    contributions = verification_contributions(root, parent, state)
+    if plan is not None:
+        contributions[plan.name] = {'groups': outline, 'source': 'approved plan activation/revision'}
+    state['verification_contributions'] = contributions
+    effective = []
+    for contribution in contributions.values():
+        for group in contribution['groups']:
+            existing = next((g for g in effective if g['id'] == group['id']), None)
+            if existing is None:
+                existing = dict(group, checks=[])
+                effective.append(existing)
+            if group['verify'] not in existing['checks']:
+                existing['checks'].append(group['verify'])
+    state['groups'] = effective
+
+
+def preparation_specification(root, parent, plan, state):
+    reconcile_verification(root, parent, state)
+    incremental = parent != plan and bool(tdd_tasks(root, plan / 'plan.md'))
+    plans = []
+    selected = state['groups']
+    if incremental:
+        plans = list(dict.fromkeys((state.get('rounds') or [{}])[-1].get('carried', []) + [plan.name]))
+        selected, seen = [], set()
+        for name in plans:
+            require(name in state['verification_contributions'], f'verification ownership recovery is missing {name}')
+            for group in state['verification_contributions'][name]['groups']:
+                if group['id'] not in seen:
+                    selected.append(group)
+                    seen.add(group['id'])
+    scope = plans or 'delivery'
+    outline = [{'title': g['title'], 'sources': [g['id']]} for g in selected]
+    grouping_scope = state.get('grouping_scope', 'delivery')
+    grouping = state.get('grouping')
+    if scope == 'delivery' and grouping_scope != scope:
+        grouping, grouping_scope = state.get('delivery_grouping'), 'delivery'
+    if (grouping and grouping_scope == scope and
+            sorted(source for g in grouping for source in g['sources']) == sorted(g['id'] for g in selected)):
+        outline = grouping
+    checks = {g['id']: g.get('checks', [g['verify']]) for g in state['groups'] if g['id'] in {g['id'] for g in selected}}
+    return {'scope': scope, 'outline': outline, 'checks': checks, 'tree': (state.get('accepted') or {}).get('tree')}
+
+
 def activate_delivery(root, plan, candidate):
     parent, state = delivery_state(root, plan)
     outline = groups(root, candidate)
@@ -1540,15 +1621,7 @@ def activate_delivery(root, plan, candidate):
         completed = {c['task']: c['group'] for c in state['commits'] if c['plan'] == plan.name}
         proposed = {task: g['id'] for g in outline for task in g['tasks']}
         require(all(proposed.get(t) == group for t, group in completed.items()), 'completed correction grouping is immutable')
-        for group in outline:
-            existing = next((g for g in state['groups'] if g['id'] == group['id']), None)
-            if existing:
-                checks = existing.setdefault('checks', [existing['verify']])
-                if group['verify'] not in checks:
-                    checks.append(group['verify'])
-            else:
-                state['groups'].append(group)
-        state.pop('grouping', None)
+        reconcile_verification(root, parent, state, plan, outline)
         if safe(root, parent / 'revision-session.json').exists() and state['rounds'][-1]['status'] == 'planning':
             baseline = load(root, parent / 'revision-session.json')['baseline']
             prior = baseline['delivery']
@@ -1564,14 +1637,14 @@ def activate_delivery(root, plan, candidate):
         return
     target(root, plan, state['base'])
     if state["stage"] == "planning":
-        state.update(stage="implementation", groups=outline)
+        state.update(stage="implementation")
     else:
         # Completed task mappings stay pinned; new in-scope tasks may extend the outline.
         completed = {c['task'] for c in state['commits'] if c['plan'] == plan.name}
-        old = {task: g['id'] for g in state['groups'] for task in g['tasks']}
+        old = {task: g['id'] for g in groups(root, plan / 'plan.md') for task in g['tasks']}
         new = {task: g['id'] for g in outline for task in g['tasks']}
         require(all(old[t] == new.get(t) for t in completed), "completed task grouping is immutable")
-        state['groups'] = outline
+    reconcile_verification(root, parent, state, plan, outline)
     store_delivery(root, plan, state)
 
 
@@ -2239,6 +2312,33 @@ def verify_command(directory, command, log, evidence, *, argv=None, env=None, ph
         process.wait()
 
 
+def preparation_publication_started(root, state):
+    prep = state.get('preparation') or {}
+    if (state.get('pending') or {}).get('operation') in ('push', 'create-pr'):
+        return True
+    if not prep.get('complete') or prep['head'] == prep['base']:
+        return False
+    if prep['head'] in {p.get('headRefOid') for p in state.get('prs', {}).values()}:
+        return True
+    branch = state.get('branches', {}).get(prep['role'])
+    if branch and state.get('remote'):
+        require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'origin changed since planning')
+        remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+        if remote and remote[0] == prep['head']:
+            return True
+        baseline = state.get('prs', {}).get(prep['role'], {}).get('headRefOid')
+        publication_base = state.get('publication_base') or {}
+        if publication_base.get('role') == prep['role']:
+            baseline = publication_base['head']
+        require(not remote or remote[0] == baseline, 'publication branch changed; recover publication before preparing history')
+    return False
+
+
+def require_unpublished_preparation(root, state):
+    require(not preparation_publication_started(root, state),
+            'published or pending publication history requires recovery before preparation can change')
+
+
 def prepare_history(root, plan, role):
     parent, state = delivery_open(root, plan)
     if (state.get('pending') or {}).get('operation') == 'correction-compact':
@@ -2252,7 +2352,20 @@ def prepare_history(root, plan, role):
         base = publication_base['head']
     require(role in ('draft', 'colleague'), 'invalid delivery destination')
     progress(f'Preparing logical {role} commits.')
+    reconcile_verification(root, parent, state)
+    specification = preparation_specification(root, parent, plan, state)
     previous = state.get('preparation')
+    if previous and previous.get('specification') != specification:
+        publication = preparation_publication_started(root, state)
+        # Legacy publication resumes its already approved history; never replay a pushed head.
+        if publication and previous.get('complete') and 'specification' not in previous:
+            require(git(root, 'rev-parse', previous['head'] + '^{tree}') == state['accepted']['tree'],
+                    'published preparation content differs from accepted content; recover publication first')
+        else:
+            require(not publication, 'published or pending publication history requires recovery before preparation can change')
+            state.setdefault('preparations', []).append(previous)
+            state['preparation'] = previous = None
+    store_delivery(root, parent, state)
     if previous and previous.get('complete'):
         require(previous['role'] == role, 'another preparation is pending')
         directory = worktree_path(root, previous['path'], parent)
@@ -2270,20 +2383,14 @@ def prepare_history(root, plan, role):
         # Retain failed worktrees; restart native replay from immutable task commits.
         state.setdefault('preparations', []).append(previous)
     directory = new_worktree(root, parent, role)
-    prep = {'role': role, 'path': str(directory), 'head': base, 'base': base, 'source_head': state['accepted']['head'], 'verified': [], 'review': None, 'complete': False}
+    prep = {'role': role, 'path': str(directory), 'head': base, 'base': base, 'source_head': state['accepted']['head'], 'verified': [], 'review': None, 'complete': False, 'specification': specification}
     state['preparation'] = prep
     state['pending'] = {'operation': 'compact', 'role': role, 'path': str(directory)}
     store_delivery(root, parent, state)
     directory.parent.mkdir(parents=True, exist_ok=True)
     git(root, 'worktree', 'add', '--detach', str(directory), base)
-    carried = (state.get('rounds') or [{}])[-1].get('carried', []) if incremental else []
-    plans = {plan.name, *carried}
-    selected_groups = groups(root, plan / 'plan.md') if incremental else state['groups']
-    if carried:
-        ids = {g['id'] for g in selected_groups} | {c['group'] for c in state['commits'] if c['plan'] in carried}
-        selected_groups = [g for g in state['groups'] if g['id'] in ids]
-    outline = ([{'title': g['title'], 'sources': [g['id']]} for g in selected_groups] if incremental else
-               state.get('grouping') or [{'title': g['title'], 'sources': [g['id']]} for g in selected_groups])
+    plans = specification['scope'] if incremental else []
+    outline = specification['outline']
     seen = set()
     for index, group in enumerate(outline):
         group_id = f'C{index + 1:03d}'
@@ -2307,15 +2414,12 @@ def prepare_history(root, plan, role):
             with log:
                 worktree_setup(root, plan, directory, setup_diagnostic)
                 setup_diagnostic = {}
-                for original in selected_groups:
-                    if original['id'] not in group['sources']:
-                        continue
-                    verification = next(g for g in state['groups'] if g['id'] == original['id']) if incremental else original
-                    for command in verification.get('checks', [verification['verify']]):
-                        status = 130
-                        status = verify_command(directory, command, log, evidence)
-                        if status:
-                            raise Invalid(f'intermediate verification failed (exit status {status}): {command}; retained {directory}, evidence {evidence}')
+                commands = dict.fromkeys(command for source in group['sources'] for command in specification['checks'][source])
+                for command in commands:
+                    status = 130
+                    status = verify_command(directory, command, log, evidence)
+                    if status:
+                        raise Invalid(f'intermediate verification failed (exit status {status}): {command}; retained {directory}, evidence {evidence}')
         except (Invalid, OSError, KeyboardInterrupt):
             evidence.chmod(0o444)
             prep['failure'] = setup_diagnostic or {'command': command, 'exit_status': status, 'evidence': str(evidence)}
@@ -2495,7 +2599,8 @@ def describe_pr(root, plan, state):
 
 def grouping_candidate(root, plan):
     parent, state = delivery_state(root, plan)
-    outline = state.get('grouping') or [{'title': g['title'], 'sources': [g['id']]} for g in state['groups']]
+    require_unpublished_preparation(root, state)
+    outline = preparation_specification(root, parent, plan, state)['outline']
     path = parent / 'grouping-candidate.json'
     atomic(root, path, (canonical(outline) + '\n').encode())
     return str(path)
@@ -2503,22 +2608,27 @@ def grouping_candidate(root, plan):
 
 def apply_grouping(root, plan):
     parent, state = delivery_state(root, plan)
+    require_unpublished_preparation(root, state)
     proposed = json.loads(read(root, parent / 'grouping-candidate.json'))
     require(isinstance(proposed, list) and proposed, 'grouping must be a nonempty list')
     sources = []
     for item in proposed:
-        require(set(item) == {'title', 'sources'} and isinstance(item['title'], str) and item['title'].strip() and '\n' not in item['title'], 'invalid logical commit title')
-        require(isinstance(item['sources'], list) and item['sources'], 'logical commits must include planned groups')
+        require(isinstance(item, dict) and set(item) == {'title', 'sources'} and isinstance(item['title'], str) and item['title'].strip() and '\n' not in item['title'], 'invalid logical commit title')
+        require(isinstance(item['sources'], list) and item['sources'] and all(isinstance(source, str) for source in item['sources']),
+                'logical commits must include planned groups')
         sources += item['sources']
-    require(sorted(sources) == sorted(g['id'] for g in state['groups']), 'grouping must preserve every planned group and its verification exactly once')
+    specification = preparation_specification(root, parent, plan, state)
+    require(sorted(sources) == sorted(specification['checks']), 'grouping must preserve every planned group and its verification exactly once')
     if not (state.get('preparation') or {}).get('complete'):
-        current = state.get('grouping') or [{'sources': [g['id']]} for g in state['groups']]
+        current = specification['outline']
         require([sorted(g['sources']) for g in proposed] != [sorted(g['sources']) for g in current],
                 'failed preparation requires a change to group membership or order; title-only or unchanged grouping cannot repair it')
     if state.get('preparation'):
         state.setdefault('preparations', []).append(state['preparation'])
     atomic(root, parent / 'history/groupings' / f'{uuid.uuid4().hex}.json', (canonical(proposed) + '\n').encode(), immutable=True)
-    state.update(grouping=proposed, preparation=None)
+    if specification['scope'] != 'delivery' and state.get('grouping_scope', 'delivery') == 'delivery':
+        state['delivery_grouping'] = state.get('grouping')
+    state.update(grouping=proposed, grouping_scope=specification['scope'], preparation=None)
     store_delivery(root, parent, state)
 
 
@@ -2527,7 +2637,9 @@ def preparation_context(root, plan):
     if state.get('preparation'):
         state['preparation']['path'] = str(worktree_path(root, state['preparation']['path'], parent, missing=True))
     prep = state.get('preparation')
-    context = canonical({'accepted': state['accepted'], 'preparation': prep, 'groups': state['groups'], 'grouping': state.get('grouping')})
+    specification = preparation_specification(root, parent, plan, state)
+    context = canonical({'accepted': state['accepted'], 'preparation': prep, 'groups': state['groups'], 'specification': specification,
+                         'verification_contributions': verification_contributions(root, parent, state)})
     if not prep or not prep.get('complete'):
         return context
     retained = {item['evidence']: item for prepared in [*state.get('preparations', []), prep]
@@ -2586,6 +2698,16 @@ def feedback_begin(root, plan, internal=None, materialize=True, interactive=Fals
     parent, state = delivery_open(root, plan)
     require(state['stage'] in ('author-review', 'colleague-review', 'corrections') or (internal and state['stage'] in ('draft-preparation', 'colleague-preparation')), 'feedback is available during human review or failed preparation only')
     carried = []
+    carried_plans = []
+    if internal and not guidance and state['rounds'] and state['rounds'][-1]['status'] == 'active':
+        previous = state['rounds'][-1]
+        child = safe(root, f".lemurs/plans/{previous['plan']}")
+        require(re.search(r'^status: completed$', read(root, child / 'plan.md').decode(), re.M),
+                'finish correction implementation before preparation recovery')
+        require(not previous.get('published_head') and not state.get('pending'), 'recover pending publication before corrective planning')
+        carried_plans = previous.get('carried', []) + [previous['plan']]
+        carried = previous['feedback']
+        previous['status'] = 'superseded'
     if guidance:
         recovery = state['guidance_revalidation']
         require(recovery['id'] == guidance and recovery['previous'] == state['accepted'] and
@@ -2635,6 +2757,8 @@ def feedback_begin(root, plan, internal=None, materialize=True, interactive=Fals
         round = {'number': number, 'plan': f'{parent.name}-fix-{number:03d}', 'feedback': entries,
                  'status': 'planning', 'role': role, 'internal': bool(internal), 'created': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
         require(not safe(root, f".lemurs/plans/{round['plan']}").exists(), 'correction plan name already exists; preserve the existing plan before retrying')
+        if carried_plans:
+            round['carried'] = carried_plans
         state['rounds'].append(round)
         if guidance:
             round['guidance'] = guidance
@@ -2912,15 +3036,7 @@ def feedback_approve(root, plan, report, action):
         lessons_prepare(root, plan)
         active = re.sub(r'^status: draft$', 'status: active', text, flags=re.M)
         atomic(root, plan / 'history/activation.md', active.encode(), immutable=True)
-        for group in outline:
-            existing = next((g for g in state['groups'] if g['id'] == group['id']), None)
-            if existing:
-                checks = existing.setdefault('checks', [existing['verify']])
-                if group['verify'] not in checks:
-                    checks.append(group['verify'])
-            else:
-                state['groups'].append(group)
-        state.pop('grouping', None)
+        reconcile_verification(root, parent, state, plan, outline)
         round['status'] = 'active'
         state['correction_head'] = state['accepted']['head']
     state['pending'] = None
@@ -3006,8 +3122,11 @@ def finish_correction(root, plan):
 
 def preparation_issue(root, plan, report, budget):
     parent, state = delivery_state(root, plan)
-    require(not state['prs'].get('colleague'), 'published colleague history cannot be replaced; use new correction commits')
+    require_unpublished_preparation(root, state)
     require(sum(bool(r.get('internal')) for r in state['rounds']) < int(budget), 'preparation correction retry limit exhausted; a user decision is required')
+    require((state.get('pending') or {}).get('operation') in (None, 'compact'),
+            'recover pending publication before corrective planning')
+    state['pending'] = None
     body = read(root, report).decode()
     entry = {'id': 'preparation:' + digest(body.encode()), 'body': body, 'author': 'Lemurs', 'path': str(report)}
     entry['hash'] = digest(canonical(entry).encode())

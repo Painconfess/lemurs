@@ -70,6 +70,7 @@ Keep the feature readable.
 - Change: Feature.
 '''
     (plan / 'plan.md').write_text(original)
+    d.atomic(root, plan / 'history/activation.md', original.encode(), immutable=True)
     d.git(root, 'add', '.gitignore')
     d.git(root, 'commit', '-qm', 'baseline')
     head = d.git(root, 'rev-parse', 'HEAD')

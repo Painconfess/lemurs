@@ -7375,7 +7375,7 @@ run_mort_grouping() {
 Edit only: $candidate
 Current preparation: $(delivery preparation-context "$mort_plan")
 Preparation feedback: $feedback
-Preserve every planned source group exactly once. You may combine or reorder source groups and improve titles. After failed preparation, change group membership or commit order; title-only changes and reordering sources inside one commit cannot repair it. After successful preparation, title adjustments requested by the history reviewer are allowed. Lemurs retains every original verification command. Do not change implementation, plans, Git state, or delivery records.
+Preserve every planned source group exactly once. You may combine or reorder source groups and improve titles. After failed preparation, change group membership or commit order; title-only changes and reordering sources inside one commit cannot repair it. After successful preparation, title adjustments requested by the history reviewer are allowed. Lemurs runs the current approved checks contributed by every owning plan; an approved revision replaces only that plan’s checks. For corrections, preserve exactly the selected current and carried groups shown in the preparation specification. This grouping applies only to those rounds; later handoff uses the full-delivery outline. Do not change implementation, plans, Git state, or delivery records.
 Inspect the retained failure evidence. For missing tools, credentials, services, or other environment blockers, report escalate with the required intervention. For a concrete code defect, report blocked with corrective work for the existing reviewed correction path; never hide a code change inside compaction.
 
 Return two single-line fields:
@@ -7405,6 +7405,7 @@ LEMURS_DETAILS: concise rationale or blocker"
     run_lifecycle "Preparation blocked: $REVIEW_FEEDBACK (evidence: $captures)"
     if [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = blocked ]; then
       PREPARATION_CODE_ISSUE="$plan_dir/preparation/code-issue-$(utc_stamp)-$$.md"
+      mkdir -p "$plan_dir/preparation" || return 1
       cp "$captures/output" "$PREPARATION_CODE_ISSUE" || return 1
       chmod 444 "$PREPARATION_CODE_ISSUE" || return 1
     fi
@@ -7568,7 +7569,8 @@ fix_delivery() {
     run_lifecycle "No new actionable feedback: no submitted comments need processing."
     return 0
   fi
-  DELIVERY_PARENT_DIR="$plan_dir"
+  parent_plan=$(delivery parent "$mort_plan") || return 1
+  DELIVERY_PARENT_DIR="$ROOT/.lemurs/plans/$parent_plan"
   mort_plan=$child
   plan_dir="$ROOT/.lemurs/plans/$child"
   plan_file="$plan_dir/plan.md"
@@ -7796,7 +7798,7 @@ revalidate_delivery_guidance() {
 }
 
 finish_delivery() {
-  local stage published prepared preparation_feedback history_prior="" attempt=0 delivery_role=draft
+  local stage published prepared delivery_role=draft
   if [ ! -f "$plan_dir/delivery-link.json" ] && [ "$(delivery field "$mort_plan" stage)" = corrections ]; then
     fix_delivery
     return "$?"
@@ -7811,24 +7813,10 @@ finish_delivery() {
     if [ "$(delivery correction-field "$mort_plan" status)" != completed ]; then
       delivery_role=$(delivery correction-field "$mort_plan" role) || return 1
       if [ "$delivery_role" != work ]; then
-        prepare_delivery || { warn "$prepared"; return 1; }
-        if [ "$(delivery field "$mort_plan" preparation review path)" = null ]; then
-          local REVIEWER_ID=clover REVIEWER_NAME=Clover REVIEW_EXTRA_ROOT=$prepared
-          REVIEW_SNAPSHOT=""
-          REVIEW_APPROVAL_SET=""
-          review_attempt=1
-          review_attempt_total=$((mort_max_retries + 1))
-          run_lifecycle "Reviewing prepared $delivery_role history with Clover."
-          while [ "$review_attempt" -le "$review_attempt_total" ]; do
-            run_reviewer_review history "" "" "$history_prior"
-            write_review_report "$plan_dir" "$mort_plan" history history "Append-only correction commits" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
-            history_prior=$LAST_REVIEW_REPORT
-            [ "$REVIEW_RESULT" = retry ] || break
-            review_attempt=$((review_attempt + 1))
-          done
-          [ "$REVIEW_RESULT" = approve ] || return 1
-          delivery preparation-review "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
-        fi
+        local preparation_status=0
+        prepare_and_review_delivery || preparation_status=$?
+        [ "$preparation_status" -ne 2 ] || return 0
+        [ "$preparation_status" -eq 0 ] || return "$preparation_status"
         delivery correction-compact "$mort_plan" "$delivery_role" || return 1
       fi
     fi
@@ -7876,6 +7864,15 @@ finish_delivery() {
     fi
     return
   fi
+  local preparation_status=0
+  prepare_and_review_delivery || preparation_status=$?
+  [ "$preparation_status" -ne 2 ] || return 0
+  [ "$preparation_status" -eq 0 ] || return "$preparation_status"
+  finish_delivery_publication
+}
+
+prepare_and_review_delivery() {
+  local preparation_feedback history_prior="" attempt=0
   local REVIEWER_ID=clover REVIEWER_NAME=Clover REVIEW_EXTRA_ROOT=""
   REVIEW_SNAPSHOT=""
   REVIEW_APPROVAL_SET=""
@@ -7884,8 +7881,7 @@ finish_delivery() {
     run_lifecycle "Delivery preparation attempt $((attempt + 1))."
     if prepare_delivery; then
       if [ "$(delivery field "$mort_plan" preparation review path)" != null ]; then
-        finish_delivery_publication
-        return "$?"
+        return 0
       fi
       REVIEW_EXTRA_ROOT=$prepared
       review_attempt=$((attempt + 1))
@@ -7896,13 +7892,12 @@ finish_delivery() {
       history_prior=$LAST_REVIEW_REPORT
       if [ "$REVIEW_RESULT" = approve ]; then
         delivery preparation-review "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
-        finish_delivery_publication
-        return "$?"
+        return 0
       fi
       [ "$REVIEW_RESULT" != escalate ] || return 1
       if [ "$REVIEW_RESULT" = replan ]; then
-        correct_preparation_issue "$LAST_REVIEW_REPORT"
-        return "$?"
+        correct_preparation_issue "$LAST_REVIEW_REPORT" || return "$?"
+        return 2
       fi
       preparation_feedback=$REVIEW_FEEDBACK
     else
@@ -7917,8 +7912,8 @@ finish_delivery() {
     fi
     if ! run_mort_grouping "$preparation_feedback"; then
       [ -n "$PREPARATION_CODE_ISSUE" ] || return 1
-      correct_preparation_issue "$PREPARATION_CODE_ISSUE"
-      return "$?"
+      correct_preparation_issue "$PREPARATION_CODE_ISSUE" || return "$?"
+      return 2
     fi
     attempt=$((attempt + 1))
   done
