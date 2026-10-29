@@ -15,6 +15,11 @@ if len(sys.argv) == 1:
         assert '--- Complete feature diff:' in prompt
         assert '--- Retained verification evidence ---' in prompt
         assert 'LEMURS_PR_GOAL:' in prompt
+        import shlex
+        command = prompt.split('Inspect exact range: ')[1].splitlines()[0]
+        subprocess.run(shlex.split(command), check=True, stdout=subprocess.DEVNULL)
+        index = json.JSONDecoder().raw_decode(prompt.split('--- Retained verification evidence ---\n')[1])[0]
+        assert index and all(Path(item['evidence']).is_file() for item in index)
     else:
         assert prompt.count(marker) == 1
         current = prompt.split(marker)[1].split('--- Prior review feedback ---')[0]

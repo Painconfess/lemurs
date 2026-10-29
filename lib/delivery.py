@@ -2644,13 +2644,19 @@ def preparation_context(root, plan):
                          'verification_contributions': verification_contributions(root, parent, state)})
     if not prep or not prep.get('complete'):
         return context
-    retained = {item['evidence']: item for prepared in [*state.get('preparations', []), prep]
-                for item in prepared.get('verified', [])}
-    evidence = '\n'.join(read(root, path).decode(errors='replace') for path in retained)
+    retained = {}
+    for scope, prepared in [('historical', item) for item in state.get('preparations', [])] + [('current', prep)]:
+        for item in prepared.get('verified', []):
+            path = safe(root, item['evidence'])
+            require(path.is_file(), f'missing source: {path}')
+            retained[str(path)] = dict(item, evidence=str(path), scope=scope)
+    comparison = shlex.join(['git', '-C', str(root), 'diff', '--no-ext-diff', '--no-textconv',
+                             state['start'], prep['head'], '--'])
     return (context + '\n--- Current approved delivery contract ---\n' + current_contract(root, parent).decode()
             + f"\n--- Complete feature diff: {state['start']}..{prep['head']} ---\n"
-            + git(root, 'diff', '--no-ext-diff', '--no-textconv', state['start'], prep['head'], '--')
-            + '\n--- Retained verification evidence ---\n' + evidence)
+            + f'Repository: {root}\nInspect exact range: {comparison}\n'
+            + '\n--- Retained verification evidence ---\n' + canonical(list(retained.values())))
+
 
 
 def is_collaborator(root, state, username):
