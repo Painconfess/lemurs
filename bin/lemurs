@@ -4506,6 +4506,8 @@ normalize_autonomous_session() {
   SESSION_OUTPUT_TOKENS=unavailable
   SESSION_CONTEXT_REMAINING=unavailable
   SESSION_QUOTA_RESET=""
+  SESSION_PROVIDER_ERROR=""
+  SESSION_CONTEXT_LIMIT=""
 
   while IFS= read -r session_record; do
     IFS='	' read -r record_kind record_value <<<"$session_record"
@@ -4519,6 +4521,12 @@ normalize_autonomous_session() {
         ;;
       status)
         [ -n "$record_value" ] && SESSION_STATUS=$record_value
+        ;;
+      provider_error)
+        SESSION_PROVIDER_ERROR=$(printf '%b' "$record_value")
+        ;;
+      context_limit)
+        SESSION_CONTEXT_LIMIT=$(printf '%b' "$record_value")
         ;;
       quota)
         SESSION_QUOTA_RESET=$record_value
@@ -4552,7 +4560,7 @@ normalize_autonomous_session() {
         ;;
     esac
   done <"$decoded_file"
-  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ]; then
+  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ -z "$SESSION_PROVIDER_ERROR" ] && [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ]; then
     SESSION_FINAL_RESPONSE=$(awk -v raw_fallback=1 -f "$(jsonl_decoder)" "$raw_stdout")
   fi
   if [ -n "$SESSION_FINAL_RESPONSE" ]; then
@@ -4809,6 +4817,8 @@ run_autonomous_role_agent() {
     done
   fi
   SESSION_QUOTA_WAITS=""
+  SESSION_PROVIDER_ERROR=""
+  SESSION_CONTEXT_LIMIT=""
   reset_compactions
   while :; do
     if [ "${mort_interrupted:-0}" -eq 1 ]; then
@@ -8225,7 +8235,7 @@ $(sed -n '1,$p' "$review_candidate")"
       review_target=history
       review_title="Logical review commits"
       review_evidence_block="$(delivery preparation-context "$mort_plan")" || die "cannot read prepared history context"
-      review_instruction="Inspect the supplied temporary worktree and each logical commit from the recorded base. Assess coherent purpose, reading order, meaningful planned verification, and readable titles. Compare each prepared commit title with its actual diff; a mismatch is blocking and requires revise, including provisional headings or inherited feature titles that misdescribe corrections. The final tree must match the accepted implementation. Do not change source or history. Use revise for grouping corrections and replan for a code defect that needs implementation and fresh reviews."
+      review_instruction="Inspect the supplied temporary worktree and each logical commit from the recorded base. Use the pinned Git command to inspect the complete delivery-start-to-prepared-head feature changes, including during corrections. Read relevant individual verification evidence files from the index with targeted reads; distinguish current preparation checks from historical evidence and their recorded owners. Assess coherent purpose, reading order, meaningful planned verification, and readable titles. Compare each prepared commit title with its actual diff; a mismatch is blocking and requires revise, including provisional headings or inherited feature titles that misdescribe corrections. The final tree must match the accepted implementation. Do not change source or history. Use revise for grouping corrections and replan for a code defect that needs implementation and fresh reviews."
       ;;
     final)
       review_heading="${REVIEWER_NAME} final goal review"
@@ -8341,7 +8351,7 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
       fi
     fi
   fi
-  if [ "$review_kind" = history ]; then
+  if [ "$review_kind" = history ] && [ "$review_status" -eq 0 ] && [ -z "${SESSION_PROVIDER_ERROR:-}" ]; then
     PR_GOAL=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_GOAL:' 2>/dev/null || true)
     PR_SOLUTION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_SOLUTION:' 2>/dev/null || true)
     PR_VALIDATION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_VALIDATION:' 2>/dev/null || true)
@@ -8353,11 +8363,11 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
   fi
   rm -f "$ROLE_OUTPUT_FILE"
   ROLE_OUTPUT_FILE=""
-  if [ "$review_status" -eq 130 ] || { [ "$review_status" -ne 0 ] && [ "$REVIEW_RESULT" != escalate ]; } || [ -z "$REVIEW_FEEDBACK" ] ||
+  if [ -n "${SESSION_PROVIDER_ERROR:-}" ] || [ "$review_status" -eq 130 ] || { [ "$review_status" -ne 0 ] && [ "$REVIEW_RESULT" != escalate ]; } || [ -z "$REVIEW_FEEDBACK" ] ||
      [ -z "$REVIEW_EVIDENCE" ] || [ -z "$REVIEW_USER_DECISION" ]; then
     REVIEW_RESULT=retry
     REVIEW_FEEDBACK="${REVIEWER_NAME}'s provider session failed or returned malformed review data."
-    REVIEW_EVIDENCE="Provider status: $review_status."
+    REVIEW_EVIDENCE="Provider status: $review_status. ${SESSION_PROVIDER_ERROR:-}"
     REVIEW_USER_DECISION=none
   fi
   case "$REVIEW_RESULT" in approve|revise|replan|escalate) ;; *) REVIEW_RESULT=retry ;; esac
@@ -8373,6 +8383,12 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
     REVIEW_FEEDBACK="${REVIEWER_NAME} returned an inconsistent user-decision field."
     REVIEW_EVIDENCE="The structured review contract was not satisfied."
     REVIEW_USER_DECISION=none
+  fi
+  if [ "$review_kind" = history ] && [ -n "${SESSION_CONTEXT_LIMIT:-}" ]; then
+    REVIEW_RESULT=escalate
+    REVIEW_FEEDBACK="${REVIEWER_NAME} provider rejected the history prompt: $SESSION_CONTEXT_LIMIT"
+    REVIEW_EVIDENCE=$SESSION_CONTEXT_LIMIT
+    REVIEW_USER_DECISION="Reduce the retained guidance or contract size, or select a provider with sufficient context, before resuming."
   fi
   if [ "$review_status" -eq 130 ]; then
     REVIEW_RESULT=escalate

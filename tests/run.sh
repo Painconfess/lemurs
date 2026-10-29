@@ -676,6 +676,10 @@ case "$prompt" in
     if [ -n "${MOCK_REVIEW_HANDOFF_CHECK:-}" ]; then
       printf '%s' "$prompt" | python3 -B "$MOCK_REVIEW_HANDOFF_CHECK" || exit 96
     fi
+    if [[ "$prompt" == *'--- Clover compact history review ---'* ]] && [ -n "${MOCK_HISTORY_ERROR:-}" ]; then
+      cat "$MOCK_HISTORY_ERROR"
+      exit 0
+    fi
     mock_pause clover-review
     [ -z "${MOCK_CLOVER_FILE:-}" ] || printf "mutation\n" >>"$MOCK_CLOVER_FILE"
     {
@@ -4733,7 +4737,7 @@ EOF
   assert_contains "$decoded" "status	failed" || return 1
   assert_contains "$decoded" "usage	2		1" || return 1
   assert_contains "$decoded" "usage	12	3	4" || return 1
-  assert_contains "$decoded" "final	provider failed" || return 1
+  assert_contains "$decoded" "provider_error	provider failed" || return 1
   assert_contains "$decoded" 'narration	Claude narration with tab\tand quote "ok"' || return 1
   assert_contains "$decoded" "narration	Claude nested narration" || return 1
   assert_contains "$decoded" "tool	bash -n bin/lemurs" || return 1
@@ -8386,6 +8390,46 @@ assert 'Commit reading order:' not in remote['prs'][0]['body']
 PYDRAFT
 )
 
+test_history_context_limit() (
+  local provider=$1 output
+  new_repo "history-context-$provider"
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
+  local fixture="$TEST_HOME/context-error.jsonl"
+  if [ "$provider" = claude ]; then
+    printf '%s\n' '{"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":"Prompt is too long: 250000 tokens"}]}}' >"$fixture"
+  else
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"context_length_exceeded","message":"Input exceeds the context window: 250000 tokens"}}' >"$fixture"
+  fi
+  if output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_HISTORY_ERROR="$fixture" "$LEMURS" mort feature 2>&1); then
+    fail 'context rejection published'; return 1
+  fi
+  assert_output_contains "$output" '250000 tokens' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Logical commit grouping adjustment ---' || return 1
+  case "$output" in *'four valid PR summary'*|*'Delivery preparation attempt 2.'*) fail "$output"; return 1 ;; esac
+  python3 - <<'PYC' || return 1
+import json
+from pathlib import Path
+state = json.loads(Path('.lemurs/plans/feature/delivery.json').read_text())
+assert not state['prs'] and state['preparation']['complete']
+reports = [p.read_text() for p in Path('.lemurs/plans/feature/reviews').glob('*.md') if p.read_text().startswith('# Clover history review')]
+assert len(reports) == 1 and '250000 tokens' in reports[0] and '## Outcome\n\nescalate' in reports[0]
+Path('.lemurs/retained-preparation.json').write_text(json.dumps(state['preparation']))
+PYC
+  # Resume must reuse both the worktree and completed verification records.
+  rm -f "$fixture"
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  python3 - <<'PYC' || return 1
+import json
+from pathlib import Path
+before = json.loads(Path('.lemurs/retained-preparation.json').read_text())
+state = json.loads(Path('.lemurs/plans/feature/delivery.json').read_text())
+after = next(p for p in state['preparations'] if p['path'] == before['path'])
+assert before['path'] == after['path'] and before['verified'] == after['verified']
+PYC
+)
+
 test_pr_summary_retry() (
   local output oversized
   new_repo pr-summary-retry
@@ -9912,6 +9956,8 @@ run_test "schema-5 interrupted review reuses only matching approval" test_schema
 run_test "schema-5 commit failures prevent completion" test_schema5_approval_gate commit-failure
 run_test "Clover preflight rejects missing and invalid settings before launch" test_clover_preflight
 run_test "Clover configuration aliases defaults and precedence" test_clover_config
+run_test "PR summary context limit codex" test_history_context_limit codex
+run_test "PR summary context limit claude" test_history_context_limit claude
 run_test "PR summary malformed results retry without regrouping or session leakage" test_pr_summary_retry
 run_test "Clover mixed providers route reviews reports history and retrospectives" test_clover_mixed_providers
 run_test "Clover independent reviewer execution rejects mutations" test_clover_role_foundation
@@ -9987,6 +10033,7 @@ run_test "provider quota reviews and replanning resume with mixed providers" tes
 run_test "provider quota failures preserve result contracts and ordinary retry handling" test_quota_failure_boundaries
 run_test "provider quota waits retain followers locks and clean up on cancellation" test_quota_wait_cancellation_and_follow
 run_test "compaction metadata reports and role isolation" test_compaction_metadata
+run_test "JSONL decoder context errors and session reset" python3 "$PROJECT_DIR/tests/context_errors.py"
 run_test "JSONL decoder handles Codex nested and Claude fixtures" test_jsonl_decoder_provider_fixtures
 run_test "Codex nested autonomous sessions normalize transcript, contract, and usage" test_codex_nested_autonomous_session_normalization
 run_test "autonomous providers read large complete prompts through stdin" test_large_autonomous_prompts

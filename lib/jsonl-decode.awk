@@ -375,6 +375,20 @@ function codex_quota(info,    code,message) {
   if (text == "" && error != "") text = json_get_string(error, "message")
   if (text == "" && error != "") text = json_get_string(error, "text")
 
+  provider_failure = (type == "error" || type == "turn.failed" ||
+                      (type == "assistant" && json_top_string($0, "error") != "") ||
+                      (type == "result" && (json_top_string($0, "is_error", 1) == "true" || subtype ~ /^error/)))
+  if (provider_failure) {
+    diagnostic = text
+    if (diagnostic == "") diagnostic = $0
+    emit_text("provider_error", diagnostic)
+    if ((type == "assistant" && json_top_string($0, "error") == "invalid_request" && index(text, "Prompt is too long")) ||
+        ((type == "error" || type == "turn.failed") &&
+         (json_top_string(error, "code") == "context_length_exceeded" ||
+          json_top_string($0, "code") == "context_length_exceeded")))
+      emit_text("context_limit", diagnostic)
+  }
+
   if (type == "rate_limit_event") {
     limit_info = json_top_object($0, "rate_limit_info")
     if (json_top_string(limit_info, "status") == "rejected") {
@@ -404,7 +418,7 @@ function codex_quota(info,    code,message) {
     quota_reset = ""
   }
 
-  if (type == "assistant" || type == "assistant_message" || type == "agent_message" || type == "message") {
+  if (!provider_failure && (type == "assistant" || type == "assistant_message" || type == "agent_message" || type == "message")) {
     if (!has_role_contract(text)) emit_text("narration", text)
     emit_text("final", text)
     message_content = json_after_array(message, "content")
@@ -440,9 +454,8 @@ function codex_quota(info,    code,message) {
     if (item_text == "" && item_status != "") item_text = item_type " " item_status
     emit_text("tool", item_text)
   }
-  if (type == "result" || type == "final" || subtype == "success" || subtype == "error") emit_text("final", text)
+  if (!provider_failure && (type == "result" || type == "final" || subtype == "success" || subtype == "error")) emit_text("final", text)
   if (type == "turn.completed" && text != "") emit_text("final", text)
-  if (type == "turn.failed") emit_text("final", text)
 
   status = json_top_string($0, "status")
   if (type == "result" && (json_top_string($0, "is_error", 1) == "true" || subtype ~ /^error/)) status = "failed"

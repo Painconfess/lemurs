@@ -51,6 +51,7 @@ with tempfile.TemporaryDirectory() as temporary:
     start = commit('baseline')
     d.git(root, 'switch', '-c', 'execution')
     (root / 'original.txt').write_text('first\n')
+    (root / 'large-feature.txt').write_text('BULK-FEATURE-DIFF\n' * 50000)
     (root / 'payload.bin').write_bytes(b'\0\xff\x00\x01')
     first = commit('task one')
     (root / 'original.txt').rename(root / 'renamed.txt')
@@ -121,7 +122,27 @@ with tempfile.TemporaryDirectory() as temporary:
     d.validate_pr_summary(['word ' * 148, 'solution', 'checks', 'none'])
     context = d.preparation_context(root, plan)
     assert 'Current approved delivery contract' in context and 'Complete feature diff:' in context
-    assert start in context and '+final' in context and 'Retained verification evidence' in context
+    assert start in context and '+final' not in context and 'Retained verification evidence' in context
+    import json, shlex
+    index = json.loads(context.split('--- Retained verification evidence ---\n')[1])
+    assert len(index) == len({item['evidence'] for item in index})
+    assert all(item['scope'] == 'current' for item in index)
+    evidence = Path(index[0]['evidence'])
+    original_evidence = evidence.read_bytes()
+    evidence.chmod(0o644)
+    evidence.write_text('BULK-VERIFICATION\n' * 100000)
+    before = (plan / 'delivery.json').read_bytes()
+    compact = d.preparation_context(root, plan)
+    assert len(compact) < 20000 and 'BULK-VERIFICATION' not in compact
+    assert 'BULK-FEATURE-DIFF' not in compact
+    assert evidence.stat().st_size == 1800000
+    assert (plan / 'delivery.json').read_bytes() == before
+    command = compact.split('Inspect exact range: ')[1].splitlines()[0]
+    assert '+final' in subprocess.check_output(shlex.split(command), text=True)
+    evidence.write_bytes(original_evidence)
+    evidence.unlink()
+    rejected(lambda: d.preparation_context(root, plan), 'missing source')
+    evidence.write_bytes(original_evidence)
     value = reset()
     value['publication_base'] = {'role': 'draft', 'head': first, 'source_head': first}
     d.store_delivery(root, plan, value)

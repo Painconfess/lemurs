@@ -179,6 +179,11 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(combined, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree']
     saved = d.delivery_state(root, parent)[1]
     assert d.preparation_specification(root, parent, parent, saved)['outline'] == state['grouping']
+    context = d.preparation_context(root, current)
+    assert f"{saved['start']}..{saved['preparation']['head']}" in context
+    assert '"scope":"current"' in context and '"scope":"historical"' in context
+    assert current.name in context
+
     saved['preparation']['complete'] = False
     d.store_delivery(root, parent, saved)
     candidate.write_text(d.canonical([{'title': 'Title only', 'sources': ['C001', 'C002', 'C003']}]))
