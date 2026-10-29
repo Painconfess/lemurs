@@ -123,10 +123,12 @@ Run Maurice in retrospective mode with an explicit completed plan or the most re
 
 ```bash
 lemurs maurice email-registration --retro
-lemurs maurice --latest --retro --model default --reasoning-effort high
+lemurs config set maurice-model default
+lemurs config set maurice-reasoning-effort high
+lemurs maurice --latest --retro
 ```
 
-Retrospective selection is completed-only. This mode rejects `--new`, holds its target plan lock and registers as a shared retrospective reader, and uses `maurice_agent` plus the normal Maurice model and reasoning-effort configuration and override precedence.
+Retrospective selection is completed-only. This mode rejects `--new`, holds its target plan lock and registers as a shared retrospective reader, and uses `maurice_agent` plus the normal Maurice model and reasoning-effort configuration precedence.
 
 Maurice inspects the plan history and implementation before opening with a provisional verdict. It focuses discussion on acceptance exceptions, consequential revisions, blockers, uncertain decisions, and evidence gaps; focused checks are run only when retained evidence is missing, stale, or contradictory. It distinguishes the completion checkpoint from later Git drift and asks for explicit approval before finalizing. A draft is resumable at `.lemurs/plans/PLAN/retrospective.md`. After approval, Lemurs validates it and archives a read-only, collision-safe timestamped report under `.lemurs/plans/PLAN/retrospectives/`. A later invocation starts an independent retrospective.
 
@@ -322,7 +324,7 @@ lemurs config set clover-agent claude
 
 The underscore aliases `mort_agent`, `maurice_agent`, `julien_agent`, and `clover_agent` are equivalent. Each provider resolves project configuration, then global configuration, and is otherwise unconfigured. Mort requires `mort_agent`, `julien_agent`, and `clover_agent`; `maurice_agent` is required only when Julien requests replanning. Direct Maurice planning, retrospective, and follow-up work requires `maurice_agent`. There is no provider detection, cross-role fallback, or provider invocation flag. The removed `agent` key and `--agent` options fail with migration guidance. Existing `agent=...` lines are ignored and left untouched.
 
-Mode, model, and reasoning settings continue to use invocation option, project configuration, global configuration, then their applicable built-in or provider-aware default.
+Model and reasoning settings use project configuration, global configuration, then their applicable built-in or provider-aware default. Mort defaults to autonomous execution; use `--interactive` for an interactive run.
 
 Mort has one model setting shared by both providers. Set it for one project with either accepted key spelling, or globally for all projects:
 
@@ -332,11 +334,11 @@ lemurs config set mort_model claude-sonnet-4-5
 lemurs config --global set mort-model provider/model-name
 ```
 
-For a Mort run, model precedence is `lemurs mort --model MODEL`, project `mort_model`, global `mort_model`, then the provider default. `lemurs init --mort-model MODEL` initializes or updates the project setting using the same project/global/default resolution. Model names are passed through unchanged for Codex or Claude Code to validate, so changing `mort_agent` while retaining an incompatible model uses that provider's normal failure handling (autonomous Mort retries; interactive Mort stops). Use `default` to restore provider-selected behavior; Lemurs then omits the provider's `--model` flag:
+For a Mort run, model precedence is project `mort_model`, global `mort_model`, then the provider default. `lemurs init --mort-model MODEL` initializes or updates the project setting using the same project/global/default resolution. Model names are passed through unchanged for Codex or Claude Code to validate, so changing `mort_agent` while retaining an incompatible model uses that provider's normal failure handling (autonomous Mort retries; interactive Mort stops). Use `default` to restore provider-selected behavior; Lemurs then omits the provider's `--model` flag:
 
 ```bash
 lemurs config set mort-model default
-lemurs mort email-registration --model default
+lemurs mort email-registration
 ```
 
 Mort also has one reasoning-effort setting shared by both providers. Configure it for the project or globally with either key spelling:
@@ -347,13 +349,13 @@ lemurs config set mort_reasoning_effort xhigh
 lemurs config --global set mort-reasoning-effort medium
 ```
 
-Reasoning-effort precedence is `lemurs mort --reasoning-effort EFFORT`, project `mort_reasoning_effort`, global `mort_reasoning_effort`, then `default`. `lemurs init --mort-reasoning-effort EFFORT` initializes or updates the project setting with the same resolution. Supported values are `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; availability still depends on the selected provider and model. Lemurs sends an explicit effort to Codex as the invocation-scoped `model_reasoning_effort` setting and to Claude Code with `--effort`.
+Reasoning-effort precedence is project `mort_reasoning_effort`, global `mort_reasoning_effort`, then `default`. `lemurs init --mort-reasoning-effort EFFORT` initializes or updates the project setting with the same resolution. Supported values are `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; availability still depends on the selected provider and model. Lemurs sends an explicit effort to Codex as the invocation-scoped `model_reasoning_effort` setting and to Claude Code with `--effort`.
 
 Use `default` to select the model's advertised default reasoning effort with Codex, independently of `model_reasoning_effort` in Codex configuration. Lemurs reads the effective Codex model only to resolve that model-default effort; it does not change Codex's own [default model configuration](https://learn.chatgpt.com/docs/config-file/config-basic). Claude Code receives no reasoning-effort override and retains its own configured/default behavior. If the installed Codex CLI cannot identify the model or its default effort, Mort warns and falls back to Codex's configured/default behavior:
 
 ```bash
 lemurs config set mort-reasoning-effort default
-lemurs mort email-registration --reasoning-effort default
+lemurs mort email-registration
 ```
 
 Maurice, Julien, and Clover have equivalent per-role model and reasoning-effort settings:
@@ -380,7 +382,19 @@ sets those project values. Configuration changes affect subsequent sessions;
 retained reviewer reports and reused approvals keep their original settings.
 Combined review summaries reference those individual reports.
 
-`lemurs maurice --model` and `--reasoning-effort` override Maurice for one interactive meeting. `lemurs mort --model` and `--reasoning-effort` override Mort only. Internally, review-driven replanning uses Maurice's configured model and effort, while each Julien or Clover review uses that reviewer's configured model and effort. Each role resolves its model-default reasoning against its own provider and preserves that provider's argument syntax.
+Mort and Maurice accept model and reasoning effort only through configuration, including follow-ups and retrospectives. Use `lemurs config set ROLE-model MODEL` and `lemurs config set ROLE-reasoning-effort EFFORT`; each role resolves project configuration, then global configuration, then defaults. Internally, review-driven replanning uses Maurice's configured model and effort, while each Julien or Clover review uses that reviewer's configured model and effort. Each role resolves its model-default reasoning against its own provider and preserves that provider's argument syntax.
+
+Use `lemurs mort PLAN --fast` to request fast speed for the whole invocation, or
+`--no-fast` to request standard speed. This applies to Mort, Julien, Clover, and
+Maurice sessions in autonomous and interactive execution, including retries,
+quota continuation, replanning, history reviews, and nested correction runs.
+Without either flag, provider speed defaults apply. The flags conflict and never
+change saved configuration. Lifecycle output reports requested speed, not verified
+effective speed. Codex receives `service_tier="fast"` and `features.fast_mode=true`
+(or `service_tier="default"`); Claude receives `--settings '{"fastMode":true}'`
+(or `false`). Native providers handle availability, model changes, fallbacks, and
+errors. Fast mode increases usage charges; Claude may switch an unsupported model
+to Opus.
 
 All Codex launches use workspace-write and network access. Autonomous Mort, Maurice replanning, and every Julien review use `--approve-for-me` with `approval_policy=on-request`, so native automatic review can evaluate escalation requests. That flag selects workspace-write itself and must not be combined with `--sandbox`. Interactive Codex sessions retain the provider's configured approval policy. An initial sandbox failure permits native escalation for necessary authorized work, or an equivalent permitted evidence path. Final approval rejection and explicit prohibitions remain terminal for the operation. Failed optional diagnostics do not block implementation, while explicit prerequisites such as Maven exclusivity still require evidence. See [Codex automatic review](https://learn.chatgpt.com/docs/sandboxing/auto-review).
 

@@ -444,9 +444,6 @@ Options:
   --latest                      Open the most recently updated eligible plan.
   --follow-up                   Create a related plan from a completed parent.
   --retro                       Review a completed plan and save a retrospective.
-  --model MODEL                 Override the provider model for this meeting.
-  --reasoning-effort EFFORT
-                                Override reasoning effort for this meeting.
   -h, --help                    Show this help page.
 
 Accepted values and defaults:
@@ -455,6 +452,8 @@ Accepted values and defaults:
   Connected checkouts and candidates declaring coordination also require
   julien_agent for prerequisite review after user approval. Rejected reviews
   retain the draft and feedback; revisions preserve the active plan.
+  Model and effort come from project, global, then built-in defaults.
+  Set them with lemurs config set maurice-model / maurice-reasoning-effort.
   MODEL  A provider model name or default.
   EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
   Successful terminal meetings offer to start autonomous Mort after activation
@@ -476,7 +475,7 @@ Accepted values and defaults:
 
 Examples:
   lemurs maurice --new email-registration
-  lemurs maurice email-registration --model default
+  lemurs config set maurice-model default
   lemurs maurice --latest
   lemurs maurice email-registration --follow-up
   lemurs maurice email-registration --retro
@@ -509,8 +508,8 @@ Options:
   --no-wait                 Exit 2 immediately when prerequisites are not ready.
   --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
-  --model MODEL             Override the provider model for this run.
-  --reasoning-effort EFFORT Override reasoning effort for this run.
+  --fast                    Request fast speed for every session in this run.
+  --no-fast                 Request standard speed for every session in this run.
   --max-retries N           Retry Mort or review feedback up to N times (default 5).
   -h, --help                Show this help page.
 
@@ -531,8 +530,9 @@ Accepted values and defaults:
   diagnostics are linked from the run report. No automatic retry is launched.
   Enter confirms the displayed default; EOF stops. Cancellation exits 130.
   Mort defaults to autonomous; use --interactive for an interactive run.
-  Model and effort settings use invocation, project, global, then the
-  applicable built-in default precedence.
+  Model and effort settings use project, global, then built-in defaults.
+  Set them with lemurs config set mort-model / mort-reasoning-effort.
+  Speed flags conflict; omitted speed inherits provider defaults and is not saved.
   PLAN must satisfy the schema-5 contract. Unsupported plans fail
   before provider launch and are excluded from the chooser and --latest.
   By default, Mort executes every remaining task in order, opening fresh Mort
@@ -563,8 +563,8 @@ Examples:
   lemurs mort email-registration
   lemurs mort email-registration --one-task
   lemurs mort email-registration --max-retries 5
-  lemurs mort --latest --autonomous --model default
-  lemurs mort email-registration --reasoning-effort high
+  lemurs mort --latest --autonomous --fast
+  lemurs config set mort-reasoning-effort high
 EOF
 }
 
@@ -1285,6 +1285,9 @@ run_event_emit() {
 
 run_lifecycle() {
   local text="$*"
+  case "$text" in
+    *"session started:"*) [ -z "${MORT_SPEED:-}" ] || text="$text; requested speed: $MORT_SPEED" ;;
+  esac
   if [[ "$text" =~ ^(Mort|Julien|Clover|Maurice)\ session\ (started|finished): ]]; then
     text="${text%%:*} [$(date '+%H:%M:%S')]:${text#*:}"
   fi
@@ -3279,6 +3282,7 @@ run_maurice_agent_unprotected() {
   for writable_root in ${WRITABLE_ROOT_ITEMS[@]+"${WRITABLE_ROOT_ITEMS[@]}"}; do
     provider_args+=(--add-dir "$writable_root")
   done
+  append_provider_speed "$selected_agent"
   local -a meeting_args=()
   if [ -n "${MEETING_SOURCE_ROOT:-}" ]; then meeting_args=(--add-dir "$ROOT"); fi
   prepare_interactive_prompt "$selected_agent" "$selected_model" "$selected_reasoning_effort" || return 1
@@ -4632,6 +4636,15 @@ write_quota_wait_history() {
   [ -z "$1" ] || printf '\n## Quota waits\n%s\n' "$1"
 }
 
+append_provider_speed() {
+  case "$1:${MORT_SPEED:-}" in
+    codex:fast) provider_args+=(-c 'service_tier="fast"' -c features.fast_mode=true) ;;
+    codex:standard) provider_args+=(-c 'service_tier="default"') ;;
+    claude:fast) provider_args+=(--settings '{"fastMode":true}') ;;
+    claude:standard) provider_args+=(--settings '{"fastMode":false}') ;;
+  esac
+}
+
 run_structured_codex() {
   local selected_model=$1
   local selected_reasoning_effort=$2
@@ -4653,6 +4666,7 @@ run_structured_codex() {
   done
   [ -z "${MEETING_SOURCE_ROOT:-}" ] || provider_args+=(--add-dir "$ROOT")
   [ -z "${REVIEW_EXTRA_ROOT:-}" ] || provider_args+=(--add-dir "$REVIEW_EXTRA_ROOT")
+  append_provider_speed codex
   run_autonomous_provider codex "${provider_args[@]}" - <<<"$PROMPT"
 }
 
@@ -4678,6 +4692,7 @@ run_structured_claude() {
   fi
   [ -z "${MEETING_SOURCE_ROOT:-}" ] || provider_args+=(--add-dir "$ROOT")
   [ -z "${REVIEW_EXTRA_ROOT:-}" ] || provider_args+=(--add-dir "$REVIEW_EXTRA_ROOT")
+  append_provider_speed claude
   run_autonomous_provider claude "${provider_args[@]}" -p <<<"$PROMPT"
 }
 
@@ -5060,6 +5075,10 @@ run_mort_agent() {
           esac
           set -- "$@" --add-dir "$writable_root"
         done
+        case "$LEMURS_INTERACTIVE_SPEED" in
+          fast) set -- "$@" -c "service_tier=\"fast\"" -c features.fast_mode=true ;;
+          standard) set -- "$@" -c "service_tier=\"default\"" ;;
+        esac
         exec "$@" --profile "$LEMURS_INTERACTIVE_PROFILE" --sandbox workspace-write -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
       fi
       set -- claude
@@ -5077,11 +5096,16 @@ run_mort_agent() {
         esac
         set -- "$@" --add-dir "$writable_root"
       done
+      case "$LEMURS_INTERACTIVE_SPEED" in
+        fast) set -- "$@" --settings "{\"fastMode\":true}" ;;
+        standard) set -- "$@" --settings "{\"fastMode\":false}" ;;
+      esac
       exec "$@" --append-system-prompt-file "$LEMURS_INTERACTIVE_PROMPT_FILE" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
     '
     case "$(uname -s 2>/dev/null)" in
       Darwin|FreeBSD)
         env \
+          LEMURS_INTERACTIVE_SPEED="${MORT_SPEED:-}" \
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
@@ -5093,6 +5117,7 @@ run_mort_agent() {
         ;;
       *)
         env \
+          LEMURS_INTERACTIVE_SPEED="${MORT_SPEED:-}" \
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
           LEMURS_INTERACTIVE_REASONING="$selected_reasoning_effort" \
@@ -6190,17 +6215,11 @@ cmd_maurice() {
       --follow-up) maurice_followup=1; shift ;;
       --retro) maurice_retrospective=1; shift ;;
       --agent|--agent=*) removed_agent_option ;;
-      --model)
-        [ "$#" -ge 2 ] || die "--model requires a value"
-        validate_setting maurice_model "$2"
-        maurice_model=$2
-        shift 2
+      --model|--model=*)
+        die "--model was removed; use 'lemurs config set maurice-model MODEL'"
         ;;
-      --reasoning-effort)
-        [ "$#" -ge 2 ] || die "--reasoning-effort requires a value"
-        validate_setting maurice_reasoning_effort "$2"
-        maurice_reasoning_effort=$2
-        shift 2
+      --reasoning-effort|--reasoning-effort=*)
+        die "--reasoning-effort was removed; use 'lemurs config set maurice-reasoning-effort EFFORT'"
         ;;
       --*) die "unknown Maurice option: $1" ;;
       *)
@@ -8890,6 +8909,7 @@ cmd_mort() {
     cmd_mort_impl "$@"
     return "$?"
   fi
+  local MORT_SPEED=""
   MORT_RUN_ACTIVE=1
   RUN_OUTCOME=""
   reset_run_totals
@@ -8918,24 +8938,25 @@ cmd_mort_impl() {
   mort_one_task=0
   mort_commit=1
   mort_max_retries=$MAX_RETRIES_DEFAULT
+  local requested_speed=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --fast|--no-fast)
+        [ -z "$requested_speed" ] || [ "$requested_speed" = "$1" ] || die "--fast and --no-fast cannot be combined"
+        requested_speed=$1
+        case "$1" in --fast) MORT_SPEED=fast ;; --no-fast) MORT_SPEED=standard ;; esac
+        shift
+        ;;
       --verbose) mort_verbose=1; shift ;;
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
       --no-wait) mort_wait=0; shift ;;
       --agent|--agent=*) removed_agent_option ;;
-      --model)
-        [ "$#" -ge 2 ] || die "--model requires a value"
-        validate_setting mort_model "$2"
-        mort_model=$2
-        shift 2
+      --model|--model=*)
+        die "--model was removed; use 'lemurs config set mort-model MODEL'"
         ;;
-      --reasoning-effort)
-        [ "$#" -ge 2 ] || die "--reasoning-effort requires a value"
-        validate_setting mort_reasoning_effort "$2"
-        mort_reasoning_effort=$2
-        shift 2
+      --reasoning-effort|--reasoning-effort=*)
+        die "--reasoning-effort was removed; use 'lemurs config set mort-reasoning-effort EFFORT'"
         ;;
       --max-retries)
         [ "$#" -ge 2 ] || die "--max-retries requires a value"
@@ -9372,7 +9393,7 @@ cmd_mort_impl() {
       run_lifecycle "Mort attempt $mort_attempt/$mort_attempt_total for task $TASK_ORDINAL/$TASK_TOTAL: $TASK_ID - $TASK_TITLE"
       run_lifecycle "Mort session started: $mort_agent (model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display)"
     else
-      say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID..."
+      say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID...${MORT_SPEED:+ (requested speed: $MORT_SPEED)}"
     fi
     mort_interrupted=0
     trap 'mort_interrupted=1' HUP INT TERM
