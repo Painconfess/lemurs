@@ -56,25 +56,63 @@ with tempfile.TemporaryDirectory() as temporary:
     (revision / 'before.md').write_text(document(outlines[first.name]))
     revised = [group('C001', 'replacement')]
     (revision / 'applied.md').write_text(document(revised))
-    (revision / 'record.md').write_text('- Outcome: `applied`\n')
-    ignored = first / 'history/revisions/20261029T120001Z'
-    ignored.mkdir()
-    (ignored / 'applied.md').write_text(document([group('C001', 'unapproved')]))
-    (ignored / 'record.md').write_text('- Outcome: `abandoned`\n')
+    (revision / 'record.md').write_text('- Outcome: `approve`\n- Result: `applied`\n')
+    # Task-list-only automated revisions still form part of the predecessor chain.
+    task_outline = copy.deepcopy(outlines[parent.name])
+    task_outline[0]['tasks'].append('T002')
+    latest_outline = copy.deepcopy(task_outline)
+    latest_outline[0]['tasks'].append('T003')
+    # Create out of order; numeric suffixes must sort chronologically.
+    for suffix, previous, applied, record in (
+        ('10', task_outline, latest_outline, '- Outcome: `applied`\n'),
+        ('2', outlines[parent.name], task_outline, '- Outcome: `approve`\n- Result: `applied`\n'),
+    ):
+        history = parent / f'history/revisions/20261029T120000Z-{suffix}'
+        history.mkdir(parents=True)
+        (history / 'before.md').write_text(document(previous))
+        (history / 'applied.md').write_text(document(applied))
+        (history / 'record.md').write_text(record)
+    for index, record in enumerate((
+        '- Outcome: `reject`\n- Result: `applied`\n',
+        '- Outcome: `abandoned`\n',
+        '- Outcome: `proposed`\n',
+        '- Outcome: `approve`\n',
+        '- Result: `applied`\n',
+        'quoted - Outcome: `applied`\n',
+        '- Outcome: `applied` trailing\n',
+        '- Outcome: `approve` trailing\n- Result: `applied`\n',
+        '- Outcome: `approve`\n- Result: `applied` trailing\n',
+    )):
+        ignored = first / f'history/revisions/20261029T120001Z-{index}'
+        ignored.mkdir()
+        (ignored / 'before.md').write_text(document(revised))
+        (ignored / 'applied.md').write_text(document([group('C001', 'unapproved')]))
+        (ignored / 'record.md').write_text(record)
     before = copy.deepcopy(legacy)
     recovered = d.verification_contributions(root, parent, legacy)
     assert legacy == before  # Diagnostic reads do not migrate saved state.
     assert recovered[first.name]['groups'] == revised
+    assert recovered[first.name]['source'] == str(revision / 'applied.md')
+    assert recovered[parent.name] == {'groups': latest_outline, 'source': str(
+        parent / 'history/revisions/20261029T120000Z-10/applied.md')}
+    assert d.verification_contributions(root, parent, {'verification_contributions': recovered}) is recovered
     d.reconcile_verification(root, parent, legacy)
     assert legacy['groups'][0]['checks'] == ['parent', 'replacement', 'other']
     d.reconcile_verification(root, parent, legacy, first, [group('C001', 'new')])
     assert legacy['groups'][0]['checks'] == ['parent', 'new', 'other']
     (revision / 'record.md').write_text('- Outcome: `abandoned`\n')
     rejected(lambda: d.verification_contributions(root, parent, before), 'cannot account')
-    (revision / 'record.md').write_text('- Outcome: `applied`\n')
+    (revision / 'record.md').write_text('- Outcome: `approve`\n- Result: `applied`\n')
     (revision / 'before.md').write_text(document([group('C001', 'missing predecessor')]))
     rejected(lambda: d.verification_contributions(root, parent, before), 'missing or ambiguous')
     (revision / 'before.md').write_text(document(outlines[first.name]))
+    for name, outline in (('before.md', outlines[first.name]), ('applied.md', revised)):
+        (revision / name).unlink()
+        rejected(lambda: d.verification_contributions(root, parent, before), 'requires applied revision evidence')
+        (revision / name).write_text(document(outline))
+    unexplained = copy.deepcopy(before)
+    unexplained['groups'][0]['checks'].append('unexplained')
+    rejected(lambda: d.verification_contributions(root, parent, unexplained), 'cannot account')
     (second / 'history/activation.md').unlink()
     rejected(lambda: d.verification_contributions(root, parent, before), 'activation evidence')
 
