@@ -1143,6 +1143,7 @@ def compatibility():
     original = planfile(source, "api").read_text()
     revision(source, "api", re.sub(r"^- Pitfalls:.*\n", "", original, flags=re.M), status=1)
     assert planfile(source, "api").read_text() == original
+    planfile(source, "api").with_name("revision.md").write_text(original.replace("status: active", "status: draft"))
     run(source, "maurice", "api", env={"MOCK_ACTION": "abandon_revision"})
     run(client, "mort", "client")
     assert not records(source, "reviewed"), "approved specification unexpectedly required implementation"
