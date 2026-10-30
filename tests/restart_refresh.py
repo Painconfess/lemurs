@@ -44,6 +44,29 @@ assert old['start'] != new
 run('restart-plan', 'ordinary', '--yes')
 ordinary = json.loads((root / '.lemurs/plans/ordinary/delivery.json').read_text())
 assert ordinary['start'] == old['start'] and ordinary['stage'] == 'implementation'
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(cli).resolve().parents[1] / 'lib'))
+import delivery as d
+ordinary_plan = root / '.lemurs/plans/ordinary'
+assert d.planning_guidance(root, ordinary_plan, 'check') == 'current'
+instructions = root / '.lemurs/instructions.md'
+original_instructions = instructions.read_bytes()
+instructions.write_bytes(original_instructions + b'Changed guidance.\n')
+assert d.planning_guidance(root, ordinary_plan, 'check') == 'review'
+instructions.write_bytes(original_instructions)
+record = d.load(root, ordinary_plan / 'history/planning-guidance.json')
+snapshot_path = root / record['path']
+original_snapshot = snapshot_path.read_bytes()
+snapshot_path.chmod(0o644)
+snapshot_path.write_bytes(b'corrupted')
+try:
+    d.planning_guidance(root, ordinary_plan, 'check')
+except d.Invalid:
+    pass
+else:
+    raise AssertionError('corrupted approved guidance accepted')
+snapshot_path.write_bytes(original_snapshot)
+
 
 untracked = root / 'saved-work.txt'
 untracked.write_text('preserve work')

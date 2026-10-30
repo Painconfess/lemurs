@@ -93,6 +93,10 @@ with tempfile.TemporaryDirectory() as temporary:
     lock = root / '.lemurs/.locks/plans/other'
     lock.mkdir(parents=True)
     (lock / 'pid').write_text(owner)
+    d.cleanup_idle(root, owner, 'example')  # Deleting session also owns its ancestor locks.
+    (lock / 'pid').write_text(str(os.getppid()))
+    rejected(lambda: d.cleanup_idle(root, owner, 'example'), 'another plan session')
+    (lock / 'pid').write_text(owner)
     rejected(apply, 'another plan session')
     (lock / 'pid').unlink()
     lock.rmdir()

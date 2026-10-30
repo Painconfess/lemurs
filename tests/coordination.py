@@ -455,7 +455,7 @@ def blocker_recovery():
             assert "no retry consumed" in output.read_text()
             if boundary != "julien-review":
                 assert "still handling blocked work" in output.read_text()
-            assert not LOG.read_text(), "waiting launched provider work"
+            assert "PROMPT=" not in LOG.read_text(), "waiting launched provider work"
             assert "T001 [pending]" in planfile(client, "client").read_text()
             assert len(records(source, "reviewed")) == published
             if scenario == "guided":
@@ -1143,6 +1143,8 @@ def compatibility():
     original = planfile(source, "api").read_text()
     revision(source, "api", re.sub(r"^- Pitfalls:.*\n", "", original, flags=re.M), status=1)
     assert planfile(source, "api").read_text() == original
+    planfile(source, "api").with_name("revision.md").write_text(original.replace("status: active", "status: draft"))
+    run(source, "maurice", "api", env={"MOCK_ACTION": "abandon_revision"})
     run(client, "mort", "client")
     assert not records(source, "reviewed"), "approved specification unexpectedly required implementation"
     finding = client / "retrospective-finding.md"

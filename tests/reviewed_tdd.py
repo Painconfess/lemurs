@@ -96,6 +96,7 @@ with tempfile.TemporaryDirectory() as temporary:
     (root / 'source.py').write_text('answer = 2\n')
     before_revision = file.read_text()
     file.write_text(document(task('T001', 'tests', 'done') + task('T003', 'correction T002') + task('T002', 'implementation T001'), 'T001 T003 T002'))
+    (root / 'check.py').write_text('from source import answer\nassert answer == 99  # dirty implementation expectation\n')
     d.tdd_enter(root, plan, 'T003')
     d.git(root, 'add', 'source.py')  # Preserve an already-staged production delta too.
     index = (root / '.git/index').read_bytes()
@@ -103,11 +104,16 @@ with tempfile.TemporaryDirectory() as temporary:
     (root / 'check.py').write_text('from source import answer\nassert answer == 2\n')
     (root / 'old-test.bin').unlink()
     (root / 'new-test.bin').write_bytes(binary[::-1])
+    unusual = ':(glob)* test\nfile.bin'
+    (root / unusual).write_bytes(b'\x00new binary test')
     (root / 'check.py').chmod(0o755)
     d.tdd_review(root, plan, 'T003')
     state = d.tdd_state(root, plan)
     correction = state['tasks']['T003']
+    d.tdd_review(root, plan, 'T003')
+    assert d.tdd_state(root, plan) == state
     red = Path(correction['red']['path'])
+    assert (red / unusual).read_bytes() == b'\x00new binary test'
     assert (red / 'source.py').read_text() == 'answer = 0\n'
     assert (root / 'source.py').read_text() == 'answer = 2\n'
     assert (red / 'new-test.bin').read_bytes() == binary[::-1]
@@ -132,6 +138,7 @@ with tempfile.TemporaryDirectory() as temporary:
     patch.write_bytes(content)
     (red / 'source.py').write_text('answer = 2\n')
     rejected(lambda: d.tdd_evidence(root, plan))
+    rejected(lambda: d.tdd_review(root, plan, 'T003'))
     (red / 'source.py').write_text('answer = 0\n')
     approval = approve('T003')
     d.tdd_complete(root, plan, 'T003', approval)
@@ -150,6 +157,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.tdd_budget(root, plan, 'T002', 'get', '10') == 2
     # Repeated corrections retain their own entry delta and share ownership.
     file.write_text(file.read_text().replace('T003 T002', 'T003 T004 T002').replace('### T002', task('T004', 'correction T002') + '### T002'))
+    (root / 'check.py').write_text('from source import answer\nassert answer == 99\n')
     d.tdd_enter(root, plan, 'T004')
     (root / 'check.py').write_text('from source import answer\nassert answer == 2, "expected two"\n')
     d.tdd_review(root, plan, 'T004')
@@ -163,7 +171,10 @@ with tempfile.TemporaryDirectory() as temporary:
     retained['tasks']['T004']['red_error'] = 'source exceeds 4194304 bytes'
     d.save(root, plan / 'tdd.json', retained)
     plan_before = file.read_bytes()
+    stale_snapshot = d.approval_begin(root, plan, 'task', 'T004', '')
     d.tdd_review(root, plan, 'T004')
+    assert d.approval_begin(root, plan, 'task', 'T004', '') != stale_snapshot
+    assert d.load(root, plan / 'approval.json')['reports'] == {}
     recovered = d.tdd_state(root, plan)
     assert 'red_error' not in recovered['tasks']['T004']
     assert recovered['tasks']['T004'].get('red')

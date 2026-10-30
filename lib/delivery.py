@@ -368,7 +368,7 @@ def cleanup_idle(root, owner, selected=None):
     for lock in safe(root, '.lemurs/.locks/plans').glob('*/pid'):
         pid = read(root, lock).decode().strip()
         require(pid.isdigit(), 'invalid plan lock owner')
-        if pid == owner and lock.parent.name == selected:
+        if pid == owner and selected is not None:
             continue
         try:
             os.kill(int(pid), 0)
@@ -888,8 +888,15 @@ def tdd_read(root, record, *, limit=LIMIT):
     return data
 
 
-def tdd_patch(root, before, after):
-    return run(root, 'git', 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', before, after, '--')
+def tdd_patch(root, before, after, paths=None):
+    return run(root, 'git', '--literal-pathspecs', 'diff', '--binary', '--full-index', '--no-renames',
+               '--no-ext-diff', '--no-textconv', before, after, '--', *(paths or []))
+
+
+def tdd_paths(root, before, after):
+    return {os.fsdecode(path) for path in run(root, 'git', 'diff', '--name-only', '-z', '--no-renames',
+                                             before, after, '--').split(b'\0') if path}
+
 
 
 def tdd_approved(root, record):
@@ -939,6 +946,8 @@ def tdd_review(root, plan, task):
     item, record = tasks[task], state['tasks'][task]
     if item['kind'] not in ('tests', 'correction'):
         return
+    if record.get('red'):
+        tdd_evidence(root, plan)
     # Rebuild the entry tree from its retained patch, even after Git prunes dangling objects.
     with tempfile.TemporaryDirectory(dir=git(root, 'rev-parse', '--absolute-git-dir')) as directory:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / 'index'))
@@ -947,12 +956,15 @@ def tdd_review(root, plan, task):
         if entry:
             run(root, 'git', 'apply', '--cached', '--binary', '-', env=env, input=entry)
         require(run(root, 'git', 'write-tree', env=env).decode().strip() == record['entry_tree'], 'TDD entry evidence changed')
-    patch = tdd_blob(root, plan, tdd_patch(root, record['entry_tree'], source_tree(root)))
-    if record.get('patch') == patch and record.get('red'):
+    current = source_tree(root)
+    patch = tdd_blob(root, plan, tdd_patch(root, record['entry_tree'], current))
+    if item['kind'] == 'tests' and record.get('patch') == patch and record.get('red'):
         tdd_evidence(root, plan)
         worktree_setup(root, plan, worktree_path(root, record['red']['path'], plan))
         return
-    record['patch'] = patch
+    if record.get('approval'):
+        tdd_evidence(root, plan)
+        return
     if item['kind'] == 'correction':
         owner = state['tasks'][item['owner']]
         baseline = owner['start']
@@ -969,6 +981,26 @@ def tdd_review(root, plan, task):
             data = tdd_read(root, correction['patch'], limit=None)
             if data:
                 run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
+        if item['kind'] == 'correction':
+            red_tree = git(directory, 'write-tree')
+            touched = tdd_paths(root, record['entry_tree'], current)
+            tests = state['tasks'][tasks[item['owner']]['ref']]
+            tdd_approved(root, tests)
+            approved_paths = set()
+            for approved in [tests, *prior]:
+                data = tdd_read(root, approved['patch'], limit=None)
+                names = run(root, 'git', 'apply', '--numstat', '-z', '-', input=data) if data else b''
+                approved_paths.update(os.fsdecode(row.split(b'\t', 2)[2]) for row in names.split(b'\0') if row)
+            inherited = tdd_paths(root, red_tree, record['entry_tree'])
+            require(not (touched & inherited) - approved_paths,
+                    'correction would incorporate retained production changes')
+            patch = tdd_blob(root, plan, tdd_patch(root, red_tree, current, sorted(touched)) if touched else b'')
+            if record.get('patch') == patch and record.get('red'):
+                tdd_evidence(root, plan)
+                git(root, 'worktree', 'remove', '--force', str(directory))
+                worktree_setup(root, plan, worktree_path(root, record['red']['path'], plan))
+                return
+        record['patch'] = patch
         data = tdd_read(root, patch, limit=None)
         if data:
             run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
@@ -976,6 +1008,7 @@ def tdd_review(root, plan, task):
                          'content': digest(canonical(source_content(directory)).encode())}
         record.pop('red_error', None)
     except Invalid as error:
+        record['patch'] = patch
         record.pop('red', None)
         record['red_error'] = f'{directory}: {error}'
     save(root, plan / 'tdd.json', state)
@@ -3645,6 +3678,12 @@ def main():
                      groups=groups(root, destination / 'plan.md'), prs={}, commits=[], feedback={}, rounds=[], pending=None, accepted=None)
         if start is not None:
             fresh.update(start=start, stage='planning', groups=[])
+        if start is None and safe(root, archive / 'history/planning-guidance.json').exists():
+            approved = load(root, archive / 'history/planning-guidance.json')
+            data = read(root, approved['path'], limit=None)
+            require(digest(data) == approved['hash'], 'approved instructions snapshot modified')
+            atomic(root, destination / 'history' / Path(approved['path']).name, data, immutable=True, limit=None)
+            save(root, destination / 'history/planning-guidance.json', approved)
         save(root, destination / 'delivery.json', fresh)
         atomic(root, destination / 'history/target.json', (canonical(fresh) + '\n').encode(), immutable=True)
     elif command == "tdd-owner":

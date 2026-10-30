@@ -67,7 +67,8 @@ else:
         Path('check.py').write_text('from source import answer\nassert answer == 2\n')
     elif task == 'T002':
         Path('source.py').write_text('answer = 2\n')
-        if 'assert answer == 1' in Path('check.py').read_text():
+        if 'assert answer == 2' not in Path('check.py').read_text():
+            Path('check.py').write_text('from source import answer\nassert answer == 99\n')
             outcome = 'blocked'
     if mode == 'malformed':
         result = 'malformed provider response'
