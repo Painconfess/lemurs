@@ -4162,7 +4162,7 @@ test_plan_field_activation() {
   for schema in 5; do
     for mode in nested empty; do
       name="fields-$schema-$mode"
-      mkdir -p "$TEST_REPO/.lemurs/plans/$name"
+      env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "$name" >/dev/null || return 1
       file="$TEST_REPO/.lemurs/plans/$name/plan.md"
       awk -v schema="$schema" -v name="$name" -v mode="$mode" '
         /^lemurs:/ { print "lemurs: " schema; next }
@@ -5357,6 +5357,7 @@ test_created_metadata_is_immutable() {
   assert_contains "$plan_file" "created: $created" || return 1
   printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice creation-time >/dev/null || return 1
   assert_contains "$plan_file" "created: $created" || return 1
+  env HOME="$TEST_HOME" MOCK_ACTION=abandon_revision "$LEMURS" maurice creation-time >/dev/null || return 1
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort creation-time >/dev/null || return 1
   assert_contains "$plan_file" "created: $created" || return 1
 
@@ -8804,8 +8805,9 @@ test_handoff_ci_wait() (
 import json, pathlib, shutil, subprocess
 prep = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())['preparation']
 directory = pathlib.Path(prep['path'])
-if not pathlib.Path((directory / '.git').read_text().strip().removeprefix('gitdir: ')).exists():
-    shutil.rmtree(directory)
+if not (directory / '.git').exists() or not pathlib.Path((directory / '.git').read_text().strip().removeprefix('gitdir: ')).exists():
+    shutil.rmtree(directory, ignore_errors=True)
+    subprocess.run(['git', 'worktree', 'prune'], check=True)
     subprocess.run(['git', 'worktree', 'add', '--quiet', '--detach', str(directory), prep['head']], check=True)
 PYPREP
     setup_quota_clock
@@ -9589,7 +9591,7 @@ PYCOMPLETION
 }
 
 test_delivery_live_progress() (
-  new_repo delivery-live-progress
+  new_repo "delivery-live-progress-${1:-verification}"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   export TEST_HOME
@@ -9904,6 +9906,7 @@ run_test "safe worktree cleanup receipts and deletion" python3 "$PROJECT_DIR/tes
 run_test "external worktree migration and traversal isolation" python3 "$PROJECT_DIR/tests/external_worktrees.py"
 run_test "worktree setup integrity TDD reuse and delivery eligibility" python3 "$PROJECT_DIR/tests/worktree_setup.py"
 run_test "worktree setup CLI configuration failure and completed recovery" test_worktree_setup_recovery
+run_test "completion evidence precedes status and resumes interruption" python3 "$PROJECT_DIR/tests/completion.py"
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"
 run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper

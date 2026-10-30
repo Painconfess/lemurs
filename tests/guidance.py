@@ -69,6 +69,8 @@ Keep the feature readable.
 - TDD: exception
 - Change: Feature.
 ''')
+    (plan / 'history').mkdir(exist_ok=True)
+    (plan / 'history/activation.md').write_text((plan / 'plan.md').read_text().replace('status: completed', 'status: active').replace('[done]', '[pending]'))
     d.git(root, 'add', '-A')
     d.git(root, 'commit', '-qm', 'baseline')
     head = d.git(root, 'rev-parse', 'HEAD')

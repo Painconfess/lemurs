@@ -2366,6 +2366,14 @@ validate_current_revision_candidate() {
   esac
 }
 
+validate_retained_revision() {
+  local retained_plan=$1 retained_dir="$ROOT/.lemurs/plans/$1"
+  [ -f "$retained_dir/revision.md" ] || return 0
+  validate_current_revision_candidate "$retained_dir/revision.md" "$retained_plan" &&
+    validate_created_unchanged "$retained_dir/revision.md" "$(frontmatter_value "$retained_dir/plan.md" created)" ||
+    die "unsupported Lemurs contract: revision candidate for $retained_plan"
+}
+
 validate_revision_safety() {
   original=$1
   revised=$2
@@ -2861,10 +2869,11 @@ review_planning_guidance() (
   esac
   local TASK_ID="" TASK_TITLE="" review_attempt=1 review_attempt_total=1
   local mort_commit=0
+  coordination_boundary all || exit 2
   resolve_autonomous_role_runtime "$mort_julien_agent" "$mort_julien_model" "$mort_julien_effort"
   local mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT mort_julien_model_display=$ROLE_MODEL_DISPLAY mort_julien_effort_display=$ROLE_EFFORT_DISPLAY
   compatibility_key=$(delivery planning-guidance-key "$mort_plan") || exit 1
-  run_julien_review compatibility "" "$plan_file"
+  run_julien_review compatibility "" "$plan_file" || exit "$?"
   write_review_report "$plan_dir" "$mort_plan" compatibility compatibility "Approved plan guidance compatibility" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$plan_file"
   delivery planning-guidance "$mort_plan" record "$LAST_REVIEW_REPORT" "$compatibility_key" >/dev/null || exit 1
   if [ "$REVIEW_RESULT" != approve ]; then
@@ -5700,7 +5709,6 @@ cmd_delete_plan() {
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$delete_plan"
   [ -d "$delete_plan_dir" ] || die "plan not found: $delete_plan"
-  delivery delete-worktrees "$delete_plan" "$delete_force" || return 1
   if [ "$delete_yes" -ne 1 ] && ! confirm "Delete plan '$delete_plan' and all of its retained data? This cannot be undone."; then
     release_lock
     say "Plan kept: $delete_plan"
@@ -6264,16 +6272,16 @@ cmd_maurice() {
     maurice_new=$CHOSEN_NEW
   fi
   validate_plan_name "$maurice_plan"
+  require_planning_python || die "planning requires Python 3"
   MAURICE_PLANNING=1
   MAURICE_PLANNING_TOKEN=$(python3 -c 'import uuid; print(uuid.uuid4().hex)') || die "cannot identify planning session"
-  if [ "$maurice_new" -eq 1 ] || [ "$maurice_followup" -eq 1 ]; then
-    require_planning_python || die "cannot create schema-5 draft"
-  fi
   if [ "$maurice_new" -eq 0 ]; then
     require_current_plan_contract "$maurice_plan"
+    validate_retained_revision "$maurice_plan"
     if [ "$maurice_followup" -eq 0 ] && [ "$maurice_retrospective" -eq 0 ]; then
       local revision_parent revision_selected
       acquire_plan_lock "$maurice_plan"
+      validate_retained_revision "$maurice_plan"
       revision_parent=$(delivery parent "$maurice_plan") || die "invalid delivery"
       acquire_plan_lock "$revision_parent"
       revision_selected=$(delivery revision-route "$maurice_plan") || die "cannot revisit delivery"
@@ -7250,8 +7258,8 @@ complete_plan_after_review() {
   completion_plan=$2
   completion_review=$3
   delivery approval-check "$completion_plan" "$COORDINATION_EVIDENCE" >/dev/null || return 1
-  rewrite_metadata "$completion_plan_dir/plan.md" completed "$(utc_iso)" || return 1
   write_completion_checkpoint "$completion_plan_dir" "$completion_plan" "$completion_review" || return 1
+  rewrite_metadata "$completion_plan_dir/plan.md" completed "$(utc_iso)" || return 1
   validate_current_plan_contract "$completion_plan_dir" "$completion_plan"
 }
 
@@ -7741,6 +7749,7 @@ $context"
 
 revalidate_delivery_guidance() {
   local parent selected before_tree before_head next findings
+  local requested_action=${DELIVERY_REQUESTED_ACTION:-${DELIVERY_ACTION:-}}
   local mort_plan=$mort_plan plan_dir=$plan_dir plan_file=$plan_file DELIVERY_PARENT_DIR=${DELIVERY_PARENT_DIR:-}
   local TASK_ID="" TASK_TITLE="Goal acceptance" GUIDANCE_REVALIDATION=1
   parent=$(delivery parent "$mort_plan") || return 1
@@ -7809,7 +7818,7 @@ revalidate_delivery_guidance() {
         acquire_lock "$ROOT/.lemurs/.lock"
         acquire_plan_lock "$parent"
         if [ "$(delivery field "$parent" stage)" = corrections ]; then return 2; fi
-        if [ "${DELIVERY_ACTION:-}" = handoff ] && [ "$(delivery field "$parent" accepted tree)" != "$before_tree" ]; then
+        if [ "$requested_action" = handoff ] && [ "$(delivery field "$parent" accepted tree)" != "$before_tree" ]; then
           run_lifecycle "Guidance corrections changed the author draft; review it and run pr $parent --handoff again."
           return 2
         fi
@@ -7827,6 +7836,7 @@ revalidate_delivery_guidance() {
 }
 
 finish_delivery() {
+  local DELIVERY_REQUESTED_ACTION=${DELIVERY_REQUESTED_ACTION:-${DELIVERY_ACTION:-}}
   local stage published prepared delivery_role=draft
   if [ ! -f "$plan_dir/delivery-link.json" ] && [ "$(delivery field "$mort_plan" stage)" = corrections ]; then
     fix_delivery
@@ -9077,7 +9087,7 @@ cmd_mort_impl() {
   delivery select-branch "$mort_plan" || die "cannot select delivery branch"
   if [ "$current_status" = active ]; then
     publish_delivery_lessons lessons-recover "$mort_plan" || die "guidance publication recovery requires attention"
-    review_planning_guidance || die "approved plan requires guidance compatibility review or renewed approval"
+    review_planning_guidance || return "$?"
     delivery start "$mort_plan" || die "cannot start or resume delivery work"
   fi
   validate_current_plan_contract "$plan_dir" "$mort_plan" ||
