@@ -6150,14 +6150,14 @@ cmd_config() {
 }
 
 finish_maurice_deletion() {
-  if ! delivery delete-worktrees "$maurice_plan" 0; then
-    rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
-    [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
-    release_lock
-    say "Plan kept: $maurice_plan"
-    return 1
-  fi
   if confirm "Delete plan '$maurice_plan' and all of its retained data? This cannot be undone."; then
+    if ! delivery delete-worktrees "$maurice_plan" 0; then
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
+      [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
+      release_lock
+      say "Plan kept: $maurice_plan"
+      return 1
+    fi
     if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
       [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
