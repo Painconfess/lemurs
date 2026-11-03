@@ -686,7 +686,10 @@ Accepted values and defaults:
   while --latest considers current-contract plans only. Without --yes,
   deletion requires confirmation. Associated worktrees and estimated space are
   shown first. Recorded delivery PRs must be verified as merged unless --force
-  is supplied. Unsafe worktrees and active dependencies still block deletion.
+  is supplied. If a worktree commit lacks a retaining ref, confirmed deletion
+  fetches origin branches once and retries, even without recorded PRs. Failed
+  fetches or still-unretained commits block deletion, including with --force.
+  Unsafe worktrees and active dependencies still block deletion.
   Worktrees (including ignored files) are removed before plan history;
   failures retain history for retry. Other execution/planning sessions must be idle.
 
@@ -6151,13 +6154,6 @@ cmd_config() {
 
 finish_maurice_deletion() {
   if confirm "Delete plan '$maurice_plan' and all of its retained data? This cannot be undone."; then
-    if ! delivery delete-worktrees "$maurice_plan" 0; then
-      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
-      [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
-      release_lock
-      say "Plan kept: $maurice_plan"
-      return 1
-    fi
     if ! try_acquire_lock "$ROOT/.lemurs/.lock"; then
       rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
       [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
@@ -6166,6 +6162,16 @@ finish_maurice_deletion() {
       say "Plan kept: $maurice_plan"
       return 1
     fi
+    if ! lock_repository_knowledge ||
+       ! delivery delete-worktrees-preflight "$maurice_plan" 0 "$$"; then
+      release_repository_knowledge_lock
+      rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot restore retained Maurice candidate status"
+      [ "$meeting_kind" != revision ] || finish_interactive_revision_history deletion-blocked
+      release_lock
+      say "Plan kept: $maurice_plan"
+      return 1
+    fi
+    release_repository_knowledge_lock
     retain_repository_knowledge_candidate "$meeting_file"
     MEETING_SOURCE_SUCCESS=0
     if ! remove_plan_directory "$maurice_plan"; then
