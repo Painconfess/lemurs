@@ -16,6 +16,7 @@ if pid == 0:
     os.execvpe(command[0], command, os.environ)
 output = bytearray()
 answered = False
+selection = os.environ.get('TERMINAL_PLAN')
 queued = False
 deadline = time.monotonic() + 180
 while True:
@@ -34,6 +35,9 @@ while True:
         break
     output.extend(data)
     os.write(1, data)
+    if selection and output.endswith(b'> '):
+        os.write(fd, (selection + '\n').encode())
+        selection = None
     if b'MOCK_FEEDBACK_INTERRUPT_READY' in data:
         os.write(fd, b'\x03')
     if not queued and os.environ.get('TERMINAL_QUEUED_ARROWS') and any(checkpoint in output for checkpoint in (

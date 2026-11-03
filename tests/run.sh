@@ -7366,19 +7366,10 @@ test_maurice_followup_selection_and_prompt() {
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --follow-up >/dev/null || return 1
   assert_not_contains "$TEST_REPO/.lemurs/plans/latest-parent-followup-1/plan.md" 'task_complexity:' || return 1
 
-  if command -v script >/dev/null 2>&1; then
-    case "$(uname -s)" in
-      Darwin)
-        (sleep 0.2; printf 'follow-root\n'; sleep 0.2) |
-          script -q /dev/null env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --follow-up >/dev/null || return 1
-        ;;
-      *)
-        (sleep 0.2; printf 'follow-root\n'; sleep 0.2) |
-          script -q -c "env HOME=$TEST_HOME MOCK_ACTION=save $LEMURS maurice --follow-up" /dev/null >/dev/null || return 1
-        ;;
-    esac
-    assert_dir "$TEST_REPO/.lemurs/plans/follow-root-followup-3" || return 1
-  fi
+  HOME="$TEST_HOME" MOCK_ACTION=save TERMINAL_PLAN=follow-root \
+    maurice_terminal no "$LEMURS" maurice --follow-up >/dev/null || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans/follow-root-followup-3" || return 1
+
 }
 
 test_maurice_followup_lineage_activation_and_resumption() {
