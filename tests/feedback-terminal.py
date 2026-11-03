@@ -6,6 +6,7 @@ from pathlib import Path
 import select
 import signal
 import sys
+import termios
 import time
 
 reply, *command = sys.argv[1:]
@@ -47,6 +48,10 @@ while True:
             assert queued, 'no review checkpoint for queued arrows'
             if reply == 'yes':
                 reply = 'y'
+        # Wait for readline so the terminal driver does not consume EOF first.
+        if reply == 'eof':
+            while termios.tcgetattr(fd)[3] & termios.ICANON and time.monotonic() < deadline:
+                time.sleep(0.01)
         os.write(fd, b'\x04' if reply == 'eof' else (reply + '\n').encode())
         answered = True
 _, status = os.waitpid(pid, 0)
