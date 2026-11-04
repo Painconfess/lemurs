@@ -4947,7 +4947,19 @@ test_maurice_plan_deletion_request() {
   assert_dir "$TEST_REPO/.lemurs/plans/keep-draft" || return 1
   assert_file "$maurice_worktree/unexpected.txt" || return 1
   rm "$maurice_worktree/unexpected.txt"
+  local deletion_head
+  printf '%s\n' published >"$maurice_worktree/published.txt"
+  git -C "$maurice_worktree" add published.txt || return 1
+  git -C "$maurice_worktree" commit -qm published || return 1
+  deletion_head=$(git -C "$maurice_worktree" rev-parse HEAD)
+  git -C "$maurice_worktree" push -q origin HEAD:refs/heads/main || return 1
+  git update-ref -d refs/remotes/origin/main || return 1
+  cancelled_output=$(printf 'n\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice keep-draft) || return 1
+  [ -z "$(git for-each-ref --format='%(refname)' --contains="$deletion_head" refs/remotes)" ] || {
+    fail "cancelled Maurice deletion refreshed origin"; return 1;
+  }
   deleted_output=$(printf 'y\n' | env HOME="$TEST_HOME" MOCK_ACTION=request_delete "$LEMURS" maurice keep-draft) || return 1
+  assert_output_contains "$deleted_output" "Origin refreshed; restarting deletion preflight." || return 1
   [ ! -e "$maurice_worktree" ] || fail "Maurice retained associated worktree" || return 1
   [ ! -e "$TEST_REPO/.lemurs/plans/keep-draft" ] || fail "Maurice deletion request retained the draft" || return 1
   case "$deleted_output" in *"Plan deleted: keep-draft"*) ;; *) fail "confirmed Maurice deletion was not reported"; return 1 ;; esac
@@ -7354,19 +7366,10 @@ test_maurice_followup_selection_and_prompt() {
   env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --follow-up >/dev/null || return 1
   assert_not_contains "$TEST_REPO/.lemurs/plans/latest-parent-followup-1/plan.md" 'task_complexity:' || return 1
 
-  if command -v script >/dev/null 2>&1; then
-    case "$(uname -s)" in
-      Darwin)
-        (sleep 0.2; printf 'follow-root\n'; sleep 0.2) |
-          script -q /dev/null env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --follow-up >/dev/null || return 1
-        ;;
-      *)
-        (sleep 0.2; printf 'follow-root\n'; sleep 0.2) |
-          script -q -c "env HOME=$TEST_HOME MOCK_ACTION=save $LEMURS maurice --follow-up" /dev/null >/dev/null || return 1
-        ;;
-    esac
-    assert_dir "$TEST_REPO/.lemurs/plans/follow-root-followup-3" || return 1
-  fi
+  HOME="$TEST_HOME" MOCK_ACTION=save TERMINAL_PLAN=follow-root \
+    maurice_terminal no "$LEMURS" maurice --follow-up >/dev/null || return 1
+  assert_dir "$TEST_REPO/.lemurs/plans/follow-root-followup-3" || return 1
+
 }
 
 test_maurice_followup_lineage_activation_and_resumption() {

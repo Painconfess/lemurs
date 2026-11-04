@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 
     steps:
       - name: Check out repository
@@ -38,5 +38,5 @@ jobs:
       - name: Run test suite
         env:
           TEST_SHARD_INDEX: ${{ matrix.shard }}
-          TEST_SHARD_COUNT: 6
+          TEST_SHARD_COUNT: 12
         run: bash tests/run.sh

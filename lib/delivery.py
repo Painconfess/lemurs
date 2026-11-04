@@ -454,6 +454,10 @@ def cleanup_index_tree(directory):
         return run(directory, 'git', 'write-tree', env=dict(os.environ, GIT_INDEX_FILE=str(index))).decode().strip()
 
 
+class UnretainedCommit(Invalid):
+    pass
+
+
 def cleanup_check(root, plan, directory, records):
     directory = worktree_path(root, directory, plan, missing=True)
     receipt = cleanup_receipt(root, directory)
@@ -493,8 +497,8 @@ def cleanup_check(root, plan, directory, records):
     require(not any(line[:1].islower() or line.startswith(b'S ') for line in
                     run(directory, 'git', 'ls-files', '-v').splitlines()), 'hidden index changes require recovery')
     head = git(directory, 'rev-parse', 'HEAD')
-    require(git(root, 'for-each-ref', '--format=%(refname)', '--contains=' + head, 'refs/heads', 'refs/remotes', 'refs/tags'),
-            'worktree commits are not retained by surviving Git refs')
+    if not git(root, 'for-each-ref', '--format=%(refname)', '--contains=' + head, 'refs/heads', 'refs/remotes', 'refs/tags'):
+        raise UnretainedCommit(f'worktree commit {head} is not retained by surviving Git refs')
     tree = cleanup_index_tree(directory)
     if red is not None:
         require(head == red['head'] and tree == red['tree'] and
@@ -508,9 +512,10 @@ def cleanup_check(root, plan, directory, records):
     return value
 
 
-def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False, force=False):
+def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False, force=False,
+                      preflight=False, refresh=True):
     worktrees_ready(root)
-    if apply:
+    if apply or preflight:
         cleanup_idle(root, owner, name if deleting else None)
     base = Path(worktree_storage(root)['path'])
     plans = safe(root, '.lemurs/plans')
@@ -524,6 +529,7 @@ def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False, 
         selected = [plans / item for item in sorted(names)]
     registrations = worktree_registrations(root)
     removable, blockers = [], []
+    unretained = None
     for plan in selected:
         try:
             safe(root, plan)
@@ -577,11 +583,25 @@ def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False, 
                     print(f"{'REMOVED' if value['removed'] else 'REMOVE'} {directory} (~{size} bytes)")
                     removable.append((plan, directory, records, value))
                 except (Invalid, OSError, ValueError, KeyError) as error:
+                    if isinstance(error, UnretainedCommit):
+                        unretained = error
                     blockers.append(str(error))
                     print(f'KEEP {directory}: {error}')
         except (Invalid, OSError, ValueError, KeyError) as error:
             blockers.append(str(error))
             print(f'KEEP {plan.name}: {error}')
+    if unretained and deleting and (apply or preflight) and refresh:
+        cleanup_idle(root, owner, name)
+        try:
+            git(root, 'remote', 'get-url', 'origin')
+            git(root, 'fetch', '--no-tags', '--no-prune', '--no-prune-tags',
+                '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=',
+                'origin', '+refs/heads/*:refs/remotes/origin/*')
+        except (Invalid, OSError) as error:
+            raise Invalid(f'{unretained}; origin refresh failed: {error}; '
+                          'deletion blocked; no worktrees removed; plan history retained') from error
+        print('Origin refreshed; restarting deletion preflight.')
+        return cleanup_worktrees(root, name, apply, owner, deleting, force, preflight, False)
     require(not deleting or not blockers, 'deletion blocked; no worktrees removed; plan history retained')
     if not apply:
         print('Preview only; ignored files in removed worktrees will be permanently lost.')
@@ -3608,9 +3628,11 @@ def main():
     elif command == 'cleanup-worktrees':
         selected, *owners = args
         cleanup_worktrees(root, name if selected == '1' else None, bool(owners), owners[0] if owners else None)
-    elif command == 'delete-worktrees':
+    elif command in ('delete-worktrees', 'delete-worktrees-preflight'):
         force, *owners = args
-        cleanup_worktrees(root, name, bool(owners), owners[0] if owners else None, True, force == '1')
+        preflight = command == 'delete-worktrees-preflight'
+        cleanup_worktrees(root, name, bool(owners) and not preflight, owners[0] if owners else None,
+                          True, force == '1', preflight)
     elif command == 'migrate-worktrees':
         migrate_worktrees(root, bool(args), args[0] if args else None)
     elif command == 'revision-route':

@@ -6,6 +6,7 @@ from pathlib import Path
 import select
 import signal
 import sys
+import termios
 import time
 
 reply, *command = sys.argv[1:]
@@ -15,6 +16,7 @@ if pid == 0:
     os.execvpe(command[0], command, os.environ)
 output = bytearray()
 answered = False
+selection = os.environ.get('TERMINAL_PLAN')
 queued = False
 deadline = time.monotonic() + 180
 while True:
@@ -33,6 +35,9 @@ while True:
         break
     output.extend(data)
     os.write(1, data)
+    if selection and output.endswith(b'> '):
+        os.write(fd, (selection + '\n').encode())
+        selection = None
     if b'MOCK_FEEDBACK_INTERRUPT_READY' in data:
         os.write(fd, b'\x03')
     if not queued and os.environ.get('TERMINAL_QUEUED_ARROWS') and any(checkpoint in output for checkpoint in (
@@ -47,6 +52,10 @@ while True:
             assert queued, 'no review checkpoint for queued arrows'
             if reply == 'yes':
                 reply = 'y'
+        # Wait for readline so the terminal driver does not consume EOF first.
+        if reply == 'eof':
+            while termios.tcgetattr(fd)[3] & termios.ICANON and time.monotonic() < deadline:
+                time.sleep(0.01)
         os.write(fd, b'\x04' if reply == 'eof' else (reply + '\n').encode())
         answered = True
 _, status = os.waitpid(pid, 0)

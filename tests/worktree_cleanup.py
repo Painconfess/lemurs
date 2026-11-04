@@ -251,5 +251,96 @@ with tempfile.TemporaryDirectory() as temporary:
     d.git(root, 'branch', 'retained', d.git(path, 'rev-parse', 'HEAD'))
     apply(True, True)
     assert not path.exists()
+    # Object-only planning fetches leave tracking refs stale until confirmed deletion.
+    plan = no_pr
+    upstream = base / 'origin.git'
+    d.git(base, 'init', '--bare', '-q', str(upstream))
+    d.git(root, 'remote', 'add', 'origin', str(upstream))
+    initial = d.git(root, 'rev-parse', 'HEAD')
+    d.git(root, 'push', 'origin', 'HEAD:refs/heads/main')
+    writer = base / 'writer'
+    d.git(base, 'clone', '-q', '--branch', 'main', str(upstream), str(writer))
+    d.git(writer, 'config', 'user.name', 'Test')
+    d.git(writer, 'config', 'user.email', 'test@example.invalid')
+
+    def publish(text):
+        (writer / 'source').write_text(text)
+        d.git(writer, 'commit', '-am', text)
+        d.git(writer, 'push', 'origin', 'HEAD:main')
+        return d.git(writer, 'rev-parse', 'HEAD')
+
+    def detached(head):
+        path = create()
+        d.git(path, 'checkout', '--detach', head)
+        return path
+
+    target = publish('remote target')
+    advanced = publish('remote advanced')
+    d.git(root, 'fetch', '--no-tags', '--refmap=', 'origin', advanced)
+    assert d.git(root, 'rev-parse', 'origin/main') == initial
+    paths = [detached(target), detached(advanced)]
+    fetch_head = (root / '.git/FETCH_HEAD').read_bytes()
+    # Hostile configured mappings and pruning must not affect other namespaces.
+    d.git(root, 'config', '--add', 'remote.origin.fetch', '+refs/heads/*:refs/heads/imported/*')
+    d.git(root, 'config', 'fetch.prune', 'true')
+    d.git(root, 'config', 'fetch.pruneTags', 'true')
+    d.git(root, 'tag', 'local-tag', initial)
+    d.git(root, 'update-ref', 'refs/remotes/origin/deleted', initial)
+    d.git(writer, 'tag', 'remote-tag')
+    d.git(writer, 'push', 'origin', '--tags')
+    protected = d.git(root, 'for-each-ref', 'refs/heads', 'refs/tags')
+    fetches = []
+    def track_git(directory, *args):
+        if args[0] == 'fetch':
+            d.cleanup_idle(root, owner, plan.name)
+            fetches.append(args)
+        return original_git(directory, *args)
+    d.git = track_git
+    rejected(lambda: d.cleanup_worktrees(root, plan.name, deleting=True), 'deletion blocked')
+    d.cleanup_worktrees(root, plan.name)
+    assert not fetches and all(p.exists() for p in paths)
+    # Private confirmed preflight refreshes but does not remove or write receipts.
+    d.cleanup_worktrees(root, plan.name, owner=owner, deleting=True, preflight=True)
+    assert len(fetches) == 1 and all(p.exists() for p in paths)
+    assert d.git(root, 'rev-parse', 'origin/main') == advanced
+    assert d.git(root, 'for-each-ref', 'refs/heads', 'refs/tags') == protected
+    assert d.git(root, 'rev-parse', 'origin/deleted') == initial
+    assert (root / '.git/FETCH_HEAD').read_bytes() == fetch_head
+    apply(True)
+    assert len(fetches) == 1 and all(not p.exists() for p in paths)
+    # An ancestor remains retained when origin advances beyond it.
+    path = detached(target)
+    apply(True)
+    assert not path.exists() and len(fetches) == 1
+
+    path = create()
+    (path / 'source').write_text('unpublished')
+    d.git(path, 'commit', '-am', 'unpublished')
+    unpublished = d.git(path, 'rev-parse', 'HEAD')
+    other = create()
+    for origin_url in (str(base / 'offline.git'), str(upstream)):
+        d.git(root, 'remote', 'set-url', 'origin', origin_url)
+        before = d.planning_tree(root, plan.name)
+        count = len(fetches)
+        rejected(lambda: apply(True, True), 'deletion blocked')
+        assert len(fetches) == count + 1
+        assert path.exists() and other.exists() and d.planning_tree(root, plan.name) == before
+    d.git(root, 'remote', 'remove', 'origin')
+    rejected(lambda: apply(True, True), 'origin refresh failed')
+    assert path.exists() and other.exists()
+    d.git(root, 'branch', 'unpublished-retained', unpublished)
+    apply(True, True)
+
+    # A refresh can invalidate an earlier worktree's sole retaining tracking ref.
+    d.git(root, 'remote', 'add', 'origin', str(upstream))
+    paths = sorted([detached(unpublished), detached(target)])
+    d.git(paths[0], 'checkout', '--detach', unpublished)
+    d.git(paths[1], 'checkout', '--detach', target)
+    d.git(root, 'branch', '-D', 'unpublished-retained')
+    d.git(root, 'update-ref', 'refs/remotes/origin/main', unpublished)
+    count = len(fetches)
+    rejected(lambda: apply(True, True), 'deletion blocked')
+    assert len(fetches) == count + 1 and all(p.exists() for p in paths)
+    d.git = original_git
     d.gh_json = original_gh
 print('worktree cleanup checks passed')

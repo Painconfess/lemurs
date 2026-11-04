@@ -303,7 +303,7 @@ Keep the feature readable.
         unsealed = revision.read_bytes()
         failed_backup = subprocess.run(['bash', '-c', 'mktemp() { return 1; };\n' + '\n'.join(commands)])
         assert failed_backup.returncode != 0 and revision.read_bytes() == unsealed
-        subprocess.run(['bash', '-ec', '\n'.join(commands)], check=True, env={**os.environ, 'TMPDIR': str(root)})
+        subprocess.run(['bash', '-ec', '\n'.join(commands)], check=True, env={**os.environ, 'TMPDIR': str(root / '.lemurs')})
         assert revision.read_bytes() == recorded_revision
         assert summary.read_text() == 'Historical decisions.\n'
         # A corrupt latest snapshot must never be recommended, nor an older revision.
