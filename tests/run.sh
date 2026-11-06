@@ -804,15 +804,32 @@ case "$prompt" in
     mock_pause maurice-replan
     replan_file=$(printf '%s\n' "$prompt" | sed -n 's/^Edit this file directly: //p' | sed -n '1p')
     replan_result=$(sequence_value MOCK_REPLAN_RESULT_SEQUENCE "${MOCK_REPLAN_RESULT:-proposed}")
-    case "${MOCK_REPLAN_ACTION:-preserve}" in
+    replan_action=$(sequence_value MOCK_REPLAN_ACTION_SEQUENCE "${MOCK_REPLAN_ACTION:-preserve}")
+    case "$replan_action" in
       preserve) ;;
       pending|review|done)
-        sed -E "s/\[(review|blocked)\]/[$MOCK_REPLAN_ACTION]/" "$replan_file" >"$replan_file.tmp"
+        sed -E "s/\[(review|blocked)\]/[$replan_action]/" "$replan_file" >"$replan_file.tmp"
         mv -f "$replan_file.tmp" "$replan_file"
+        ;;
+      verification|decisions|completed-edit)
+        python3 - "$replan_file" "$replan_action" <<'PYREPLAN'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); text = p.read_text()
+if sys.argv[2] == 'verification':
+    text = text.replace('- Verify: git diff --check', '- Verify: git diff --check && test -n "$(git rev-parse HEAD)"', 1)
+elif sys.argv[2] == 'decisions':
+    text = text.replace('## Decisions\n', '## Decisions\n- Inspect committed snapshots during verification.\n')
+else:
+    text = text.replace('- Change: Implement the selected behavior.', '- Change: Silently weaken completed behavior.')
+p.write_text(text)
+PYREPLAN
         ;;
       add-task)
         if ! grep -Fq '### T002 ' "$replan_file"; then
           cat >>"$replan_file" <<'EOF'
+
+
 ### T002 [pending] Close the reviewed acceptance gap
 - TDD: exception
 - Change: Implement the additional in-scope behavior identified by review.
@@ -7912,6 +7929,39 @@ test_review_loop_final_replan_and_escalation() {
   [ ! -e "$final_dir/history/completion.md" ] || fail "escalated final review wrote completion" || return 1
 }
 
+test_final_replan_contract_changes() {
+  local scenario
+  for scenario in verification decisions preserve completed-edit; do
+    new_repo "final-replan-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    write_active_plan revised || return 1
+    local actions=$scenario
+    case "$scenario" in preserve|completed-edit) actions="$scenario,decisions" ;; esac
+    local output
+    output=$(env HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/replan-state" \
+      MOCK_FINAL_REVIEW_SEQUENCE=replan,approve MOCK_FINAL_REVIEW_FEEDBACK='Original finding: inspect committed verification.' \
+      MOCK_REPLAN_ACTION_SEQUENCE="$actions" MOCK_REVISION_REVIEW_SEQUENCE=revise,approve \
+      "$LEMURS" mort revised --max-retries 4 2>&1) || { fail "$output"; return 1; }
+    local directory="$TEST_REPO/.lemurs/plans/revised"
+    assert_contains "$directory/plan.md" 'status: completed' || return 1
+    assert_not_contains "$directory/plan.md" 'T002' || return 1
+    assert_contains "$MOCK_LOG" '--- Julien plan revision review ---' || return 1
+    [ "$(grep -c -- '--- Julien final goal review ---' "$MOCK_LOG")" -ge 2 ] || return 1
+    local latest_prompt="$TEST_HOME/last-replan-prompt"
+    awk '/--- Review-driven Maurice replan ---/ { content="" } { content=content $0 "\n" } END { print content }' "$MOCK_LOG" >"$latest_prompt"
+    assert_contains "$latest_prompt" 'Original finding: inspect committed verification.' || return 1
+    case "$scenario" in
+      preserve) expected='must change plan content, not only metadata' ;;
+      completed-edit) expected='completed TDD tasks and groups are immutable' ;;
+      *) continue ;;
+    esac
+    assert_contains "$MOCK_LOG" "$expected" || return 1
+    grep -Fr "$expected" "$directory/reviews" "$directory/history/revisions" >/dev/null || return 1
+    assert_not_contains "$MOCK_LOG" 'Traceback' || return 1
+  done
+}
+
 test_team_retro_colors() {
   new_repo team-retro-colors
   cd "$TEST_REPO" || return 1
@@ -10155,6 +10205,8 @@ run_test "completion commits, later drift, and current retrospective evidence ar
 run_test "review loop approves rework and completes only after final review" test_review_loop_approval_rework_and_final_review
 run_test "review loop applies bounded replans after candidate review" test_review_loop_replan_growth_and_candidate_review
 run_test "review loop escalates exhausts retries and resumes interrupted review" test_review_loop_escalation_retry_exhaustion_and_resume
+run_test "final replan completed task safety and CLI errors" python3 "$PROJECT_DIR/tests/replan_safety.py"
+run_test "final replan verification Decisions and retry feedback" test_final_replan_contract_changes
 run_test "review loop final review adds in-scope tasks or leaves escalation resumable" test_review_loop_final_replan_and_escalation
 run_test "test runner sharding validates settings and preserves filtering and failures" python3 "$PROJECT_DIR/tests/runner.py" "$PROJECT_DIR/tests/run.sh"
 

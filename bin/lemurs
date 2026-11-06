@@ -8575,7 +8575,7 @@ $(sed -n '1,$p' "$replan_trigger")
 --- Current revision candidate ---
 $(sed -n '1,$p' "$replan_candidate")
 
-Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed tasks byte-for-byte, stable IDs, schema, created metadata, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. If it is blocked, return it to pending, never review or done. Use permitted recovery for initial sandbox failures; never repeat rejected approval requests or violate explicit prohibitions. Do not expand permissions; escalate required user decisions or actions. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
+Produce the narrowest revision that addresses Julien's evidence within the approved goal and scope. Preserve completed task content (trailing blank separators may change), stable IDs, schema, created metadata, acceptance strength, and verification strength. You may change unfinished work or add ordered in-scope tasks. Final-review revisions may instead update Review Commits verification or Decisions without inventing unfinished tasks; metadata-only changes are not revisions. Every revision requires approval and fresh final reviews. If the current task is in review, preserve it in review only when its implementation remains valid; return it to pending if its contract changes. If it is blocked, return it to pending, never review or done. Use permitted recovery for initial sandbox failures; never repeat rejected approval requests or violate explicit prohibitions. Do not expand permissions; escalate required user decisions or actions. Never mark a task done. Leave the candidate in draft and do not modify implementation files.
 
 Review feedback: $replan_feedback
 
@@ -8609,12 +8609,14 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
     fi
   fi
   if [ "$REPLAN_RESULT" = proposed ]; then
-    if ! validate_created_unchanged "$replan_candidate" "$(frontmatter_value "$plan_file" created)" ||
-       ! validate_draft_identity "$replan_candidate" "$mort_plan" ||
-       ! validate_revision_safety "$plan_file" "$replan_candidate"; then
+    if ! replan_validation=$({
+      validate_created_unchanged "$replan_candidate" "$(frontmatter_value "$plan_file" created)" &&
+      validate_draft_identity "$replan_candidate" "$mort_plan" &&
+      validate_revision_safety "$plan_file" "$replan_candidate"
+    } 2>&1); then
       REPLAN_RESULT=retry
       REPLAN_SUMMARY="Maurice produced an invalid or unsafe revision."
-      REPLAN_DETAILS=none
+      REPLAN_DETAILS=$replan_validation
     elif [ -n "$replan_task" ]; then
       replan_task_state=$(task_state "$replan_candidate" "$replan_task")
       if { [ "$replan_task_state" != review ] && [ "$replan_task_state" != pending ]; } ||
@@ -8623,10 +8625,11 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
         REPLAN_SUMMARY="Maurice must return a blocked task to pending; a reviewed task may remain in review or return to pending."
         REPLAN_DETAILS=none
       fi
-    elif [ -z "$(first_unfinished "$replan_candidate")" ]; then
+    elif cmp -s <(awk '/^---$/ { fences++; next } fences >= 2 && NF { print }' "$plan_file") \
+                <(awk '/^---$/ { fences++; next } fences >= 2 && NF { print }' "$replan_candidate"); then
       REPLAN_RESULT=retry
-      REPLAN_SUMMARY="A final-review replan must add unfinished in-scope work."
-      REPLAN_DETAILS=none
+      REPLAN_SUMMARY="A final-review replan must change plan content, not only metadata."
+      REPLAN_DETAILS="Address the review findings in verification, Decisions, or in-scope tasks; preserve completed work."
     fi
   fi
   if [ "$replan_status" -eq 130 ]; then
@@ -8695,8 +8698,8 @@ mort_run_replan_cycle() {
   fi
   if [ "$REPLAN_RESULT" = retry ]; then
     REVIEW_RESULT=retry
-    REVIEW_FEEDBACK=$REPLAN_SUMMARY
-    REVIEW_EVIDENCE="Maurice did not produce a valid reviewable revision."
+    REVIEW_FEEDBACK="$REPLAN_SUMMARY $REPLAN_DETAILS"
+    REVIEW_EVIDENCE=$REPLAN_DETAILS
     REVIEW_USER_DECISION=none
     write_review_report "$plan_dir" "$mort_plan" revision "${TASK_ID:-goal}" "${TASK_TITLE:-Goal acceptance}" "$mort_maurice_agent" "$mort_maurice_model_display" "$mort_maurice_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$replan_source"
     return 2
@@ -8718,10 +8721,11 @@ mort_run_replan_cycle() {
   reset_automatic_commit_result "$mort_commit"
   case "$REVIEW_RESULT" in
     approve)
-      if ! apply_review_revision "$replan_candidate" "${TASK_ID:-}"; then
+      replan_validation_file=$(mktemp "${TMPDIR:-/tmp}/lemurs-revision-validation.XXXXXX") || return 1
+      if ! apply_review_revision "$replan_candidate" "${TASK_ID:-}" >"$replan_validation_file" 2>&1; then
         REVIEW_RESULT=retry
-        REVIEW_FEEDBACK="The approved revision failed Lemurs validation."
-        REVIEW_EVIDENCE="Schema, metadata, task-state, or revision-safety validation rejected the candidate."
+        REVIEW_EVIDENCE=$(cat "$replan_validation_file")
+        REVIEW_FEEDBACK="The approved revision failed Lemurs validation: $REVIEW_EVIDENCE"
         REVIEW_USER_DECISION=none
         [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "invalid revision"
       elif [ -n "${TASK_ID:-}" ] && [ "$(task_state "$plan_file" "$TASK_ID")" = review ]; then
@@ -8730,6 +8734,7 @@ mort_run_replan_cycle() {
       elif [ "$mort_commit" -eq 1 ]; then
         automatic_commit_not_attempted "revision requires Mort rework"
       fi
+      rm -f "$replan_validation_file"
       ;;
     escalate)
       [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted escalate
@@ -8790,8 +8795,9 @@ mort_follow_replan() {
       0) return 0 ;;
       1) return 1 ;;
       2)
-        replan_follow_source=$LAST_REVIEW_REPORT
-        replan_follow_feedback=$REVIEW_FEEDBACK
+        replan_follow_feedback="$REVIEW_FEEDBACK
+
+Previous revision report: $LAST_REVIEW_REPORT"
         ;;
     esac
   done
