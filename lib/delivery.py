@@ -2406,6 +2406,18 @@ def compatibility_inputs(root, parent, state, base):
             'setup': [setup, digest(script.read_bytes()) if script else None]}
 
 
+def prepared_head_published(root, state, head):
+    prep = state.get('preparation') or {}
+    if not prep.get('complete') or prep['head'] != head:
+        return False
+    branch = state.get('branches', {}).get(prep['role'])
+    if not branch or not state.get('remote'):
+        return False
+    require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'origin changed since planning')
+    remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+    return bool(remote and remote[0] == head)
+
+
 def compatibility_begin(root, plan, maximum):
     parent, state = delivery_open(root, plan)
     if (state.get('pending') or {}).get('operation') == 'correction-compact':
@@ -2413,6 +2425,9 @@ def compatibility_begin(root, plan, maximum):
         parent, state = delivery_state(root, plan)
     assert_accepted(root, state)
     base = delivery_base(root, plan)
+    prep = state.get('preparation') or {}
+    if prepared_head_published(root, state, prep.get('head')):
+        return 'passed'  # Recover an existing remote head; this does not authorize a new push.
     inputs = compatibility_inputs(root, parent, state, base)
     previous = state.get('compatibility')
     if (previous and previous['inputs'] == inputs and
@@ -2557,6 +2572,8 @@ def compatibility_barrier(root, plan, candidate):
     parent, state = delivery_state(root, plan)
     record = state.get('compatibility')
     base = delivery_base(root, plan)
+    if prepared_head_published(root, state, candidate):
+        return
     require(record and record['status'] == 'passed', 'base compatibility verification required; resume delivery')
     current = compatibility_inputs(root, parent, state, base)
     # Compaction may replace the accepted head while preserving its approved content.

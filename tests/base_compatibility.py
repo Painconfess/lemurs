@@ -169,4 +169,19 @@ with tempfile.TemporaryDirectory() as temporary:
     assert final['start'] == start and d.git(root, 'rev-parse', 'HEAD') == feature
     assert 'CONFLICT' in Path(final['compatibility']['merge_log']).read_text()
     assert d.git(Path(final['compatibility']['path']), 'diff', '--name-only', '--diff-filter=U')
+    # A lost push response must recover the exact published head even after base drift.
+    remote = root / '.lemurs/remote.git'
+    subprocess.run(['git', 'init', '-q', '--bare', str(remote)], check=True)
+    d.git(root, 'remote', 'add', 'origin', str(remote))
+    final.update(remote=str(remote), branches={'draft': 'draft'},
+                 preparation={'complete': True, 'head': feature, 'role': 'draft'})
+    d.store_delivery(root, plan, final)
+    rejected(lambda: d.compatibility_barrier(root, plan, feature), 'verification required')
+    d.git(root, 'push', 'origin', feature + ':refs/heads/draft')
+    before = (plan / 'delivery.json').read_bytes()
+    assert d.compatibility_begin(root, plan, '10') == 'passed'
+    d.compatibility_barrier(root, plan, feature)
+    assert (plan / 'delivery.json').read_bytes() == before
+    rejected(lambda: d.compatibility_barrier(root, plan, start), 'verification required')
+    assert d.git(root, 'ls-remote', 'origin', 'refs/heads/draft').split()[0] == feature
 print('isolated compatibility, approvals, correction invalidation, cancellation, integrity and base drift passed')
