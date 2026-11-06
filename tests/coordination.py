@@ -178,7 +178,7 @@ def unlocked(root, name):
     assert not (root / ".lemurs/.messages.lock").exists()
 
 
-def waiting(root, name, role, retries="0", **extra):
+def waiting(root, name, role, retries="5", **extra):
     token = BASE / (name + "-" + role + "-" + str(time.time_ns()))
     ready, release = token.with_suffix(".ready"), token.with_suffix(".release")
     process = subprocess.Popen([BINARY, "mort", name, "--max-retries", retries], cwd=str(root), env=dict(ENV, MOCK_WAIT_ROLE=role, MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release), **extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

@@ -1,8 +1,10 @@
 """Build historical execution state directly, without a removed CLI command."""
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import uuid
 
@@ -38,6 +40,10 @@ def retained_execution(root, name):
                  groups=state['groups'], prs={}, commits=[], feedback={}, rounds=[], pending=None, accepted=None)
     for target in ('delivery.json', 'history/target.json'):
         (plan / target).write_text(json.dumps(fresh) + '\n')
+    # Historical restarts published the new specification, but no reviewed proof.
+    project = Path(__file__).resolve().parents[1]
+    subprocess.run([sys.executable, '-B', str(project / 'lib/coordination.py'), str(root), 'publish', plan.name],
+                   env=dict(os.environ, LEMURS_COORD_BIN=str(project / 'bin/lemurs')), check=True)
     return archive
 
 
