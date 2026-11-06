@@ -430,6 +430,58 @@ if [[ "$prompt" == *"--- Guidance decision meeting ---"* ]]; then
   exit "${MOCK_GUIDANCE_EXIT:-0}"
 fi
 
+if [[ "$prompt" == *"--- PR review meeting ---"* ]]; then
+  directory=$(printf '%s\n' "$prompt" | sed -n 's/^Review evidence and previous discussion: //p')
+  python3 - "$directory" "$prompt" <<'PYREVIEW'
+import json, os, pathlib, re, sys
+root = pathlib.Path(sys.argv[1]); candidate = root / 'candidate'
+inputs = json.loads((root / 'inputs.json').read_text())
+ids = [e['id'] for e in inputs['feedback']]
+outcome = os.environ.get('MOCK_PR_REVIEW_OUTCOME', 'approved')
+(candidate / 'result.json').write_text(json.dumps({'outcome': outcome, 'approval': 'User explicitly approved the complete proposal.' if outcome in ('approved', 'none') else ''}))
+(candidate / 'summary.md').write_text('Assessment: inspected feature.txt. User decision: preserve the feature contract. Proposed change: clarify behavior.\n')
+(candidate / 'classification.json').write_text(json.dumps({'actionable': ids if outcome == 'approved' else [], 'ignored': ids if outcome != 'approved' else [], 'lessons': []}))
+p = candidate / 'revision.md'
+text = p.read_text().replace('Describe this group’s requested fixes', 'Clarify feature behavior').replace('Address submitted review feedback', 'Clarify feature behavior')
+text = text.replace('- Verify: Run relevant focused checks.', '- Verify: test -f feature.txt')
+if ids and outcome == 'approved':
+    text += '\n- Feedback: ' + ' '.join(ids) + '\n'
+if os.environ.get('MOCK_PR_REVIEW_SCOPE'):
+    for path in (p, candidate / 'contract.md'):
+        original = text if path == p else path.read_text()
+        original = original.replace('## Scope\n', '## Scope\n\n- Include explicitly approved clarification.\n')
+        if path == p:
+            text = original
+        else:
+            path.write_text(original)
+p.write_text(text)
+if os.environ.get('MOCK_PR_REVIEW_KNOWLEDGE'):
+    match = re.search(r'^Writable repository knowledge candidate: (.+)$', sys.argv[2], re.M)
+    assert match, sys.argv[2]
+    pathlib.Path(match[1]).write_text('Verified: feature.txt records feature behavior.\n')
+if os.environ.get('MOCK_PR_REVIEW_INSTRUCTIONS'):
+    match = re.search(r'^Private instruction candidate \(explicit requests only\): (.+)$', sys.argv[2], re.M)
+    assert match
+    pathlib.Path(match[1]).write_text('Explicitly requested private convention.\n')
+defect = os.environ.get('MOCK_PR_REVIEW_DEFECT')
+if defect == 'source':
+    pathlib.Path('feature.txt').write_text('unauthorized')
+elif defect == 'control':
+    (root.parent.parent / 'plan.md').write_text('unauthorized')
+elif defect == 'questions':
+    p.write_text(text + '\n## Open Questions\n- Which behavior?\n')
+elif defect == 'malformed':
+    (candidate / 'result.json').write_text('not JSON')
+elif defect == 'symlink':
+    (candidate / 'result.json').unlink()
+    (candidate / 'result.json').symlink_to(candidate / 'summary.md')
+elif defect == 'signal':
+    print('MOCK_FEEDBACK_INTERRUPT_READY', flush=True)
+    import time
+    time.sleep(60)
+PYREVIEW
+  exit "${MOCK_PR_REVIEW_EXIT:-0}"
+fi
 if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
   git update-ref "refs/remotes/origin/meeting-$RANDOM" HEAD || exit 97
   git tag "meeting-lightweight-$RANDOM-$$" || exit 97
@@ -492,24 +544,6 @@ if os.environ.get('MOCK_FEEDBACK_SCOPE'):
     s = s.replace('## Scope\n', '## Scope\n\nUnapproved new scope.\n')
 p.write_text(s)
 PYFEEDBACK
-  if [[ "$prompt" == *"--- Interactive feedback meeting ---"* ]]; then
-    result_file=$(printf '%s\n' "$prompt" | sed -n 's/^Write the two result fields above to this exact result file: //p')
-    summary_file=$(printf '%s\n' "$prompt" | sed -n 's/^Write the meeting summary and decisions to: //p')
-    printf 'LEMURS_CORRECTIONS: %s\nLEMURS_DETAILS: agreed locally\n' "${MOCK_FEEDBACK_RESULT:-proposed}" >"$result_file"
-    printf '%s\n' 'User agreed: preserve the feature contract.' >"$summary_file"
-    case "${MOCK_FEEDBACK_DEFECT:-}" in
-      signal) printf 'MOCK_FEEDBACK_INTERRUPT_READY\n'; sleep 60 ;;
-      malformed) printf '%s\n' 'terminal noise' >>"$result_file" ;;
-      symlink) mv "$result_file" "$result_file.real"; ln -s "$result_file.real" "$result_file" ;;
-      questions) printf '\n## Open Questions\n- Which behavior?\n' >>"$candidate" ;;
-      source) printf '%s\n' 'unauthorized' >>feature.txt ;;
-      control) printf '%s\n' 'unauthorized' >>.lemurs/plans/feature/plan.md ;;
-      mailbox) printf 'fabricated' >".lemurs/plans/$LEMURS_MESSAGE_PLAN/messages/fake.md" ;;
-      guidance) printf '%s\n' 'unauthorized' >>.lemurs/instructions.md ;;
-    esac
-    printf 'LEMURS_CORRECTIONS: escalate\nLEMURS_DETAILS: misleading terminal output\n'
-    exit "${MOCK_FEEDBACK_EXIT:-0}"
-  fi
   if [ -n "${MOCK_FEEDBACK_REVISION:-}" ]; then
     printf '\nAutonomous correction after review.\n' >>"$candidate"
     case "$MOCK_FEEDBACK_REVISION" in
@@ -8324,143 +8358,92 @@ feedback_terminal() {
   python3 "$PROJECT_DIR/tests/feedback-terminal.py" "$@"
 }
 
-test_interactive_feedback() (
-  local provider scenario output status
+test_pr_review() (
+  local provider scenario output before branch
   for provider in codex claude; do
-    new_repo "interactive-feedback-$provider"
+    new_repo "pr-review-$provider"
     cd "$TEST_REPO" || return 1
     init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
     HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
-    local feedback_head feedback_branch
-    feedback_head=$(git rev-parse HEAD)
-    feedback_branch=$(git branch --show-current)
-    for arguments in '--interactive' '--handoff --interactive' '--fix --interactive'; do
-      if output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest $arguments </dev/null 2>&1); then fail "invalid nonterminal command accepted: $arguments"; return 1; fi
+    before=$(git rev-parse HEAD)
+    for arguments in '--interactive' '--fix --interactive' '--handoff --interactive' '--review --fix' '--review --handoff' '--review'; do
+      if HOME="$TEST_HOME" "$LEMURS" pr --latest $arguments </dev/null >/dev/null 2>&1; then fail "accepted invalid arguments $arguments"; return 1; fi
     done
-    export MOCK_FEEDBACK_BIN="$LEMURS" MOCK_FEEDBACK_LIB="$PROJECT_DIR/lib" MOCK_FEEDBACK_PEER="$TEST_HOME/peer"
-    python3 -B - "$PROJECT_DIR/lib" "$MOCK_FEEDBACK_PEER" <<'PYIDENTITY' || return 1
-import pathlib, subprocess, sys
-sys.path.insert(0, sys.argv[1])
-import coordination as c
-root, peer = pathlib.Path.cwd(), pathlib.Path(sys.argv[2])
-subprocess.run(['git', 'init', '-q', str(peer)], check=True)
-text = (root / '.lemurs/plans/feature/plan.md').read_text().replace('name: feature', 'name: peer')
-c.atomic(peer, '.lemurs/plans/peer/plan.md', text.encode())
-c.connect(root, 'peer', peer, 'local')
-c.publish_record(root, c.new_record(root, 'feature', 'maurice', peer, 'peer', 'maurice', 'Baseline', 'Protected message.', []))
-PYIDENTITY
-    cp -R .lemurs "$TEST_HOME/baseline"
-    cp "$TEST_HOME/mock-github.json" "$TEST_HOME/github-baseline"
-    for scenario in no eof yes revise summary.md result.txt reopen autonomous failure interrupt escalate none malformed symlink questions source control guidance tag-move tag-delete mailbox mailbox-edit mailbox-delete mailbox-forge; do
-      # Restore only this disposable fixture between independent conversations.
-      rm -rf .lemurs
-      cp -R "$TEST_HOME/baseline" .lemurs
-      cp "$TEST_HOME/github-baseline" "$TEST_HOME/mock-github.json"
-      rm -rf "$MOCK_FEEDBACK_PEER/.lemurs/messages"
-      git -c tag.gpgSign=false tag -f -a -m baseline meeting-baseline "$feedback_head" || return 1
-      git reset --hard -q "$feedback_head" || return 1
-      git update-ref -d refs/lemurs/delivery/feature/feature-fix-001 || return 1
-      git --git-dir="$TEST_HOME/example/project.git" update-ref "refs/heads/$feedback_branch" "$feedback_head" || return 1
-      python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+    git switch -q master || return 1
+    branch=$(git branch --show-current)
+    for scenario in none unfinished abandon approved; do
+      : >"$MOCK_LOG"
+      output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_KNOWLEDGE=1 MOCK_PR_REVIEW_OUTCOME="$scenario" feedback_terminal eof "$LEMURS" pr --latest --review 2>&1) || { fail "$output"; return 1; }
+      assert_equals "$(git branch --show-current)" "$branch" || return 1
+      assert_contains "$MOCK_LOG" '--- PR review meeting ---' || return 1
+      assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+      assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+      assert_output_not_contains "$output" 'Continue autonomously' || return 1
+      python3 - "$scenario" <<'PYRECORD' || return 1
+import json, pathlib, sys
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert not s['rounds'], s['rounds']
+assert s['pr_review']['status'] == {'none': 'closed', 'abandon': 'abandoned'}.get(sys.argv[1], sys.argv[1])
+assert pathlib.Path(s['pr_review']['directory'], 'summary.md').exists()
+PYRECORD
+      if [ "$scenario" = unfinished ]; then
+        if HOME="$TEST_HOME" "$LEMURS" pr feature --fix >/dev/null 2>&1; then fail 'unfinished proposal executed'; return 1; fi
+        if HOME="$TEST_HOME" "$LEMURS" pr feature --handoff >/dev/null 2>&1; then fail 'unfinished proposal handed off'; return 1; fi
+      fi
+    done
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
+    assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    git merge-base --is-ancestor "$before" HEAD || return 1
+    # Assess the corrected head, then approve a contract revision through the same pipeline.
+    output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_SCOPE=1 feedback_terminal no "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=clarified "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    if [ "$provider" = codex ]; then
+      python3 - "$TEST_HOME/mock-github.json" <<'PYNONACTION' || return 1
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
-s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Please clarify this behavior', 'user': {'login': 'author', 'type': 'User'}}]]
+s['feedback']['issues/1/comments'] = [[{'id': 19, 'body': 'Already addressed, thank you', 'user': {'login': 'author', 'type': 'User'}}]]
 p.write_text(json.dumps(s))
-PYCOMMENT
+PYNONACTION
+      output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_OUTCOME=none feedback_terminal no "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
       : >"$MOCK_LOG"
-      printf '  meeting: %s / %s\n' "$provider" "$scenario"
-      local reply=no outcome=proposed provider_exit=0 defect=""
-      unset MOCK_PREREQUISITE_SEQUENCE MOCK_FEEDBACK_REVISION
-      case "$scenario" in
-        revise|summary.md|result.txt)
-          export MOCK_PREREQUISITE_SEQUENCE=revise,approve MOCK_FEEDBACK_REVISION="$scenario" MOCK_STATE_DIR="$TEST_HOME/reviews-$scenario"
-          reply=yes ;;
-      esac
-      case "$scenario" in
-        eof) reply=eof ;;
-        yes) reply=yes ;;
-        none) reply=yes; outcome=none ;;
-        failure) provider_exit=1 ;;
-        interrupt) defect=signal ;;
-        escalate) outcome=escalate ;;
-        malformed|symlink|questions|source|control|guidance|tag-move|tag-delete|mailbox|mailbox-edit|mailbox-delete|mailbox-forge) defect=$scenario ;;
-      esac
-      git switch -q master || return 1
-      status=0
-      if [ "$scenario" = autonomous ]; then
-        output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr --latest --fix 2>&1) || status=$?
-      else
-        output=$(HOME="$TEST_HOME" TERMINAL_QUEUED_ARROWS=1 MOCK_FEEDBACK_RESULT="$outcome" MOCK_FEEDBACK_EXIT="$provider_exit" MOCK_FEEDBACK_DEFECT="$defect" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected feedback_terminal "$reply" "$LEMURS" pr --latest --interactive --fix 2>&1) || status=$?
+      output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+      assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+      assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+      output=$(HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+      output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
+      python3 - <<'PYCOLLEAGUE' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['pr_review']['inputs']['number'] == s['prs']['colleague']['number']
+assert s['pr_review']['inputs']['source']['head'] == s['prs']['colleague']['headRefOid']
+PYCOLLEAGUE
+      output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+      assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+      output=$(HOME="$TEST_HOME" TERMINAL_PROMPT='Keep changes to .lemurs/instructions.md? [y/N]' MOCK_PR_REVIEW_INSTRUCTIONS=1 MOCK_PR_REVIEW_OUTCOME=none feedback_terminal yes "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
+      assert_contains .lemurs/instructions.md 'Explicitly requested private convention.' || return 1
+    fi
+    assert_contains .lemurs/knowledge.md 'Verified: feature.txt records feature behavior.' || return 1
+    for scenario in failure malformed questions symlink signal source control; do
+      local defect=$scenario provider_exit=0
+      [ "$scenario" != failure ] || { defect=""; provider_exit=1; }
+      output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_DEFECT="$defect" MOCK_PR_REVIEW_EXIT="$provider_exit" feedback_terminal no "$LEMURS" pr feature --review 2>&1) && { fail "accepted failed review $scenario"; return 1; }
+      assert_output_not_contains "$output" 'Continue autonomously' || return 1
+      [ ! -e .lemurs/.lock ] || return 1
+      if [ "$scenario" = symlink ]; then
+        python3 - <<'PYSYMLINK' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+p = pathlib.Path(s['pr_review']['directory']) / 'candidate/result.json'
+p.unlink(); p.write_text('{}')
+PYSYMLINK
       fi
-      assert_equals "$(git branch --show-current)" "$feedback_branch" || return 1
-      assert_contains "$MOCK_LOG" "validate-plan feature-fix-001 --feedback" || { fail "$output"; return 1; }
-      assert_contains "$MOCK_LOG" 'Group identity is separate from commit wording.' || return 1
-      assert_contains "$MOCK_LOG" 'For one task, reuse its accurate task title; for multiple tasks, summarize their combined changes.' || return 1
-      [ -n "$(find .lemurs/plans/feature-fix-001/messages -name '*.md' -print)" ] || return 1
-      [ ! -e .lemurs/.lock ] && [ ! -d .lemurs/.locks/plans/feature-fix-001 ] || { fail "meeting leaked locks: $scenario"; return 1; }
-      case "$scenario" in
-        no|eof|reopen)
-          [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
-          assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
-          assert_contains .lemurs/plans/feature-fix-001/plan.md 'status: draft' || return 1
-          : >"$MOCK_LOG"
-          if [ "$scenario" = reopen ]; then
-            output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr --latest --fix --interactive 2>&1) || { fail "$output"; return 1; }
-            assert_contains "$MOCK_LOG" '--- Interactive feedback meeting ---' || return 1
-          elif [ "$scenario" = no ]; then
-            output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT=none MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr --latest --fix 2>&1) || { fail "$output"; return 1; }
-            assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
-            assert_contains "$MOCK_LOG" 'User agreed: preserve the feature contract.' || return 1
-          fi ;;
-        revise|yes|none|autonomous)
-          [ "$status" -eq 0 ] || { fail "$scenario: $output"; return 1; }
-          assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
-          if [ "$scenario" = revise ]; then
-            assert_contains .lemurs/plans/feature-fix-001/feedback-candidate/revision.md 'Autonomous correction after review.' || return 1
-            assert_equals "$(cat .lemurs/plans/feature-fix-001/feedback-candidate/summary.md)" 'User agreed: preserve the feature contract.' || return 1
-            python3 - "$MOCK_LOG" <<'PYORDER' || return 1
-import pathlib, sys
-log = pathlib.Path(sys.argv[1]).read_text()
-first = log.index('--- Julien feedback planning review ---')
-correction = log.index('Prior review:', first)
-second = log.index('--- Julien feedback planning review ---', correction)
-assert log.index('--- Selected task ---') > second
-PYORDER
-          fi
-          if [ "$scenario" != none ]; then
-            assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
-          else
-            assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
-          fi ;;
-        summary.md|result.txt)
-          [ "$status" -ne 0 ] || { fail "$scenario unexpectedly succeeded"; return 1; }
-          assert_output_contains "$output" "feedback-candidate/$scenario" || return 1
-          assert_output_contains "$output" 'feedback-candidate/revision.md' || return 1
-          assert_output_contains "$output" 'lemurs pr feature --fix --interactive' || return 1
-          assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
-          # Restore only this fixture, using the diagnostic's verified commands.
-          printf '%s\n' "$output" | python3 -c 'import subprocess, sys
-commands = [line for line in sys.stdin.read().splitlines() if line.startswith(("backup=", "cp "))]
-assert commands
-subprocess.run(["bash", "-ec", "\n".join(commands)], check=True)' || return 1
-          unset MOCK_FEEDBACK_REVISION MOCK_PREREQUISITE_SEQUENCE
-          output=$(HOME="$TEST_HOME" feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) || { fail "$output"; return 1; } ;;
-        *)
-          [ "$status" -ne 0 ] || { fail "$scenario unexpectedly succeeded: $output"; return 1; }
-          [ "$scenario" != interrupt ] || assert_equals "$status" 130 || return 1
-          assert_not_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
-          case "$scenario" in
-            tag-*) assert_output_contains "$output" 'checkpoint protected refs changed: refs/tags/meeting-baseline' || return 1 ;;
-            mailbox*) assert_output_contains "$output" 'feedback planning changed protected mailbox evidence' || return 1 ;;
-          esac
-          case "$output" in *'Continue autonomously'*) fail "$scenario offered continuation"; return 1 ;; esac
-          if [ "$scenario" = escalate ] || [ "$scenario" = failure ]; then
-            : >"$MOCK_LOG"
-            if HOME="$TEST_HOME" "$LEMURS" pr --latest --fix >/dev/null 2>&1; then fail 'unresolved meeting resumed autonomously'; return 1; fi
-            assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
-          fi ;;
-      esac
+      # Source/control tampering is intentionally retained; stop this disposable fixture.
+      [ "$scenario" != control ] || break
     done
   done
 )
@@ -9056,7 +9039,7 @@ test_guidance_decision() (
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   printf '\nNew naming rules\n' >>.lemurs/instructions.md
   if output=$(HOME="$TEST_HOME" MOCK_FINAL_REVIEW=escalate "$LEMURS" pr feature --fix 2>&1); then fail 'escalation accepted'; return 1; fi
-  assert_output_contains "$output" '--fix --interactive' || { fail "$output"; return 1; }
+  assert_output_contains "$output" '--review' || { fail "$output"; return 1; }
   # Reproduce deliveries left by older controllers, without requiring user repair.
   python3 - <<'PYOLD' || return 1
 import json, pathlib
@@ -9072,7 +9055,7 @@ PYOLD
     else
       output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --"$scenario" 2>&1) && return 1
     fi
-    assert_output_contains "$output" '--fix --interactive' || { fail "$output"; return 1; }
+    assert_output_contains "$output" '--review' || { fail "$output"; return 1; }
   done
   assert_not_contains "$MOCK_LOG" 'PROMPT=' || return 1
   python3 - <<'PYBLOCK' || return 1
@@ -9084,14 +9067,14 @@ PYBLOCK
     : >"$MOCK_LOG"
     if [[ "$scenario" == tag-* ]]; then
       git -c tag.gpgSign=false tag -f -a -m baseline meeting-baseline || return 1
-      output=$(HOME="$TEST_HOME" MOCK_MEETING_TAG_CHANGE="$scenario" feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1
+      output=$(HOME="$TEST_HOME" MOCK_MEETING_TAG_CHANGE="$scenario" feedback_terminal no "$LEMURS" pr feature --review 2>&1) && return 1
       assert_output_contains "$output" 'checkpoint protected refs changed: refs/tags/meeting-baseline' || { fail "$output"; return 1; }
     elif [ "$scenario" = unresolved ]; then
-      output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_RESULT=unresolved feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1
+      output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_RESULT=unresolved feedback_terminal no "$LEMURS" pr feature --review 2>&1) && return 1
     elif [ "$scenario" = failure ]; then
-      output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_EXIT=130 feedback_terminal no "$LEMURS" pr feature --fix --interactive 2>&1) && return 1
+      output=$(HOME="$TEST_HOME" MOCK_GUIDANCE_EXIT=130 feedback_terminal no "$LEMURS" pr feature --review 2>&1) && return 1
     else
-      output=$(HOME="$TEST_HOME" feedback_terminal "$scenario" "$LEMURS" pr feature --fix --interactive 2>&1) || { fail "$output"; return 1; }
+      output=$(HOME="$TEST_HOME" feedback_terminal "$scenario" "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
     fi
     assert_contains "$MOCK_LOG" '--- Guidance decision meeting ---' || return 1
     assert_not_contains "$MOCK_LOG" '--- Julien final goal review ---' || return 1
@@ -9637,7 +9620,8 @@ run_test "preparation title-only grouping stops before retry" test_preparation_r
 run_test "preparation history review may adjust titles" test_preparation_recovery history
 run_test "preparation environment escalation retains evidence" test_preparation_recovery escalate
 run_test "preparation grouping code defects use reviewed corrections" test_preparation_recovery blocked
-run_test "interactive feedback meetings and autonomous resume" test_interactive_feedback
+run_test "PR review meetings and approved correction consumption" test_pr_review
+run_test "PR review evidence and state transitions" python3 "$PROJECT_DIR/tests/pr_review.py"
 run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py" --preflight
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait

@@ -295,7 +295,7 @@ Keep the feature readable.
             raise AssertionError('protected edit accepted')
         assert str(revision) in diagnostic and str(summary) in diagnostic
         assert 'proposal-' in diagnostic and d.digest(recorded_revision) in diagnostic
-        assert 'lemurs pr feature --fix --interactive' in diagnostic
+        assert 'lemurs pr feature --review' in diagnostic
         for operation in ('status', 'start'):
             rejected(lambda: d.feedback_meeting(root, child, operation), str(summary))
         # Execute exactly the documented backup and restore commands.
@@ -317,7 +317,7 @@ Keep the feature readable.
             d.feedback_meeting(root, child, 'start')
         except d.Invalid as error:
             assert 'No verified retained copy' in str(error)
-            assert '\ncp ' not in str(error) and ' --fix --interactive' not in str(error)
+            assert '\ncp ' not in str(error) and ' --review' not in str(error)
         else:
             raise AssertionError('corrupt snapshot accepted')
         d.atomic(root, latest, latest_bytes)
@@ -396,7 +396,7 @@ Keep the feature readable.
         raise AssertionError('missing activation interruption')
     d.atomic = original_atomic
     assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'activating'
-    rejected(lambda: d.feedback_begin(root, plan, interactive=True), 'already activated')
+    rejected(lambda: d.pr_review_inputs(root, plan), 'resume activated corrections')
     assert d.feedback_begin(root, plan) == child.name
     assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'active'
     assert (plan / 'plan.md').read_text() == original
