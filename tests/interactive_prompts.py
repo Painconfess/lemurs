@@ -9,6 +9,9 @@ import sys
 import time
 
 
+sys.dont_write_bytecode = True
+from retained_execution import retained_execution
+
 binary, repo, home = map(Path, sys.argv[1:])
 log = Path(os.environ["MOCK_LOG"])
 knowledge = repo / ".lemurs/knowledge.md"
@@ -87,7 +90,7 @@ for provider in ("codex", "claude"):
                     assert any(f"Provider exit status: {failure}." in report.read_text() for report in reports), [report.read_text() for report in reports]
                 else:
                     assert reports
-                run("restart-plan", "large-context", "--yes")
+                retained_execution(repo, "large-context")
             assert "CONTEXT_END" in log.read_text()
             assert "TERMINAL_INPUT=terminal-kept" in log.read_text()
             cleaned()
@@ -115,7 +118,7 @@ for provider in ("codex", "claude"):
                 process.wait(timeout=15)
         cleaned()
         if role == "mort":
-            run("restart-plan", "large-context", "--yes")
+            retained_execution(repo, "large-context")
 
 run("config", "set", "maurice-agent", "codex")
 run("config", "set", "mort-agent", "codex")
@@ -138,7 +141,7 @@ for role in ("maurice", "mort"):
         assert "VISIBLE=" not in log.read_text()
         cleaned()
         if role == "mort":
-            run("restart-plan", "large-context", "--yes")
+            retained_execution(repo, "large-context")
     project_config = repo / ".codex/config.toml"
     project_config.parent.mkdir(exist_ok=True)
     project_config.write_text('developer_instructions = "project override"\n')
@@ -151,7 +154,7 @@ for role in ("maurice", "mort"):
         assert "VISIBLE=" not in log.read_text()
         cleaned()
         if role == "mort":
-            run("restart-plan", "large-context", "--yes")
+            retained_execution(repo, "large-context")
     finally:
         project_config.unlink()
         project_config.parent.rmdir()

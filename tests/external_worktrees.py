@@ -1,4 +1,4 @@
-"""External storage, lossless/resumable migration, and repository traversal isolation."""
+"""External storage, historical migration resolution, and repository traversal isolation."""
 import os
 import subprocess
 from pathlib import Path
@@ -76,84 +76,33 @@ with tempfile.TemporaryDirectory() as temporary:
     (legacy / 'untracked').write_bytes(b'keep\x00this')
     (legacy / 'ignored').write_text('keep ignored')
     before = (d.run(legacy, 'git', 'diff', '--cached', '--binary'), d.run(legacy, 'git', 'diff', '--binary'))
-    rejected(lambda: d.worktrees_ready(root), 'migrate-worktrees')
-    binary = Path(__file__).resolve().parents[1] / 'bin/lemurs'
-    preview = subprocess.run([str(binary), 'migrate-worktrees'], cwd=root, capture_output=True, text=True)
-    assert preview.returncode == 0 and str(legacy) in preview.stdout, preview
-    assert not (root / d.STORAGE).exists(), 'preview wrote storage pin'
-    assert legacy.exists() and red.exists()
-    destination = Path(d.worktree_storage(root)['path']) / legacy.relative_to(root / d.LEGACY)
-    destination.mkdir(parents=True)
-    rejected(lambda: d.migrate_worktrees(root), 'blocked')
-    destination.rmdir()
-    assert not (root / d.STORAGE).exists()
-    d.git(root, 'worktree', 'lock', str(legacy))
-    rejected(lambda: d.migrate_worktrees(root), 'blocked')
-    d.git(root, 'worktree', 'unlock', str(legacy))
-    d.git(legacy, 'update-index', '--add', '--cacheinfo', '160000,' + d.git(root, 'rev-parse', 'HEAD') + ',module')
-    rejected(lambda: d.migrate_worktrees(root), 'blocked')
-    d.git(legacy, 'update-index', '--force-remove', 'module')
-    metadata = Path(d.worktree_owner(root, legacy)) / 'gitdir'
-    backlink = metadata.read_bytes()
-    metadata.write_text(str(root / 'wrong/.git'))
-    rejected(lambda: d.migrate_worktrees(root), 'blocked')
-    metadata.write_bytes(backlink)
-    rogue = legacy.parent / 'unregistered'
-    rogue.mkdir()
-    rejected(lambda: d.migrate_worktrees(root), 'blocked')
-    rogue.rmdir()
-    for lock in ('.lemurs/.lock', '.lemurs/.knowledge.lock'):
-        (root / lock).mkdir()
-        (root / lock / 'pid').write_text(str(os.getpid()))
-    planning = root / '.lemurs/.locks/plans/busy'
-    planning.mkdir(parents=True)
-    (planning / 'pid').write_text(str(os.getpid()))
-    rejected(lambda: d.migrate_worktrees(root, True, str(os.getpid())), 'idle planning')
-    (planning / 'pid').unlink()
-    planning.rmdir()
-    # Interrupt after Git has moved one checkout, before the controller records completion.
-    original_git = d.git
-    def interrupted(root, *args):
-        result = original_git(root, *args)
-        if args[:2] == ('worktree', 'move'):
-            raise d.Invalid('simulated interruption')
-        return result
-    d.git = interrupted
-    rejected(lambda: d.migrate_worktrees(root, True, str(os.getpid())), 'simulated interruption')
-    d.git = original_git
-    pinned = d.worktree_storage(root)['path']
+    rejected(lambda: d.worktrees_ready(root), 'earlier supporting Lemurs release')
+    rejected(lambda: d.worktree_path(root, legacy), 'earlier supporting Lemurs release')
+    assert not (root / d.STORAGE).exists(), 'readiness check wrote storage pin'
+    # Retained migration metadata and Git registrations from a supporting release.
+    storage = d.worktree_storage(root, pin=True)
+    storage['pending'] = [str(legacy.relative_to(root / d.LEGACY))]
+    d.save(root, d.STORAGE, storage)
+    rejected(lambda: d.worktrees_ready(root), 'incomplete migration')
+    for old in (red, legacy, clean_legacy):
+        relative = str(old.relative_to(root / d.LEGACY))
+        storage['migrations'][relative] = d.worktree_owner(root, old)
+        destination = Path(storage['path']) / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        d.git(root, 'worktree', 'move', str(old), str(destination))
+    storage['pending'] = []
+    d.save(root, d.STORAGE, storage)
+    legacy.parent.rmdir()
+    (root / d.LEGACY).rmdir()
+    pinned = storage['path']
     os.environ['XDG_STATE_HOME'] = str(base / 'changed-state')
     assert d.worktree_storage(root)['path'] == pinned
-    rejected(lambda: d.worktrees_ready(root), 'incomplete migration')
-    for lock in ('.lemurs/.lock', '.lemurs/.knowledge.lock'):
-        (root / lock / 'pid').unlink()
-        (root / lock).rmdir()
-    applied = subprocess.run([str(binary), 'migrate-worktrees', '--yes'], cwd=root, capture_output=True, text=True)
-    assert applied.returncode == 0, applied
-    assert not (root / '.lemurs/.lock').exists()
-    assert not (root / '.lemurs/.knowledge.lock').exists()
     d.worktrees_ready(root)
     migrated = d.worktree_path(root, legacy, plan)
-    assert migrated == destination and not (root / d.LEGACY).exists()
     assert before == (d.run(migrated, 'git', 'diff', '--cached', '--binary'), d.run(migrated, 'git', 'diff', '--binary'))
     assert (migrated / 'untracked').read_bytes() == b'keep\x00this'
     assert (migrated / 'ignored').read_text() == 'keep ignored'
-    # A later interrupted batch must not require previously cleaned-up worktrees.
     d.git(root, 'worktree', 'remove', str(d.worktree_path(root, clean_legacy)))
-    late_legacy = legacy.parent / ('colleague-' + 'c' * 32)
-    d.git(root, 'worktree', 'add', '--detach', str(late_legacy), 'HEAD')
-    for lock in ('.lemurs/.lock', '.lemurs/.knowledge.lock'):
-        (root / lock).mkdir()
-        (root / lock / 'pid').write_text(str(os.getpid()))
-    d.git = interrupted
-    rejected(lambda: d.migrate_worktrees(root, True, str(os.getpid())), 'simulated interruption')
-    d.git = original_git
-    assert d.worktree_storage(root)['pending'] == [str(late_legacy.relative_to(root / d.LEGACY))]
-    d.migrate_worktrees(root, True, str(os.getpid()))
-    d.worktrees_ready(root)
-    for lock in ('.lemurs/.lock', '.lemurs/.knowledge.lock'):
-        (root / lock / 'pid').unlink()
-        (root / lock).rmdir()
     d.tdd_evidence(root, plan)
     assert d.tdd_read(root, approval) == sealed
     assert d.approval_check(root, plan, '') == snapshot
@@ -180,7 +129,7 @@ with tempfile.TemporaryDirectory() as temporary:
     d.git(wrong, 'init', '-q')
     (migrated / '.git').write_text('gitdir: ' + str(wrong / '.git') + '\n')
     rejected(lambda: d.worktree_path(root, legacy), 'another repository')
-    original_git(root, 'worktree', 'repair', str(migrated))
+    d.git(root, 'worktree', 'repair', str(migrated))
     # Cleanup resolves legacy evidence without rewriting sealed approvals.
     (plan / 'plan.md').write_text('status: completed\n' + (plan / 'plan.md').read_text())
     d.save(root, plan / 'delivery.json', {'format': 1, 'checkout': str(root),

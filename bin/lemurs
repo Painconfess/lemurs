@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="3.0.1"
+LEMURS_VERSION="3.1.0"
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -39,7 +39,6 @@ MORT_PARSED_VERIFICATION=""
 MORT_PARSED_DETAILS=""
 MORT_PARSED_LEARNINGS=""
 MORT_STRUCTURED_RESULT=0
-RUN_DIRECT_VERBOSE=0
 ROLE_OUTPUT_FILE=""
 INTERACTIVE_PROMPT_FILE=""
 INTERACTIVE_PROMPT_PROFILE=""
@@ -88,9 +87,6 @@ MAURICE_ORIGIN_CANDIDATE_FILE=""
 MAURICE_ORIGIN_CANDIDATE_RESTORE=0
 MAURICE_PROTECTED_ORIGIN_FILES=()
 MAURICE_PROTECTED_ORIGIN_BACKUPS=()
-RESTART_STAGE_DIR=""
-RESTART_BACKUP_DIR=""
-RESTART_PLAN_DIR=""
 MAURICE_GUIDANCE_SESSION=""
 MAURICE_GUIDANCE_HASH=""
 MEETING_SOURCE_ROOT=""
@@ -209,17 +205,12 @@ Usage:
 Commands:
   init         Initialize Lemurs in a Git repository.
   config       Show, get, or set Lemurs configuration.
-  messages     Exchange durable, role-addressed project messages.
-  retro        Discuss selected plans with Mort, Julien, Clover, and Maurice.
   maurice      Create, revise, or retrospect on a plan with a coding agent.
   mort         Execute remaining tasks in an active plan.
   pr           Show status, correct feedback, or hand off a reviewed PR.
   follow       Follow autonomous Mort runs and their reviews.
-  validate-plan Check a plan candidate before approval (read-only).
   cleanup-worktrees  Preview or remove worktrees for verified merged plans.
-  migrate-worktrees  Preview or apply migration to external worktree storage.
   list-plans   List plans and optionally filter them by status.
-  restart-plan Restart an active or completed plan with fresh task state.
   delete-plan  Permanently delete a plan, safe worktrees, and retained data.
 
 Global options:
@@ -264,30 +255,16 @@ help_init() {
 Initialize Lemurs in a Git repository.
 
 Usage:
-  lemurs init [--mort-model MODEL] [--mort-reasoning-effort EFFORT]
-              [--maurice-model MODEL] [--maurice-reasoning-effort EFFORT]
-              [--julien-model MODEL] [--julien-reasoning-effort EFFORT]
-              [--clover-model MODEL] [--clover-reasoning-effort EFFORT]
+  lemurs init
 
 Arguments:
   None.
 
 Options:
-  --mort-model MODEL             Set the model used by Mort.
-  --mort-reasoning-effort EFFORT Set the reasoning effort used by Mort.
-  --maurice-model MODEL          Set the model used by Maurice.
-  --maurice-reasoning-effort EFFORT
-                                 Set the reasoning effort used by Maurice.
-  --julien-model MODEL           Set the model used by Julien.
-  --julien-reasoning-effort EFFORT
-                                  Set the reasoning effort used by Julien.
-  --clover-model MODEL           Set the model used by Clover.
-  --clover-reasoning-effort EFFORT
-                                  Set the reasoning effort used by Clover.
   -h, --help                     Show this help page.
 
 Accepted values and defaults:
-  With no option, init checks existing project configuration, then global
+  Init checks existing project configuration, then global
   configuration, before using the fallback described for each setting.
   Providers are configuration-only. mort_agent, maurice_agent, julien_agent,
   and clover_agent each accept codex or claude and must be configured before
@@ -307,9 +284,9 @@ Examples:
   lemurs config set maurice-agent claude
   lemurs config set julien-agent claude
   lemurs config set default-base develop
-  lemurs init --mort-model default
-  lemurs init --mort-reasoning-effort high
-  lemurs init --maurice-model default --julien-reasoning-effort high
+  lemurs config set mort-model default
+  lemurs config set mort-reasoning-effort high
+  lemurs config set julien-reasoning-effort high
 EOF
 }
 
@@ -502,14 +479,10 @@ Arguments:
   PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
 
 Options:
-  --verbose                 In autonomous mode, include provider narration and tools.
   --latest                  Select the most recently updated active plan or unfinished delivery.
   --one-task                Execute only the first unfinished task.
-  --no-wait                 Exit 2 immediately when prerequisites are not ready.
-  --autonomous              Run the provider non-interactively.
   --interactive             Run the provider interactively.
   --fast                    Request fast speed for every session in this run.
-  --no-fast                 Request standard speed for every session in this run.
   --max-retries N           Retry Mort or review feedback up to N times (default 5).
   -h, --help                Show this help page.
 
@@ -532,7 +505,8 @@ Accepted values and defaults:
   Mort defaults to autonomous; use --interactive for an interactive run.
   Model and effort settings use project, global, then built-in defaults.
   Set them with lemurs config set mort-model / mort-reasoning-effort.
-  Speed flags conflict; omitted speed inherits provider defaults and is not saved.
+  Omitted speed inherits provider defaults; --fast is not saved.
+  Use lemurs follow --verbose for provider narration and tools.
   PLAN must satisfy the schema-5 contract. Unsupported plans fail
   before provider launch and are excluded from the chooser and --latest.
   By default, Mort executes every remaining task in order, opening fresh Mort
@@ -563,7 +537,7 @@ Examples:
   lemurs mort email-registration
   lemurs mort email-registration --one-task
   lemurs mort email-registration --max-retries 5
-  lemurs mort --latest --autonomous --fast
+  lemurs mort --latest --fast
   lemurs config set mort-reasoning-effort high
 EOF
 }
@@ -606,61 +580,27 @@ help_list_plans() {
 List plans and optionally filter them by status.
 
 Usage:
-  lemurs list-plans [--status STATUS]...
-  lemurs list-plans --connected PEER
+  lemurs list-plans [--all] [--status STATUS]...
+  lemurs list-plans --connected PEER [--all]
 
 Arguments:
   None.
 
 Options:
+  --all           Show all supported plans and append unsupported plans.
   --status STATUS Repeat to include one or more plan statuses.
   --connected PEER List plans in an explicitly connected local checkout.
   -h, --help      Show this help page.
 
 Accepted values and defaults:
-  STATUS  draft, active, completed. With no --status option, supported plans
-          are listed first as NAME [STATUS], followed alphabetically by older
-          or malformed plans as NAME [unsupported]. Status filters apply only
-          to supported plans.
+  Show ten supported plans, newest-created first, with name ordering for ties.
+  STATUS  draft, active, completed. Filters apply before the limit and exclude
+          unsupported plans even with --all. Connected status filtering is unsupported.
 
 Examples:
   lemurs list-plans
   lemurs list-plans --status active
   lemurs list-plans --status draft --status completed
-EOF
-}
-
-help_restart_plan() {
-  cat <<'EOF'
-Restart an active or completed plan with fresh task state.
-
-Usage:
-  lemurs restart-plan [PLAN] [--yes] [--refresh-base]
-  lemurs restart-plan --latest [--yes] [--refresh-base]
-
-Arguments:
-  PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
-
-Options:
-  --refresh-base  Pin the latest recorded remote base and return to draft.
-  --latest   Select the most recently updated active or completed plan.
-  --yes, -y  Skip the restart confirmation.
-  -h, --help Show this help page.
-
-Accepted values and defaults:
-  PLAN must be a current-contract active or completed plan. Unsupported plans
-  are excluded from the chooser and --latest and are never migrated.
-  Restarting archives the current execution, reuses its latest approved plan,
-  resets every task to pending, and creates a fresh activation snapshot. Git
-  and all other external state remain unchanged. Dirty worktrees are allowed
-  and recorded. With --refresh-base, a clean checkout (including untracked
-  files) is required. Exit Maurice first; approve the refreshed draft with
-  Maurice before Mort can create its new execution branch.
-
-Examples:
-  lemurs restart-plan email-registration
-  lemurs restart-plan --latest
-  lemurs restart-plan email-registration --yes
 EOF
 }
 
@@ -706,13 +646,11 @@ command_help() {
     init) help_init ;;
     config) help_config ;;
     messages) help_messages ;;
-    retro) help_retro ;;
     maurice) help_maurice ;;
     mort) help_mort ;;
     pr) help_pr ;;
     follow) help_follow ;;
     list-plans) help_list_plans ;;
-    restart-plan) help_restart_plan ;;
     delete-plan) help_delete_plan ;;
   esac
 }
@@ -905,22 +843,6 @@ cleanup_maurice_lineage_protection() {
   MAURICE_ORIGIN_CANDIDATE_RESTORE=0
   MAURICE_PROTECTED_ORIGIN_FILES=()
   MAURICE_PROTECTED_ORIGIN_BACKUPS=()
-}
-
-cleanup_restart() {
-  if [ -n "$RESTART_BACKUP_DIR" ] && [ -d "$RESTART_BACKUP_DIR" ]; then
-    if [ -n "$RESTART_PLAN_DIR" ] && [ ! -e "$RESTART_PLAN_DIR" ] && [ ! -L "$RESTART_PLAN_DIR" ]; then
-      mv "$RESTART_BACKUP_DIR" "$RESTART_PLAN_DIR" 2>/dev/null || true
-    elif [ -n "$RESTART_PLAN_DIR" ] && [ -d "$RESTART_PLAN_DIR" ]; then
-      rm -rf "$RESTART_BACKUP_DIR" 2>/dev/null || true
-    fi
-  fi
-  if [ -n "$RESTART_STAGE_DIR" ] && [ -d "$RESTART_STAGE_DIR" ]; then
-    rm -rf "$RESTART_STAGE_DIR" 2>/dev/null || true
-  fi
-  RESTART_STAGE_DIR=""
-  RESTART_BACKUP_DIR=""
-  RESTART_PLAN_DIR=""
 }
 
 ensure_repository_knowledge() {
@@ -1269,9 +1191,6 @@ run_event_emit() {
   event_kind=$1
   shift
   event_text=$*
-  if [ "$event_kind" = transcript ] && [ "${RUN_DIRECT_VERBOSE:-0}" -eq 1 ]; then
-    printf '%s\n' "$event_text"
-  fi
   [ -n "$RUN_EVENT_FILE" ] || return 0
   printf '%s' "$event_text" | awk -v kind="$event_kind" '
     BEGIN { emitted = 0 }
@@ -1334,13 +1253,11 @@ signal_exit() {
   stop_delivery
   finish_mort_run 130
   cleanup_interactive_prompt
-  cleanup_team_retro
   cleanup_meeting_schema
   cleanup_follow
   cleanup_mort
   cleanup_retrospective
   cleanup_maurice_lineage_protection
-  cleanup_restart
   cleanup_repository_knowledge
   restore_private_instructions 2>/dev/null || true
   forget_private_instructions_snapshot
@@ -1348,7 +1265,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'finish_mort_run $?; cleanup_interactive_prompt; cleanup_team_retro; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_restart; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'finish_mort_run $?; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -2809,7 +2726,7 @@ coordination_boundary() {
       boundary_state=review
       update_task_state "$plan_file" "$boundary_task" pending || die "cannot retain pending task"
     fi
-    if [ "$boundary_status" -ne 2 ] || [ "${mort_wait:-1}" -eq 0 ]; then
+    if [ "$boundary_status" -ne 2 ]; then
       run_lifecycle "$boundary_output"
       warn "prerequisites are not ready; task work is retained, no retry consumed; resolve the source or use an approved Maurice revision"
       release_lock
@@ -4572,7 +4489,7 @@ normalize_autonomous_session() {
         ;;
     esac
   done <"$decoded_file"
-  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ -z "$SESSION_PROVIDER_ERROR" ] && [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ]; then
+  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ -z "$SESSION_PROVIDER_ERROR" ]; then
     SESSION_FINAL_RESPONSE=$(awk -v raw_fallback=1 -f "$(jsonl_decoder)" "$raw_stdout")
   fi
   if [ -n "$SESSION_FINAL_RESPONSE" ]; then
@@ -4659,9 +4576,7 @@ write_quota_wait_history() {
 append_provider_speed() {
   case "$1:${MORT_SPEED:-}" in
     codex:fast) provider_args+=(-c 'service_tier="fast"' -c features.fast_mode=true) ;;
-    codex:standard) provider_args+=(-c 'service_tier="default"') ;;
     claude:fast) provider_args+=(--settings '{"fastMode":true}') ;;
-    claude:standard) provider_args+=(--settings '{"fastMode":false}') ;;
   esac
 }
 
@@ -4816,7 +4731,7 @@ run_autonomous_role_agent() {
   append_launch_permissions "$quota_role" "$1" autonomous
   original_prompt=$PROMPT
   REVIEWER_INTEGRITY_DIAGNOSTIC=""
-  if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
+  if role_is_reviewer "$quota_role"; then
     review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
     review_roots=("$ROOT")
     [ -z "${REVIEW_EXTRA_ROOT:-}" ] || review_roots+=("$REVIEW_EXTRA_ROOT")
@@ -4840,7 +4755,7 @@ run_autonomous_role_agent() {
     SESSION_QUOTA_RESET=""
     SESSION_STARTED_AT=""
     if [ "${PLANNING_REVIEW:-0}" -ne 1 ]; then protect_private_instructions || return 1; fi
-    if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
+    if role_is_reviewer "$quota_role"; then
       review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-reviewer-integrity.XXXXXX") || return 1
       review_snapshot=$(CDPATH= cd -- "$review_snapshot" && pwd -P) || return 1
       if [ -n "$COORDINATION_PLAN" ]; then
@@ -4861,7 +4776,7 @@ run_autonomous_role_agent() {
     fi
     run_autonomous_role_agent_unprotected "$@"
     private_agent_status=$?
-    if { role_is_reviewer "$quota_role" || [ "${TEAM_RETRO_ACTIVE:-0}" -eq 1 ]; }; then
+    if role_is_reviewer "$quota_role"; then
       if { [ -n "$COORDINATION_PLAN" ] && ! coordination audit "$COORDINATION_PLAN" "$review_snapshot/mailbox.json" 2>>"$review_snapshot/diagnostic"; } ||
          ! capture_reviewer_state "$review_snapshot/after" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
          ! diff -ru "$review_snapshot/before" "$review_snapshot/after" >>"$review_snapshot/diagnostic" || \
@@ -4887,7 +4802,6 @@ run_autonomous_role_agent() {
     fi
     forget_private_instructions_snapshot
     [ "$private_agent_status" -ne 130 ] && [ "${mort_interrupted:-0}" -eq 0 ] || break
-    [ "${TEAM_RETRO_ACTIVE:-0}" -eq 0 ] || break
     [ -n "$SESSION_QUOTA_RESET" ] || break
     wait_for_provider_quota "$quota_role" "$1"
     private_agent_status=$?
@@ -5099,7 +5013,6 @@ run_mort_agent() {
         done
         case "$LEMURS_INTERACTIVE_SPEED" in
           fast) set -- "$@" -c "service_tier=\"fast\"" -c features.fast_mode=true ;;
-          standard) set -- "$@" -c "service_tier=\"default\"" ;;
         esac
         exec "$@" --profile "$LEMURS_INTERACTIVE_PROFILE" --sandbox workspace-write -c "sandbox_workspace_write.network_access=true" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
       fi
@@ -5120,7 +5033,6 @@ run_mort_agent() {
       done
       case "$LEMURS_INTERACTIVE_SPEED" in
         fast) set -- "$@" --settings "{\"fastMode\":true}" ;;
-        standard) set -- "$@" --settings "{\"fastMode\":false}" ;;
       esac
       exec "$@" --append-system-prompt-file "$LEMURS_INTERACTIVE_PROMPT_FILE" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
     '
@@ -5218,7 +5130,6 @@ latest_plan() {
       maurice) maurice_plan_eligible "$latest_candidate_name" "$latest_status" || continue ;;
       maurice-followup) [ "$latest_status" = completed ] || continue ;;
       maurice-retrospective) [ "$latest_status" = completed ] || continue ;;
-      restart-plan) [ "$latest_status" = active ] || [ "$latest_status" = completed ] || continue ;;
       delete-plan) ;;
     esac
     latest_candidate=$(frontmatter_value "$latest_file" updated 2>/dev/null || true)
@@ -5240,7 +5151,6 @@ latest_plan() {
     mort) die "no active plans or unfinished deliveries found; inspect lemurs pr PLAN" ;;
     julien) die "no active plans found" ;;
     julien-retro) die "no active or completed plans found" ;;
-    restart-plan) die "no active or completed plans found" ;;
     delete-plan) die "no supported plans found" ;;
   esac
 }
@@ -5256,7 +5166,6 @@ choose_plan_interactively() {
     mort) say "Active plans and unfinished deliveries:" ;;
     julien) say "Active plans:" ;;
     julien-retro) say "Active and completed plans:" ;;
-    restart-plan) say "Active and completed plans:" ;;
     delete-plan) say "Plans:" ;;
   esac
   prepare_plan_validation_markers
@@ -5283,7 +5192,6 @@ choose_plan_interactively() {
       maurice) maurice_plan_eligible "${choice_dir##*/}" "$choice_status" || continue ;;
       maurice-followup) [ "$choice_status" = completed ] || continue ;;
       maurice-retrospective) [ "$choice_status" = completed ] || continue ;;
-      restart-plan) [ "$choice_status" = active ] || [ "$choice_status" = completed ] || continue ;;
       delete-plan) [ -n "$choice_status" ] || choice_status=unknown ;;
     esac
     found=1
@@ -5305,7 +5213,6 @@ choose_plan_interactively() {
       mort) die "no active plans or unfinished deliveries found; inspect lemurs pr PLAN" ;;
       julien) die "no active plans found" ;;
       julien-retro) die "no active or completed plans found" ;;
-      restart-plan) die "no active or completed plans found" ;;
       delete-plan) die "no plans found" ;;
     esac
   fi
@@ -5323,346 +5230,6 @@ choose_plan_interactively() {
       ;;
   esac
   validate_plan_name "$CHOSEN_PLAN"
-}
-
-next_plan_execution_number() {
-  execution_plan_dir=$1
-  {
-    for execution_candidate in "$execution_plan_dir/executions/"*; do
-      [ -d "$execution_candidate" ] && [ ! -L "$execution_candidate" ] || continue
-      basename -- "$execution_candidate"
-    done
-  } | awk '
-    /^[1-9][0-9]*$/ {
-      value = $0 + 0
-      if (value > maximum) maximum = value
-    }
-    END { print maximum + 1 }
-  '
-}
-
-normalize_restart_plan() {
-  awk '
-    NR == 1 { front = 1 }
-    front && /^status:[[:space:]]*/ { print "status: __STATUS__"; next }
-    front && /^updated:[[:space:]]*/ { print "updated: __UPDATED__"; next }
-    front && NR > 1 && $0 == "---" { front = 0 }
-    /^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / {
-      sub(/\[(pending|review|done|blocked)\]/, "[pending]")
-    }
-    { print }
-  ' "$1"
-}
-
-reset_plan_execution_state() {
-  reset_source=$1
-  reset_target=$2
-  reset_time=$3
-  awk -v updated="$reset_time" -v status="${4:-active}" '
-    NR == 1 { front = 1 }
-    front && /^status:[[:space:]]*/ { print "status: " status; next }
-    front && /^updated:[[:space:]]*/ { print "updated: " updated; next }
-    front && NR > 1 && $0 == "---" { front = 0 }
-    /^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / {
-      sub(/\[(pending|review|done|blocked)\]/, "[pending]")
-    }
-    { print }
-  ' "$reset_source" >"$reset_target"
-}
-
-validate_restart_archive_copy() {
-  archive_source=$1
-  archive_copy=$2
-  for archive_source_entry in "$archive_source/"* "$archive_source/".[!.]* "$archive_source/"..?*; do
-    [ -e "$archive_source_entry" ] || [ -L "$archive_source_entry" ] || continue
-    archive_entry_name=$(basename -- "$archive_source_entry")
-    [ "$archive_entry_name" != executions ] || continue
-    archive_copy_entry="$archive_copy/$archive_entry_name"
-    [ -e "$archive_copy_entry" ] || [ -L "$archive_copy_entry" ] || return 1
-    diff -r "$archive_source_entry" "$archive_copy_entry" >/dev/null 2>&1 || return 1
-  done
-  for archive_copy_entry in "$archive_copy/"* "$archive_copy/".[!.]* "$archive_copy/"..?*; do
-    [ -e "$archive_copy_entry" ] || [ -L "$archive_copy_entry" ] || continue
-    archive_entry_name=$(basename -- "$archive_copy_entry")
-    archive_source_entry="$archive_source/$archive_entry_name"
-    [ -e "$archive_source_entry" ] || [ -L "$archive_source_entry" ] || return 1
-  done
-}
-
-validate_restarted_plan() {
-  restarted_source=$1
-  restarted_plan=$2
-  restarted_name=$3
-  restarted_check_dir=$4
-  validate_active_plan "$restarted_plan" "$restarted_name" 1 || return 1
-  restarted_task_counts=$(awk '
-    /^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / {
-      total++
-      if ($3 == "[pending]") pending++
-    }
-    END { print total + 0 "|" pending + 0 }
-  ' "$restarted_plan")
-  restarted_total=${restarted_task_counts%%|*}
-  restarted_pending=${restarted_task_counts#*|}
-  [ "$restarted_total" -gt 0 ] && [ "$restarted_total" -eq "$restarted_pending" ] || return 1
-  normalize_restart_plan "$restarted_source" >"$restarted_check_dir/source-plan"
-  normalize_restart_plan "$restarted_plan" >"$restarted_check_dir/restarted-plan"
-  restarted_matches=0
-  cmp -s "$restarted_check_dir/source-plan" "$restarted_check_dir/restarted-plan" &&
-    restarted_matches=1
-  rm -f "$restarted_check_dir/source-plan" "$restarted_check_dir/restarted-plan"
-  [ "$restarted_matches" -eq 1 ]
-}
-
-write_restart_record() {
-  restart_record_plan_dir=$1
-  restart_record_plan=$2
-  restart_record_source_execution=$3
-  restart_record_new_execution=$4
-  restart_record_source_status=$5
-  restart_record_archive=$6
-  restart_record_head=$7
-  restart_record_worktree=$8
-  restart_record_dir="$restart_record_plan_dir/history/restarts"
-  mkdir -p "$restart_record_dir" || return 1
-  restart_record_stamp=$(utc_stamp)
-  restart_record="$restart_record_dir/$restart_record_stamp.md"
-  restart_record_number=1
-  while [ -e "$restart_record" ]; do
-    restart_record="$restart_record_dir/$restart_record_stamp-$restart_record_number.md"
-    restart_record_number=$((restart_record_number + 1))
-  done
-  if [ -n "$restart_record_worktree" ]; then
-    restart_record_worktree_state=dirty
-  else
-    restart_record_worktree_state=clean
-  fi
-  restart_record_tmp="$restart_record.tmp.$$"
-  {
-    printf '# Plan restart\n\n'
-    printf -- '- Plan: `%s`\n' "$restart_record_plan"
-    printf -- '- Restarted: `%s`\n' "$(utc_iso)"
-    printf -- '- Source execution: `%s`\n' "$restart_record_source_execution"
-    printf -- '- New execution: `%s`\n' "$restart_record_new_execution"
-    printf -- '- Source status: `%s`\n' "$restart_record_source_status"
-    printf -- '- Archive: `%s`\n' "$restart_record_archive"
-    printf -- '- Git HEAD: `%s`\n' "$restart_record_head"
-    printf -- '- Worktree: `%s`\n' "$restart_record_worktree_state"
-    if [ -n "${restart_new_base:-}" ]; then
-      printf -- '- Previous base SHA: `%s`\n' "$restart_old_base"
-      printf -- '- Refreshed base SHA: `%s`\n' "$restart_new_base"
-    fi
-    if [ -n "$restart_record_worktree" ]; then
-      printf '\n## Worktree state\n\n~~~text\n%s\n~~~\n' "$restart_record_worktree"
-    fi
-    printf '\n## External state\n\n'
-    printf '%s\n' 'Lemurs did not restore, roll back, or verify Git, databases, deployments, services, or any other external state. The user is responsible for restoring external effects before executing the restarted plan.'
-  } >"$restart_record_tmp" || {
-    rm -f "$restart_record_tmp"
-    return 1
-  }
-  chmod 444 "$restart_record_tmp" 2>/dev/null || true
-  mv -f "$restart_record_tmp" "$restart_record"
-}
-
-stage_restarted_plan() {
-  restart_stage_source=$1
-  restart_stage_name=$2
-  restart_stage_source_execution=$3
-  restart_stage_new_execution=$4
-  restart_stage_source_status=$5
-  restart_stage_head=$6
-  restart_stage_worktree=$7
-  RESTART_STAGE_DIR="$ROOT/.lemurs/.restart-$restart_stage_name.$$"
-  RESTART_PLAN_DIR=$restart_stage_source
-  [ ! -e "$RESTART_STAGE_DIR" ] && [ ! -L "$RESTART_STAGE_DIR" ] || die "cannot create restart staging directory"
-  mkdir -p "$RESTART_STAGE_DIR/plan" || die "cannot create restart staging directory"
-  restart_staged_plan="$RESTART_STAGE_DIR/plan"
-  cp -pR "$restart_stage_source/." "$restart_staged_plan/" || die "cannot stage current plan execution"
-  if [ -L "$restart_staged_plan/executions" ]; then
-    die "plan execution archive path must not be a symbolic link"
-  fi
-  mkdir -p "$restart_staged_plan/executions" || die "cannot create plan execution archive"
-  restart_archive_dir="$restart_staged_plan/executions/$restart_stage_source_execution"
-  [ ! -e "$restart_archive_dir" ] && [ ! -L "$restart_archive_dir" ] ||
-    die "plan execution archive already exists: $restart_stage_source_execution"
-  mkdir "$restart_archive_dir" || die "cannot create plan execution archive"
-  for restart_live_entry in "$restart_staged_plan/"* "$restart_staged_plan/".[!.]* "$restart_staged_plan/"..?*; do
-    [ -e "$restart_live_entry" ] || [ -L "$restart_live_entry" ] || continue
-    restart_live_name=$(basename -- "$restart_live_entry")
-    [ "$restart_live_name" != executions ] || continue
-    mv "$restart_live_entry" "$restart_archive_dir/" || die "cannot stage plan execution archive"
-  done
-  validate_restart_archive_copy "$restart_stage_source" "$restart_archive_dir" ||
-    die "staged plan execution archive failed validation"
-
-  restart_archive_relative=".lemurs/plans/$restart_stage_name/executions/$restart_stage_source_execution"
-  cp -p "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md" ||
-    die "cannot stage restarted plan"
-  mkdir -p "$restart_staged_plan/history" "$restart_staged_plan/runs" ||
-    die "cannot create fresh plan execution"
-  if [ -f "$restart_archive_dir/history/origin.md" ]; then
-    [ ! -L "$restart_archive_dir/history/origin.md" ] ||
-      die "follow-up origin must not be a symbolic link"
-    cp -p "$restart_archive_dir/history/origin.md" "$restart_staged_plan/history/origin.md" ||
-      die "cannot preserve follow-up lineage"
-  fi
-  if [ -d "$restart_archive_dir/history/restarts" ]; then
-    [ ! -L "$restart_archive_dir/history/restarts" ] ||
-      die "restart history must not be a symbolic link"
-    cp -pR "$restart_archive_dir/history/restarts" "$restart_staged_plan/history/" ||
-      die "cannot preserve restart history"
-  fi
-  restart_transition_time=$(utc_iso)
-  reset_plan_execution_state "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md.reset" "$restart_transition_time" "${restart_status:-active}" ||
-    die "cannot reset plan task state"
-  mv -f "$restart_staged_plan/plan.md.reset" "$restart_staged_plan/plan.md" ||
-    die "cannot install reset plan state"
-  validate_restarted_plan "$restart_archive_dir/plan.md" "$restart_staged_plan/plan.md" \
-    "$restart_stage_name" "$RESTART_STAGE_DIR" || die "restarted plan failed validation"
-  if [ -f "$restart_staged_plan/history/origin.md" ]; then
-    cmp -s "$restart_archive_dir/history/origin.md" "$restart_staged_plan/history/origin.md" ||
-      die "restarted plan did not preserve follow-up lineage"
-  fi
-  if [ -n "${restart_new_base:-}" ]; then
-    delivery tdd-restart "$restart_stage_name" "$restart_staged_plan" "$restart_archive_dir" "$restart_new_base" || die "cannot stage refreshed delivery"
-  else
-    delivery tdd-restart "$restart_stage_name" "$restart_staged_plan" "$restart_archive_dir" || die "cannot stage fresh TDD delivery"
-    save_activation_snapshot "$restart_staged_plan"
-  fi
-  write_restart_record "$restart_staged_plan" "$restart_stage_name" \
-    "$restart_stage_source_execution" "$restart_stage_new_execution" \
-    "$restart_stage_source_status" "$restart_archive_relative" \
-    "$restart_stage_head" "$restart_stage_worktree" || die "cannot record plan restart"
-  find "$restart_archive_dir" -type f -exec chmod a-w {} \; 2>/dev/null ||
-    die "cannot make archived execution immutable"
-  RESTART_ARCHIVE_RELATIVE=$restart_archive_relative
-}
-
-install_restarted_plan() {
-  restart_install_name=$1
-  restart_install_plan="$ROOT/.lemurs/plans/$restart_install_name"
-  restart_install_staged="$RESTART_STAGE_DIR/plan"
-  RESTART_BACKUP_DIR="$ROOT/.lemurs/plans/.restart-backup-$restart_install_name.$$"
-  [ ! -e "$RESTART_BACKUP_DIR" ] && [ ! -L "$RESTART_BACKUP_DIR" ] ||
-    die "cannot create restart recovery backup"
-  mv "$restart_install_plan" "$RESTART_BACKUP_DIR" ||
-    die "cannot create restart recovery backup"
-  if ! mv "$restart_install_staged" "$restart_install_plan"; then
-    if mv "$RESTART_BACKUP_DIR" "$restart_install_plan" 2>/dev/null; then
-      RESTART_BACKUP_DIR=""
-      die "cannot install restarted plan; original plan was restored"
-    fi
-    die "cannot install restarted plan; original plan remains recoverable at $RESTART_BACKUP_DIR"
-  fi
-  if ! rm -rf "$RESTART_BACKUP_DIR"; then
-    warn "restarted plan is installed, but its temporary recovery backup could not be removed: $RESTART_BACKUP_DIR"
-  fi
-  RESTART_BACKUP_DIR=""
-  rmdir "$RESTART_STAGE_DIR" 2>/dev/null || true
-  RESTART_STAGE_DIR=""
-  RESTART_PLAN_DIR=""
-}
-
-cmd_restart_plan() {
-  require_initialized
-  restart_plan=""
-  restart_latest=0
-  restart_yes=0
-  restart_refresh=0
-  restart_status=active
-  restart_old_base=""
-  restart_new_base=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --latest) restart_latest=1; shift ;;
-      --refresh-base) restart_refresh=1; shift ;;
-      --yes|-y) restart_yes=1; shift ;;
-      --*) die "unknown restart-plan option: $1" ;;
-      *)
-        [ -z "$restart_plan" ] || die "only one plan may be selected"
-        restart_plan=$1
-        shift
-        ;;
-    esac
-  done
-  [ -z "$restart_plan" ] || [ "$restart_latest" -eq 0 ] ||
-    die "a plan and --latest cannot be combined"
-  if [ "$restart_latest" -eq 1 ]; then
-    restart_plan=$(latest_plan restart-plan) || return 1
-  elif [ -z "$restart_plan" ]; then
-    choose_plan_interactively restart-plan
-    restart_plan=$CHOSEN_PLAN
-  fi
-  validate_plan_name "$restart_plan"
-  restart_plan_dir="$ROOT/.lemurs/plans/$restart_plan"
-  restart_plan_file="$restart_plan_dir/plan.md"
-  [ -d "$restart_plan_dir" ] && [ ! -L "$restart_plan_dir" ] ||
-    die "plan not found or unsafe: $restart_plan"
-  [ -f "$restart_plan_file" ] && [ ! -L "$restart_plan_file" ] ||
-    die "plan not found or unsafe: $restart_plan"
-  require_current_plan_contract "$restart_plan"
-
-  acquire_lock "$ROOT/.lemurs/.lock"
-  acquire_plan_lock "$restart_plan"
-  [ -d "$restart_plan_dir" ] && [ ! -L "$restart_plan_dir" ] ||
-    die "plan not found or unsafe: $restart_plan"
-  [ -f "$restart_plan_file" ] && [ ! -L "$restart_plan_file" ] ||
-    die "plan not found or unsafe: $restart_plan"
-  restart_source_status=$(plan_status "$restart_plan_file")
-  case "$restart_source_status" in
-    active|completed) ;;
-    *) die "restart-plan accepts active or completed plans only (found '${restart_source_status:-missing}')" ;;
-  esac
-  validate_current_plan_contract "$restart_plan_dir" "$restart_plan" ||
-    die "unsupported Lemurs contract: $restart_plan"
-  [ ! -e "$restart_plan_dir/history/origin-candidate.md" ] ||
-    die "active or completed plan contains an unpromoted follow-up origin candidate"
-  resolve_plan_lineage "$restart_plan" ||
-    die "plan has malformed or broken follow-up lineage"
-  if [ -L "$restart_plan_dir/executions" ]; then
-    die "plan execution archive path must not be a symbolic link"
-  fi
-
-  restart_source_execution=$(next_plan_execution_number "$restart_plan_dir")
-  restart_new_execution=$((restart_source_execution + 1))
-  restart_head=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || true)
-  [ -n "$restart_head" ] || restart_head=unavailable
-  restart_worktree=$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
-  if [ "$restart_refresh" -eq 1 ]; then
-    restart_worktree=$(git -C "$ROOT" status --short --untracked-files=all) || die "cannot inspect Git worktree"
-    [ -z "$restart_worktree" ] || die "--refresh-base requires a clean checkout, including untracked files"
-    restart_bases=$(delivery refresh-base "$restart_plan") || die "cannot refresh recorded delivery target"
-    restart_old_base=${restart_bases%% *}
-    restart_new_base=${restart_bases#* }
-    restart_status=draft
-    say "Previous base SHA: $restart_old_base"
-    say "Refreshed base SHA: $restart_new_base"
-    say "The refreshed plan will be a draft requiring Maurice's approval."
-  fi
-  warn "restarting sets every task to pending and archives the current execution; Git and all other external state remain unchanged"
-  if [ -n "$restart_worktree" ]; then
-    warn "the Git worktree is dirty; restart will preserve and record its current state"
-  fi
-  if [ "$restart_yes" -ne 1 ] &&
-     ! confirm "Restart plan '$restart_plan'? Execution $restart_source_execution will be archived and every task will become pending."; then
-    release_lock
-    say "Plan kept: $restart_plan"
-    return
-  fi
-
-  stage_restarted_plan "$restart_plan_dir" "$restart_plan" \
-    "$restart_source_execution" "$restart_new_execution" "$restart_source_status" \
-    "$restart_head" "$restart_worktree"
-  install_restarted_plan "$restart_plan"
-  if [ "$restart_refresh" -eq 0 ]; then
-    publish_plan_handoffs "$restart_plan" || warn "restarted plan retained; reconnect sources before publishing handoffs"
-  fi
-  release_lock
-  say "Plan restarted: $restart_plan"
-  say "Archived execution: $restart_source_execution"
-  say "New execution: $restart_new_execution"
-  say "Archive: $RESTART_ARCHIVE_RELATIVE"
 }
 
 remove_plan_directory() {
@@ -5724,15 +5291,16 @@ cmd_delete_plan() {
 
 cmd_list_plans() {
   require_initialized
-  if [ "${1:-}" = --connected ]; then
-    [ "$#" -eq 2 ] || die "usage: lemurs list-plans --connected PEER"
-    coordination plans "$2"
-    return $?
-  fi
+  list_all=0
+  list_peer=""
   list_statuses=""
   list_filtering=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --all) list_all=1; shift ;;
+      --connected)
+        [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$list_peer" ] || die "--connected requires one peer"
+        list_peer=$2; shift 2 ;;
       --status)
         [ "$#" -ge 2 ] || die "--status requires a value"
         case "$2" in
@@ -5747,6 +5315,16 @@ cmd_list_plans() {
       *) die "list-plans does not accept positional arguments: $1" ;;
     esac
   done
+
+  if [ -n "$list_peer" ]; then
+    [ "$list_filtering" -eq 0 ] || die "connected listings do not support status filters"
+    if [ "$list_all" -eq 1 ]; then
+      coordination plans "$list_peer" --all
+    else
+      coordination plans "$list_peer"
+    fi
+    return $?
+  fi
 
   if [ "$list_filtering" -eq 1 ]; then
     prepare_plan_validation_markers "$list_statuses"
@@ -5773,7 +5351,7 @@ cmd_list_plans() {
       esac
     fi
     if [ ! -f "$PLAN_VALIDATION_DIR/$list_name" ]; then
-      if [ "$list_filtering" -eq 0 ]; then
+      if [ "$list_filtering" -eq 0 ] && [ "$list_all" -eq 1 ]; then
         list_match_count=$((list_match_count + 1))
         list_unsupported_rows="${list_unsupported_rows}${list_name}
 "
@@ -5785,8 +5363,6 @@ cmd_list_plans() {
     list_time=""
     if list_created=$(frontmatter_value "$list_file" created 2>/dev/null) && valid_utc_timestamp "$list_created"; then
       list_time=$list_created
-    elif list_updated=$(frontmatter_value "$list_file" updated 2>/dev/null) && valid_utc_timestamp "$list_updated"; then
-      list_time=$list_updated
     fi
     if [ -n "$list_time" ]; then
       list_sort_group=0
@@ -5803,13 +5379,17 @@ cmd_list_plans() {
     return
   fi
   if [ "$list_match_count" -eq 0 ]; then
-    say "No plans match the selected status filters."
+    if [ "$list_filtering" -eq 1 ]; then
+      say "No plans match the selected status filters."
+    else
+      say "No supported plans found."
+    fi
     return
   fi
   if [ -n "$list_supported_rows" ]; then
     printf '%s' "$list_supported_rows" |
       LC_ALL=C sort -t "$list_separator" -k1,1n -k2,2r -k3,3 |
-      awk -F "$list_separator" '{ printf "%s [%s]\n", $3, $4 }'
+      awk -F "$list_separator" -v all="$list_all" 'all || NR <= 10 { printf "%s [%s]\n", $3, $4 }'
   fi
   if [ -n "$list_unsupported_rows" ]; then
     printf '%s' "$list_unsupported_rows" | sed '/^$/d' | LC_ALL=C sort |
@@ -5850,24 +5430,6 @@ Execution and other planning sessions must be idle; finish legacy migration firs
   fi
 }
 
-cmd_migrate_worktrees() {
-  case "${1:-}" in
-    --help|-h) say "Usage: lemurs migrate-worktrees [--yes]
-Preview retained legacy worktree moves and blockers. --yes applies while execution and planning are idle."; return ;;
-    --yes) [ "$#" -eq 1 ] || die "usage: lemurs migrate-worktrees [--yes]" ;;
-    '') [ "$#" -eq 0 ] || die "usage: lemurs migrate-worktrees [--yes]" ;;
-    *) die "usage: lemurs migrate-worktrees [--yes]" ;;
-  esac
-  require_initialized
-  if [ "$#" -eq 0 ]; then
-    delivery migrate-worktrees storage
-  else
-    acquire_lock "$ROOT/.lemurs/.lock"
-    lock_repository_knowledge || die "cannot lock planning for migration"
-    delivery migrate-worktrees storage "$$"
-  fi
-}
-
 cmd_init() {
   init_mort_agent=""
   init_maurice_agent=""
@@ -5885,54 +5447,6 @@ cmd_init() {
     case "$1" in
       --agent|--agent=*) removed_agent_option ;;
       --mort-mode|--mort-mode=*) die "--mort-mode was removed; use lemurs mort PLAN --interactive" ;;
-      --mort-model)
-        [ "$#" -ge 2 ] || die "--mort-model requires a value"
-        validate_setting mort_model "$2"
-        init_model=$2
-        shift 2
-        ;;
-      --mort-reasoning-effort)
-        [ "$#" -ge 2 ] || die "--mort-reasoning-effort requires a value"
-        validate_setting mort_reasoning_effort "$2"
-        init_reasoning_effort=$2
-        shift 2
-        ;;
-      --maurice-model)
-        [ "$#" -ge 2 ] || die "--maurice-model requires a value"
-        validate_setting maurice_model "$2"
-        init_maurice_model=$2
-        shift 2
-        ;;
-      --maurice-reasoning-effort)
-        [ "$#" -ge 2 ] || die "--maurice-reasoning-effort requires a value"
-        validate_setting maurice_reasoning_effort "$2"
-        init_maurice_reasoning_effort=$2
-        shift 2
-        ;;
-      --julien-model)
-        [ "$#" -ge 2 ] || die "--julien-model requires a value"
-        validate_setting julien_model "$2"
-        init_julien_model=$2
-        shift 2
-        ;;
-      --clover-model)
-        [ "$#" -ge 2 ] || die "--clover-model requires a value"
-        validate_setting clover_model "$2"
-        init_clover_model=$2
-        shift 2
-        ;;
-      --julien-reasoning-effort)
-        [ "$#" -ge 2 ] || die "--julien-reasoning-effort requires a value"
-        validate_setting julien_reasoning_effort "$2"
-        init_julien_reasoning_effort=$2
-        shift 2
-        ;;
-      --clover-reasoning-effort)
-        [ "$#" -ge 2 ] || die "--clover-reasoning-effort requires a value"
-        validate_setting clover_reasoning_effort "$2"
-        init_clover_reasoning_effort=$2
-        shift 2
-        ;;
       *) die "unknown init option: $1" ;;
     esac
   done
@@ -6830,13 +6344,13 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   MEETING_SOURCE_SUCCESS=1
   release_lock
   if [ -f "$ROOT/.lemurs/.lock/pid" ] && kill -0 "$(cat "$ROOT/.lemurs/.lock/pid")" 2>/dev/null; then
-    say "Plan approved; another execution is active. Run later: lemurs mort $maurice_plan --autonomous"
+    say "Plan approved; another execution is active. Run later: lemurs mort $maurice_plan"
     return 0
   fi
   if [ -t 0 ] && [ -t 1 ]; then
-    say "Proposed command: lemurs mort $maurice_plan --autonomous"
+    say "Proposed command: lemurs mort $maurice_plan"
     if confirm "Start Mort now to execute the approved plan autonomously?"; then
-      "$SCRIPT_DIR/lemurs" mort "$maurice_plan" --autonomous
+      "$SCRIPT_DIR/lemurs" mort "$maurice_plan"
       return "$?"
     fi
   fi
@@ -7628,7 +7142,7 @@ fix_delivery() {
     fi
   fi
   local DELIVERY_ACTION="" PR_INTERACTIVE=0
-  cmd_mort "$child" --autonomous
+  cmd_mort "$child"
 }
 
 publish_delivery_lessons() {
@@ -7818,7 +7332,7 @@ revalidate_delivery_guidance() {
           run_lifecycle "Guidance findings retained: $findings; extending the unpublished correction through reviewed replanning."
           mort_retry_count=$(delivery tdd-budget "$mort_plan" goal get "$mort_max_retries") || return 1
           mort_follow_replan "$findings" 'Reassess the retained Julien and Clover findings against current instructions; preserve completed tasks and scope.' || return 1
-          cmd_mort "$mort_plan" --autonomous || return "$?"
+          cmd_mort "$mort_plan" || return "$?"
         else
           run_lifecycle "Guidance findings retained: .lemurs/plans/$(delivery field "$mort_plan" guidance_revalidation round)/feedback.json; resuming reviewed corrections."
           mort_plan=$parent
@@ -7876,7 +7390,7 @@ finish_delivery() {
       local parent_plan
       parent_plan=$(delivery parent "$mort_plan") || return 1
       local DELIVERY_ACTION=""
-      cmd_mort "$parent_plan" --autonomous
+      cmd_mort "$parent_plan"
       return "$?"
     fi
     return 0
@@ -8106,7 +7620,7 @@ cmd_pr() {
   fi
   validate_plan_name "$pr_plan"
   require_current_plan_contract "$pr_plan"
-  if [ -z "$DELIVERY_ACTION" ]; then delivery status "$pr_plan"; else cmd_mort "$pr_plan" --autonomous; fi
+  if [ -z "$DELIVERY_ACTION" ]; then delivery status "$pr_plan"; else cmd_mort "$pr_plan"; fi
 }
 
 charge_mort_retry() {
@@ -9068,24 +8582,14 @@ cmd_mort_impl() {
   mort_model=""
   mort_reasoning_effort=""
   mort_latest=0
-  mort_wait=1
-  mort_verbose=0
   mort_one_task=0
   mort_commit=1
   mort_max_retries=$MAX_RETRIES_DEFAULT
-  local requested_speed=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --fast|--no-fast)
-        [ -z "$requested_speed" ] || [ "$requested_speed" = "$1" ] || die "--fast and --no-fast cannot be combined"
-        requested_speed=$1
-        case "$1" in --fast) MORT_SPEED=fast ;; --no-fast) MORT_SPEED=standard ;; esac
-        shift
-        ;;
-      --verbose) mort_verbose=1; shift ;;
+      --fast) MORT_SPEED=fast; shift ;;
       --latest) mort_latest=1; shift ;;
       --one-task) mort_one_task=1; shift ;;
-      --no-wait) mort_wait=0; shift ;;
       --agent|--agent=*) removed_agent_option ;;
       --model|--model=*)
         die "--model was removed; use 'lemurs config set mort-model MODEL'"
@@ -9099,7 +8603,6 @@ cmd_mort_impl() {
         mort_max_retries=$2
         shift 2
         ;;
-      --autonomous) mort_mode=autonomous; shift ;;
       --interactive) mort_mode=interactive; shift ;;
       --*) die "unknown Mort option: $1" ;;
       *)
@@ -9154,14 +8657,6 @@ cmd_mort_impl() {
   validate_setting clover_reasoning_effort "$mort_clover_effort"
   validate_setting maurice_model "$mort_maurice_model"
   validate_setting maurice_reasoning_effort "$mort_maurice_effort"
-  if [ "$mort_verbose" -eq 1 ] && [ "$mort_mode" != autonomous ]; then
-    die "--verbose is only supported for autonomous Mort execution"
-  fi
-  if [ "$mort_mode" = autonomous ]; then
-    RUN_DIRECT_VERBOSE=$mort_verbose
-  else
-    RUN_DIRECT_VERBOSE=0
-  fi
   if [ "$mort_model" = default ]; then
     mort_model_display="provider default"
   else
@@ -9897,208 +9392,6 @@ write_followup_origin_candidate() {
 }
 
 
-help_retro() {
-  cat <<'EOF'
-Usage: lemurs retro [PLAN...]
-       lemurs retro --list
-       lemurs retro --resume ID
-
-Discuss selected current draft, active, or completed plans with Mort, Julien,
-Clover, and Maurice. Without names, choose multiple plans by number. Blocked work is
-included. Each participant uses its own configured provider, model, and reasoning effort.
-Ordinary messages address Maurice; @mort, @julien, @clover, @maurice, and @all
-select participants. Opening and @all order: Mort, Julien, Clover, Maurice.
-/retry continues an unfinished turn. /finish previews a report
-and asks for approval. /quit, EOF, or interruption retains a resumable draft.
-Approved commitments carry forward repository-wide; no plans are executed.
-Requires Python 3. Existing `lemurs maurice PLAN --retro` is unchanged.
-EOF
-}
-
-team_retro() {
-  python3 "$(lemurs_lib_dir)/retro.py" "$ROOT" "$@"
-}
-
-cleanup_team_retro() {
-  [ -z "${TEAM_RETRO_TEMP:-}" ] || rm -rf "$TEAM_RETRO_TEMP"
-  TEAM_RETRO_TEMP=""
-}
-
-format_retro_preview() {
-  local line prefix status style
-  while IFS= read -r line; do
-    case "$line" in
-      '### '*-A[0-9]*' [done]'|'### '*-A[0-9]*' [open]'|'### '*-A[0-9]*' [dropped]')
-        prefix=${line% [*}
-        status=${line#"$prefix "}
-        style=33
-        [ "$status" != '[done]' ] || style=32
-        terminal_text "$STDOUT_COLOR" 1 "$prefix"
-        printf ' '
-        terminal_text "$STDOUT_COLOR" "$style" "$status"
-        ;;
-      '# '*|'## '*|'### '*) terminal_text "$STDOUT_COLOR" 1 "$line" ;;
-      *) printf '%s' "$line" ;;
-    esac
-    printf '\n'
-  done <<<"$1"
-}
-
-team_retro_turns() {
-  local participant agent model effort result context
-  while :; do
-    participant=$(team_retro next "$retro_id") || return 1
-    [ -n "$participant" ] || return 0
-    role_definition "$participant"
-    resolve_setting "${ROLE_PROFILE}_agent" ""
-    agent=$RESOLVED_VALUE
-    require_role_agent "${ROLE_PROFILE}_agent" "$agent"
-    resolve_setting "${ROLE_PROFILE}_model" ""
-    model=$RESOLVED_VALUE
-    resolve_setting "${ROLE_PROFILE}_reasoning_effort" ""
-    effort=$RESOLVED_VALUE
-    resolve_autonomous_role_runtime "$agent" "$model" "$effort"
-    PROMPT=""
-    append_file_to_prompt 'Lemurs shared engineering principles' "$(instruction_dir)/principles.md"
-    append_file_to_prompt 'Lemurs team retrospective instructions' "$(instruction_dir)/team-retro.md"
-    append_repository_instructions "$agent"
-    append_private_repository_instructions
-    append_repository_knowledge julien
-    context=$(team_retro context "$retro_id") || return 1
-    PROMPT="$PROMPT
-
---- Team retrospective participant: $participant ---
-$context"
-    say ""
-    format_lifecycle "${participant}: ($agent; model: $ROLE_MODEL_DISPLAY; reasoning effort: $ROLE_EFFORT_DISPLAY)"
-    SESSION_FINAL_RESPONSE=""
-    SESSION_DECODED_FINAL=0
-    # All participants use the existing read-only Julien integrity contract.
-    run_autonomous_role_agent "$participant" "$ROOT/.lemurs/plans" "$agent" \
-      "$TEAM_RETRO_TEMP/output" "$model" "$ROLE_LAUNCH_EFFORT" </dev/null
-    result=$?
-    if [ -n "$REVIEWER_INTEGRITY_DIAGNOSTIC" ]; then
-      die "$participant: $REVIEWER_INTEGRITY_DIAGNOSTIC Draft retained: $retro_id"
-    fi
-    case "$SESSION_STATUS" in success|0) ;; *) result=1 ;; esac
-    if [ "$result" -ne 0 ] || [ "$SESSION_DECODED_FINAL" -ne 1 ] || [ -z "$SESSION_FINAL_RESPONSE" ]; then
-      warn "$participant failed; completed replies retained. Use /retry or --resume $retro_id."
-      return 1
-    fi
-    if ! printf '%s\n' "$SESSION_FINAL_RESPONSE" | team_retro reply "$retro_id" "$participant"; then
-      warn "$participant returned an invalid report; use /retry."
-      return 1
-    fi
-  done
-}
-
-cmd_retro() {
-  require_initialized
-  command -v python3 >/dev/null 2>&1 || die "team retrospectives require Python 3"
-  local retro_id="" retro_plan retro_line retro_preview retro_choice retro_item
-  local TEAM_RETRO_ACTIVE=1
-  reset_run_totals
-  local -a retro_plans retro_choices retro_numbers
-  retro_plans=()
-  case "${1:-}" in
-    --list) [ "$#" -eq 1 ] || die "--list takes no plans"; team_retro list; return ;;
-    --resume)
-      [ "$#" -eq 2 ] || die "--resume requires one meeting ID"
-      retro_id=$2
-      retro_line=$(team_retro plans "$retro_id") || return 1
-      while IFS= read -r retro_plan; do retro_plans+=("$retro_plan"); done <<<"$retro_line"
-      ;;
-    *)
-      if [ "$#" -eq 0 ]; then
-        retro_choices=()
-        terminal_text "$STDOUT_COLOR" 1 'Choose current plans (space-separated numbers; blocked tasks included):'
-        say ""
-        for retro_plan in "$ROOT/.lemurs/plans/"*; do
-          [ -f "$retro_plan/plan.md" ] || continue
-          retro_plan=${retro_plan##*/}
-          (validate_current_plan_contract "$ROOT/.lemurs/plans/$retro_plan" "$retro_plan") >/dev/null 2>&1 || continue
-          retro_choices+=("$retro_plan")
-          say "${#retro_choices[@]}) $retro_plan ($(plan_status "$ROOT/.lemurs/plans/$retro_plan/plan.md"))"
-        done
-        [ "${#retro_choices[@]}" -gt 0 ] || die "no current plans found"
-        IFS= read -r retro_line || return 0
-        read -r -a retro_numbers <<<"$retro_line"
-        for retro_choice in "${retro_numbers[@]}"; do
-          case "$retro_choice" in ''|*[!0-9]*) die "invalid plan choice" ;; esac
-          [ "${#retro_choice}" -le 6 ] || die "invalid plan choice"
-          retro_item=$((10#$retro_choice))
-          [ "$retro_item" -ge 1 ] && [ "$retro_item" -le "${#retro_choices[@]}" ] || die "invalid plan choice"
-          retro_plans+=("${retro_choices[$((retro_item - 1))]}")
-        done
-      else
-        retro_plans=("$@")
-      fi
-      ;;
-  esac
-  [ "${#retro_plans[@]}" -gt 0 ] || die "select at least one plan"
-  for retro_plan in "${retro_plans[@]}"; do validate_plan_name "$retro_plan"; done
-  retro_line=$(printf '%s\n' "${retro_plans[@]}" | LC_ALL=C sort -u)
-  [ "$(printf '%s\n' "$retro_line" | wc -l | tr -d ' ')" -eq "${#retro_plans[@]}" ] || die "select unique plans"
-  for retro_plan in "${retro_plans[@]}"; do
-    require_current_plan_contract "$retro_plan"
-  done
-  acquire_lock "$ROOT/.lemurs/.lock"
-  while IFS= read -r retro_plan; do acquire_plan_lock "$retro_plan"; done <<<"$retro_line"
-  for retro_plan in "${retro_plans[@]}"; do
-    require_current_plan_contract "$retro_plan"
-  done
-  # Validate every configured participant before creating state or launching any provider.
-  for retro_plan in mort julien clover maurice; do
-    resolve_setting "${retro_plan}_agent" ""
-    require_role_agent "${retro_plan}_agent" "$RESOLVED_VALUE"
-    resolve_setting "${retro_plan}_model" ""
-    validate_setting "${retro_plan}_model" "$RESOLVED_VALUE"
-    resolve_setting "${retro_plan}_reasoning_effort" ""
-    validate_setting "${retro_plan}_reasoning_effort" "$RESOLVED_VALUE"
-  done
-  TEAM_RETRO_TEMP=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-team-retro.XXXXXX") || die "cannot create session captures"
-  if [ -z "$retro_id" ]; then
-    retro_id=$(team_retro create "${retro_plans[@]}") || return 1
-  else
-    team_retro resume "$retro_id" || return 1
-  fi
-  terminal_text "$STDOUT_COLOR" 1 "Team retrospective: $retro_id"
-  say ""
-  say 'Use @mort, @julien, @clover, @maurice, @all; /finish, /retry, /quit.'
-  team_retro_turns || true
-  while :; do
-    retro_preview=$(team_retro proposal "$retro_id") || return 1
-    if [ -n "$retro_preview" ]; then
-      format_retro_preview "$retro_preview"
-      terminal_text "$STDOUT_COLOR" 33 'Approve this report and its commitments? [y/N] '
-      IFS= read -r retro_line || break
-      case "$retro_line" in
-        y|Y|yes|YES)
-          if team_retro approve "$retro_id"; then
-            terminal_text "$STDOUT_COLOR" 32 "Approved report:"
-            say " .lemurs/retrospectives/$retro_id/report.md"
-            return 0
-          fi
-          ;;
-        /quit) break ;;
-        *) team_retro reject "$retro_id" || return 1 ;;
-      esac
-    fi
-    terminal_text "$STDOUT_COLOR" 1 'retro> '
-    IFS= read -r retro_line || break
-    case "$retro_line" in
-      /quit) break ;;
-      /retry) team_retro_turns || true ;;
-      /finish) team_retro finish "$retro_id" && { team_retro_turns || true; } ;;
-      '') ;;
-      /*) warn "unknown command: $retro_line" ;;
-      *) printf '%s\n' "$retro_line" | team_retro enqueue "$retro_id" && { team_retro_turns || true; } ;;
-    esac
-  done
-  terminal_text "$STDOUT_COLOR" 33 "Draft retained;"
-  say " resume with: lemurs retro --resume $retro_id"
-}
-
 main() {
   command_name=${1:-}
   if [ "$command_name" = config ] && [ "${2:-}" = connect ]; then
@@ -10107,7 +9400,7 @@ main() {
     esac
   fi
   case "$command_name" in
-    init|config|retro|maurice|mort|pr|follow|list-plans|restart-plan|delete-plan|messages|validate-plan)
+    init|config|maurice|mort|pr|follow|list-plans|delete-plan|messages|validate-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -10120,18 +9413,15 @@ main() {
     --version|-V) say "lemurs $LEMURS_VERSION" ;;
     --help|-h|help|"") usage ;;
     cleanup-worktrees) shift; cmd_cleanup_worktrees "$@" ;;
-    migrate-worktrees) shift; cmd_migrate_worktrees "$@" ;;
     validate-plan) shift; cmd_validate_plan "$@" ;;
     init) shift; cmd_init "$@" ;;
     config) shift; cmd_config "$@" ;;
     messages) shift; cmd_messages "$@" ;;
-    retro) shift; cmd_retro "$@" ;;
     maurice) shift; cmd_maurice "$@" ;;
     mort) shift; cmd_mort "$@" ;;
     pr) shift; cmd_pr "$@" ;;
     follow) shift; require_initialized; cmd_follow "$@" ;;
     list-plans) shift; cmd_list_plans "$@" ;;
-    restart-plan) shift; cmd_restart_plan "$@" ;;
     delete-plan) shift; cmd_delete_plan "$@" ;;
     *) die "unknown command: $command_name" ;;
   esac

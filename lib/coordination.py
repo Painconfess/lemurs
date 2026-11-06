@@ -527,7 +527,7 @@ def outcome(text):
 @lru_cache(maxsize=None)  # One validation per source per short-lived coordinator invocation.
 def supported(root, name):
     binary = os.environ["LEMURS_COORD_BIN"]
-    result = subprocess.run(["bash", binary, "list-plans", "--status", "active", "--status", "completed"], cwd=str(root), capture_output=True, text=True)
+    result = subprocess.run(["bash", binary, "list-plans", "--all", "--status", "active", "--status", "completed"], cwd=str(root), capture_output=True, text=True)
     require(result.returncode == 0 and any(line in (f"{name} [active]", f"{name} [completed]") for line in result.stdout.splitlines()), f"source plan is missing, unapproved, or invalid: {root}/{name}")
 
 
@@ -782,9 +782,9 @@ def main():
             safe(root, f".lemurs/connections/{rest[0]}.json").unlink()
         print(f"Disconnected {rest[0]}; reciprocal delivery is disabled")
     elif action == "plans":
-        require(len(rest) == 1, "usage: lemurs list-plans --connected PEER")
+        require(len(rest) == 1 or (len(rest) == 2 and rest[1] == "--all"), "usage: lemurs list-plans --connected PEER [--all]")
         other = peer(root, rest[0])
-        result = subprocess.run(["bash", os.environ["LEMURS_COORD_BIN"], "list-plans"], cwd=str(other))
+        result = subprocess.run(["bash", os.environ["LEMURS_COORD_BIN"], "list-plans", *rest[1:]], cwd=str(other))
         raise SystemExit(result.returncode)
     elif action in ("send", "reply"):
         options = argparse.ArgumentParser()

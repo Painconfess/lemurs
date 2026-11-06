@@ -38,13 +38,12 @@ for schema in (2, 3, 4, 999):
     for args in [('validate-plan', 'current'), ('maurice', 'current'),
                  ('maurice', 'current', '--retro'), ('maurice', 'current', '--follow-up'),
                  ('mort', 'current'), ('mort', 'current', '--interactive'),
-                 ('pr', 'current'), ('pr', 'current', '--fix'), ('pr', 'current', '--handoff'),
-                 ('restart-plan', 'current', '--yes'), ('retro', 'current')]:
+                 ('pr', 'current'), ('pr', 'current', '--fix'), ('pr', 'current', '--handoff')]:
         output = run(*args, reject=True)
         assert 'only lemurs: 5 is supported' in output, (args, output)
-    assert 'current [unsupported]' in run('list-plans')
+    assert 'current [unsupported]' in run('list-plans', '--all')
     assert 'current' not in run('list-plans', '--status', 'active')
-    for command in ('mort', 'maurice', 'pr', 'restart-plan'):
+    for command in ('mort', 'maurice', 'pr'):
         run(command, '--latest', reject=True)
     (plan / 'plan.md').write_text(original)
     (plan / 'revision.md').write_text(original.replace('lemurs: 5', f'lemurs: {schema}').replace('status: active', 'status: draft'))
@@ -57,16 +56,16 @@ for schema in (2, 3, 4, 999):
     (parent / 'plan.md').write_text(original.replace('name: current', 'name: parent').replace('status: active', 'status: completed').replace('lemurs: 5', f'lemurs: {schema}'))
     origin = plan / 'history/origin.md'
     origin.write_text('---\nlemurs: 1\nroot_plan: parent\nparent_plan: parent\ngeneration: 1\nsource_retrospective: none\ncreated: 2026-07-17T10:00:00Z\n---\n')
-    for args in [('validate-plan', 'current'), ('maurice', 'current'), ('mort', 'current'), ('pr', 'current'), ('restart-plan', 'current', '--yes')]:
+    for args in [('validate-plan', 'current'), ('maurice', 'current'), ('mort', 'current'), ('pr', 'current')]:
         run(*args, reject=True)
     origin.unlink()
     link = plan / 'delivery-link.json'
     link.write_text(json.dumps({'format': 1, 'parent': 'parent'}))
     for args in [('validate-plan', 'current'), ('mort', 'current'), ('maurice', 'current'),
-                 ('pr', 'current'), ('retro', 'current')]:
+                 ('pr', 'current')]:
         output = run(*args, reject=True)
         assert 'only lemurs: 5 is supported' in output, (args, output)
-    assert 'current [unsupported]' in run('list-plans')
+    assert 'current [unsupported]' in run('list-plans', '--all')
     run('mort', '--latest', reject=True)
     link.unlink()
     (parent / 'plan.md').unlink()

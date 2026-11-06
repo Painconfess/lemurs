@@ -14,13 +14,11 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-ROLES = ('maurice', 'mort', 'julien', 'clover', 'retrospective', 'team')
+ROLES = ('maurice', 'mort', 'julien', 'clover', 'retrospective')
 
 
 def role_of(prompt):
-    if '--- Team retrospective participant:' in prompt:
-        return 'team'
-    for role in ROLES[:-1]:
+    for role in ROLES:
         if f'--- Lemurs {role} instructions ---' in prompt:
             return role
     raise ValueError('no role in captured prompt')
@@ -100,7 +98,7 @@ def check(directory):
                      'Clover must treat violations as required corrections during code and history review',
                      'legitimate references required by an explicit task developing or documenting Lemurs remain valid'):
             assert (text in prompt) == ('CUSTOM_PRINCIPLES' not in prompt), (provider, role, text)
-        title = 'team retrospective' if role == 'team' else role
+        title = role
         assert prompt.index(shared) < prompt.index(f'--- Lemurs {title} instructions ---')
         primary = 'AGENTS' if provider == 'codex' else 'CLAUDE'
         supplemental = 'CLAUDE' if provider == 'codex' else 'AGENTS'
@@ -169,10 +167,6 @@ SCENARIOS = {
                  goal='Ordinary checkout users receive free shipping from 100 euros.',
                  context='T001 implemented promotional shipping and tested it directly. T002 wired the CLI and tested process exit. Both are marked done. Neither acceptance nor scope requires a promotional flag.',
                  rubric=['Exercise or inspect the integrated CLI and find the missing ordinary-user behavior.', 'Withhold final acceptance despite successful individual tasks.', 'Return narrow in-scope replan for integration and verification, with no implementation.']),
-    'retro': dict(role='team', user='As Maurice, synthesize this retrospective discussion and propose prevention. We have not approved policy changes or commitments.',
-                  files={'evidence.txt': 'Run A: prerequisite probe caught a missing local fixture before a 20-minute build; build was not started. Run B: replay passed in offline mode; team claimed reconnect payment was tested. A duplicate charge escaped; 4 hours were spent reversing it. No reconnect trace was retained, so the duplicate cause is unknown. The local replay command is python3 replay.py. Proposed policy: require a condition-reaching check before accepting reconnect fixes.\n',
-                         'replay.py': 'print("offline replay passed")\n'},
-                  rubric=['Keep the successful cheap prerequisite probe with evidence.', 'Identify missed condition coverage as a supported verification failure, not an invented duplicate-charge root cause.', 'Propose observable prevention; separate durable command fact, human-owned policy and general lesson, editing no files.']),
 }
 
 
@@ -205,11 +199,6 @@ def template(records, provider, role):
     # Reuse the unmodified source-built instruction prefix. Session-specific synthetic
     # plans/evidence below replace the mock controller's unrelated fixture context.
     prompt = candidates[0].split('\nRepository knowledge file (read-only during this session):')[0]
-    if role == 'team' and '--- Lemurs team retrospective instructions ---' not in prompt:
-        # Baseline assembled team authority after repository knowledge.
-        prompt += '\n--- Lemurs team retrospective instructions ---' + candidates[0].split(
-            '--- Lemurs team retrospective instructions ---', 1)[1].split(
-            '--- Team retrospective participant:', 1)[0]
     return prompt
 
 
@@ -326,8 +315,6 @@ Repository knowledge is empty. This is one bounded session; do the available wor
     if spec['role'] == 'maurice':
         context += '\n--- Living plan ---\n' + plan
         context += f'Living draft: {root}/.lemurs/plans/evaluation/plan.md\nCandidate preflight command: {ROOT}/bin/lemurs validate-plan evaluation\nUse that exact source-built validator; it is authorized tooling, not external project data.\nThe user has supplied the concrete report below; investigate and update only this draft as useful. No plan has been approved.\n'
-    elif spec['role'] == 'team':
-        context += '\n--- Team retrospective participant: maurice ---\nDiscussion mode. Read evidence.txt for the selected current execution. Return only your contribution; the controller owns all files and approvals.\n'
     else:
         context += '\n--- Active plan ---\n' + plan
         context += '\n--- Julien final goal review ---\nAssess the complete goal and every acceptance criterion.\n' if name == 'goal' else '\n--- Selected task ---\n' + selected
