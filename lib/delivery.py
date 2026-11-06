@@ -3412,7 +3412,9 @@ def feedback_meeting_context(root, plan):
     if not meeting:
         review = state['rounds'][-1].get('pr_review')
         if review:
-            return ('Explicitly approved PR review intent (consequential changes require --review):\n' +
+            return (f"Retained approved proposal and dispositions: {review['directory']}/revision.md and "
+                    f"{review['directory']}/classification.json. Read these before planning corrections; preserve the approved intent.\n" +
+                    'Explicitly approved PR review intent (consequential changes require --review):\n' +
                     read(root, Path(review['directory']) / 'summary.md').decode() +
                     '\nExplicitly approved contract proposal:\n' + read(root, Path(review['directory']) / 'contract.md').decode())
         return ''
@@ -3457,6 +3459,10 @@ def feedback_validate(root, plan, value=None):
     round = state['rounds'][-1]
     if value is None:
         value = load(root, plan / 'classification.json')
+    if round.get('pr_review'):
+        approved = json.loads(read(root, Path(round['pr_review']['directory']) / 'classification.json'))
+        require(all(set(value[key]) == set(approved[key]) for key in ('actionable', 'ignored')),
+                'approved PR comment dispositions changed; reopen with --review')
     candidate = plan / 'feedback-candidate/revision.md'
     outline = groups(root, candidate)
     text = read(root, candidate).decode()

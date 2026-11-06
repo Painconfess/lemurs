@@ -167,6 +167,9 @@ Implement feature.
     assert len(json.loads((child / 'feedback.json').read_text())) == 1
     assert d.classification(root, child, child / 'feedback-candidate/classification.json') == 'proposed'
     d.feedback_validate(root, child)
+    changed = json.loads((child / 'feedback-candidate/classification.json').read_text())
+    changed['ignored'], changed['actionable'] = changed['actionable'], []
+    rejected(lambda: d.feedback_validate(root, child, changed), 'dispositions changed')
     assert d.pr_review(root, plan, 'consume') == ''  # consume once
 
     reset(); directory = meeting(edits=lambda c: (c / 'contract.md').write_text(contract.replace('[done]', '[pending]')))
