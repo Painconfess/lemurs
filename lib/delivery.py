@@ -261,7 +261,7 @@ def worktree_path(root, path, plan=None, create=False, missing=False):
     legacy = root / LEGACY
     if path.is_relative_to(legacy):
         relative = str(safe(root, path).relative_to(legacy))
-        require(relative in storage['migrations'], 'legacy worktrees require: lemurs migrate-worktrees --yes')
+        require(relative in storage['migrations'], 'legacy worktrees require migration using an earlier supporting Lemurs release')
         path = base / relative
     else:
         relative = str(path.relative_to(base)) if path.is_relative_to(base) else ''
@@ -289,77 +289,7 @@ def worktrees_ready(root):
     storage = worktree_storage(root)
     require(not storage.get('pending') and not (legacy.exists() and any(legacy.iterdir())) and
             not any(Path(p).is_relative_to(legacy) for p in worktree_registrations(root)),
-            'legacy worktrees or incomplete migration; run: lemurs migrate-worktrees --yes')
-
-
-def migrate_worktrees(root, apply=False, owner=None):
-    if apply:
-        for lock in ('.lemurs/.lock/pid', '.lemurs/.knowledge.lock/pid'):
-            require(read(root, lock).decode().strip() == owner, 'migration requires execution and planning locks')
-        for lock in safe(root, '.lemurs/.locks/plans').iterdir() if safe(root, '.lemurs/.locks/plans').exists() else []:
-            pid = read(root, lock / 'pid').decode().strip()
-            require(pid.isdigit(), 'invalid plan lock owner')
-            try:
-                os.kill(int(pid), 0)
-            except ProcessLookupError:
-                continue
-            except PermissionError:
-                pass
-            raise Invalid('another plan session is active; migration requires idle planning')
-    storage = worktree_storage(root)
-    base, legacy = Path(storage['path']), safe(root, LEGACY)
-    registrations = worktree_registrations(root)
-    sources = {Path(p) for p in registrations if Path(p).is_relative_to(legacy)}
-    if legacy.exists():
-        for plan in legacy.iterdir():
-            safe(root, plan)
-            require(plan.is_dir(), f'unregistered legacy entry: {plan}')
-            sources.update(plan.iterdir())
-    moves, blockers = [], []
-    for source in sorted(sources):
-        destination = base / source.relative_to(legacy)
-        print(f'{source} -> {destination}')
-        try:
-            safe(root, source)
-            relative = str(source.relative_to(legacy))
-            worktree_path(root, destination, create=True)
-            metadata = worktree_owner(root, source)
-            require(relative not in storage['migrations'] or storage['migrations'][relative] == metadata,
-                    'migration ownership changed')
-            record = registrations[str(source)]
-            require('locked' not in record and 'prunable' not in record, f'locked or stale worktree: {source}')
-            require(not any(line.startswith(b'160000 ') for line in run(source, 'git', 'ls-files', '--stage').splitlines()) and
-                    not (Path(metadata) / 'modules').exists(), f'submodule worktree cannot move: {source}')
-            moves.append((source, destination, metadata))
-        except (Invalid, OSError) as error:
-            blockers.append(str(error))
-    for relative in storage['migrations']:
-        if legacy / relative not in sources:
-            try:
-                worktree_path(root, base / relative, missing=relative not in storage.get('pending', []))
-            except (Invalid, OSError) as error:
-                blockers.append(str(error))
-    for blocker in blockers:
-        print(f'BLOCKED: {blocker}')
-    require(not blockers, 'migration blocked; no worktrees moved')
-    if not apply:
-        print('Preview only; apply with: lemurs migrate-worktrees --yes')
-        return
-    storage['migrations'].update({str(src.relative_to(legacy)): metadata for src, _, metadata in moves})
-    storage['pending'] = sorted(set(storage.get('pending', [])) |
-                                {str(src.relative_to(legacy)) for src, _, _ in moves})
-    save(root, STORAGE, storage)
-    for source, destination, _ in moves:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        git(root, 'worktree', 'move', str(source), str(destination))
-        worktree_path(root, destination)
-    if legacy.exists():
-        for directory in legacy.iterdir():
-            directory.rmdir()
-        legacy.rmdir()
-    storage['pending'] = []
-    save(root, STORAGE, storage)
-    print('Worktree migration complete.')
+            'legacy worktrees or incomplete migration; finish migration using an earlier supporting Lemurs release')
 
 
 def cleanup_idle(root, owner, selected=None):
@@ -1554,7 +1484,7 @@ def latest_base(root, state):
 
 
 def refresh_base(root, plan):
-    require(not safe(root, plan / 'delivery-link.json').exists(), 'restart a PR feedback plan through its parent delivery')
+    require(not safe(root, plan / 'delivery-link.json').exists(), 'refresh a PR feedback base through its parent delivery')
     state = target(root, plan, '')
     require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'recorded target remote differs from origin')
     info = json.loads(run(root, 'gh', 'repo', 'view', '--json', 'nameWithOwner,viewerPermission'))
@@ -3889,8 +3819,6 @@ def main():
         preflight = command == 'delete-worktrees-preflight'
         cleanup_worktrees(root, name, bool(owners) and not preflight, owners[0] if owners else None,
                           True, force == '1', preflight)
-    elif command == 'migrate-worktrees':
-        migrate_worktrees(root, bool(args), args[0] if args else None)
     elif command == 'revision-route':
         print(revision_route(root, plan))
     elif command == 'revision-lock-target':
@@ -3943,27 +3871,6 @@ def main():
         owner = item.get('owner', args[0])
         print(f"- TDD recovery owner: `{owner}`; remaining: {tdd_remaining(retained, owner)}")
         print('- TDD evidence: ' + canonical(item))
-    elif command == "refresh-base":
-        print(' '.join(refresh_base(root, plan)))
-    elif command == "tdd-restart":
-        destination, archive = map(Path, args[:2])
-        start = args[2] if len(args) == 3 else None
-        require(not safe(root, archive / 'delivery-link.json').exists(), 'restart a PR feedback plan through its parent delivery')
-        state = load(root, archive / 'delivery.json')
-        stem = f"lemurs/{plan.name}-{uuid.uuid4().hex[:12]}"
-        fresh = {key: state[key] for key in ('format', 'checkout', 'repository', 'remote', 'base', 'start', 'author')}
-        fresh.update(stage='implementation', branches={role: stem + '-' + role for role in ('work', 'draft', 'colleague')},
-                     groups=groups(root, destination / 'plan.md'), prs={}, commits=[], feedback={}, rounds=[], pending=None, accepted=None)
-        if start is not None:
-            fresh.update(start=start, stage='planning', groups=[])
-        if start is None and safe(root, archive / 'history/planning-guidance.json').exists():
-            approved = load(root, archive / 'history/planning-guidance.json')
-            data = read(root, approved['path'], limit=None)
-            require(digest(data) == approved['hash'], 'approved instructions snapshot modified')
-            atomic(root, destination / 'history' / Path(approved['path']).name, data, immutable=True, limit=None)
-            save(root, destination / 'history/planning-guidance.json', approved)
-        save(root, destination / 'delivery.json', fresh)
-        atomic(root, destination / 'history/target.json', (canonical(fresh) + '\n').encode(), immutable=True)
     elif command == "tdd-owner":
         state = tdd_state(root, plan)
         item = tdd_tasks(root, plan / 'plan.md')[args[0]]
