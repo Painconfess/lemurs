@@ -385,6 +385,22 @@ if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT
     --subject 'Scoped review finding' --body-file "$MOCK_MESSAGE_BODY") || exit 96
 fi
 
+if [[ "$prompt" == *"--- Base compatibility check selection ---"* ]]; then
+  candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Edit only: //p')
+  python3 - "$candidate" <<'PYBASE'
+import json, os, pathlib, sys
+pathlib.Path(sys.argv[1]).write_text(json.dumps({'commands': [os.environ.get('MOCK_BASE_CHECK', 'git cat-file -e HEAD:base.txt && git cat-file -e HEAD:feature.txt')], 'rationale': 'Check the feature with the advanced base.', 'no_tests': ''}))
+PYBASE
+  printf 'LEMURS_BASE_CHECKS: proposed\nLEMURS_DETAILS: Check merged feature and base\n'
+  exit 0
+fi
+if [[ "$prompt" == *"--- Julien base compatibility review ---"* ]]; then
+  outcome=approve
+  [[ "$prompt" != *'Review kind: base-failure'* ]] || outcome=${MOCK_BASE_FAILURE:-replan}
+  printf 'LEMURS_REVIEW: %s\nLEMURS_FEEDBACK: Correct the feature for the advanced base\nLEMURS_EVIDENCE: Inspected retained merge checks\nLEMURS_USER_DECISION: none\n' "$outcome"
+  exit 0
+fi
+
 if [[ "$prompt" == *"--- Logical commit grouping adjustment ---"* ]]; then
   printf '%s\n' "$prompt" >"$HOME/grouping-prompt"
   candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Edit only: //p')
@@ -9742,6 +9758,38 @@ PYHEAD
   esac
 )
 
+test_base_compatibility() (
+  local scenario=$1 output original
+  new_repo "base-compatibility-$scenario"
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  original=$(git rev-parse HEAD)
+  printf 'advanced\n' >base.txt
+  git add base.txt && git commit -qm 'Advance base' && git push -q origin master || return 1
+  export MOCK_STATE_DIR="$TEST_HOME/base-sequence"
+  if [ "$scenario" = correction ]; then
+    export MOCK_BASE_CHECK='test "$(git show HEAD:feature.txt)" = corrected'
+    export MOCK_IMPLEMENT_SEQUENCE=initial,corrected
+  fi
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Author draft ready:' || return 1
+  assert_contains "$MOCK_LOG" '--- Base compatibility check selection ---' || return 1
+  assert_contains "$MOCK_LOG" '--- Julien base compatibility review ---' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Logical commit grouping adjustment ---' || return 1
+  python3 - "$original" "$scenario" <<'PYBASE'
+import json, pathlib, subprocess, sys
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+r = s['compatibility']
+assert s['start'] == sys.argv[1] and r['status'] == 'passed' and r['review']
+assert not pathlib.Path('base.txt').exists(), 'advanced base leaked into feature branch'
+assert r['inputs']['base'] == subprocess.check_output(['git', 'rev-parse', 'master'], text=True).strip()
+assert s['prs']['draft']['headRefOid'] == subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+if sys.argv[2] == 'correction':
+    assert len(s['rounds']) == 1 and s['rounds'][0]['status'] == 'completed'
+    assert any(r['status'] == 'failed' for r in s['compatibilities'])
+PYBASE
+)
+
 test_preparation_recovery() (
   local scenario=$1 output status=0 command='printf "preparation diagnostic\n" >&2; exit 23'
   new_repo "preparation-$scenario"
@@ -9946,6 +9994,9 @@ run_test "correction preparation CLI defect" test_correction_preparation_recover
 run_test "correction preparation CLI grouping-defect" test_correction_preparation_recovery grouping-defect
 run_test "correction preparation CLI verification" test_correction_preparation_recovery verification
 run_test "correction preparation CLI setup" test_correction_preparation_recovery setup
+run_test "base compatibility CLI clean merge" test_base_compatibility clean
+run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
+run_test "base compatibility isolated verification and recovery" python3 "$PROJECT_DIR/tests/base_compatibility.py"
 run_test "correction preparation ownership grouping and recovery" python3 "$PROJECT_DIR/tests/correction_preparation.py"
 run_test "reviewed TDD and schema-5 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-5 automatic draft recovers lost PR responses" test_draft_delivery_recovery

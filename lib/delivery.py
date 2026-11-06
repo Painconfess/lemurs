@@ -267,7 +267,7 @@ def worktree_path(root, path, plan=None, create=False, missing=False):
         relative = str(path.relative_to(base)) if path.is_relative_to(base) else ''
     parts = Path(relative).parts
     require(len(parts) == 2 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', parts[0]) and
-            re.fullmatch(r'(red|draft|colleague|meeting)-[a-f0-9]{32}', parts[1]), f'invalid retained worktree: {path}')
+            re.fullmatch(r'(red|draft|colleague|meeting|compatibility)-[a-f0-9]{32}', parts[1]), f'invalid retained worktree: {path}')
     require(plan is None or parts[0] == plan.name, 'worktree is outside its retained plan')
     safe(base, path)
     if create:
@@ -407,6 +407,8 @@ def cleanup_records(root, plan):
         if isinstance(value, dict):
             if isinstance(value.get('red'), dict):
                 yield value
+            if value.get('inputs') and value.get('path') and value.get('merged_tree') and 'ancestral' in value:
+                yield {'compatibility': value}
             for child in value.values():
                 yield from records(child)
         elif isinstance(value, list):
@@ -463,7 +465,16 @@ def cleanup_check(root, plan, directory, records):
     receipt = cleanup_receipt(root, directory)
     previous = load(root, receipt) if receipt.exists() else None
     red = None
+    compatibility = None
     for record in records:
+        if 'compatibility' in record:
+            candidate = record['compatibility']
+            if worktree_path(root, candidate['path'], plan, missing=True) == directory:
+                require(compatibility is None or compatibility == candidate, 'conflicting compatibility evidence')
+                compatibility = candidate
+                if candidate.get('review'):
+                    compatibility_evidence(root, candidate)
+            continue
         candidate = record['red']
         if worktree_path(root, candidate['path'], plan, missing=True) != directory:
             continue
@@ -497,9 +508,12 @@ def cleanup_check(root, plan, directory, records):
     require(not any(line[:1].islower() or line.startswith(b'S ') for line in
                     run(directory, 'git', 'ls-files', '-v').splitlines()), 'hidden index changes require recovery')
     head = git(directory, 'rev-parse', 'HEAD')
-    if not git(root, 'for-each-ref', '--format=%(refname)', '--contains=' + head, 'refs/heads', 'refs/remotes', 'refs/tags'):
+    if not git(root, 'for-each-ref', '--format=%(refname)', '--contains=' + head, 'refs/heads', 'refs/remotes', 'refs/tags', 'refs/lemurs/compatibility'):
         raise UnretainedCommit(f'worktree commit {head} is not retained by surviving Git refs')
     tree = cleanup_index_tree(directory)
+    if directory.name.startswith('compatibility-'):
+        require(compatibility and head == compatibility['head'] and tree == compatibility['merged_tree'],
+                'compatibility worktree changed or has unresolved merge conflicts')
     if red is not None:
         require(head == red['head'] and tree == red['tree'] and
                 digest(canonical(source_content(directory)).encode()) == red['content'],
@@ -550,7 +564,7 @@ def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False, 
             if meeting_file.exists():
                 directories.add(worktree_path(root, load(root, meeting_file)['path'], plan, missing=True))
             # Red evidence must never silently bless a checkout that disappeared.
-            directories.update(worktree_path(root, r['red']['path'], plan, missing=True) for r in records)
+            directories.update(worktree_path(root, (r.get('red') or r['compatibility'])['path'], plan, missing=True) for r in records)
             for receipt in safe(root, '.lemurs/worktree-cleanups').glob('*.json'):
                 value = load(root, receipt)
                 path = Path(value['path'])
@@ -1665,7 +1679,7 @@ def preparation_specification(root, parent, plan, state):
             sorted(source for g in grouping for source in g['sources']) == sorted(g['id'] for g in selected)):
         outline = grouping
     checks = {g['id']: g.get('checks', [g['verify']]) for g in state['groups'] if g['id'] in {g['id'] for g in selected}}
-    return {'scope': scope, 'outline': outline, 'checks': checks, 'tree': (state.get('accepted') or {}).get('tree')}
+    return {'verification': 'committed-snapshot-v1', 'scope': scope, 'outline': outline, 'checks': checks, 'tree': (state.get('accepted') or {}).get('tree')}
 
 
 def activate_delivery(root, plan, candidate):
@@ -1736,12 +1750,15 @@ def delivery_status(root, plan):
         except (Invalid, OSError, ValueError, KeyError) as error:
             checks = str(error)
     print(f'Checks: {checks}')
+    if state.get('compatibility'):
+        record = state['compatibility']
+        print(f"Base compatibility: {record['status']} at {record['inputs']['base']}")
     if state.get('accepted') and digest(read(root, '.lemurs/instructions.md')) != state['accepted']['guidance']['instructions.md']:
         print('Guidance: .lemurs/instructions.md changed; revalidation required on the next delivery action')
     retained = tdd_state(root, plan)
     print('Reviewed TDD: ' + canonical(retained))
     print(f"Blocker: {state.get('blocker') or state.get('pending') or ('task blocked' if active and active[2] == 'blocked' else 'none recorded')}")
-    failure = (state.get('preparation') or {}).get('failure')
+    failure = (state.get('compatibility') or {}).get('failure') or (state.get('preparation') or {}).get('failure')
     setup_record = safe(root, plan / 'worktree-setup.json')
     if not failure and setup_record.exists():
         setup_result = load(root, setup_record)
@@ -2289,6 +2306,12 @@ def setup_script(root, value):
     return path
 
 
+def checkout_identity(directory):
+    return (git(directory, 'rev-parse', 'HEAD'),
+            Path(git(directory, 'rev-parse', '--path-format=absolute', '--git-path', 'HEAD')).read_bytes(),
+            run(directory, 'git', 'ls-files', '--stage', '-v', '-z'), source_content(directory))
+
+
 def worktree_setup(root, plan, directory, diagnostic=None):
     directory = worktree_path(root, directory, plan if directory.name.startswith('red-') else None)
     config = safe(root, '.lemurs/config')
@@ -2307,20 +2330,16 @@ def worktree_setup(root, plan, directory, diagnostic=None):
     record = diagnostic if diagnostic is not None else {}
     record.update(phase='setup', script=value, command='bash ' + shlex.quote(value),
                   exit_status=1, evidence=str(evidence), worktree=str(directory))
-    def identity(checkout):
-        return (git(checkout, 'rev-parse', 'HEAD'),
-                (checkout / git(checkout, 'rev-parse', '--git-path', 'HEAD')).read_bytes(),
-                run(checkout, 'git', 'ls-files', '--stage', '-v', '-z'), source_content(checkout))
     try:
         with evidence.open('xb') as log:
             try:
                 script = setup_script(root, value)
                 record.update(command='bash ' + shlex.quote(str(script)), script_hash=digest(script.read_bytes()))
-                before = [identity(checkout) for checkout in (root, directory)]
+                before = [checkout_identity(checkout) for checkout in (root, directory)]
                 record['exit_status'] = 130
                 record['exit_status'] = verify_command(directory, record['command'], log, evidence,
                     argv=['bash', str(script)], env=dict(os.environ, LEMURS_SOURCE_ROOT=str(root)), phase='Setup')
-                require(before == [identity(checkout) for checkout in (root, directory)],
+                require(before == [checkout_identity(checkout) for checkout in (root, directory)],
                         'worktree setup changed HEAD, index, or source content in a checkout')
                 require(record['exit_status'] == 0, f"worktree setup failed (exit status {record['exit_status']})")
             except (Invalid, OSError) as error:
@@ -2365,6 +2384,190 @@ def verify_command(directory, command, log, evidence, *, argv=None, env=None, ph
         except ProcessLookupError:
             pass
         process.wait()
+
+
+def delivery_base(root, plan):
+    parent, state = delivery_state(root, plan)
+    _, head = refresh_base(root, parent)
+    return head
+
+
+def compatibility_inputs(root, parent, state, base):
+    config = safe(root, '.lemurs/config')
+    setup = 'none'
+    if config.exists():
+        for line in config.read_text().splitlines():
+            if line.startswith('worktree_setup='):
+                setup = line.partition('=')[2]
+    script = setup_script(root, setup)
+    return {'base': base, 'feature': state['accepted']['head'], 'tree': state['accepted']['tree'],
+            'contract': digest(current_contract(root, parent)),
+            'guidance': digest(read(root, '.lemurs/instructions.md')),
+            'setup': [setup, digest(script.read_bytes()) if script else None]}
+
+
+def compatibility_begin(root, plan, maximum):
+    parent, state = delivery_open(root, plan)
+    if (state.get('pending') or {}).get('operation') == 'correction-compact':
+        compact_correction(root, plan, state['preparation']['role'])
+        parent, state = delivery_state(root, plan)
+    assert_accepted(root, state)
+    base = delivery_base(root, plan)
+    inputs = compatibility_inputs(root, parent, state, base)
+    previous = state.get('compatibility')
+    if (previous and previous['inputs'] == inputs and
+            previous['status'] in ('passed', 'selection', 'approved', 'failed', 'conflict') and
+            previous.get('failure', {}).get('phase') != 'setup' and
+            previous.get('failure', {}).get('exit_status') != 130 and
+            not (previous['status'] == 'failed' and state.get('blocker_phase') == 'environment')):
+        if previous['status'] == 'passed' and not previous['ancestral']:
+            compatibility_evidence(root, previous)
+        return previous['status']
+    if previous:
+        state.setdefault('compatibilities', []).append(previous)
+    ancestor = subprocess.run(['git', 'merge-base', '--is-ancestor', base, inputs['feature']], cwd=root).returncode
+    require(ancestor in (0, 1), 'cannot determine base ancestry')
+    record = {'inputs': inputs, 'status': 'passed' if ancestor == 0 else 'merging', 'results': [],
+              'merged_tree': inputs['tree'] if ancestor == 0 else None, 'ancestral': ancestor == 0}
+    state['compatibility'] = record
+    if ancestor == 0:
+        store_delivery(root, parent, state)
+        return 'passed'
+    # Use the existing persistent goal recovery budget for repeated base movement.
+    if previous and previous['inputs']['base'] != base:
+        require(tdd_budget(root, plan, 'goal', 'charge', maximum) <= int(maximum),
+                'base movement retry budget exhausted; a user decision is required')
+    directory = new_worktree(root, parent, 'compatibility')
+    record['path'] = str(directory)
+    evidence = parent / 'compatibility' / directory.name
+    evidence.mkdir(parents=True)
+    record['candidate'] = str(evidence / 'commands.json')
+    store_delivery(root, parent, state)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    git(root, 'worktree', 'add', '--detach', str(directory), inputs['feature'])
+    result = subprocess.run(['git', 'merge', '--no-commit', '--no-ff', base], cwd=directory,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    atomic(root, evidence / 'merge.log', result.stdout, immutable=True)
+    record['merge_log'] = str(evidence / 'merge.log')
+    if result.returncode:
+        record['status'] = 'conflict'
+    else:
+        tree = git(directory, 'write-tree')
+        head = run(directory, 'git', 'commit-tree', tree, '-p', inputs['feature'], '-p', base,
+                   input=b'Isolated base compatibility verification\n').decode().strip()
+        git(directory, 'reset', '--hard', head)
+        git(root, 'update-ref', f'refs/lemurs/compatibility/{parent.name}/{directory.name}', head)
+        record.update(status='selection', head=head, merged_tree=tree)
+    save(root, record['candidate'], {'commands': [], 'rationale': '', 'no_tests': ''})
+    store_delivery(root, parent, state)
+    return record['status']
+
+
+def compatibility_context(root, plan):
+    parent, state = delivery_state(root, plan)
+    return canonical({'compatibility': state.get('compatibility'), 'contract': current_contract(root, parent).decode()})
+
+
+def compatibility_selection(root, plan):
+    parent, state = delivery_state(root, plan)
+    record = state['compatibility']
+    require(record['status'] == 'selection', 'compatibility selection is not pending')
+    require(record['inputs'] == compatibility_inputs(root, parent, state, record['inputs']['base']),
+            'compatibility inputs changed; select checks again')
+    assert_accepted(root, state)
+    directory = worktree_path(root, record['path'], parent)
+    require(git(directory, 'rev-parse', 'HEAD') == record['head'] and not git(directory, 'status', '--porcelain'),
+            'compatibility planning changed merged snapshot')
+    candidate = json.loads(read(root, record['candidate']))
+    require(isinstance(candidate, dict) and set(candidate) == {'commands', 'rationale', 'no_tests'},
+            'invalid compatibility selection fields')
+    require(isinstance(candidate['commands'], list) and all(isinstance(c, str) and c.strip() for c in candidate['commands']),
+            'compatibility commands must be nonempty strings')
+    require(isinstance(candidate['rationale'], str) and candidate['rationale'].strip(), 'compatibility rationale required')
+    require(isinstance(candidate['no_tests'], str) and (candidate['commands'] or candidate['no_tests'].strip()),
+            'no-test compatibility requires explicit justification')
+    return digest(canonical([record['inputs'], record['merged_tree'], candidate]).encode())
+
+
+def compatibility_approve(root, plan, expected, planner, report):
+    parent, state = delivery_state(root, plan)
+    record = state['compatibility']
+    require(compatibility_selection(root, plan) == expected, 'compatibility selection changed during review')
+    require(report_fields(root, report)[0] == 'approve', 'compatibility checks require Julien approval')
+    body = read(root, report).decode()
+    require(body.startswith('# Julien base-checks review\n') and f'- Plan: `{plan.name}`' in body,
+            'compatibility review identity mismatch')
+    record.update(status='approved', selection=json.loads(read(root, record['candidate'])), selection_hash=expected,
+                  planner={'path': planner, 'hash': digest(read(root, planner))},
+                  review={'path': report, 'hash': digest(read(root, report))})
+    store_delivery(root, parent, state)
+
+
+def compatibility_evidence(root, record):
+    for item in [record['planner'], record['review']] + record['results']:
+        require(digest(read(root, item.get('path') or item['evidence'], limit=None)) == item['hash'],
+                'compatibility evidence changed')
+    require(record['selection_hash'] == digest(canonical([record['inputs'], record['merged_tree'], record['selection']]).encode()),
+            'compatibility approval changed')
+
+
+def compatibility_run(root, plan):
+    parent, state = delivery_state(root, plan)
+    record = state['compatibility']
+    require(record['status'] == 'approved', 'compatibility checks require approval')
+    compatibility_evidence(root, record)
+    require(record['inputs'] == compatibility_inputs(root, parent, state, delivery_base(root, plan)),
+            'base or compatibility inputs changed; resume to select checks again')
+    directory = worktree_path(root, record['path'], parent)
+    require(git(directory, 'rev-parse', 'HEAD') == record['head'] and not git(directory, 'status', '--porcelain'),
+            'compatibility worktree changed')
+    evidence = Path(record['candidate']).parent / (uuid.uuid4().hex + '.log')
+    command, status, diagnostic = '', 130, {}
+    record.update(status='running', results=[])
+    store_delivery(root, parent, state)
+    before = [checkout_identity(checkout) for checkout in (root, directory)]
+    try:
+        with evidence.open('xb') as log:
+            worktree_setup(root, plan, directory, diagnostic)
+            diagnostic = {}
+            for command in record['selection']['commands']:
+                status = 130
+                status = verify_command(directory, command, log, evidence, phase='Compatibility')
+                record.setdefault('commands_run', []).append({'command': command, 'exit_status': status})
+                require(before == [checkout_identity(checkout) for checkout in (root, directory)],
+                        'compatibility verification changed HEAD, index, or source content')
+                require(status == 0, f'compatibility verification failed (exit status {status}): {command}')
+            require(record['inputs'] == compatibility_inputs(root, parent, state, delivery_base(root, plan)),
+                    'base or compatibility inputs changed during verification; resume delivery')
+        status = 0
+        record['status'] = 'passed'
+    except (Invalid, OSError, KeyboardInterrupt) as error:
+        record.update(status='failed', failure=diagnostic or {'command': command, 'exit_status': status,
+                      'evidence': str(evidence), 'error': str(error)})
+        raise
+    finally:
+        if evidence.exists():
+            evidence.chmod(0o444)
+            record['results'].append({'evidence': str(evidence), 'hash': digest(read(root, evidence, limit=None)),
+                                      'command': command, 'exit_status': status})
+        store_delivery(root, parent, state)
+
+
+def compatibility_barrier(root, plan, candidate):
+    parent, state = delivery_state(root, plan)
+    record = state.get('compatibility')
+    base = delivery_base(root, plan)
+    require(record and record['status'] == 'passed', 'base compatibility verification required; resume delivery')
+    current = compatibility_inputs(root, parent, state, base)
+    # Compaction may replace the accepted head while preserving its approved content.
+    require(all(current[k] == record['inputs'][k] for k in current if k != 'feature'),
+            'base or compatibility inputs changed; resume delivery')
+    if not record['ancestral']:
+        compatibility_evidence(root, record)
+    merge = subprocess.run(['git', 'merge-tree', '--write-tree', candidate, base], cwd=root,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    require(merge.returncode == 0 and merge.stdout.splitlines()[0] == record['merged_tree'],
+            'prepared candidate does not produce the verified merged tree; resume compatibility review')
 
 
 def preparation_publication_started(root, state):
@@ -2413,7 +2616,10 @@ def prepare_history(root, plan, role):
     if previous and previous.get('specification') != specification:
         publication = preparation_publication_started(root, state)
         # Legacy publication resumes its already approved history; never replay a pushed head.
-        if publication and previous.get('complete') and 'specification' not in previous:
+        if (publication and previous.get('complete') and
+                ('specification' not in previous or
+                 {k: v for k, v in previous['specification'].items() if k != 'verification'} ==
+                 {k: v for k, v in specification.items() if k != 'verification'})):
             require(git(root, 'rev-parse', previous['head'] + '^{tree}') == state['accepted']['tree'],
                     'published preparation content differs from accepted content; recover publication first')
         else:
@@ -2467,12 +2673,32 @@ def prepare_history(root, plan, role):
         log = open(safe(root, evidence), 'xb')
         try:
             with log:
+                source_before_commit = checkout_identity(root)
+                prior_head = git(directory, 'rev-parse', 'HEAD')
+                expected_source = source_content(directory)
+                expected_index = run(directory, 'git', 'ls-files', '--stage', '-v', '-z')
+                empty = expected_tree == git(directory, 'rev-parse', 'HEAD^{tree}')
+                if not empty:
+                    git(directory, 'commit', '-m', group['title'])
+                prep['head'] = git(directory, 'rev-parse', 'HEAD')
+                store_delivery(root, parent, state)
+                require(source_before_commit == checkout_identity(root) and
+                        (prep['head'] == prior_head if empty else
+                         git(directory, 'rev-list', '--parents', '-n', '1', 'HEAD').split() == [prep['head'], prior_head]) and
+                        run(directory, 'git', 'ls-files', '--stage', '-v', '-z') == expected_index and
+                        git(directory, 'rev-parse', 'HEAD^{tree}') == expected_tree and
+                        git(directory, 'write-tree') == expected_tree and
+                        source_content(directory) == expected_source and
+                        not git(directory, 'status', '--porcelain'), 'commit hook changed intended snapshot')
+                before = [checkout_identity(checkout) for checkout in (root, directory)]
                 worktree_setup(root, plan, directory, setup_diagnostic)
                 setup_diagnostic = {}
                 commands = dict.fromkeys(command for source in group['sources'] for command in specification['checks'][source])
                 for command in commands:
                     status = 130
                     status = verify_command(directory, command, log, evidence)
+                    require(before == [checkout_identity(checkout) for checkout in (root, directory)],
+                            'verification changed HEAD, index, or source content')
                     if status:
                         raise Invalid(f'intermediate verification failed (exit status {status}): {command}; retained {directory}, evidence {evidence}')
         except (Invalid, OSError, KeyboardInterrupt):
@@ -2483,12 +2709,6 @@ def prepare_history(root, plan, role):
         finally:
             if evidence.exists():
                 evidence.chmod(0o444)
-        require(git(directory, 'write-tree') == expected_tree and not git(directory, 'diff', '--name-only') and not git(directory, 'ls-files', '--others', '--exclude-standard'), 'verification changed source content')
-        empty = expected_tree == git(directory, 'rev-parse', 'HEAD^{tree}')
-        if not empty:
-            git(directory, 'commit', '-m', group['title'])
-        require(git(directory, 'rev-parse', 'HEAD^{tree}') == expected_tree, 'commit hook changed verified content')
-        prep['head'] = git(directory, 'rev-parse', 'HEAD')
         prep['verified'].append({'group': group_id, 'title': group['title'], 'head': prep['head'], 'empty': empty, 'evidence': str(evidence), 'hash': digest(read(root, evidence))})
         store_delivery(root, parent, state)
     require(git(directory, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree'], 'compaction changed accepted content; publication blocked')
@@ -2504,6 +2724,7 @@ def prepare_history(root, plan, role):
 def preparation_review(root, plan, report):
     parent, state = delivery_state(root, plan)
     prep = state['preparation']
+    require(prep['complete'], 'all preparation checks must pass before history approval')
     require(report_fields(root, report)[0] == 'approve', 'Clover must approve compact history')
     require(read(root, report).decode().startswith('# Clover history review\n'), 'history review identity mismatch')
     directory = worktree_path(root, prep['path'], parent)
@@ -2536,9 +2757,10 @@ def publish_pr(root, plan, role):
     assert_accepted(root, state)
     if role in state['prs'] and not state.get('preparation'):
         require(state['prs'][role]['headRefOid'] == state['accepted']['head'], 'published PR differs from accepted revision')
+        compatibility_barrier(root, plan, state['accepted']['head'])
         return state['prs'][role]['url']
     prep = state['preparation']
-    require(prep['role'] == role and prep['review'], 'compact history approval is missing')
+    require(prep['complete'] and prep['role'] == role and prep['review'], 'verified compact history approval is missing')
     require(digest(read(root, prep['review']['path'])) == prep['review']['hash'], 'history approval was modified')
     directory, head = worktree_path(root, prep['path'], parent), prep['head']
     require(git(directory, 'rev-parse', 'HEAD') == head and not git(directory, 'status', '--porcelain'), 'prepared history changed')
@@ -2547,6 +2769,7 @@ def publish_pr(root, plan, role):
         state.update(stage='no-changes', pending=None)
         store_delivery(root, parent, state)
         return 'No changes to publish.'
+    compatibility_barrier(root, plan, head)
     describe_pr(root, parent, state)
     branch = state['branches'][role]
     exists = subprocess.run(['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], cwd=root).returncode == 0
@@ -2694,7 +2917,8 @@ def preparation_context(root, plan):
     prep = state.get('preparation')
     specification = preparation_specification(root, parent, plan, state)
     context = canonical({'accepted': state['accepted'], 'preparation': prep, 'groups': state['groups'], 'specification': specification,
-                         'verification_contributions': verification_contributions(root, parent, state)})
+                         'verification_contributions': verification_contributions(root, parent, state),
+                         'compatibility': state.get('compatibility')})
     if not prep or not prep.get('complete'):
         return context
     retained = {}
@@ -3156,6 +3380,7 @@ def finish_correction(root, plan):
     if round['status'] == 'completed':
         return state['prs'][role]['url'] if role != 'work' else 'Internal preparation corrections accepted'
     if role != 'work':
+        compatibility_barrier(root, plan, head)
         if round.get('revision'):
             remote = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'state')
             if remote['state'] == 'CLOSED':
@@ -3601,7 +3826,21 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == 'protected-refs':
+    if command == 'delivery-base':
+        print(delivery_base(root, plan))
+    elif command == 'base-begin':
+        print(compatibility_begin(root, plan, *args))
+    elif command == 'base-context':
+        print(compatibility_context(root, plan))
+    elif command == 'base-selection':
+        print(compatibility_selection(root, plan))
+    elif command == 'base-approve':
+        compatibility_approve(root, plan, *args)
+    elif command == 'base-run':
+        compatibility_run(root, plan)
+    elif command == 'base-barrier':
+        compatibility_barrier(root, plan, *args)
+    elif command == 'protected-refs':
         print('\n'.join(f'{head} {ref}' for ref, head in sorted(protected_refs(git(root, 'show-ref')).items())))
     elif command == 'check-protected-refs':
         before, after = args
