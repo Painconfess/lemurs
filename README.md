@@ -610,19 +610,19 @@ provider. `TEST_FILTER` matches the displayed test name:
 TEST_FILTER="Mort model" bash tests/run.sh
 ```
 
-GitHub Actions runs six sequential shards in parallel. Locally,
+GitHub Actions runs 20 sequential shards in parallel. Locally,
 `TEST_SHARD_INDEX` is zero-based (default `0`) and `TEST_SHARD_COUNT` defaults
 to `1`, which runs every group. Groups are assigned round-robin in registration
 order before `TEST_FILTER` is applied, so filtering preserves shard ownership:
 
 ```bash
-TEST_SHARD_INDEX=0 TEST_SHARD_COUNT=6 TEST_FILTER="Mort model" bash tests/run.sh
+TEST_SHARD_INDEX=0 TEST_SHARD_COUNT=20 TEST_FILTER="Mort model" bash tests/run.sh
 ```
 
 Shard settings must be decimal integers without leading zeros, within the shell
 integer range; the count must be positive and the index smaller than the count.
 
-For repository changes, push a descriptive feature branch and open a pull request against `master`. Its six CI shards provide full-suite verification; wait for that exact PR's checks before merging. Do not manually dispatch the full suite for this workflow.
+For repository changes, push a descriptive feature branch and open a pull request against `master`. Its 20 CI shards provide full-suite verification; wait for that exact PR's checks before merging. Do not manually dispatch the full suite for this workflow.
 
 Keep local checks focused. If GitHub explicitly reports that jobs could not start because of exhausted Actions minutes, failed account payments, or a billing/spending limit, record the evidence, exact PR head SHA, and passing focused local check commands and results in the PR. No local full-suite run is required for this billing-blocked exception. Ordinary test failures and other CI errors do not qualify.
 
@@ -726,13 +726,15 @@ lemurs pr --latest --handoff
 
 Base precedence is explicit `--base`, project `default-base`, global `default-base`, then `master`. Missing branches fail before planning. Status is read-only, works while execution is active, and never migrates state. Other plan schemas are unsupported and require manual recreation.
 
-`lemurs mort PLAN` now creates a dedicated execution branch from the pinned start, requires both reviewers, and automatically prepares an author draft. Planned focused checks run at each logical commit; Clover reviews the history, and publication requires exact final-tree equality. Task history and failed preparations remain available locally. Published history is never amended or force-pushed. Rerunning Mort resumes preparation or reconciles an interrupted push/PR creation. Delivery requires a clean starting tree. Every logical group runs its checks, including groups with no changes or changes that cancel out. Empty groups retain verification evidence but create no commit and add no commit to the prepared history. If preparation creates no commits, delivery finishes with “No changes to publish.” and creates no branch push or PR; reruns retain that outcome. Empty feedback corrections complete and record processed feedback without changing the existing PR head.
+`lemurs mort PLAN` now creates a dedicated execution branch from the pinned start, requires both reviewers, and automatically prepares an author draft. Each nonempty logical group is committed before its planned focused checks run, so HEAD, index, and working tree describe the same snapshot. Commit hooks and checks may not change that snapshot; Clover reviews the history, and publication requires exact final-tree equality. Task history and failed preparations remain available locally. Published history is never amended or force-pushed. Rerunning Mort resumes preparation or reconciles an interrupted push/PR creation. Delivery requires a clean starting tree. Every logical group runs its checks, including groups with no changes or changes that cancel out. Empty groups retain verification evidence but create no commit and add no commit to the prepared history. If preparation creates no commits, delivery finishes with “No changes to publish.” and creates no branch push or PR; reruns retain that outcome. Empty feedback corrections complete and record processed feedback without changing the existing PR head.
 
 `lemurs mort PLAN`, `pr PLAN --fix`, and `pr PLAN --handoff` automatically select a started delivery's recorded local branch, including interactive fixes, `--latest`, and resumed corrections. The selected branch stays checked out, even if later validation fails. Switching requires a clean index and working tree, including nonignored untracked files; ignored-file collisions also block checkout. Lemurs never stashes, forces checkout, or fetches a missing branch. Same-branch retained-work recovery and all source, approval, commit, and remote PR checks still apply. Plain `pr PLAN` status remains read-only.
 
 PR descriptions contain a one-sentence Goal, a short Solution paragraph, a Validation line naming observed passing checks, and Limitations only when material. Clover supplies this narrative during history review, within 150 words excluding headings and related-PR links. It describes the complete feature under the current approved contract, including after corrections. Lemurs validates and retains the summary for that contract and prepared head, refreshes it on publication, handoff and completed corrections, and preserves related-PR links. Older preparations receive a fresh history review when a description is needed; existing published PRs change only during normal delivery activity.
 
 Verification belongs to the plan that contributed it. An approved revision replaces only that plan’s current checks; parent and other correction checks remain, deduplicated within each prepared commit. Preparation diagnostics show ownership and the effective outline. On resume, legacy accumulated checks are reconstructed from activation snapshots and applied revision history; missing or ambiguous evidence stops recovery without discarding checks. Status remains read-only.
+
+Delivery fetches the recorded target branch’s exact SHA without changing the original plan pin. When that base is outside the feature ancestry, Lemurs verifies an isolated merge before preparing history. Maurice proposes focused compatibility commands and their rationale; Julien approves them before execution, including explicit justification for a no-test decision. These checks have separate retained evidence and do not replace or extend permanent group checks. Corrections and changed base, scope, setup, or guidance require fresh evidence. Publication rechecks the base and requires the prepared candidate to produce the verified merged tree. Compatibility defects go directly through reviewed corrective planning; environment failures stop for intervention, and conflicts outside the approved scope or original pin require a user decision. Failed worktrees, logs, approvals, and unpublished corrections remain available. Resume with the existing `mort`, `pr --fix`, or `pr --handoff` command; plain status never fetches.
 
 Correction preparation orders carried rounds chronologically before the current round, keeping each group’s first occurrence. Mort can reorder or combine exactly those selected groups after intermediate check failures or Clover history revisions. Combined groups replay physical commits once in recorded execution order and run all effective checks. Correction regrouping is scoped to those rounds, so later handoff retains the full-delivery outline. Setup and environment blockers stop for repair; code defects return through reviewed corrective planning, carrying unpublished work into the next round. Resume rebuilds stale unpublished preparations while retaining their logs and worktrees. Published history is never rebuilt.
 

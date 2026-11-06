@@ -4808,7 +4808,7 @@ run_autonomous_role_agent() {
   local review_root review_git_root
   local -a review_roots
   local REVIEW_EXTRA_ROOT=${REVIEW_EXTRA_ROOT:-}
-  if role_is_reviewer "$quota_role" && [ -n "$REVIEW_EXTRA_ROOT" ]; then
+  if { role_is_reviewer "$quota_role" || [ "${BASE_COMPATIBILITY_PLANNING:-0}" -eq 1 ]; } && [ -n "$REVIEW_EXTRA_ROOT" ]; then
     REVIEW_EXTRA_ROOT=$(delivery worktree-path storage "$REVIEW_EXTRA_ROOT") || return 1
   else
     REVIEW_EXTRA_ROOT=""
@@ -7607,6 +7607,7 @@ Terminal output is not a result."
 fix_delivery() {
   local child parent_plan=$mort_plan
   local mort_plan=$mort_plan plan_dir=$plan_dir plan_file=$plan_file DELIVERY_PARENT_DIR=${DELIVERY_PARENT_DIR:-}
+  delivery delivery-base "$mort_plan" >/dev/null || return 1
   child=$(delivery feedback-begin "$mort_plan" "${PR_INTERACTIVE:-0}") || return 1
   if [ -z "$child" ]; then
     run_lifecycle "No new actionable feedback: no submitted comments need processing."
@@ -7651,6 +7652,10 @@ correct_preparation_issue() {
 }
 
 finish_delivery_publication() {
+  local base_result=0
+  verify_delivery_base || base_result=$?
+  [ "$base_result" -ne 2 ] || return 0
+  [ "$base_result" -eq 0 ] || return "$base_result"
   local published outcome started now absent_since="" previous="" last_log=0
   published=$(delivery publish "$mort_plan" "$delivery_role") || return 1
   if [ "$(delivery field "$mort_plan" stage)" = no-changes ]; then
@@ -7916,8 +7921,86 @@ finish_delivery() {
   finish_delivery_publication
 }
 
+verify_delivery_base() {
+  local base_status candidate captures result selection planner prior="" attempt=0
+  local BASE_COMPATIBILITY_PLANNING=1
+  local REVIEWER_ID=julien REVIEWER_NAME=Julien REVIEW_EXTRA_ROOT=""
+  while [ "$attempt" -le "$mort_max_retries" ]; do
+    base_status=$(delivery base-begin "$mort_plan" "$mort_max_retries") || return 1
+    [ "$base_status" != passed ] || return 0
+    REVIEW_EXTRA_ROOT=$(delivery field "$mort_plan" compatibility path) || return 1
+    if [ "$base_status" = selection ]; then
+      candidate=$(delivery field "$mort_plan" compatibility candidate) || return 1
+      captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-base-checks.XXXXXX") || return 1
+      build_base_prompt maurice "$mort_maurice_agent"
+      PROMPT="$PROMPT
+
+--- Base compatibility check selection ---
+Edit only: $candidate
+$(delivery base-context "$mort_plan")
+Inspect the accepted feature and the exact advanced base in the isolated merge checkout. Propose focused compatibility commands and their rationale as JSON with commands (list of shell commands), rationale (string), and no_tests (string). Commands will run from the isolated checkout with HEAD at the merged snapshot after the configured worktree setup. An empty commands list requires an explicit no_tests justification. Preserve every permanent group check and the original plan pin. Do not change source, Git state, plans, guidance, or delivery records.
+Prior review: $REVIEW_FEEDBACK
+Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationale or required intervention."
+      delivery protected-refs "$mort_plan" >"$captures/refs-before" || return 1
+      capture_autonomous_planning_worktree_state "$captures/source-before"
+      capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
+      ROLE_OUTPUT_FILE="$captures/output"
+      run_autonomous_role_agent Maurice "$plan_dir" "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort"
+      result=$?
+      delivery protected-refs "$mort_plan" >"$captures/refs-after" || return 1
+      delivery check-protected-refs "$mort_plan" "$captures/refs-before" "$captures/refs-after" || return 1
+      capture_autonomous_planning_worktree_state "$captures/source-after"
+      capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
+      if ! cmp -s "$captures/source-before" "$captures/source-after" || ! cmp -s "$captures/control-before" "$captures/control-after"; then
+        die "compatibility planning changed protected source or controller state; inspect $captures"
+      fi
+      planner="$(dirname "$candidate")/planning-$(utc_stamp)-$$-$attempt.md"
+      cp "$ROLE_OUTPUT_FILE" "$planner" && chmod 444 "$planner" || return 1
+      discard_repository_knowledge_candidate
+      ROLE_OUTPUT_FILE=""
+      [ "$result" -eq 0 ] && [ "$(parse_result_field "$planner" LEMURS_BASE_CHECKS:)" = proposed ] || return 1
+      selection=$(delivery base-selection "$mort_plan") || return 1
+      review_attempt=$((attempt + 1)) review_attempt_total=$((mort_max_retries + 1))
+      run_reviewer_review base-checks "" "$candidate" "$prior"
+      write_review_report "$plan_dir" "$mort_plan" base-checks base-checks "Base compatibility commands" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+      prior=$LAST_REVIEW_REPORT
+      case "$REVIEW_RESULT" in
+        approve) delivery base-approve "$mort_plan" "$selection" "$planner" "$LAST_REVIEW_REPORT" || return 1 ;;
+        escalate) return 1 ;;
+        *)
+          attempt=$((attempt + 1))
+          result=$(delivery tdd-budget "$mort_plan" goal charge "$mort_max_retries") || return 1
+          [ "$result" -le "$mort_max_retries" ] || return 1
+          continue ;;
+      esac
+      base_status=approved
+    fi
+    if [ "$base_status" = approved ]; then
+      if delivery base-run "$mort_plan"; then return 0; fi
+      # Base movement needs new selection, never corrective implementation.
+      if [ "$(delivery delivery-base "$mort_plan")" != "$(delivery field "$mort_plan" compatibility inputs base)" ]; then
+        attempt=$((attempt + 1)); continue
+      fi
+    fi
+    [ "$(delivery field "$mort_plan" compatibility failure phase)" != setup ] || return 1
+    review_attempt=$((attempt + 1)) review_attempt_total=$((mort_max_retries + 1))
+    run_reviewer_review base-failure "" "" "$prior"
+    write_review_report "$plan_dir" "$mort_plan" base-failure base-failure "Base compatibility failure" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+    if [ "$REVIEW_RESULT" = replan ]; then
+      correct_preparation_issue "$LAST_REVIEW_REPORT" || return "$?"
+      return 2
+    fi
+    delivery blocker "$mort_plan" "$REVIEW_FEEDBACK $REVIEW_USER_DECISION; evidence: $LAST_REVIEW_REPORT" environment || return 1
+    return 1
+  done
+  run_lifecycle "Base compatibility retry budget exhausted; retained evidence requires a user decision."
+  return 1
+}
+
 prepare_and_review_delivery() {
-  local preparation_feedback history_prior="" attempt=0
+  local preparation_feedback history_prior="" attempt=0 base_result=0
+  verify_delivery_base || base_result=$?
+  [ "$base_result" -eq 0 ] || return "$base_result"
   local REVIEWER_ID=clover REVIEWER_NAME=Clover REVIEW_EXTRA_ROOT=""
   REVIEW_SNAPSHOT=""
   REVIEW_APPROVAL_SET=""
@@ -8037,7 +8120,7 @@ tdd_session() {
 delivery() {
   local progress_fd=""
   [ "${MORT_RUN_ACTIVE:-0}" -ne 1 ] || progress_fd=9
-  if [ "$1" = tdd-review ]; then
+  if [ "$1" = tdd-review ] || [ "$1" = base-run ]; then
     # Setup may run a long command; let the controller's signal trap stop it.
     local result
     LEMURS_COORD_BIN="$SCRIPT_DIR/lemurs" LEMURS_PROGRESS_FD="$progress_fd" LEMURS_RUN_EVENT_FILE="$RUN_EVENT_FILE" \
@@ -8183,6 +8266,20 @@ run_reviewer_review() {
   review_candidate_block=""
   review_outcomes='approve|revise|replan|escalate'
   case "$review_kind" in
+    base-checks|base-failure)
+      review_heading="Julien base compatibility review"
+      review_target=$review_kind
+      review_title="Base compatibility"
+      review_evidence_block="$(delivery base-context "$mort_plan")" || return 1
+      review_candidate_block=""
+      if [ "$review_kind" = base-checks ]; then
+        review_candidate_block="$(cat "$review_candidate")"
+        review_instruction="Approve only focused commands that assess the accepted feature against the exact advanced base. Verify the rationale against the merged checkout and approved scope. An empty command list needs explicit, justified no-test approval. Do not change files or execute proposed commands before approval."
+      else
+        review_outcomes='replan|escalate'
+        review_instruction="Read retained merge and verification logs. Return replan only for a concrete defect or conflict that can be corrected within the approved scope and original base pin. These findings go directly to Maurice and Julien corrective planning, never regrouping. Escalate environment failures with the missing tools, credentials, or services; escalate conflicts requiring scope expansion or a new pin with the exact user decision. Preserve completed tasks and unpublished corrections."
+      fi
+      ;;
     compatibility)
       review_heading="Julien approved plan guidance compatibility review"
       review_target=compatibility

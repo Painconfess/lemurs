@@ -9,6 +9,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import delivery as d
 
+d.delivery_base = lambda root, plan: d.delivery_state(root, plan)[1]['start']
+
 d.gh_json = lambda root, state, *args: {'state': 'OPEN', 'baseRefName': state.get('base', 'master')}
 
 
@@ -191,6 +193,7 @@ with tempfile.TemporaryDirectory() as temporary:
     _, failed = d.delivery_state(root, plan)
     retained = Path(failed['preparation']['path'])
     assert retained.exists() and failed['pending']['operation'] == 'compact'
+    rejected(lambda: d.preparation_review(root, plan, summary_report(plan)), 'all preparation checks must pass')
     failure = failed['preparation']['failure']
     assert failure['command'] == 'false' and failure['exit_status'] == 1
     assert Path(failure['evidence']).read_text() == '$ false\n'
@@ -271,6 +274,29 @@ with tempfile.TemporaryDirectory() as temporary:
     assert Path(failed['failure']['evidence']).exists()
     assert (directory / '.lemurs/dependency').is_file()
     config.unlink()
+
+    # Each check sees the current committed group, not only its staged changes.
+    value = reset()
+    value['groups'][0]['verify'] = f'git cat-file -e "$(git merge-tree --write-tree HEAD {start}):payload.bin" && git cat-file -e HEAD:payload.bin && test "$(git rev-parse HEAD^{{tree}})" = "$(git write-tree)" && test -z "$(git status --porcelain)"'
+    d.store_delivery(root, plan, value)
+    d.prepare_history(root, plan, 'draft')
+    for command in ('git commit --allow-empty -qm tamper', 'git update-index --assume-unchanged payload.bin', 'touch unexpected'):
+        value = reset()
+        value['groups'][0]['verify'] = command
+        d.store_delivery(root, plan, value)
+        rejected(lambda: d.prepare_history(root, plan, 'draft'), 'verification changed HEAD, index, or source')
+        failed = d.delivery_state(root, plan)[1]['preparation']
+        assert not failed['complete'] and not failed['verified'] and failed['failure']
+        assert d.git(Path(failed['path']), 'rev-parse', 'HEAD') != start
+    hook = root / '.git/hooks/post-commit'
+    for body in ('echo altered >>payload.bin', 'git update-index --assume-unchanged payload.bin', 'git update-ref HEAD HEAD^'):
+        reset()
+        hook.write_text('#!/bin/sh\n' + body + '\n')
+        hook.chmod(0o755)
+        rejected(lambda: d.prepare_history(root, plan, 'draft'), 'commit hook changed intended snapshot')
+        failed = d.delivery_state(root, plan)[1]['preparation']
+        assert not failed['verified'] and not failed['complete']
+    hook.unlink()
 
     value = reset()
     remote = Path(temporary) / 'remote.git'
@@ -374,9 +400,11 @@ with tempfile.TemporaryDirectory() as temporary:
     d.gh_json = lambda *args: {'state': 'OPEN', 'baseRefName': 'master', 'headRefOid': compact_head}
     edits = []
     d.gh = lambda root, state, *args: edits.append(args)
+    d.compatibility_begin(root, child, '3')
     d.finish_correction(root, child)
     assert len(edits) == 1 and edits[0][:2] == ('pr', 'edit')
     assert 'Make data available.' in (plan / 'pr-description.md').read_text()
+    d.compatibility_begin(root, child, '3')
     d.finish_correction(root, child)
     assert len(edits) == 1
     state = d.delivery_state(root, child)[1]
