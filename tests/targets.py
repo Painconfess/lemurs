@@ -114,13 +114,17 @@ else:
         (['default', 'global'], 'choose one plan'),
         (['--latest', '--fix', '--handoff'], 'choose one pr action'),
         (['--latest', '--fix', '--fix'], 'choose one pr action'),
-        (['--latest', '--interactive'], '--interactive requires --fix'),
-        (['--latest', '--handoff', '--interactive'], '--interactive requires --fix'),
-        (['--latest', '--fix', '--interactive', '--interactive'], 'duplicate --interactive'),
-        (['--latest', '--fix', '--interactive'], '--interactive requires a terminal'),
+        (['--latest', '--interactive'], 'unknown pr option: --interactive'),
+        (['--latest', '--handoff', '--interactive'], 'unknown pr option: --interactive'),
+        (['--latest', '--fix', '--interactive', '--interactive'], 'unknown pr option: --interactive'),
+        (['--latest', '--fix', '--interactive'], 'unknown pr option: --interactive'),
+        (['--latest', '--review'], '--review requires a terminal'),
+        (['--latest', '--review', '--fix'], 'choose one pr action'),
+        (['--latest', '--review', '--handoff'], 'choose one pr action'),
         (['--latest', '--unknown'], 'unknown pr option'),
     ]:
-        assert error in run('pr', *args, status=1)
+        output = run('pr', *args, status=1)
+        assert error in output, (args, output)
     assert '--latest' in run('pr', '--help')
     updated('default', '2098-01-01T00:00:00Z')
     lock = root / '.lemurs/.lock'
