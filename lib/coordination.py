@@ -855,6 +855,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # Delivery imports coordination; share this module and its exception classes.
+    sys.modules["coordination"] = sys.modules[__name__]
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))
     try:
         main()

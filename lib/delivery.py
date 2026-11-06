@@ -853,7 +853,7 @@ def tdd_tasks(root, path):
         require(len(fields) == 1 and len(re.findall(r'^- TDD:', body, re.M)) == 1, f'{heading[1]} requires one valid TDD field')
         kind, _, ref = fields[0].partition(' ')
         tasks[heading[1]] = dict(kind=kind, ref=ref, owner=ref if kind == 'correction' else heading[1],
-                                 state=heading[2], group=mapping[heading[1]], body=body)
+                                 state=heading[2], group=mapping[heading[1]], body=re.sub(r'(\n[ \t]*)+\Z', '', body))
     order = list(tasks)
     for task, item in tasks.items():
         kind, ref = item['kind'], item['ref']
