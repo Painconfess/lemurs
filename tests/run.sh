@@ -7141,6 +7141,22 @@ test_retrospective_immutability_changes_and_locks() {
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice locked-retro --retro >/dev/null || return 1
 }
 
+test_quiet_pr_preparation() (
+  new_repo quiet-pr-preparation
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  for action in '' --fix --review --handoff; do
+    if HOME="$TEST_HOME" "$LEMURS" pr --latest $action >"$TEST_HOME/stdout" 2>"$TEST_HOME/stderr"; then
+      fail 'PR without a plan succeeded'; return 1
+    fi
+    assert_equals "$(head -n 1 "$TEST_HOME/stderr")" 'Preparing PR…' || return 1
+    assert_equals "$(grep -c '^Preparing PR…$' "$TEST_HOME/stderr")" 1 || return 1
+    assert_not_contains "$TEST_HOME/stderr" 'Preparing:' || return 1
+    assert_not_contains "$TEST_HOME/stderr" 'Prepared:' || return 1
+    [ ! -s "$TEST_HOME/stdout" ] || return 1
+  done
+)
+
 test_draft_refresh_meeting() (
   local provider=$1
   new_repo "draft-refresh-$provider"
@@ -7157,6 +7173,12 @@ test_draft_refresh_meeting() (
   cp .git/index "$TEST_HOME/index-before"
   HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_DRAFT_REFRESH=latest MOCK_EXPECT_MEETING_SOURCE=latest \
     "$LEMURS" maurice refresh >"$TEST_HOME/refresh.log" 2>&1 || { cat "$TEST_HOME/refresh.log"; return 1; }
+  for log in "$TEST_HOME/first.log" "$TEST_HOME/refresh.log"; do
+    assert_equals "$(grep -c '^Preparing Maurice meeting…$' "$log")" 1 || return 1
+    assert_not_contains "$log" 'Preparing:' || return 1
+    assert_not_contains "$log" 'Prepared:' || return 1
+    assert_not_contains "$log" 'Maurice preparation complete' || return 1
+  done
   assert_contains "$MOCK_LOG" "REFRESH_CONTINUED=$provider" || return 1
   assert_contains .lemurs/plans/refresh/history/target.json "$old" || return 1
   cmp .git/index "$TEST_HOME/index-before" || return 1
@@ -9046,6 +9068,8 @@ assert 'The complete feature includes reviewed feedback corrections.' in body
 PYSUMMARY
     cmp -s "$TEST_HOME/original-plan" .lemurs/plans/feature/plan.md || return 1
     output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    assert_equals "$(printf '%s\n' "$output" | grep -c '^Preparing PR…$')" 1 || return 1
+    case "$output" in *'Preparing:'*|*'Prepared:'*) fail "$output"; return 1 ;; esac
     assert_output_contains "$output" 'No new actionable feedback' || return 1
     if [ "$round" -eq 1 ]; then
       cp .lemurs/plans/feature/delivery.json "$TEST_HOME/delivery-before-upgrade" || return 1
@@ -9815,6 +9839,7 @@ run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision continuation and merge boundary" test_delivery_revision
 run_test "concurrent meeting sources reach both providers and prerequisite review" test_concurrent_meeting_sources
+run_test "quiet PR preparation before lookup and checks" test_quiet_pr_preparation
 run_test "draft refresh same provider conversation codex" test_draft_refresh_meeting codex
 run_test "draft refresh same provider conversation claude" test_draft_refresh_meeting claude
 run_test "draft refresh and batched startup snapshots" python3 "$PROJECT_DIR/tests/draft_refresh.py"

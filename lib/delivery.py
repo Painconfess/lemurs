@@ -25,20 +25,11 @@ def run(root, *args, **kwargs):
     if not os.environ.get('LEMURS_PREPARING'):
         result = subprocess.run(args, cwd=root, capture_output=True, **kwargs)
     else:
-        label = ' '.join(args[:2])
-        started = time.monotonic()
-        print(f'Preparing: {label}…', file=sys.stderr, flush=True)
         data = kwargs.pop('input', None)
         with subprocess.Popen(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               stdin=subprocess.PIPE if data is not None else None, start_new_session=True, **kwargs) as process:
             try:
-                while True:
-                    try:
-                        out, err = process.communicate(input=data, timeout=5)
-                        break
-                    except subprocess.TimeoutExpired:
-                        data = None
-                        print(f'Preparing: {label} ({time.monotonic() - started:.1f}s elapsed)', file=sys.stderr, flush=True)
+                out, err = process.communicate(input=data)
             except BaseException:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -47,7 +38,6 @@ def run(root, *args, **kwargs):
                 process.communicate()
                 raise
         result = subprocess.CompletedProcess(args, process.returncode, out, err)
-        print(f'Prepared: {label} ({time.monotonic() - started:.2f}s)', file=sys.stderr, flush=True)
     require(result.returncode == 0, f"{args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout
 
