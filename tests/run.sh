@@ -440,6 +440,7 @@ if [[ "$prompt" == *"--- Guidance decision meeting ---"* ]]; then
 fi
 
 if [[ "$prompt" == *"--- PR review meeting ---"* ]]; then
+  mock_pause pr-review
   directory=$(printf '%s\n' "$prompt" | sed -n 's/^Review evidence and previous discussion: //p')
   python3 - "$directory" "$prompt" <<'PYREVIEW'
 import json, os, pathlib, re, sys
@@ -477,6 +478,18 @@ if defect == 'source':
     pathlib.Path('feature.txt').write_text('unauthorized')
 elif defect == 'control':
     (root.parent.parent / 'plan.md').write_text('unauthorized')
+elif defect == 'linked-approval':
+    controller = pathlib.Path(re.search(r'^Controller root: (.+)$', sys.argv[2], re.M)[1])
+    state = json.loads((root.parent.parent / 'delivery.json').read_text())
+    assert state['accepted']['plan'] != 'feature'
+    sealed = json.loads((controller / state['accepted']['approval']).read_text())
+    report = controller / next(iter(sealed['reports'].values()))['path']
+    backup = pathlib.Path(os.environ['HOME'])
+    (backup / 'report-path').write_text(str(report))
+    (backup / 'report-backup').write_bytes(report.read_bytes())
+    (backup / 'report-mode').write_text(str(report.stat().st_mode & 0o777))
+    report.chmod(0o600)
+    report.write_text('tampered linked correction approval')
 elif defect == 'questions':
     p.write_text(text + '\n## Open Questions\n- Which behavior?\n')
 elif defect == 'malformed':
@@ -8433,6 +8446,55 @@ PYRECORD
         if HOME="$TEST_HOME" "$LEMURS" pr feature --handoff >/dev/null 2>&1; then fail 'unfinished proposal handed off'; return 1; fi
       fi
     done
+    for order in before after; do
+      local review_ready="$TEST_HOME/review-$order-ready" review_release="$TEST_HOME/review-$order-release"
+      local planning_ready="$TEST_HOME/planning-$order-ready" planning_release="$TEST_HOME/planning-$order-release"
+      local review_pid="" planning_pid=""
+      pr_review_cleanup() {
+        : >"$review_release"
+        : >"$planning_release"
+        [ -z "$review_pid" ] || wait "$review_pid" 2>/dev/null || true
+        [ -z "$planning_pid" ] || wait "$planning_pid" 2>/dev/null || true
+      }
+      trap pr_review_cleanup EXIT
+      : >"$MOCK_LOG"
+      for participant in $( [ "$order" = before ] && echo 'planning review' || echo 'review planning' ); do
+        if [ "$participant" = planning ]; then
+          env HOME="$TEST_HOME" MOCK_ACTION=save MOCK_WAIT_ROLE=maurice \
+            MOCK_READY_FILE="$planning_ready" MOCK_RELEASE_FILE="$planning_release" \
+            "$LEMURS" maurice --new "unrelated-$order" >"$TEST_HOME/planning-output" 2>&1 &
+          planning_pid=$!
+          wait_for_file "$planning_ready" || return 1
+        else
+          HOME="$TEST_HOME" MOCK_WAIT_ROLE=pr-review MOCK_READY_FILE="$review_ready" MOCK_RELEASE_FILE="$review_release" \
+            feedback_terminal no "$LEMURS" pr feature --review >"$TEST_HOME/review-output" 2>&1 &
+          review_pid=$!
+          wait_for_file "$review_ready" || return 1
+        fi
+      done
+      if output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1); then fail 'execution overlapped PR review'; return 1; fi
+      assert_output_contains "$output" 'state is locked by another Lemurs process' || return 1
+      if output=$(HOME="$TEST_HOME" "$LEMURS" maurice feature 2>&1); then fail 'same-delivery meeting overlapped PR review'; return 1; fi
+      assert_output_contains "$output" "plan 'feature' is locked by another Lemurs process" || return 1
+      : >"$planning_release"
+      wait "$planning_pid" || { cat "$TEST_HOME/planning-output"; return 1; }
+      planning_pid=""
+      : >"$review_release"
+      wait "$review_pid" || { cat "$TEST_HOME/review-output"; return 1; }
+      review_pid=""
+      trap - EXIT
+      assert_contains ".lemurs/plans/unrelated-$order/plan.md" 'status: draft' || return 1
+      assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+      python3 - <<'PYOVERLAP' || return 1
+import json, pathlib
+state = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert state['pr_review']['status'] == 'approved'
+assert not state['rounds']
+assert pathlib.Path(state['pr_review']['directory'], 'summary.md').is_file()
+assert not pathlib.Path('.lemurs/.lock').exists()
+assert not list(pathlib.Path('.lemurs/.locks/plans').iterdir())
+PYOVERLAP
+    done
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
@@ -8443,6 +8505,16 @@ PYRECORD
     output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_SCOPE=1 feedback_terminal no "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
     output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=clarified "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_DEFECT=linked-approval feedback_terminal no "$LEMURS" pr feature --review 2>&1) && { fail "accepted linked correction approval tampering: $output"; return 1; }
+    assert_output_contains "$output" 'accepted review evidence changed' || return 1
+    [ ! -e .lemurs/.lock ] && [ ! -e .lemurs/.locks/plans/feature ] || return 1
+    HOME="$TEST_HOME" python3 - <<'PYRESTORE' || return 1
+import os, pathlib
+backup = pathlib.Path(os.environ['HOME'])
+report = pathlib.Path((backup / 'report-path').read_text())
+report.write_bytes((backup / 'report-backup').read_bytes())
+report.chmod(int((backup / 'report-mode').read_text()))
+PYRESTORE
     if [ "$provider" = codex ]; then
       python3 - "$TEST_HOME/mock-github.json" <<'PYNONACTION' || return 1
 import json, pathlib, sys
