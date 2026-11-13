@@ -692,6 +692,17 @@ def ready(root, name, requirement, trail=(), retain=True):
 
 
 def check(root, name, task):
+    if task == 'all' and safe(root, f'.lemurs/plans/{name}/delivery-link.json').exists():
+        from delivery import delivery_state, history_decision
+        parent, state = delivery_state(root, safe(root, f'.lemurs/plans/{name}'))
+        current = state['rounds'][-1]
+        if current['plan'] == name and current['status'] == 'preparation-only':
+            decision = history_decision(root, state)
+            require(decision and current['carried'] == decision['inputs']['recovery']['owners'],
+                    'preparation-only readiness requires the approved history owners')
+            # The draft has no execution contract; check the approved contributing plans.
+            return [{'plan': owner, 'evidence': check(root, owner, 'all')}
+                    for owner in dict.fromkeys([parent.name] + current['carried'])]
     value = plan(root, name)
     approved(root, name, value)
     requirements = selected_requirements(value, task)

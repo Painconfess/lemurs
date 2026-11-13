@@ -9595,6 +9595,15 @@ PYCOMMENT
     [ "$status" -ne 0 ] || { fail 'history blocker published'; return 1; }
     assert_output_contains "$output" 'History decision required:' || return 1
     [ ! -d .lemurs/plans/feature-fix-002 ] || { fail 'history blocker created coding work'; return 1; }
+    HOME="$TEST_HOME" python3 -B - "$PROJECT_DIR/lib" <<'PYBLOCKED' || return 1
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import delivery as d
+root = pathlib.Path.cwd()
+parent = root / '.lemurs/plans/feature'
+issue = {'id': 'history-blocker', 'hash': 'saved', 'body': 'Accept combined history', 'author': 'clover', 'source': 'preparation'}
+assert d.feedback_begin(root, parent, internal=issue) == 'feature-fix-002'
+PYBLOCKED
     output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_OUTCOME=history feedback_terminal eof "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
@@ -9607,8 +9616,11 @@ PYCOMMENT
     python3 - <<'PYHISTORY' || return 1
 import json, pathlib
 s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
-assert len(s['rounds']) == 1 and s['rounds'][0]['status'] == 'completed'
-assert s['rounds'][0]['preparation_only'] and s['history_decision']['confirmation']
+assert [r['status'] for r in s['rounds']] == ['superseded', 'completed']
+assert s['rounds'][-1]['preparation_only'] and s['history_decision']['confirmation']
+draft = pathlib.Path('.lemurs/plans/feature-fix-002')
+assert not (draft / 'history/activation.md').exists()
+assert 'status: draft' in (draft / 'plan.md').read_text() and 'T001 [pending]' in (draft / 'plan.md').read_text()
 assert s['delivery_grouping'][0]['title'] == 'Feature and corrected behavior'
 PYHISTORY
     return 0
