@@ -401,7 +401,7 @@ Keep the feature readable.
     assert d.delivery_state(root, plan)[1]['rounds'][-1]['status'] == 'active'
     assert (plan / 'plan.md').read_text() == original
     assert d.groups(root, child / 'plan.md')[0]['title'] == 'Clarify feature behavior'
-    assert d.groups(root, child / 'plan.md')[0]['id'] == state['groups'][0]['id']
+    assert d.groups(root, child / 'plan.md')[0]['id'] == 'C002'
     assert d.delivery_state(root, plan)[1]['groups'][0]['title'] == 'Feature'
     approval = approve(child)
     owner = str(os.getpid())

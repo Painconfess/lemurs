@@ -448,7 +448,14 @@ root = pathlib.Path(sys.argv[1]); candidate = root / 'candidate'
 inputs = json.loads((root / 'inputs.json').read_text())
 ids = [e['id'] for e in inputs['feedback']]
 outcome = os.environ.get('MOCK_PR_REVIEW_OUTCOME', 'approved')
-(candidate / 'result.json').write_text(json.dumps({'outcome': outcome, 'approval': 'User explicitly approved the complete proposal.' if outcome in ('approved', 'none') else ''}))
+result = {'outcome': outcome, 'approval': 'User explicitly approved the complete proposal.' if outcome in ('approved', 'none', 'history') else ''}
+if outcome == 'history':
+    contributions = inputs['recovery']['contributions']
+    sources = sorted({g['id'] for name in inputs['recovery']['owners'] for g in contributions[name]['groups']})
+    all_sources = sorted({g['id'] for owner in contributions.values() for g in owner['groups']})
+    result.update(combine=True, correction=[{'title': 'Clarify correction behavior', 'sources': sources}],
+                  delivery=[{'title': 'Feature and corrected behavior', 'sources': all_sources}])
+(candidate / 'result.json').write_text(json.dumps(result))
 (candidate / 'summary.md').write_text('Assessment: inspected feature.txt. User decision: preserve the feature contract. Proposed change: clarify behavior.\n')
 (candidate / 'classification.json').write_text(json.dumps({'actionable': ids if outcome == 'approved' else [], 'ignored': ids if outcome != 'approved' else [], 'lessons': []}))
 p = candidate / 'revision.md'
@@ -555,6 +562,9 @@ if os.environ.get('MOCK_FEEDBACK_LESSON') == 'fact':
     lessons = [{'kind': 'fact', 'text': 'The feature behavior is recorded in feature.txt.', 'sources': ids, 'evidence': 'cat feature.txt'}]
 pathlib.Path(sys.argv[2]).write_text(json.dumps({'actionable': ids if action == 'proposed' else [], 'ignored': [] if action == 'proposed' else ids, 'lessons': lessons}))
 s = p.read_text()
+if os.environ.get('MOCK_FEEDBACK_GROUP'):
+    import re
+    s = re.sub(r'^#### C[0-9]{3} ', '#### ' + os.environ['MOCK_FEEDBACK_GROUP'] + ' ', s, flags=re.M)
 if os.environ.get('MOCK_FEEDBACK_VERIFY'):
     import re
     s = re.sub(r'^- Verify: .+$', lambda _: '- Verify: ' + os.environ['MOCK_FEEDBACK_VERIFY'], s, flags=re.M)
@@ -9568,8 +9578,10 @@ PYCOMMENT
   export MOCK_IMPLEMENT_SEQUENCE=first-correction,second-correction
   case "$scenario" in
     history) export MOCK_CLOVER_SEQUENCE=approve,approve,revise,approve MOCK_GROUPING_ACTION=title ;;
+    history-decision) export MOCK_CLOVER_SEQUENCE=approve,approve,revise,approve MOCK_GROUPING_RESULT=history ;;
     defect) export MOCK_CLOVER_SEQUENCE=approve,approve,replan,approve ;;
     grouping-defect)
+      export MOCK_FEEDBACK_GROUP=C001
       export MOCK_FEEDBACK_VERIFY='test "$(cat feature.txt)" = second-correction'
       export MOCK_GROUPING_RESULT=blocked MOCK_GROUPING_DETAILS='Correct feature.txt before publication' ;;
     verification) export MOCK_FEEDBACK_VERIFY='echo correction-check-failed >&2; exit 23' MOCK_GROUPING_RESULT=escalate ;;
@@ -9579,6 +9591,28 @@ PYCOMMENT
   esac
   : >"$MOCK_LOG"
   output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || status=$?
+  if [ "$scenario" = history-decision ]; then
+    [ "$status" -ne 0 ] || { fail 'history blocker published'; return 1; }
+    assert_output_contains "$output" 'History decision required:' || return 1
+    [ ! -d .lemurs/plans/feature-fix-002 ] || { fail 'history blocker created coding work'; return 1; }
+    output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_OUTCOME=history feedback_terminal eof "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    assert_contains "$MOCK_LOG" 'Independently verify the retained history-only decision' || return 1
+    assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
+    assert_not_contains "$MOCK_LOG" '--- Selected task ---' || return 1
+    assert_equals "$(git log -1 --format=%s)" 'Clarify correction behavior' || return 1
+    git merge-base --is-ancestor "$published" HEAD || return 1
+    python3 - <<'PYHISTORY' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert len(s['rounds']) == 1 and s['rounds'][0]['status'] == 'completed'
+assert s['rounds'][0]['preparation_only'] and s['history_decision']['confirmation']
+assert s['delivery_grouping'][0]['title'] == 'Feature and corrected behavior'
+PYHISTORY
+    return 0
+  fi
   case "$scenario" in
     history|defect|grouping-defect)
       [ "$status" -eq 0 ] || { fail "$output"; return 1; }
@@ -9848,6 +9882,7 @@ run_test "delivery revision dirty snapshots and approval guards" python3 "$PROJE
 run_test "delivery revision stops execution children before checkpointing" test_delivery_revision_interrupt
 run_test "schema-5 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
 run_test "correction preparation CLI history" test_correction_preparation_recovery history
+run_test "correction preparation CLI history decision" test_correction_preparation_recovery history-decision
 run_test "correction preparation CLI defect" test_correction_preparation_recovery defect
 run_test "correction preparation CLI grouping-defect" test_correction_preparation_recovery grouping-defect
 run_test "correction preparation CLI verification" test_correction_preparation_recovery verification
