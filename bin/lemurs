@@ -3077,6 +3077,10 @@ run_maurice_agent() {
   local private_agent_status
   [ -n "$MAURICE_GUIDANCE_SESSION" ] || die "missing Maurice guidance snapshot"
   [ -z "${MEETING_SOURCE_ROOT:-}" ] || delivery meeting-source "$MEETING_SOURCE_PLAN" audit >/dev/null || return 1
+  if [ -n "${LEMURS_PREPARING:-}" ]; then
+    printf 'Maurice preparation complete (%ss).\n' "$((SECONDS - MAURICE_PREPARATION_STARTED))" >&2
+    unset LEMURS_PREPARING
+  fi
   run_maurice_agent_unprotected "$@"
   private_agent_status=$?
   [ -z "${MEETING_SOURCE_ROOT:-}" ] || delivery meeting-source "$MEETING_SOURCE_PLAN" audit >/dev/null || return 1
@@ -4663,49 +4667,20 @@ capture_reviewer_state() (
     else
     capture_tracked_worktree_state "$snapshot_dir/repository-$snapshot_index" "$snapshot_root" || exit 1
     git -C "$snapshot_root" ls-files --others --exclude-standard -z >"$snapshot_dir/untracked" || exit 1
-    while IFS= read -r -d '' snapshot_file; do
-      # TMPDIR may be inside a checkout. Exclude only this session's own captures.
-      case "$snapshot_root/$snapshot_file" in "$review_snapshot/"*|"$review_output") continue ;; esac
-      printf '%q ' "$snapshot_file"
-      if [ -L "$snapshot_root/$snapshot_file" ]; then
-        readlink "$snapshot_root/$snapshot_file" || exit 1
-      else
-        private_instructions_mode "$snapshot_root/$snapshot_file" || exit 1
-        git -C "$snapshot_root" hash-object --no-filters -- "$snapshot_file" || exit 1
-      fi
-    done <"$snapshot_dir/untracked" >>"$snapshot_dir/repository-$snapshot_index" || exit 1
+    python3 -B "$(lemurs_lib_dir)/artifacts.py" untracked "$snapshot_root" "$snapshot_dir/untracked" "$review_snapshot" "$review_output" >>"$snapshot_dir/repository-$snapshot_index" || exit 1
     fi
     # Protect this plan and shared review context, independent of tooling grants.
     if [ "$snapshot_root" = "$ROOT" ] && [ -d "$snapshot_root/.lemurs" ]; then
-      find "$snapshot_root/.lemurs" \
-        \( -path "$review_snapshot" -o -path "$review_output" \
-        -o -path "${PLANNING_REVIEW:+$ROOT/.lemurs/instructions.md}" \
-        -o -path "$ROOT/.lemurs/.messages.lock" \
-        -o -path "${COORDINATION_PLAN:+$ROOT/.lemurs/messages/outbox}" \
-        -o -path "$ROOT/.lemurs/plans/${COORDINATION_PLAN:-__none__}/messages" \
-        -o -path "$snapshot_root/.lemurs/.lock" -o -path "$snapshot_root/.lemurs/.locks" \
-        -o -path "$snapshot_root/.lemurs/.knowledge.lock" -o -path "$snapshot_root/.lemurs/.knowledge-candidate.*" \
-        -o -path "$KNOWLEDGE_FILE" -o -path "$snapshot_root/.lemurs/.knowledge-publications" \
-        -o -path "$snapshot_root/.lemurs/.knowledge-publication-pending.*" -o -path "$KNOWLEDGE_FILE.replacement.*" \
-        -o -path "$snapshot_root/.lemurs/.delivery-worktrees" \
-        -o -path "$snapshot_root/.lemurs/.instructions-publications" -o -path "${PLANNING_REVIEW:+$snapshot_root/.lemurs/.instructions-publication-pending.*}" \
-        -o -path "$snapshot_root/.lemurs/.run-events.*" \
-        -o \( -path "$ROOT/.lemurs/plans/*" ! -path "$snapshot_plan_dir" ! -path "$snapshot_plan_dir/*" ! -path "${DELIVERY_PARENT_DIR:-/__no_delivery_parent__}" ! -path "${DELIVERY_PARENT_DIR:-/__no_delivery_parent__}/*" \) \) -prune \
-        -o -print0 >"$snapshot_dir/control-paths" || exit 1
-      while IFS= read -r -d '' snapshot_file; do
-        snapshot_mode=$(private_instructions_mode "$snapshot_file") || exit 1
-        if [ -L "$snapshot_file" ]; then
-          snapshot_content="link:$(readlink "$snapshot_file")" || exit 1
-        elif [ -f "$snapshot_file" ]; then
-          snapshot_content=$(git -C "$snapshot_root" hash-object --no-filters -- "$snapshot_file") || exit 1
-        elif [ -d "$snapshot_file" ]; then
-          snapshot_content=directory
-        else
-          exit 1
-        fi
-        printf '%q %s %q\n' "$snapshot_file" "$snapshot_mode" "$snapshot_content"
-      done <"$snapshot_dir/control-paths" >"$snapshot_dir/control-$snapshot_index" || exit 1
-      LC_ALL=C sort -o "$snapshot_dir/control-$snapshot_index" "$snapshot_dir/control-$snapshot_index" || exit 1
+      python3 -B "$(lemurs_lib_dir)/artifacts.py" control "$snapshot_root" "$snapshot_plan_dir" "${DELIVERY_PARENT_DIR:-/__no_delivery_parent__}" \
+        "$review_snapshot" "$review_output" "${PLANNING_REVIEW:+$ROOT/.lemurs/instructions.md}" \
+        "$ROOT/.lemurs/.messages.lock" "${COORDINATION_PLAN:+$ROOT/.lemurs/messages/outbox}" \
+        "$ROOT/.lemurs/plans/${COORDINATION_PLAN:-__none__}/messages" \
+        "$ROOT/.lemurs/.lock" "$ROOT/.lemurs/.locks" "$ROOT/.lemurs/.knowledge.lock" \
+        "$ROOT/.lemurs/.knowledge-candidate.*" "$KNOWLEDGE_FILE" "$ROOT/.lemurs/.knowledge-publications" \
+        "$ROOT/.lemurs/.knowledge-publication-pending.*" "$KNOWLEDGE_FILE.replacement.*" \
+        "$ROOT/.lemurs/.delivery-worktrees" "$ROOT/.lemurs/.instructions-publications" \
+        "${PLANNING_REVIEW:+$ROOT/.lemurs/.instructions-publication-pending.*}" \
+        "$ROOT/.lemurs/.run-events.*" >"$snapshot_dir/control-$snapshot_index" || exit 1
     fi
   done
   rm -f "$snapshot_dir/untracked" "$snapshot_dir/control-paths"
@@ -5713,6 +5688,9 @@ finish_maurice_deletion() {
 }
 
 cmd_maurice() {
+  export LEMURS_PREPARING=1
+  MAURICE_PREPARATION_STARTED=$SECONDS
+  printf 'Preparing Maurice meeting…\n' >&2
   require_initialized
   maurice_plan=""
   maurice_agent=""
@@ -6068,7 +6046,7 @@ $(cat "$prerequisite_review")"
   if [ "$maurice_delivery_plan" != "$maurice_plan" ]; then
     maurice_target_files+=("$plan_dir/delivery-link.json")
   fi
-  maurice_target_hash=$(git hash-object "${maurice_target_files[@]}") || die "cannot protect delivery target"
+  maurice_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") || die "cannot protect delivery target"
   maurice_target_context="Pinned delivery target: $maurice_target_context
 Another workflow may edit source files and switch this shared checkout throughout the meeting. Ground all starting-code decisions in the pinned start Git tree with git show START:path, git ls-tree START, and commit-qualified searches; checkout observations are not evidence of this plan's starting code. Never switch branches or refresh the pin implicitly. Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
   if [ "$meeting_kind" = revision ]; then
@@ -6080,7 +6058,7 @@ For a started implementation delivery only, inspect supplied files under control
   if [ "$maurice_delivery_revision" -eq 1 ]; then
     maurice_revision_context=$(delivery revision-begin "$maurice_plan") || die "cannot capture revision source"
     maurice_target_files+=("$maurice_delivery_dir/revision-session.json")
-    maurice_target_hash=$(git hash-object "${maurice_target_files[@]}") || die "cannot protect revision session"
+    maurice_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") || die "cannot protect revision session"
     maurice_target_context="Pinned delivery target: $maurice_target_context
 
 Revision source takes precedence over the starting-code guidance above:
@@ -6089,7 +6067,11 @@ $maurice_revision_context"
   MEETING_SOURCE_PLAN=$maurice_plan
   MEETING_SOURCE_ROOT=$(delivery meeting-source "$maurice_plan" begin) || die "cannot prepare meeting source; candidate retained"
   maurice_target_files+=("$plan_dir/meeting-source.json")
-  maurice_target_hash=$(git hash-object "${maurice_target_files[@]}") || die "cannot protect meeting source"
+  maurice_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") || die "cannot protect meeting source"
+  maurice_target_context="$maurice_target_context
+Only when the user explicitly asks to refresh this unactivated draft onto the latest recorded base, run this internal controller operation:
+$(printf '%q ' python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" draft-refresh "$maurice_plan" "$$" "$MAURICE_PLANNING_TOKEN")
+It rejects activated or approved plans. Its returned authoritative pin supersedes the initial pin above. Continue this same conversation, reread affected code and applicable guidance at the same source path, revise affected tasks, and obtain normal explicit approval. Never edit refresh records yourself."
   maurice_supplied_schema=$(plan_schema "$meeting_file")
   require_planning_python || die "cannot launch schema-5 planning"
   begin_maurice_guidance
@@ -6123,7 +6105,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   MAURICE_SCHEMA_SESSION=1
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
-  if ! maurice_current_target_hash=$(git hash-object "${maurice_target_files[@]}") ||
+  if ! maurice_current_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") ||
      [ "$maurice_target_hash" != "$maurice_current_target_hash" ]; then
     die "Maurice changed the protected delivery target; inspect retained evidence before resuming"
   fi

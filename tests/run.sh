@@ -368,6 +368,15 @@ mutate_private_guidance() {
 
 mutate_private_guidance
 
+if [ -n "${MOCK_DRAFT_REFRESH:-}" ] && [[ "$prompt" == *'--- Living plan ---'* ]]; then
+  refresh_command=$(printf '%s\n' "$prompt" | sed -n '/^python3 .* draft-refresh /p')
+  [ -n "$refresh_command" ] || exit 96
+  source_before=$PWD
+  eval "$refresh_command" >>"$MOCK_LOG" || exit 96
+  [ "$PWD" = "$source_before" ] && [ "$(cat source-marker)" = "$MOCK_DRAFT_REFRESH" ] || exit 96
+  printf 'REFRESH_CONTINUED=%s\n' "$provider" >>"$MOCK_LOG"
+fi
+
 if [ -n "${MOCK_EXPECT_MEETING_SOURCE:-}" ] && { [[ "$prompt" == *'--- Living plan ---'* ]] || [[ "$prompt" == *'--- Julien prerequisite review ---'* ]]; }; then
   [ "$(cat source-marker)" = "$MOCK_EXPECT_MEETING_SOURCE" ] || exit 97
   [ "$(git symbolic-ref -q HEAD || true)" = "" ] || exit 97
@@ -7045,6 +7054,38 @@ test_retrospective_immutability_changes_and_locks() {
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice locked-retro --retro >/dev/null || return 1
 }
 
+test_draft_refresh_meeting() (
+  local provider=$1
+  new_repo "draft-refresh-$provider"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set julien-agent "$provider" >/dev/null || return 1
+  printf 'original\n' >source-marker
+  git add source-marker && git commit -qm original && git push -q origin master || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new refresh >"$TEST_HOME/first.log" 2>&1 || { cat "$TEST_HOME/first.log"; return 1; }
+  local old=$(git rev-parse HEAD)
+  printf 'latest\n' >source-marker
+  git add source-marker && git commit -qm latest && git push -q origin master || return 1
+  cp .git/index "$TEST_HOME/index-before"
+  HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_DRAFT_REFRESH=latest MOCK_EXPECT_MEETING_SOURCE=latest \
+    "$LEMURS" maurice refresh >"$TEST_HOME/refresh.log" 2>&1 || { cat "$TEST_HOME/refresh.log"; return 1; }
+  assert_contains "$MOCK_LOG" "REFRESH_CONTINUED=$provider" || return 1
+  assert_contains .lemurs/plans/refresh/history/target.json "$old" || return 1
+  cmp .git/index "$TEST_HOME/index-before" || return 1
+  python3 -B - "$PROJECT_DIR/lib" "$TEST_REPO" <<'PYREFRESH' || return 1
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import delivery as d
+root = Path(sys.argv[2]); plan = root / '.lemurs/plans/refresh'
+state = d.load(root, plan / 'delivery.json')
+assert state['start'] == d.git(root, 'rev-parse', 'HEAD')
+assert d.refresh_records(root, plan)[-1]['status'] == 'complete'
+assert 'status: active' in (plan / 'plan.md').read_text()
+PYREFRESH
+)
+
 test_concurrent_meeting_sources() (
   local first="" second=""
   new_repo independent-meetings
@@ -9628,6 +9669,9 @@ run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision continuation and merge boundary" test_delivery_revision
 run_test "concurrent meeting sources reach both providers and prerequisite review" test_concurrent_meeting_sources
+run_test "draft refresh same provider conversation codex" test_draft_refresh_meeting codex
+run_test "draft refresh same provider conversation claude" test_draft_refresh_meeting claude
+run_test "draft refresh and batched startup snapshots" python3 "$PROJECT_DIR/tests/draft_refresh.py"
 run_test "meeting sources isolate revisions completion and concurrent audits" python3 "$PROJECT_DIR/tests/meeting_sources.py"
 run_test "delivery revision dirty snapshots and approval guards" python3 "$PROJECT_DIR/tests/delivery_revisions.py"
 run_test "delivery revision stops execution children before checkpointing" test_delivery_revision_interrupt

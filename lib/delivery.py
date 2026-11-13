@@ -22,7 +22,32 @@ TDD_EVIDENCE_FIELDS = ("kind", "owner", "group", "start", "entry_tree", "entry",
 
 
 def run(root, *args, **kwargs):
-    result = subprocess.run(args, cwd=root, capture_output=True, **kwargs)
+    if not os.environ.get('LEMURS_PREPARING'):
+        result = subprocess.run(args, cwd=root, capture_output=True, **kwargs)
+    else:
+        label = ' '.join(args[:2])
+        started = time.monotonic()
+        print(f'Preparing: {label}…', file=sys.stderr, flush=True)
+        data = kwargs.pop('input', None)
+        with subprocess.Popen(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.PIPE if data is not None else None, start_new_session=True, **kwargs) as process:
+            try:
+                while True:
+                    try:
+                        out, err = process.communicate(input=data, timeout=5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        data = None
+                        print(f'Preparing: {label} ({time.monotonic() - started:.1f}s elapsed)', file=sys.stderr, flush=True)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                raise
+        result = subprocess.CompletedProcess(args, process.returncode, out, err)
+        print(f'Prepared: {label} ({time.monotonic() - started:.2f}s)', file=sys.stderr, flush=True)
     require(result.returncode == 0, f"{args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout
 
@@ -575,15 +600,28 @@ def cleanup_worktrees(root, name=None, apply=False, owner=None, deleting=False, 
 def source_content(root, head=None):
     """Read-only source identity, independent of commit boundaries."""
     if head is not None:
-        entries = []
+        entries, objects = [], []
         for item in run(root, 'git', 'ls-tree', '-rz', head).split(b'\0'):
             if not item:
                 continue
             metadata, name = item.split(b'\t', 1)
             mode, kind, oid = metadata.decode().split()
             require(kind == 'blob', 'source snapshots do not support submodule contents')
-            entries.append([os.fsdecode(name), {'120000': 'link', '100755': 'executable'}.get(mode, 'file'),
-                            digest(run(root, 'git', 'cat-file', 'blob', oid))])
+            entries.append([os.fsdecode(name), {'120000': 'link', '100755': 'executable'}.get(mode, 'file')])
+            objects.append(oid)
+        blobs = run(root, 'git', 'cat-file', '--batch', input=''.join(oid + '\n' for oid in objects).encode())
+        offset = 0
+        for entry, oid in zip(entries, objects):
+            end = blobs.find(b'\n', offset)
+            header = blobs[offset:end].split()
+            require(end >= offset and len(header) == 3 and header[:2] == [oid.encode(), b'blob'],
+                    f'missing or invalid source object: {oid}')
+            size = int(header[2])
+            offset = end + 1
+            require(size >= 0 and blobs[offset + size:offset + size + 1] == b'\n', 'truncated source object')
+            entry.append(digest(blobs[offset:offset + size]))
+            offset += size + 1
+        require(offset == len(blobs), 'unexpected source object data')
         return sorted(entries, key=lambda entry: os.fsencode(entry[0]))
     paths = set(run(root, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"))
     contents = []
@@ -1337,8 +1375,123 @@ def meeting_source_value(root, plan, kind):
     return completion_source(root, plan) if kind == 'retrospective' else selected_source(root, plan)
 
 
+def refresh_records(root, plan):
+    path = safe(root, plan / 'draft-refresh.json')
+    return load(root, path)['records'] if path.exists() else []
+
+
+def refresh_states(root, plan, record):
+    before = record['before']
+    require(record['old'] == before['start'] and record['new'] != record['old'], 'invalid draft refresh pins')
+    require(before['stage'] == 'planning' and not any(before.get(k) for k in
+            ('started', 'commits', 'rounds', 'prs', 'pending', 'accepted',
+             'working', 'preparation', 'pending_recovery', 'inflight', 'guidance_recovery')), 'invalid draft refresh stage')
+    after = dict(before, start=record['new'])
+    meeting = record['meeting']
+    require(meeting['kind'] == 'planning' and meeting['source'] == {
+        'head': record['old'], 'tree': git(root, 'rev-parse', record['old'] + '^{tree}'),
+        'branch': None, 'delivery': plan.name, 'execution': plan.name}, 'invalid refresh source baseline')
+    def expected(head):
+        return {'head': head, 'branch': '', 'content': committed_content(root, head), 'index': digest(b'')}
+    require(meeting['expected'] == expected(record['old']), 'invalid refresh worktree baseline')
+    updated = dict(meeting, source=dict(meeting['source'], head=record['new'],
+                   tree=git(root, 'rev-parse', record['new'] + '^{tree}')), expected=expected(record['new']))
+    return before, after, meeting, updated
+
+
+def refresh_target(root, plan, state):
+    baseline = load(root, plan / 'history/target.json')
+    head = baseline['start']
+    for record in refresh_records(root, plan):
+        require(record['status'] == 'complete', 'interrupted draft refresh; reopen Maurice to recover')
+        before, after, _, _ = refresh_states(root, plan, record)
+        require(before == dict(baseline, start=head), 'draft refresh target history changed')
+        head = after['start']
+    require(all(state[key] == (head if key == 'start' else baseline[key])
+                for key in ('repository', 'remote', 'base', 'start', 'author')), 'pinned target record changed')
+
+
+def meeting_integrity(root, plan, *files):
+    values = {str(Path(path)): read(root, path) for path in files}
+    records = refresh_records(root, plan)
+    for record in reversed(records):
+        require(record['status'] == 'complete', 'interrupted draft refresh blocks approval')
+        before, after, meeting, updated = refresh_states(root, plan, record)
+        # Older meetings have a different source view and are outside this session's baseline.
+        path = str(plan / 'meeting-source.json')
+        if path not in values or json.loads(values[path])['path'] != meeting['path']:
+            continue
+        require(record['owner'] == planning_identity(root, plan.name), 'draft refresh session identity changed')
+        for path, old, new in ((plan / 'delivery.json', before, after),
+                               (plan / 'meeting-source.json', meeting, updated)):
+            key = str(path)
+            require(values.get(key) == (canonical(new) + '\n').encode(), 'protected draft refresh state changed')
+            values[key] = (canonical(old) + '\n').encode()
+    return '\n'.join(digest(value) for value in values.values())
+
+
+def draft_refresh(root, plan, owner, token, recover=False):
+    require(planning_identity(root, plan.name) == {'format': FORMAT, 'pid': int(owner), 'token': token},
+            'draft refresh planning ownership mismatch')
+    require(not safe(root, plan / 'delivery-link.json').exists() and
+            not safe(root, plan / 'revision-session.json').exists() and
+            not safe(root, plan / 'history/activation.md').exists(), 'draft refresh requires an unactivated draft')
+    require(re.search(r'^status: draft$', read(root, plan / 'plan.md').decode(), re.M),
+            'draft refresh requires draft status')
+    records = refresh_records(root, plan)
+    pending = records and records[-1]['status'] == 'pending'
+    if not pending:
+        require(not recover, 'no interrupted draft refresh')
+        state = target(root, plan, '')
+        require(state['stage'] == 'planning' and not any(state.get(k) for k in
+                ('started', 'commits', 'rounds', 'prs', 'pending', 'accepted',
+                 'working', 'preparation', 'pending_recovery', 'inflight', 'guidance_recovery')), 'draft refresh requires unstarted planning')
+        meeting_source(root, plan, 'audit')
+        old, new = refresh_base(root, plan)
+        if old == new:
+            return f'Unchanged authoritative pin: {new}'
+        record = {'old': old, 'new': new, 'before': state,
+                  'meeting': load(root, plan / 'meeting-source.json'),
+                  'owner': planning_identity(root, plan.name), 'status': 'pending'}
+        records.append(record)
+    record = records[-1]
+    require(not pending or recover or record['owner'] == planning_identity(root, plan.name),
+            'interrupted draft refresh ownership mismatch; reopen Maurice')
+    baseline = load(root, plan / 'history/target.json')
+    previous = baseline['start']
+    for transition in records:
+        require(transition['before'] == dict(baseline, start=previous), 'draft refresh target history changed')
+        previous = transition['new']
+    before, after, meeting, updated = refresh_states(root, plan, record)
+    directory = worktree_path(root, meeting['path'], plan)
+    require(worktree_owner(root, directory) == meeting['owner'], 'draft refresh source ownership changed')
+    require(load(root, plan / 'delivery.json') in (before, after) and
+            load(root, plan / 'meeting-source.json') in (meeting, updated), 'draft refresh checkpoints changed')
+    actual = revision_source(directory)
+    require(actual in (meeting['expected'], updated['expected']), 'draft refresh source view changed')
+    require(not run(directory, 'git', 'ls-files', '--others', '-z'), 'draft refresh has unexpected files or collisions')
+    save(root, plan / 'draft-refresh.json', {'format': FORMAT, 'records': records})
+    if actual != updated['expected']:
+        git(directory, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--no-overwrite-ignore', record['new'])
+    require(revision_source(directory) == updated['expected'], 'draft refresh checkout differs from recorded target')
+    store_delivery(root, plan, after)
+    save(root, plan / 'meeting-source.json', updated)
+    record['status'] = 'complete'
+    save(root, plan / 'draft-refresh.json', {'format': FORMAT, 'records': records})
+    return (f"Authoritative pin: {record['new']} (supersedes {record['old']}). Reread changed code and guidance, "
+            'revise affected tasks, and obtain explicit complete-plan approval.\n' +
+            git(root, 'diff', '--stat', record['old'], record['new']) + '\n' +
+            git(root, 'log', '--oneline', record['old'] + '..' + record['new']))
+
+
 def meeting_source(root, plan, operation, kind='planning'):
     path = plan / 'meeting-source.json'
+    records = refresh_records(root, plan)
+    if records and records[-1]['status'] == 'pending':
+        require(operation == 'begin', 'interrupted draft refresh blocks approval; reopen Maurice')
+        identity = planning_identity(root, plan.name)
+        draft_refresh(root, plan, str(identity['pid']), identity['token'], recover=True)
+        meeting_source(root, plan, 'finish')
     if operation == 'begin':
         source = meeting_source_value(root, plan, kind)
         directory = new_worktree(root, plan, 'meeting')
@@ -1508,13 +1661,18 @@ def target(root, plan, base):
     path = plan / "delivery.json"
     if safe(root, plan / "delivery-link.json").exists() or safe(root, path).exists():
         plan, state = delivery_state(root, plan)
-        baseline = load(root, plan / "history/target.json")
-        require(all(state[key] == baseline[key] for key in ("repository", "remote", "base", "start", "author")), "pinned target record changed")
+        records = refresh_records(root, plan)
+        if records and records[-1]["status"] == "pending":
+            identity = planning_identity(root, plan.name)
+            draft_refresh(root, plan, str(identity["pid"]), identity["token"], recover=True)
+            plan, state = delivery_state(root, plan)
+        refresh_target(root, plan, state)
         require(not base or base == state["base"], "approved target is pinned; create a new plan to change it")
         api(root, state, f"branches/{quote(state['base'], safe='')}")
         return state
     pinned = safe(root, plan / 'history/target.json')
     if pinned.exists():
+        require(not refresh_records(root, plan), 'refreshed delivery record is missing; preserve refresh evidence for recovery')
         state = load(root, pinned)
         require(state['checkout'] == str(root) and (not base or base == state['base']), 'pinned planning target differs from requested target')
         api(root, state, f"branches/{quote(state['base'], safe='')}")
@@ -1625,6 +1783,8 @@ def preparation_specification(root, parent, plan, state):
 
 def activate_delivery(root, plan, candidate):
     parent, state = delivery_state(root, plan)
+    if refresh_records(root, parent):
+        refresh_target(root, parent, state)
     outline = groups(root, candidate)
     tdd_revision(root, plan / "plan.md", candidate)
     if parent != plan:
@@ -4051,6 +4211,10 @@ def main():
         retrospective_planning(root, name, *args)
     elif command == 'execution-readers':
         require(not list(retrospective_readers(root)), 'retrospective readers are active; retry execution after they finish')
+    elif command == 'draft-refresh':
+        print(draft_refresh(root, plan, *args))
+    elif command == 'meeting-integrity':
+        print(meeting_integrity(root, plan, *args))
     elif command == 'meeting-source':
         print(meeting_source(root, plan, *args))
     elif command == 'completion-drift':
