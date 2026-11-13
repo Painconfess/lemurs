@@ -3077,10 +3077,7 @@ run_maurice_agent() {
   local private_agent_status
   [ -n "$MAURICE_GUIDANCE_SESSION" ] || die "missing Maurice guidance snapshot"
   [ -z "${MEETING_SOURCE_ROOT:-}" ] || delivery meeting-source "$MEETING_SOURCE_PLAN" audit >/dev/null || return 1
-  if [ -n "${LEMURS_PREPARING:-}" ]; then
-    printf 'Maurice preparation complete (%ss).\n' "$((SECONDS - MAURICE_PREPARATION_STARTED))" >&2
-    unset LEMURS_PREPARING
-  fi
+  unset LEMURS_PREPARING
   run_maurice_agent_unprotected "$@"
   private_agent_status=$?
   [ -z "${MEETING_SOURCE_ROOT:-}" ] || delivery meeting-source "$MEETING_SOURCE_PLAN" audit >/dev/null || return 1
@@ -5689,7 +5686,6 @@ finish_maurice_deletion() {
 
 cmd_maurice() {
   export LEMURS_PREPARING=1
-  MAURICE_PREPARATION_STARTED=$SECONDS
   printf 'Preparing Maurice meeting…\n' >&2
   require_initialized
   maurice_plan=""
@@ -7622,6 +7618,7 @@ Write result.json as {\"outcome\":\"approved|none|unfinished|abandon\",\"approva
 }
 
 cmd_pr() {
+  printf 'Preparing PR…\n' >&2
   require_initialized
   local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_REVIEW=0
   local -a pr_speed_args=()

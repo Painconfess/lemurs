@@ -164,13 +164,18 @@ with tempfile.TemporaryDirectory() as temporary:
             d.meeting_source(root, plan, 'finish')
 print('batched snapshots, draft refresh, ownership, recovery, tampering and artifact exclusions passed')
 
-# Slow preparation emits elapsed time only on stderr; interruption stops its child.
+# Slow preparation stays quiet; interruption stops its child.
 script = "import sys; sys.path.insert(0, sys.argv[1]); import delivery as d; from pathlib import Path; sys.stdout.buffer.write(d.run(Path('.'), sys.executable, '-c', 'import time; time.sleep(5.2); print(123)'))"
 env = dict(os.environ, LEMURS_PREPARING='1')
 result = subprocess.run([sys.executable, '-B', '-c', script, str(Path(d.__file__).parent)], env=env,
                         capture_output=True, text=True, timeout=15)
 assert result.returncode == 0 and result.stdout == '123\n', result
-assert 'elapsed' in result.stderr and 'Prepared:' in result.stderr, result.stderr
+assert result.stderr == '', result.stderr
+failed = script.replace('time.sleep(5.2); print(123)', 'import sys; print(456, file=sys.stderr); sys.exit(23)')
+result = subprocess.run([sys.executable, '-B', '-c', failed, str(Path(d.__file__).parent)], env=env,
+                        capture_output=True, text=True, timeout=15)
+assert result.returncode != 0 and result.stdout == '' and 'failed: 456' in result.stderr, result
+assert 'Preparing:' not in result.stderr and 'Prepared:' not in result.stderr
 with tempfile.TemporaryDirectory() as temporary:
     pidfile = Path(temporary) / 'child'
     script = ("import sys, signal; sys.path.insert(0, sys.argv[1]); import delivery as d; from pathlib import Path; "
@@ -192,4 +197,4 @@ with tempfile.TemporaryDirectory() as temporary:
         pass
     else:
         raise AssertionError('preparation child survived interruption')
-print('preparation elapsed output, clean stdout and interruption cleanup passed')
+print('quiet preparation, clean stdout, failure reporting and interruption cleanup passed')
