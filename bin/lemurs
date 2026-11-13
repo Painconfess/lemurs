@@ -7584,7 +7584,7 @@ Write result.json as {\"outcome\":\"approved|none|unfinished|abandon\",\"approva
   captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-pr-review.XXXXXX") || return 1
   capture_tracked_worktree_state "$captures/source-before" "$ROOT" || return 1
   delivery pr-review "$maurice_plan" checkout >"$captures/checkout-before" || return 1
-  capture_plan_control_state "$captures/control-before" "$candidate" || return 1
+  capture_plan_control_state "$captures/control-before" "$candidate" "$plan_dir" || return 1
   delivery protected-refs "$maurice_plan" >"$captures/refs-before" || return 1
   say "Starting the meeting with Maurice for PR review: $maurice_plan..."
   run_maurice_agent_unprotected "$maurice_agent" "$maurice_model" "$maurice_effort" || session_status=$?
@@ -7593,7 +7593,7 @@ Write result.json as {\"outcome\":\"approved|none|unfinished|abandon\",\"approva
   review_snapshot="$captures" audit_repository_knowledge || return 1
   capture_tracked_worktree_state "$captures/source-after" "$ROOT" || return 1
   delivery pr-review "$maurice_plan" checkout >"$captures/checkout-after" || return 1
-  capture_plan_control_state "$captures/control-after" "$candidate" || return 1
+  capture_plan_control_state "$captures/control-after" "$candidate" "$plan_dir" || return 1
   delivery protected-refs "$maurice_plan" >"$captures/refs-after" || return 1
   if ! cmp -s "$captures/source-before" "$captures/source-after" ||
      ! cmp -s "$captures/checkout-before" "$captures/checkout-after" ||
