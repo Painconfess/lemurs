@@ -230,4 +230,182 @@ Implement feature.
     assert d.pr_review_inputs(root, child)['number'] == 2
     assert d.pr_review_inputs(root, child)['source']['head'] == head
 
+    # Reported recovery: three approved superseded rounds, a blocked draft and revision.
+    reset()
+    d.git(root, 'switch', 'master')
+    state = copy.deepcopy(baseline)
+    state.update(started=True, stage='corrections')
+    owners = []
+    contributions = {plan.name: {'groups': d.groups(root, plan / 'plan.md'), 'source': 'approved parent'}}
+    for index, title in enumerate(('Supply fixture', 'Assert fixture', 'Finish correction'), 1):
+        child = plan.with_name(f'feature-fix-{index:03d}')
+        child.mkdir()
+        owners.append(child.name)
+        identity = 'C001' if index < 3 else 'C002'
+        text = contract.replace('name: feature', 'name: ' + child.name).replace('#### C001 Feature', f'#### {identity} {title}')
+        text = text.replace('test -f feature.txt', f'test -f correction-{index}')
+        d.atomic(root, child / 'plan.md', text.encode())
+        d.atomic(root, child / 'history/activation.md', text.encode())
+        d.save(root, child / 'delivery-link.json', {'format': 1, 'parent': plan.name})
+        d.save(root, child / 'feedback.json', [])
+        d.save(root, child / 'classification.json', {'format': 1, 'actionable': [], 'ignored': [], 'lessons': []})
+        (root / f'correction-{index}').write_text(title)
+        d.git(root, 'add', f'correction-{index}')
+        d.git(root, 'commit', '-qm', title)
+        state['commits'].append({'plan': child.name, 'task': 'T001', 'group': identity,
+                                 'head': d.git(root, 'rev-parse', 'HEAD'), 'empty': False})
+        contributions[child.name] = {'groups': d.groups(root, child / 'plan.md'), 'source': 'approved correction'}
+        state['rounds'].append({'number': index, 'plan': child.name, 'status': 'superseded', 'role': 'draft', 'feedback': []})
+    state['commits'].append(dict(state['commits'][0]))  # Retained duplicate evidence must replay only once.
+    state['verification_contributions'] = contributions
+    d.store_delivery(root, plan, state)
+    sealed = d.approval_begin(root, child, 'final', 'goal', '')
+    for reviewer in d.REVIEWERS:
+        report = child / (reviewer + '.md')
+        report.write_text(f'# {reviewer.title()} final review\n- Plan: `{child.name}`\n- Target: `goal`\n\n'
+                          '## Outcome\n\napprove\n\n## Feedback\n\nAccepted\n\n'
+                          '## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+        d.approval_record(root, child, reviewer, str(report), sealed, '')
+    state['accepted'] = {'plan': child.name, 'head': d.git(root, 'rev-parse', 'HEAD'),
+                         'tree': d.git(root, 'rev-parse', 'HEAD^{tree}'), 'approval': d.approval_seal(root, child, ''),
+                         'prerequisites': '', 'guidance': baseline['accepted']['guidance']}
+    pending = plan.with_name('feature-fix-004')
+    issue = {'id': 'preparation:history', 'body': 'Split the indivisible C001 group', 'author': 'Lemurs', 'hash': 'finding'}
+    state['rounds'].append({'number': 4, 'plan': pending.name, 'status': 'planning', 'role': 'draft',
+                            'feedback': [issue], 'carried': owners, 'created': '2026-11-06T00:00:00Z'})
+    state['pending'] = {'operation': 'feedback-plan', 'plan': pending.name}
+    state['blocker'] = 'Planning blocked on history'
+    d.store_delivery(root, plan, state)
+    d.feedback_materialize(root, plan)
+    assert '#### C003 ' in (pending / 'plan.md').read_text()
+    remote['isDraft'] = True
+    d.revision_begin(root, pending)
+    (pending / 'revision.md').write_text('Saved history-only discussion')
+    session = d.load(root, plan / 'revision-session.json')
+    original_draft = (pending / 'plan.md').read_bytes()
+    state = d.delivery_state(root, plan)[1]
+    diagnostic = copy.deepcopy(state)
+    diagnostic['rounds'][-1]['preparation_only'] = True
+    default = d.preparation_specification(root, plan, pending, diagnostic)
+    assert default['outline'][0]['title'] == 'Supply fixture; Assert fixture'
+    assert diagnostic['groups'][0]['title'] == 'Feature; Supply fixture; Assert fixture'
+    correction_outline = [{'title': 'Supply and assert fixture', 'sources': ['C001']},
+                          {'title': 'Finish correction', 'sources': ['C002']}]
+    delivery_outline = [{'title': 'Feature with fixture assertions and completion', 'sources': ['C001', 'C002']}]
+
+    def history_meeting(change=None):
+        def edit(candidate):
+            result = {'outcome': 'history', 'approval': 'I accept the combined history and both outlines',
+                      'combine': True, 'correction': correction_outline, 'delivery': delivery_outline}
+            if change:
+                change(result, candidate)
+            (candidate / 'result.json').write_text(json.dumps(result))
+        return meeting('history', edit)
+
+    for change, message in [
+        (lambda r, c: r.update(correction=[{'title': 'Missing', 'sources': ['C001']}]), 'exactly once'),
+        (lambda r, c: r.update(delivery=[{'title': 'Duplicate', 'sources': ['C001', 'C001', 'C002']}]), 'exactly once'),
+        (lambda r, c: r.update(combine=False), 'explicit acceptance'),
+        (lambda r, c: (c / 'classification.json').write_text(json.dumps({'actionable': [issue['id']], 'ignored': [], 'lessons': []})), 'proposed corrections'),
+        (lambda r, c: (c / 'classification.json').write_text(json.dumps({'actionable': [], 'ignored': [issue['id']], 'lessons': ['new lesson']})), 'proposed corrections'),
+        (lambda r, c: (c / 'contract.md').write_text((c / 'contract.md').read_text().replace('## Goal\nImplement feature.', '## Goal\nExpand feature.')), 'match the explicitly approved contract'),
+    ]:
+        d.store_delivery(root, plan, copy.deepcopy(state))
+        history_meeting(change)
+        rejected(lambda: d.pr_review(root, plan, 'save'), message)
+
+    d.store_delivery(root, plan, copy.deepcopy(state))
+    directory = history_meeting()
+    d.pr_review(root, plan, 'save')
+    approved = d.delivery_state(root, plan)[1]
+    for mutate, message in [
+        (lambda s: s.update(pending={'operation': 'push'}), 'recover interrupted publication'),
+        (lambda s: s['commits'].pop(1), 'unexplained unpublished'),
+    ]:
+        changed = copy.deepcopy(approved); mutate(changed); d.store_delivery(root, plan, changed)
+        rejected(lambda: d.pr_review(root, plan, 'consume'), message)
+    d.store_delivery(root, plan, approved)
+    remote['headRefOid'] = '0' * 40
+    rejected(lambda: d.pr_review(root, plan, 'consume'), 'head differs')
+    remote['headRefOid'] = head
+    (root / 'correction-1').write_text('unexplained edit')
+    rejected(lambda: d.pr_review(root, plan, 'consume'), 'unexplained working tree')
+    (root / 'correction-1').write_text('Supply fixture')
+    summary = directory / 'summary.md'
+    original = summary.read_bytes(); summary.chmod(0o644); summary.write_text('tampered')
+    rejected(lambda: d.pr_review(root, plan, 'consume'), 'evidence changed')
+    summary.write_bytes(original)
+    (pending / 'revision.md').write_text('Changed saved decision')
+    rejected(lambda: d.pr_review(root, plan, 'consume'), 'stale')
+    (pending / 'revision.md').write_text('Saved history-only discussion')
+    assert d.pr_review(root, plan, 'consume') == pending.name
+    assert 'Saved history-only discussion' in (pending / 'revision.md').read_text()
+    assert d.load(root, plan / 'revision-session.json') == session
+    report = pending / 'history-feedback.md'
+    report.write_text(f'# Julien feedback review\n- Plan: `{pending.name}`\n- Target: `feedback`\n\n'
+                      '## Outcome\n\nrevise\n\n## Feedback\n\nImplementation remains\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+    rejected(lambda: d.pr_review(root, plan, 'history-approve', str(report)), 'Julien feedback approval')
+    report.write_text(report.read_text().replace('revise', 'approve'))
+    # Crash after the durable transition, before revision resolution; retry never restores baseline.
+    resolve = d.resolve_history_revision
+    d.resolve_history_revision = lambda *args: (_ for _ in ()).throw(RuntimeError('interrupted'))
+    try:
+        d.pr_review(root, plan, 'history-approve', str(report))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('expected interruption')
+    d.resolve_history_revision = resolve
+    assert d.delivery_state(root, plan)[1]['pending']['operation'] == 'history-resolve'
+    store = d.store_delivery
+    def interrupted_resolution(root, parent, value):
+        if value.get('pending') is None:
+            raise RuntimeError('interrupted after revision unlink')
+        store(root, parent, value)
+    d.store_delivery = interrupted_resolution
+    try:
+        d.pr_review(root, plan, 'guard')
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('expected resolution interruption')
+    d.store_delivery = store
+    d.pr_review(root, plan, 'guard')
+    recovered = d.delivery_state(root, plan)[1]
+    assert not (plan / 'revision-session.json').exists()
+    assert recovered['rounds'][-1]['status'] == 'preparation-only'
+    assert recovered['rounds'][-1]['carried'] == owners
+    assert recovered['accepted'] == state['accepted'] and recovered['commits'] == state['commits']
+    assert (pending / 'plan.md').read_bytes() == original_draft
+    assert d.feedback_begin(root, plan) == pending.name
+    assert d.pr_review(root, plan, 'consume') == ''
+    assert d.load(root, Path(session['directory']) / 'outcome.json')['action'] == 'history'
+    prepared = Path(d.prepare_history(root, pending, 'draft'))
+    assert d.git(prepared, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree']
+    assert d.git(prepared, 'rev-list', '--count', head + '..HEAD') == '2'
+    assert d.git(prepared, 'log', '--format=%s', head + '..HEAD').splitlines() == ['Finish correction', 'Supply and assert fixture']
+    saved = d.delivery_state(root, plan)[1]
+    assert d.preparation_specification(root, plan, plan, saved)['outline'] == delivery_outline
+    spec = d.preparation_specification(root, plan, pending, saved)
+    assert spec['checks']['C001'] == ['test -f feature.txt', 'test -f correction-1', 'test -f correction-2']
+    assert spec['checks']['C002'] == ['test -f correction-3']
+    assert 'I accept the combined history' in d.preparation_context(root, pending)
+    assert 'I accept the combined history' in d.preparation_context(root, plan)
+    handoff = Path(d.prepare_history(root, plan, 'colleague'))
+    assert d.git(handoff, 'log', '-1', '--format=%s') == delivery_outline[0]['title']
+    assert d.git(handoff, 'rev-parse', 'HEAD^{tree}') == state['accepted']['tree']
+    assert 'I accept the combined history' in d.preparation_context(root, plan)
+    assert len(saved['rounds']) == 4 and (pending / 'plan.md').read_bytes() == original_draft
+    evidence = directory / 'result.json'
+    original = evidence.read_bytes(); evidence.chmod(0o644); evidence.write_text('{}')
+    rejected(lambda: d.preparation_context(root, plan), 'history decision evidence changed')
+    evidence.write_bytes(original)
+    defect = pending / 'new-defect.md'
+    defect.write_text('Clover found an actual implementation defect')
+    next_round = d.preparation_issue(root, pending, str(defect), '3')
+    changed = d.delivery_state(root, plan)[1]
+    assert next_round == 'feature-fix-005' and changed['rounds'][-1]['status'] == 'planning'
+    assert changed['rounds'][-1]['carried'] == owners  # The unused draft contributes no source or checks.
+    assert (pending / 'plan.md').read_bytes() == original_draft
+
 print('PR review state checks passed')
