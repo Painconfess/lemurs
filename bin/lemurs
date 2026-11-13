@@ -7505,7 +7505,7 @@ prepare_and_review_delivery() {
 
 help_pr() {
   cat <<'EOF'
-Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff]
+Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff] [--fast]
 
 Read-only delivery status: stage, active task, pinned target, PR, checks,
 blocker, and next action. Plain status does not acquire locks or launch agents.
@@ -7515,6 +7515,8 @@ Linked corrections use their owning delivery's PR.
 it checked out. Switching requires a clean index and worktree, including
 nonignored untracked files. Same-branch retained-work recovery is unchanged.
 --fix plans and implements submitted feedback under exclusive delivery locks.
+--fast requires --fix or --handoff and applies to every agent session in this
+invocation, including retries and corrections. It is not saved.
 --review opens a Maurice assessment of the complete current PR (terminal required).
 It preserves the caller's checkout and saves discussion or one explicitly approved
 proposal. No comments are required. It never starts Mort; run --fix afterward.
@@ -7622,8 +7624,10 @@ Write result.json as {\"outcome\":\"approved|none|unfinished|abandon\",\"approva
 cmd_pr() {
   require_initialized
   local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_REVIEW=0
+  local -a pr_speed_args=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --fast) pr_speed_args=(--fast) ;;
       --latest)
         [ "$pr_latest" -eq 0 ] || die "duplicate --latest"
         pr_latest=1 ;;
@@ -7635,10 +7639,13 @@ cmd_pr() {
     esac
     shift
   done
+  if [ "${#pr_speed_args[@]}" -gt 0 ] && [ "$DELIVERY_ACTION" != fix ] && [ "$DELIVERY_ACTION" != handoff ]; then
+    die "--fast requires --fix or --handoff"
+  fi
   if [ "$pr_latest" -eq 1 ]; then
     [ -z "$pr_plan" ] || die "choose a plan or --latest, not both"
   else
-    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff]"
+    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff] [--fast]"
   fi
   if [ "$DELIVERY_ACTION" = review ]; then
     [ -t 0 ] && [ -t 1 ] || die "--review requires a terminal"
@@ -7655,7 +7662,7 @@ cmd_pr() {
     review) cmd_pr_review "$pr_plan" ;;
     *)
       delivery pr-review "$pr_plan" "$([ "$DELIVERY_ACTION" = handoff ] && printf handoff || printf guard)" >/dev/null || return 1
-      cmd_mort "$pr_plan" ;;
+      cmd_mort "$pr_plan" ${pr_speed_args[@]+"${pr_speed_args[@]}"} ;;
   esac
 }
 

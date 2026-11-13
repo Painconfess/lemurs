@@ -2485,6 +2485,80 @@ for provider, args in launches:
 PY
 }
 
+test_pr_fast_validation() (
+  new_repo pr-fast-validation
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local args output
+  for args in '--fast missing' 'missing --fast --review' '--latest --fast' '--fast --review --latest' '--fast'; do
+    : >"$MOCK_LOG"
+    if output=$(HOME="$TEST_HOME" "$LEMURS" pr $args 2>&1); then
+      fail "accepted invalid PR fast arguments: $args"; return 1
+    fi
+    assert_output_contains "$output" '--fast requires --fix or --handoff' || return 1
+    [ ! -s "$MOCK_LOG" ] || { fail 'invalid PR fast launched agents'; return 1; }
+  done
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr --help) || return 1
+  assert_output_contains "$output" '[--fast]' || return 1
+  assert_output_contains "$output" 'every agent session' || return 1
+  assert_output_contains "$output" 'It is not saved' || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr --fix --fast 2>&1) && return 1
+  assert_output_contains "$output" 'usage: lemurs pr PLAN|--latest [--review|--fix|--handoff] [--fast]'
+)
+
+test_pr_fast_delivery() (
+  local provider=$1 speed role output
+  local -a fix_args handoff_args
+  for speed in fast unspecified; do
+    new_repo "pr-fast-$provider-$speed"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    for role in mort maurice julien clover; do
+      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
+    done
+    activate_plan feature || return 1
+    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >"$TEST_HOME/setup.log" 2>&1 ||
+      { cat "$TEST_HOME/setup.log"; return 1; }
+    cp .lemurs/config "$TEST_HOME/config-before"
+    python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); state = json.loads(p.read_text())
+state['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Correct feature behavior', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(state))
+PYCOMMENT
+    fix_args=(feature --fix)
+    handoff_args=(--latest --handoff)
+    if [ "$speed" = fast ]; then
+      fix_args=(--fast feature --fix --fast)
+      handoff_args=(--handoff --fast --latest --fast)
+    fi
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected \
+      "$LEMURS" pr "${fix_args[@]}" 2>&1) || { fail "$output"; return 1; }
+    assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
+    assert_launch_speed "$speed" || return 1
+    for role in 'GitHub correction planning' 'Julien feedback planning review' 'Julien task review' 'Clover task review' 'Clover compact history review'; do
+      assert_contains "$MOCK_LOG" "--- $role ---" || return 1
+    done
+    assert_contains .lemurs/plans/feature-fix-001/plan.md 'T001 [done]' || return 1
+    cmp .lemurs/config "$TEST_HOME/config-before" || return 1
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr "${handoff_args[@]}" 2>&1) || { fail "$output"; return 1; }
+    assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
+    assert_launch_speed "$speed" || return 1
+    assert_contains "$MOCK_LOG" '--- Clover compact history review ---' || return 1
+    cmp .lemurs/config "$TEST_HOME/config-before" || return 1
+    python3 - "$TEST_HOME/mock-github.json" <<'PYDONE' || return 1
+import json, pathlib, sys
+state = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+gh = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert len(state['rounds']) == 1 and state['rounds'][0]['status'] == 'completed'
+assert state['stage'] == 'colleague-review' and state['ci']['result'] == 'passed'
+assert gh['prs'][0]['state'] == 'CLOSED' and not gh['prs'][1]['isDraft']
+PYDONE
+  done
+)
+
 test_whole_run_speed() (
   local provider mode speed output plan
   local -a flags
@@ -9806,6 +9880,9 @@ run_test "repository knowledge retains valid blocked and retry outcomes but reje
 run_test "repository knowledge rejects unsafe candidates and protects concurrent winners" test_repository_knowledge_unsafe_candidates_and_conflicts
 run_test "repository knowledge publications during Julien task revision and final reviews" test_repository_knowledge_during_julien
 run_test "repository knowledge spans direct and autonomous Maurice workflows" test_repository_knowledge_maurice_workflows
+run_test "PR fast validation and help" test_pr_fast_validation
+run_test "PR fast correction and handoff codex" test_pr_fast_delivery codex
+run_test "PR fast correction and handoff claude" test_pr_fast_delivery claude
 run_test "whole-run speed provider and execution matrix" test_whole_run_speed
 run_test "removed CLI interfaces and runtime settings" test_removed_runtime_settings
 run_test "Mort model configuration and precedence" test_mort_model_config_and_precedence

@@ -640,10 +640,12 @@ Use `--latest` instead of a plan name for the most recently updated supported v3
 
 ```bash
 lemurs pr --latest
-lemurs pr --latest --fix
+lemurs pr --latest --fix --fast
 lemurs pr --latest --review
-lemurs pr --latest --handoff
+lemurs pr --latest --handoff --fast
 ```
+
+Use `--fast` with `--fix` or `--handoff` (for example, `lemurs pr PLAN --fix --fast`) to request fast mode for every agent session in that invocation, including retries and nested corrections. The flag is not saved; omitting it preserves provider defaults. Plain status and `--review` reject it.
 
 Base precedence is explicit `--base`, project `default-base`, global `default-base`, then `master`. Missing branches fail before planning. Status is read-only, works while execution is active, and never migrates state. Other plan schemas are unsupported and require manual recreation.
 
