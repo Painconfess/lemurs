@@ -9195,7 +9195,8 @@ s=json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
 assert s['stage']=='colleague-review' and s['ci']['result']=='passed'
 assert gh['prs'][0]['state']=='CLOSED' and gh['prs'][1]['state']=='OPEN' and not gh['prs'][1]['isDraft']
 assert s['author_approval']['tree']==subprocess.check_output(['git','rev-parse','HEAD^{tree}'],text=True).strip()
-assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='1'
+# Each correction selected a distinct approved group; handoff preserves all three.
+assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='3'
 assert subprocess.check_output(['git','rev-parse',s['branches']['work']],text=True).strip()==s['commits'][0]['head']
 assert gh['prs'][0]['url'] in gh['prs'][1]['body'] and gh['prs'][1]['url'] in gh['prs'][0]['body']
 gh['feedback']['collaborators?affiliation=all']=[[],[{'login':'colleague'}]]
@@ -9221,9 +9222,9 @@ for report in pathlib.Path('.lemurs/plans').glob('*/reviews/*.md'):
         assert '- Reasoning effort: `medium`' in body, report
 assert s['stage']=='colleague-review' and len(s['rounds'])==3
 subjects = subprocess.check_output(['git','log','--reverse','--format=%s',s['start']+'..HEAD'],text=True).splitlines()
-assert subjects == [s['groups'][0]['title'], 'Correct feature behavior for feature-fix-003'], subjects
+assert subjects == [s['groups'][0]['title']] + [f'Correct feature behavior for feature-fix-{n:03d}' for n in (1, 2, 3)], subjects
 assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip() == s['prs']['colleague']['headRefOid']
-assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='2'
+assert subprocess.check_output(['git','rev-list','--count',s['start']+'..HEAD'],text=True).strip()=='4'
 PYFINAL
   kill -0 "$planning_pid" || { fail 'Maurice exited before handoff'; return 1; }
   : >"$planning_release"
@@ -9724,6 +9725,76 @@ PYHEAD
   esac
 )
 
+test_handoff_recovery() (
+  local scenario=$1 output draft
+  new_repo "handoff-recovery-$scenario"
+  cd "$TEST_REPO" || return 1
+  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  draft=$(git branch --show-current)
+  git switch -q master || return 1
+  printf 'advanced\n' >base.txt
+  git add base.txt && git commit -qm 'Advance base after draft publication' && git push -q origin master || return 1
+  git switch -q "$draft" || return 1
+  unset REVIEW_FEEDBACK
+  if [ "$scenario" = paused ]; then
+    HOME="$TEST_HOME" python3 -B - "$PROJECT_DIR/lib" <<'PYPAUSE' || return 1
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import delivery as d
+root = pathlib.Path.cwd()
+plan = root / '.lemurs/plans/feature'
+d.author_approve(root, plan)
+assert d.compatibility_begin(root, plan, '3') == 'selection'
+s = d.delivery_state(root, plan)[1]
+assert s['stage'] == 'colleague-preparation' and s['active_role'] == 'draft'
+assert s['author_approval'] == s['accepted'] and not s['pending']
+PYPAUSE
+    cp .lemurs/plans/feature/delivery.json "$TEST_HOME/paused-delivery"
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'No new actionable feedback' || return 1
+    cmp -s .lemurs/plans/feature/delivery.json "$TEST_HOME/paused-delivery" || { fail 'no-feedback recovery changed handoff'; return 1; }
+    python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Test failure: correct feature.txt', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCOMMENT
+    if output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --handoff 2>&1); then
+      fail 'handoff ignored outstanding feedback'; return 1
+    fi
+    assert_output_contains "$output" 'new submitted feedback requires classification' || return 1
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+    assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+    assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+    assert_equals "$(cat feature.txt)" corrected || return 1
+    python3 - <<'PYFIX' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['stage'] == 'author-review' and s['rounds'][-1]['status'] == 'completed'
+assert not s.get('author_approval') and not s.get('ci')
+assert any(c['status'] == 'selection' for c in s['compatibilities'])
+assert s['compatibility']['status'] == 'passed'
+PYFIX
+  fi
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Colleague PR ready:' || return 1
+  if [ "$scenario" = fresh ]; then
+    assert_contains "$MOCK_LOG" '--- Base compatibility check selection ---' || return 1
+    assert_contains "$MOCK_LOG" 'Prior review: none' || return 1
+  fi
+  python3 - <<'PYHANDOFF' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert s['stage'] == 'colleague-review' and s['ci']['result'] == 'passed'
+assert s['author_approval']['tree'] == s['accepted']['tree']
+assert s['compatibility']['status'] == 'passed'
+PYHANDOFF
+)
+
 test_base_compatibility() (
   local scenario=$1 output original
   new_repo "base-compatibility-$scenario"
@@ -9966,6 +10037,9 @@ run_test "correction preparation CLI defect" test_correction_preparation_recover
 run_test "correction preparation CLI grouping-defect" test_correction_preparation_recovery grouping-defect
 run_test "correction preparation CLI verification" test_correction_preparation_recovery verification
 run_test "correction preparation CLI setup" test_correction_preparation_recovery setup
+run_test "handoff recovery fresh process with advanced base" test_handoff_recovery fresh
+run_test "handoff recovery paused selection corrections and handoff" test_handoff_recovery paused
+run_test "handoff recovery boundaries retained preparation no-op and retry" python3 "$PROJECT_DIR/tests/feedback.py" handoff-recovery
 run_test "base compatibility CLI clean merge" test_base_compatibility clean
 run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
 run_test "base compatibility isolated verification and recovery" python3 "$PROJECT_DIR/tests/base_compatibility.py"

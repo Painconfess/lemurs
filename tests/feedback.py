@@ -143,6 +143,97 @@ Keep the feature readable.
     entries = d.feedback(root, plan)
     assert {x['id'] for x in entries} == {'1:review:1', '1:inline:3', '1:comment:6'}
     assert len(calls) == 3
+    if 'handoff-recovery' in sys.argv:
+        state['prs'].pop('colleague')
+        state.update(stage='colleague-preparation', branches={'colleague': 'colleague'},
+                     author_approval=copy.deepcopy(state['accepted']), ci={'result': 'pending'},
+                     compatibility={'status': 'selection', 'path': 'retained-worktree'})
+        remote = root / '.lemurs/remote.git'
+        subprocess.run(['git', 'init', '-q', '--bare', str(remote)], check=True)
+        d.git(root, 'remote', 'add', 'origin', str(remote))
+        state['remote'] = str(remote)
+        prepared = d.run(root, 'git', 'commit-tree', state['accepted']['tree'], '-p', head,
+                         input=b'Prepared colleague history\n').decode().strip()
+        state['preparation'] = {'role': 'colleague', 'complete': True, 'base': head, 'head': prepared}
+        current_pr = {'state': 'OPEN', 'baseRefName': 'master', 'headRefOid': head}
+        colleague_prs = []
+        d.gh_json = lambda root, state, *args: copy.deepcopy(colleague_prs if args[1] == 'list' else current_pr)
+
+        def unchanged_rejection(value, message):
+            d.store_delivery(root, plan, value)
+            before = (plan / 'delivery.json').read_bytes()
+            rejected(lambda: d.feedback_begin(root, plan), message)
+            assert (plan / 'delivery.json').read_bytes() == before
+
+        for key, value, message in [('headRefOid', 'changed', 'review PR changed'),
+                                    ('baseRefName', 'other', 'base changed'),
+                                    ('state', 'CLOSED', 'review PR changed'),
+                                    ('state', 'MERGED', 'was merged')]:
+            original_value = current_pr[key]
+            current_pr[key] = value
+            unchanged_rejection(state, message)
+            current_pr[key] = original_value
+        for operation in ('push', 'create-pr', 'compact', 'feedback-plan'):
+            bad = copy.deepcopy(state)
+            bad['pending'] = {'operation': operation}
+            unchanged_rejection(bad, 'pending operations')
+        for status in ('planning', 'activating', 'active', 'preparation-only'):
+            bad = copy.deepcopy(state)
+            bad['rounds'] = [{'status': status}]
+            unchanged_rejection(bad, 'finish existing corrections')
+        bad = copy.deepcopy(state)
+        bad['prs']['colleague'] = {'number': 2}
+        unchanged_rejection(bad, 'publication has started')
+        bad = copy.deepcopy(state)
+        bad['active_role'] = 'colleague'
+        unchanged_rejection(bad, 'publication has started')
+        colleague_prs.append({'number': 2})
+        unchanged_rejection(state, 'colleague PR already exists')
+        colleague_prs.clear()
+        (root / 'unrelated.txt').write_text('Keep this edit')
+        unchanged_rejection(state, 'working tree changes')
+        (root / 'unrelated.txt').unlink()
+        d.git(root, 'push', '-q', 'origin', prepared + ':refs/heads/colleague')
+        unchanged_rejection(state, 'published or pending publication')
+        d.git(root, 'push', '-q', 'origin', ':refs/heads/colleague')
+
+        no_feedback = copy.deepcopy(state)
+        no_feedback['feedback'] = {x['id']: x['hash'] for x in entries}
+        d.store_delivery(root, plan, no_feedback)
+        before = (plan / 'delivery.json').read_bytes()
+        assert d.feedback_begin(root, plan) == ''
+        assert (plan / 'delivery.json').read_bytes() == before
+        for retained in (False, True):
+            baseline = copy.deepcopy(state)
+            if not retained:
+                baseline.pop('preparation')
+            d.store_delivery(root, plan, baseline)
+            child_name = d.feedback_begin(root, plan, materialize=False)
+            recovered = d.delivery_state(root, plan)[1]
+            assert recovered['stage'] == 'corrections'
+            assert recovered['pending'] == {'operation': 'feedback-plan', 'plan': child_name}
+            assert not recovered.get('author_approval') and not recovered.get('ci')
+            assert not recovered.get('preparation') and not recovered.get('compatibility')
+            assert recovered['compatibilities'][-1] == baseline['compatibility']
+            if retained:
+                assert recovered['preparations'][-1] == baseline['preparation']
+            for key in ('accepted', 'commits', 'feedback', 'groups'):
+                assert recovered[key] == baseline[key]
+            assert (plan / 'plan.md').read_text() == original
+            assert d.feedback_begin(root, plan, materialize=False) == child_name
+            assert len(d.delivery_state(root, plan)[1]['rounds']) == 1
+        child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
+        candidate = child / 'feedback-candidate/classification.json'
+        d.save(root, candidate, {'actionable': [], 'ignored': [x['id'] for x in entries], 'lessons': []})
+        assert d.classification(root, child, candidate) == 'none'
+        report = child / 'review.md'
+        report.write_text('# Julien feedback review\n\n## Outcome\n\napprove\n\n## Feedback\n\nNo action\n\n## Evidence\n\nChecked\n\n## User Decision\n\nnone\n')
+        d.feedback_approve(root, child, str(report), 'none')
+        recovered = d.delivery_state(root, plan)[1]
+        assert recovered['stage'] == 'author-review' and recovered['rounds'][-1]['status'] == 'noop'
+        assert not (child / 'history/activation.md').exists()
+        print('handoff recovery boundaries, retained preparation, no-op and retry passed')
+        sys.exit(0)
     state['feedback'] = {x['id']: x['hash'] for x in entries}
     d.store_delivery(root, plan, state)
     pages['pulls/1/comments'][0][0]['line'] = None
