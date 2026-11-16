@@ -39,4 +39,13 @@ jobs:
         env:
           TEST_SHARD_INDEX: ${{ matrix.shard }}
           TEST_SHARD_COUNT: 20
+          TEST_JOBS: 1
+          TEST_TIMING_REPORT: test-timings.json
         run: bash tests/run.sh
+
+      - name: Upload group timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-timings-${{ matrix.shard }}
+          path: test-timings.json

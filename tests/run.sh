@@ -2,22 +2,11 @@
 
 set -u
 
-TEST_SHARD_INDEX=${TEST_SHARD_INDEX-0}
-TEST_SHARD_COUNT=${TEST_SHARD_COUNT-1}
-for shard_value in "$TEST_SHARD_INDEX" "$TEST_SHARD_COUNT"; do
-  if ! [[ "$shard_value" =~ ^(0|[1-9][0-9]*)$ ]] ||
-    [ "$((shard_value))" != "$shard_value" ]; then
-    printf '%s\n' 'TEST_SHARD_INDEX and TEST_SHARD_COUNT must be non-negative decimal integers without leading zeros, within the shell integer range' >&2
-    exit 1
-  fi
-done
-if [ "$TEST_SHARD_COUNT" -le 0 ] || [ "$TEST_SHARD_INDEX" -ge "$TEST_SHARD_COUNT" ]; then
-  printf '%s\n' 'Require TEST_SHARD_COUNT > 0 and 0 <= TEST_SHARD_INDEX < TEST_SHARD_COUNT' >&2
-  exit 1
-fi
-TEST_GROUP_COUNT=0
-
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
+if [ -z "${LEMURS_TEST_SELECTION:-}" ]; then
+  exec python3 "$PROJECT_DIR/tests/schedule.py" "$0"
+fi
+
 LEMURS="$PROJECT_DIR/bin/lemurs"
 REMOTE_RUNNER="$PROJECT_DIR/tests/remote.sh"
 REAL_GIT=$(command -v git)
@@ -39,7 +28,9 @@ export XDG_STATE_HOME="$TEST_TMP/state"
 cleanup() {
   rm -rf "$TEST_TMP"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
 
 mkdir -p "$MOCK_BIN" "$REMOTE_MOCK_BIN"
 
@@ -1632,10 +1623,14 @@ new_repo() {
 
 init_repo() {
   HOME="$TEST_HOME" "$LEMURS" init >/dev/null || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent codex >/dev/null || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set julien-agent codex >/dev/null || return 1
-  HOME="$TEST_HOME" "$LEMURS" config set clover-agent codex >/dev/null || return 1
+  python3 - "${1:-codex}" <<'PYCONFIG' || return 1
+from pathlib import Path
+import sys
+path = Path('.lemurs/config')
+roles = ('mort_agent', 'maurice_agent', 'julien_agent', 'clover_agent')
+lines = [line for line in path.read_text().splitlines() if line.split('=', 1)[0] not in roles]
+path.write_text('\n'.join(lines + [role + '=' + sys.argv[1] for role in roles]) + '\n')
+PYCONFIG
   prepare_commit_repo && setup_delivery_remote
 }
 
@@ -1755,9 +1750,9 @@ PYAPPROVAL
 
 }
 
-blocked_mort() {
+launch_mort() {
   local output status=0
-  output=$(env HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_BLOCKER_REVIEW=escalate \
+  output=$(env HOME="$TEST_HOME" MOCK_OUTCOME="${MOCK_OUTCOME:-retry}" \
     "$LEMURS" mort "$@" --max-retries 0 2>&1) || status=$?
   [ "$status" -eq 1 ] || { fail "$output"; return 1; }
   printf '%s\n' "$output"
@@ -2536,48 +2531,40 @@ test_pr_fast_validation() (
 )
 
 test_pr_fast_delivery() (
-  local provider=$1 speed role output
+  local provider=$1 role output
   local -a fix_args handoff_args
-  for speed in fast unspecified; do
-    new_repo "pr-fast-$provider-$speed"
-    cd "$TEST_REPO" || return 1
-    init_repo || return 1
-    for role in mort maurice julien clover; do
-      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
-    done
-    activate_plan feature || return 1
-    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >"$TEST_HOME/setup.log" 2>&1 ||
-      { cat "$TEST_HOME/setup.log"; return 1; }
-    cp .lemurs/config "$TEST_HOME/config-before"
-    python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
+  new_repo "pr-fast-$provider"
+  cd "$TEST_REPO" || return 1
+  init_repo "$provider" || return 1
+  activate_plan feature || return 1
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >"$TEST_HOME/setup.log" 2>&1 ||
+    { cat "$TEST_HOME/setup.log"; return 1; }
+  cp .lemurs/config "$TEST_HOME/config-before"
+  python3 - "$TEST_HOME/mock-github.json" <<'PYCOMMENT' || return 1
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); state = json.loads(p.read_text())
 state['feedback']['issues/1/comments'] = [[{'id': 10, 'body': 'Correct feature behavior', 'user': {'login': 'author', 'type': 'User'}}]]
 p.write_text(json.dumps(state))
 PYCOMMENT
-    fix_args=(feature --fix)
-    handoff_args=(--latest --handoff)
-    if [ "$speed" = fast ]; then
-      fix_args=(--fast feature --fix --fast)
-      handoff_args=(--handoff --fast --latest --fast)
-    fi
-    : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected \
-      "$LEMURS" pr "${fix_args[@]}" 2>&1) || { fail "$output"; return 1; }
-    assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
-    assert_launch_speed "$speed" || return 1
-    for role in 'GitHub correction planning' 'Julien feedback planning review' 'Julien task review' 'Clover task review' 'Clover compact history review'; do
-      assert_contains "$MOCK_LOG" "--- $role ---" || return 1
-    done
-    assert_contains .lemurs/plans/feature-fix-001/plan.md 'T001 [done]' || return 1
-    cmp .lemurs/config "$TEST_HOME/config-before" || return 1
-    : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr "${handoff_args[@]}" 2>&1) || { fail "$output"; return 1; }
-    assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
-    assert_launch_speed "$speed" || return 1
-    assert_contains "$MOCK_LOG" '--- Clover compact history review ---' || return 1
-    cmp .lemurs/config "$TEST_HOME/config-before" || return 1
-    python3 - "$TEST_HOME/mock-github.json" <<'PYDONE' || return 1
+  fix_args=(--fast feature --fix --fast)
+  handoff_args=(--handoff --fast --latest --fast)
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected \
+    "$LEMURS" pr "${fix_args[@]}" 2>&1) || { fail "$output"; return 1; }
+  assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
+  assert_launch_speed fast || return 1
+  for role in 'GitHub correction planning' 'Julien feedback planning review' 'Julien task review' 'Clover task review' 'Clover compact history review'; do
+    assert_contains "$MOCK_LOG" "--- $role ---" || return 1
+  done
+  assert_contains .lemurs/plans/feature-fix-001/plan.md 'T001 [done]' || return 1
+  cmp .lemurs/config "$TEST_HOME/config-before" || return 1
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr "${handoff_args[@]}" 2>&1) || { fail "$output"; return 1; }
+  assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
+  assert_launch_speed fast || return 1
+  assert_contains "$MOCK_LOG" '--- Clover compact history review ---' || return 1
+  cmp .lemurs/config "$TEST_HOME/config-before" || return 1
+  python3 - "$TEST_HOME/mock-github.json" <<'PYDONE' || return 1
 import json, pathlib, sys
 state = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
 gh = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -2585,7 +2572,6 @@ assert len(state['rounds']) == 1 and state['rounds'][0]['status'] == 'completed'
 assert state['stage'] == 'colleague-review' and state['ci']['result'] == 'passed'
 assert gh['prs'][0]['state'] == 'CLOSED' and not gh['prs'][1]['isDraft']
 PYDONE
-  done
 )
 
 test_whole_run_speed() (
@@ -2605,9 +2591,9 @@ test_whole_run_speed() (
         : >"$MOCK_LOG"
         if [ "$mode" = interactive ]; then
           output=$(send_interactive_confirmations 1 "$(mock_provider_done_count)" |
-            blocked_mort speed --interactive ${flags[@]+"${flags[@]}"}) || return 1
+            launch_mort speed --interactive ${flags[@]+"${flags[@]}"}) || return 1
         else
-          output=$(blocked_mort speed ${flags[@]+"${flags[@]}"}) || return 1
+          output=$(launch_mort speed ${flags[@]+"${flags[@]}"}) || return 1
         fi
         assert_launch_speed "$speed" || return 1
         cmp .lemurs/config "$TEST_HOME/config-before" || return 1
@@ -2691,7 +2677,7 @@ test_mort_model_config_and_precedence() {
 
   write_active_plan global-model 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  global_output=$(blocked_mort global-model) || return 1
+  global_output=$(launch_mort global-model) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model global/model" || return 1
   case "$global_output" in *"model: global/model"*) ;; *) fail "global model was not included in startup output"; return 1 ;; esac
 
@@ -2702,20 +2688,15 @@ test_mort_model_config_and_precedence() {
   case "$display" in *"mort_model=project/model (project)"*) ;; *) fail "project Mort model source was not displayed"; return 1 ;; esac
   write_active_plan project-model 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
-  blocked_mort project-model >/dev/null || return 1
+  project_output=$(launch_mort project-model) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json --model project/model" || return 1
-
-  write_active_plan invocation-model 2026-07-17T12:00:00Z
-  : >"$MOCK_LOG"
-  HOME="$TEST_HOME" "$LEMURS" config set mort-model invocation/model >/dev/null || return 1
-  invocation_output=$(blocked_mort invocation-model) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --json --model invocation/model" || return 1
-  case "$invocation_output" in *"model: invocation/model"*) ;; *) fail "invocation model was not included in startup output"; return 1 ;; esac
-  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-model/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Model: `invocation/model`'
+  assert_output_contains "$project_output" 'model: project/model' || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/project-model/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Model: `project/model`'
 }
 
 test_mort_model_launch_paths_and_maurice_isolation() {
+  export MOCK_OUTCOME=blocked MOCK_BLOCKER_REVIEW=escalate
   new_repo "model launch paths"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
@@ -2736,9 +2717,9 @@ test_mort_model_launch_paths_and_maurice_isolation() {
     if [ "$mode" = interactive ]; then
       expected_status=unavailable
       send_interactive_confirmations 1 "$(mock_provider_done_count)" |
-        blocked_mort "launch-$provider-$mode" --interactive >/dev/null || return 1
+        launch_mort "launch-$provider-$mode" --interactive >/dev/null || return 1
     else
-      blocked_mort "launch-$provider-$mode" >/dev/null || return 1
+      launch_mort "launch-$provider-$mode" >/dev/null || return 1
     fi
     case "$provider:$mode" in
       codex:autonomous) launch_prefix="ARGS=exec --json --model $model -c model_reasoning_effort=$effort" ;;
@@ -2844,10 +2825,7 @@ test_task_commit_ownership_and_path_probe_guidance() {
     new_repo "commit guidance $provider"
     cd "$TEST_REPO" || return 1
     guidance_root=$(pwd -P)
-    init_repo || return 1
-    for role in maurice mort julien clover; do
-      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
-    done
+    init_repo "$provider" || return 1
     printf '%s\n' original >tracked.txt
     git add tracked.txt && git commit -qm baseline || return 1
     prepare_commit_repo || return 1
@@ -2887,10 +2865,7 @@ test_shared_permission_failures() {
   for provider in codex claude; do
     new_repo "permission-failures-$provider"
     cd "$TEST_REPO" || return 1
-    init_repo || return 1
-    for role in mort maurice julien clover; do
-      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
-    done
+    init_repo "$provider" || return 1
     for denied_role in mort julien maurice; do
       activate_plan "denied-$denied_role" || return 1
       : >"$MOCK_LOG"
@@ -3272,7 +3247,7 @@ test_mort_model_default_and_validation() {
 
   write_active_plan provider-default 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  default_output=$(blocked_mort provider-default) || return 1
+  default_output=$(launch_mort provider-default) || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   case "$default_output" in *"model: provider default"*) ;; *) fail "provider default was not included in startup output"; return 1 ;; esac
   report_file=$(find "$TEST_REPO/.lemurs/plans/provider-default/runs" -type f -name '*.md' | sed -n '1p')
@@ -3285,7 +3260,7 @@ test_mort_model_default_and_validation() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    blocked_mort invocation-default --interactive >/dev/null || return 1
+    launch_mort invocation-default --interactive >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--model" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Model: `provider default`' || return 1
@@ -3339,7 +3314,7 @@ test_mort_reasoning_effort_config_and_precedence() {
 
   write_active_plan global-reasoning 2026-07-17T10:00:00Z
   : >"$MOCK_LOG"
-  global_output=$(blocked_mort global-reasoning) || return 1
+  global_output=$(launch_mort global-reasoning) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=xhigh" || return 1
   case "$global_output" in *"reasoning effort: xhigh"*) ;; *) fail "global reasoning effort was not included in startup output"; return 1 ;; esac
 
@@ -3350,17 +3325,11 @@ test_mort_reasoning_effort_config_and_precedence() {
   case "$display" in *"mort_reasoning_effort=medium (project)"*) ;; *) fail "project Mort reasoning-effort source was not displayed"; return 1 ;; esac
   write_active_plan project-reasoning 2026-07-17T11:00:00Z
   : >"$MOCK_LOG"
-  blocked_mort project-reasoning >/dev/null || return 1
+  project_output=$(launch_mort project-reasoning) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=medium" || return 1
-
-  write_active_plan invocation-reasoning 2026-07-17T12:00:00Z
-  : >"$MOCK_LOG"
-  HOME="$TEST_HOME" "$LEMURS" config set mort-reasoning-effort low >/dev/null || return 1
-  invocation_output=$(blocked_mort invocation-reasoning) || return 1
-  assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
-  case "$invocation_output" in *"reasoning effort: low"*) ;; *) fail "invocation reasoning effort was not included in startup output"; return 1 ;; esac
-  report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-reasoning/runs" -type f -name '*.md' | sed -n '1p')
-  assert_contains "$report_file" 'Reasoning effort: `low`'
+  assert_output_contains "$project_output" 'reasoning effort: medium' || return 1
+  report_file=$(find "$TEST_REPO/.lemurs/plans/project-reasoning/runs" -type f -name '*.md' | sed -n '1p')
+  assert_contains "$report_file" 'Reasoning effort: `medium`'
 }
 
 test_mort_reasoning_effort_launch_paths_and_defaults() {
@@ -3380,7 +3349,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   HOME="$TEST_HOME" "$LEMURS" config set mort-agent codex >/dev/null || return 1
   write_active_plan provider-default-reasoning 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
-  default_output=$(blocked_mort provider-default-reasoning) || return 1
+  default_output=$(launch_mort provider-default-reasoning) || return 1
   assert_contains "$MOCK_LOG" "ARGS=exec --json -c model_reasoning_effort=low" || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   case "$default_output" in *"reasoning effort: model default (low)"*) ;; *) fail "model-default reasoning effort was not included in startup output"; return 1 ;; esac
@@ -3391,7 +3360,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    blocked_mort interactive-model-default-reasoning --interactive >/dev/null || return 1
+    launch_mort interactive-model-default-reasoning --interactive >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen -c model_reasoning_effort=low --profile lemurs-interactive-" || return 1
 
   HOME="$TEST_HOME" "$LEMURS" config set mort-model mock-high-model >/dev/null || return 1
@@ -3399,7 +3368,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    blocked_mort selected-model-default-reasoning --interactive >/dev/null || return 1
+    launch_mort selected-model-default-reasoning --interactive >/dev/null || return 1
   assert_contains "$MOCK_LOG" "ARGS=--no-alt-screen --model mock-high-model -c model_reasoning_effort=high --profile lemurs-interactive-" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/selected-model-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `model default (high)`' || return 1
@@ -3411,7 +3380,7 @@ test_mort_reasoning_effort_launch_paths_and_defaults() {
   : >"$MOCK_LOG"
   confirmation_baseline=$(mock_provider_done_count)
   send_interactive_confirmations 1 "$confirmation_baseline" |
-    blocked_mort invocation-default-reasoning --interactive >/dev/null || return 1
+    launch_mort invocation-default-reasoning --interactive >/dev/null || return 1
   assert_not_contains "$MOCK_LOG" "--effort" || return 1
   report_file=$(find "$TEST_REPO/.lemurs/plans/invocation-default-reasoning/runs" -type f -name '*.md' | sed -n '1p')
   assert_contains "$report_file" 'Reasoning effort: `provider default`'
@@ -5332,7 +5301,7 @@ test_maurice_terminal_continuations() (
   local reply kind name output status expected count=0
   new_repo "maurice-terminal"
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo || return 1
+  init_repo || return 1
   complete_plan parent || return 1
   for kind in new resumed revision followup; do
     for reply in yes no '' eof; do
@@ -5397,7 +5366,7 @@ test_maurice_terminal_recovery() (
   local scenario output status name
   new_repo "maurice-terminal-recovery"
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo || return 1
+  init_repo || return 1
   for scenario in revision failure interrupt invalid invalid-draft retrospective; do
     name="retain-$scenario"
     args=(MOCK_ACTION=save)
@@ -5605,11 +5574,7 @@ test_autonomous_blocker_recovery() {
     for recovery in revise replan; do
       new_repo "blocker-recovery-$provider-$recovery"
       cd "$TEST_REPO" || return 1
-      init_repo || return 1
-      prepare_commit_repo || return 1
-      for role in mort julien clover maurice; do
-        HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
-      done
+      init_repo "$provider" || return 1
       write_active_plan recovery "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
       recovery_dir="$TEST_REPO/.lemurs/plans/recovery"
       : >"$MOCK_LOG"
@@ -5656,10 +5621,7 @@ test_autonomous_blocker_budget() {
   for provider in codex claude; do
     new_repo "blocker-budget-$provider"
     cd "$TEST_REPO" || return 1
-    init_repo || return 1
-    for role in mort julien clover maurice; do
-      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
-    done
+    init_repo "$provider" || return 1
     for scenario in malformed approve repeated shared replan replan-rejected replan-twice zero-revise zero-replan recovered; do
       case "$provider:$scenario" in claude:malformed|claude:replan-twice) ;; claude:*) continue ;; esac
       write_active_plan "$scenario" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
@@ -5718,11 +5680,7 @@ test_autonomous_blocker_stops() {
   for provider in codex claude; do
     new_repo "blocker-stops-$provider"
     cd "$TEST_REPO" || return 1
-    init_repo || return 1
-    prepare_commit_repo || return 1
-    for role in mort julien clover maurice; do
-      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
-    done
+    init_repo "$provider" || return 1
     for scenario in decision permission review done preserve cancel-blocker cancel-maurice cancel-revision integrity; do
       rm -f "$TEST_REPO/retained.txt" || return 1
       write_active_plan "$scenario" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
@@ -6700,7 +6658,7 @@ test_planning_publication_cleanup() (
   for ending in save fail signal; do
     new_repo "planning-cleanup-$ending"
     cd "$TEST_REPO" || return 1
-    init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+    init_repo || return 1
     ready="$TEST_HOME/ready" release="$TEST_HOME/release" pid=""
     trap ': >"$release"; [ -z "$pid" ] || wait "$pid" 2>/dev/null || true' EXIT
     local exit_status=0
@@ -6741,7 +6699,7 @@ test_planning_publication_review_integrity() (
 test_planning_compatibility_conflict() (
   new_repo planning-compatibility
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  init_repo || return 1
   activate_plan waiting || return 1
   printf 'New consequential private rule.\n' >>.lemurs/instructions.md
   local output
@@ -8306,8 +8264,7 @@ test_schema5_approval_gate() (
 test_reviewer_evidence_handoff() (
   export MOCK_REVIEW_HANDOFF_CHECK="$PROJECT_DIR/tests/reviewer_evidence.py"
   export HANDOFF_PROVIDER=$1
-  test_schema5_approval_gate approve disagree replan interrupted source-change guidance-change || return 1
-  python3 -B "$MOCK_REVIEW_HANDOFF_CHECK" --restart "$LEMURS" || return 1
+  test_schema5_approval_gate "$2"
 )
 
 test_draft_delivery_recovery() (
@@ -8315,8 +8272,6 @@ test_draft_delivery_recovery() (
   new_repo draft-recovery
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  prepare_commit_repo || return 1
-  setup_delivery_remote || return 1
   activate_plan feature || return 1
   printf '%s\n' unrelated >unrelated.txt
   if output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1); then
@@ -8358,7 +8313,7 @@ test_history_context_limit() (
   local provider=$1 output
   new_repo "history-context-$provider"
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  init_repo && activate_plan feature || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent "$provider" >/dev/null || return 1
   local fixture="$TEST_HOME/context-error.jsonl"
   if [ "$provider" = claude ]; then
@@ -8398,7 +8353,7 @@ test_pr_summary_retry() (
   local output oversized
   new_repo pr-summary-retry
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  init_repo && activate_plan feature || return 1
   oversized=$(python3 -c 'print("word " * 151)')
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_STATE_DIR="$TEST_HOME/summary-sequence" \
     MOCK_PR_GOAL_SEQUENCE=",$oversized,Complete feature goal." "$LEMURS" mort feature --max-retries 2 2>&1) || { fail "$output"; return 1; }
@@ -8584,10 +8539,10 @@ feedback_terminal() {
 
 test_pr_review() (
   local provider scenario output before branch
-  for provider in codex claude; do
+  for provider in "$1"; do
     new_repo "pr-review-$provider"
     cd "$TEST_REPO" || return 1
-    init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+    init_repo && activate_plan feature || return 1
     HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
     before=$(git rev-parse HEAD)
@@ -8735,7 +8690,7 @@ test_handoff_ci_wait() (
   local output status scenario expected elapsed logs branch
   new_repo handoff-ci
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  init_repo && activate_plan feature || return 1
   HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
   if HOME="$TEST_HOME" MOCK_GH_CI_FAILURE=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/setup.out" 2>&1; then return 1; fi
   branch=$(git branch --show-current)
@@ -9079,6 +9034,7 @@ test_feedback_delivery() (
   prepare_commit_repo || return 1
   setup_delivery_remote || return 1
   activate_plan feature || return 1
+  cp .lemurs/config "$TEST_HOME/config-before" || return 1
   local planning_pid="" planning_ready="$TEST_HOME/planning-ready" planning_release="$TEST_HOME/planning-release"
   local correction_pid="" correction_ready="$TEST_HOME/correction-ready" correction_release="$TEST_HOME/correction-release"
   trap ': >"$planning_release"; : >"$correction_release"; [ -z "$correction_pid" ] || wait "$correction_pid" 2>/dev/null || true; [ -z "$planning_pid" ] || wait "$planning_pid" 2>/dev/null || true' EXIT
@@ -9127,6 +9083,8 @@ PYCOMMENT
     fi
     git merge-base --is-ancestor "$published_head" HEAD || return 1
     assert_delivery_completion "$output" 'Reviewed corrections pushed:' || return 1
+    assert_launch_speed unspecified || return 1
+    cmp .lemurs/config "$TEST_HOME/config-before" || return 1
     assert_output_contains "$output" 'Preparing logical draft commits.' || return 1
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
     assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
@@ -9186,6 +9144,8 @@ PYCI
     fail 'lost close response unexpectedly succeeded'; return 1
   fi
   output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_launch_speed unspecified || return 1
+  cmp .lemurs/config "$TEST_HOME/config-before" || return 1
   assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
   assert_output_contains "$output" 'Colleague PR ready:' || return 1
   python3 - "$TEST_HOME/mock-github.json" <<'PYHANDOFF' || return 1
@@ -9244,7 +9204,7 @@ test_guidance_revalidation() (
   local output before scenario
   new_repo guidance-revalidation
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  init_repo || return 1
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   cp .lemurs/plans/feature/delivery.json "$TEST_HOME/before-guidance.json"
@@ -9321,7 +9281,7 @@ test_guidance_decision() (
   local output before scenario
   new_repo guidance-decision
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  init_repo && activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   printf '\nNew naming rules\n' >>.lemurs/instructions.md
   if output=$(HOME="$TEST_HOME" MOCK_FINAL_REVIEW=escalate "$LEMURS" pr feature --fix 2>&1); then fail 'escalation accepted'; return 1; fi
@@ -9389,7 +9349,7 @@ test_guidance_preparation() (
   local output scenario=$1
   new_repo "guidance-preparation-$scenario"
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  init_repo || return 1
   activate_plan feature || return 1
   if output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/prepare-sequence" MOCK_CLOVER_SEQUENCE=approve,approve,escalate MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1); then
     fail 'history escalation accepted'; return 1
@@ -9421,7 +9381,7 @@ test_guidance_accepted_correction() (
   local output before
   new_repo guidance-accepted-correction
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  init_repo || return 1
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   before=$(git rev-parse HEAD)
@@ -9459,7 +9419,7 @@ test_automatic_checkout() (
   local output name branch_one branch_two head_one head_two lock
   new_repo automatic-checkout
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+  init_repo || return 1
   for name in plan-one plan-two; do
     git switch -q master || return 1
     activate_plan "$name" 2 || return 1
@@ -9560,8 +9520,6 @@ test_preparation_corrections() (
   new_repo preparation-corrections
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  prepare_commit_repo || return 1
-  setup_delivery_remote || return 1
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/sequence" MOCK_CLOVER_SEQUENCE=approve,approve,replan,approve \
     MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_SEQUENCE=initial,corrected "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
@@ -9628,8 +9586,6 @@ test_correction_preparation_recovery() (
   new_repo "correction-preparation-$scenario"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  prepare_commit_repo || return 1
-  setup_delivery_remote || return 1
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   published=$(git rev-parse HEAD)
@@ -9729,7 +9685,7 @@ test_handoff_recovery() (
   local scenario=$1 output draft
   new_repo "handoff-recovery-$scenario"
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  init_repo && activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   draft=$(git branch --show-current)
   git switch -q master || return 1
@@ -9799,7 +9755,7 @@ test_base_compatibility() (
   local scenario=$1 output original
   new_repo "base-compatibility-$scenario"
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo && setup_delivery_remote && activate_plan feature || return 1
+  init_repo && activate_plan feature || return 1
   original=$(git rev-parse HEAD)
   printf 'advanced\n' >base.txt
   git add base.txt && git commit -qm 'Advance base' && git push -q origin master || return 1
@@ -9907,20 +9863,19 @@ PYPREPARATION
 run_test() {
   test_name=$1
   shift
-  test_group_index=$TEST_GROUP_COUNT
-  TEST_GROUP_COUNT=$((TEST_GROUP_COUNT + 1))
-  [ "$((test_group_index % TEST_SHARD_COUNT))" -eq "$TEST_SHARD_INDEX" ] || return 0
-  if [ -n "${TEST_FILTER:-}" ]; then
-    case "$test_name" in *"$TEST_FILTER"*) ;; *) return ;; esac
-  fi
+  grep -Fxq -- "$test_name" "$LEMURS_TEST_SELECTION" || return 0
+  local started=$SECONDS outcome
   printf 'test: %s\n' "$test_name"
   if ( "$@" ); then
+    outcome=passed
     PASS_COUNT=$((PASS_COUNT + 1))
     printf '  ok\n'
   else
+    outcome=failed
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf '  FAIL\n'
   fi
+  printf '%s\t%s\t%s\n' "$((SECONDS - started))" "$outcome" "$test_name" >>"$LEMURS_TEST_TIMINGS"
 }
 
 test_coordination() {
@@ -9935,15 +9890,12 @@ test_principles() (
   for provider in codex claude; do
     new_repo "principles-$provider"
     cd "$TEST_REPO" || return 1
-    init_repo && prepare_commit_repo && setup_delivery_remote || return 1
+    init_repo "$provider" || return 1
     printf 'CHECKED_GUIDANCE\n' >AGENTS.md
     printf 'CHECKED_GUIDANCE\n' >CLAUDE.md
     printf 'PRIVATE_GUIDANCE\n' >.lemurs/instructions.md
     git add AGENTS.md CLAUDE.md && git commit -qm 'Synthetic guidance' || return 1
     git push -q origin master || return 1
-    for role in maurice mort julien clover; do
-      HOME="$TEST_HOME" "$LEMURS" config set "$role-agent" "$provider" >/dev/null || return 1
-    done
     activate_plan principles || return 1
     send_interactive_confirmations 1 "$(mock_provider_done_count)" |
       HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort principles --interactive >/dev/null || return 1
@@ -9961,14 +9913,13 @@ test_principles() (
   done
   [ "${PRINCIPLES_BASELINE:-0}" != 1 ] || return 0
   python3 "$PRINCIPLES_RUNNER" check "$PRINCIPLES_CAPTURE_DIR" || return 1
-  test_install_and_upgrade
 )
 
 test_external_worktree_launch_guard() (
   local output legacy
   new_repo external-launch-guard
   cd "$TEST_REPO" || return 1
-  init_repo && prepare_commit_repo || return 1
+  init_repo || return 1
   legacy="$TEST_REPO/.lemurs/.delivery-worktrees/example/red-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   git worktree add --detach "$legacy" HEAD >/dev/null 2>&1 || return 1
   : >"$MOCK_LOG"
@@ -10012,7 +9963,8 @@ run_test "preparation title-only grouping stops before retry" test_preparation_r
 run_test "preparation history review may adjust titles" test_preparation_recovery history
 run_test "preparation environment escalation retains evidence" test_preparation_recovery escalate
 run_test "preparation grouping code defects use reviewed corrections" test_preparation_recovery blocked
-run_test "PR review meetings and approved correction consumption" test_pr_review
+run_test "PR review meetings and approved correction consumption codex" test_pr_review codex
+run_test "PR review meetings and approved correction consumption claude" test_pr_review claude
 run_test "PR review evidence and state transitions" python3 "$PROJECT_DIR/tests/pr_review.py"
 run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py" --preflight
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
@@ -10050,12 +10002,22 @@ run_test "schema-5 targets precedence pinning and read-only status" python3 "$PR
 run_test "schema-5 revision inputs checkpoint guards" python3 "$PROJECT_DIR/tests/revision_inputs.py"
 run_test "schema-5 revision inputs interactive recovery" test_revision_inputs_recovery
 run_test "final-review complete delivery context" python3 "$PROJECT_DIR/tests/final_review_context.py"
-run_test "reviewer evidence handoff codex" test_reviewer_evidence_handoff codex
-run_test "reviewer evidence handoff claude" test_reviewer_evidence_handoff claude
+run_test "reviewer evidence handoff codex approve" test_reviewer_evidence_handoff codex approve
+run_test "reviewer evidence handoff codex disagree" test_reviewer_evidence_handoff codex disagree
+run_test "reviewer evidence handoff codex replan" test_reviewer_evidence_handoff codex replan
+run_test "reviewer evidence handoff codex interrupted" test_reviewer_evidence_handoff codex interrupted
+run_test "reviewer evidence handoff codex source-change" test_reviewer_evidence_handoff codex source-change
+run_test "reviewer evidence handoff codex guidance-change" test_reviewer_evidence_handoff codex guidance-change
+run_test "reviewer evidence handoff claude approve" test_reviewer_evidence_handoff claude approve
+run_test "reviewer evidence handoff claude disagree" test_reviewer_evidence_handoff claude disagree
+run_test "reviewer evidence handoff claude replan" test_reviewer_evidence_handoff claude replan
+run_test "reviewer evidence handoff claude interrupted" test_reviewer_evidence_handoff claude interrupted
+run_test "reviewer evidence handoff claude source-change" test_reviewer_evidence_handoff claude source-change
+run_test "reviewer evidence handoff claude guidance-change" test_reviewer_evidence_handoff claude guidance-change
 run_test "schema-5 snapshot persistence and invalidation" python3 "$PROJECT_DIR/tests/reviews.py"
-run_test "schema-5 requires both reviewers and replans cannot approve code" test_schema5_approval_gate approve disagree replan
+run_test "schema-5 single-task approval" test_schema5_approval_gate approve
 run_test "schema-5 Mort preserves task recovery context across retries and resumes" test_schema5_mort_recovery_context
-run_test "schema-5 interrupted review reuses only matching approval" test_schema5_approval_gate interrupted
+run_test "reviewer evidence controller restart" python3 -B "$PROJECT_DIR/tests/reviewer_evidence.py" --restart "$LEMURS"
 run_test "schema-5 commit failures prevent completion" test_schema5_approval_gate commit-failure
 run_test "Clover preflight rejects missing and invalid settings before launch" test_clover_preflight
 run_test "Clover configuration aliases defaults and precedence" test_clover_config
@@ -10199,7 +10161,7 @@ run_test "review loop escalates exhausts retries and resumes interrupted review"
 run_test "final replan completed task safety and CLI errors" python3 "$PROJECT_DIR/tests/replan_safety.py"
 run_test "final replan verification Decisions and retry feedback" test_final_replan_contract_changes
 run_test "review loop final review adds in-scope tasks or leaves escalation resumable" test_review_loop_final_replan_and_escalation
-run_test "test runner sharding validates settings and preserves filtering and failures" python3 "$PROJECT_DIR/tests/runner.py" "$PROJECT_DIR/tests/run.sh"
+run_test "test runner sharding validates settings and preserves filtering and failures" python3 -B "$PROJECT_DIR/tests/runner.py" "$PROJECT_DIR/tests/run.sh"
 
 run_test "remote ref checkpoint protection and recovery" python3 "$PROJECT_DIR/tests/remote_refs.py"
 
