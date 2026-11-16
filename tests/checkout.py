@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as temporary:
     start = d.git(root, 'rev-parse', 'HEAD')
     plan = root / '.lemurs/plans/feature'
     plan.mkdir(parents=True)
+    (plan / 'plan.md').write_text('lemurs: 5\n### T001 [pending] Feature\n')
     state = dict(format=1, checkout=str(root), started=True, branches={'work': 'work'},
                  start=start, commits=[], accepted=None)
     d.store_delivery(root, plan, state)

@@ -337,6 +337,7 @@ with tempfile.TemporaryDirectory() as temporary:
     value['accepted'].update(plan=child.name, approval=d.approval_seal(root, child, ''))
     value['prs'] = {'draft': {'number': 1, 'headRefOid': first}}
     value['branches'] = {'draft': 'execution'}
+    value['rounds'] = [{'plan': child.name, 'role': 'draft', 'status': 'active'}]
     for item in value['commits'][1:]:
         item['plan'] = child.name
     value['commits'].append(dict(value['commits'][-1]))  # Replay a physical commit only once.
@@ -348,7 +349,9 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(prepared, 'rev-list', '--count', first + '..HEAD') == '1'
     assert d.git(prepared, 'log', '-1', '--format=%s') == 'Finish the rename'
     assert d.git(prepared, 'rev-parse', 'HEAD^') == first
-    assert [g['title'] for g in d.delivery_state(root, plan)[1]['groups']] == [g['title'] for g in original['groups']]
+    prepared_state = d.delivery_state(root, plan)[1]
+    assert prepared_state['verification_contributions'][plan.name]['groups'] == original['groups']
+    assert prepared_state['groups'][1]['titles'] == ['Rename and finish', 'Finish the rename']
     assert d.git(prepared, 'rev-parse', 'HEAD^{tree}') == value['accepted']['tree']
     history = child / 'history-review.md'
     history.write_text('# Clover history review\n\n## Outcome\n\napprove\n\n## Feedback\n\nOK\n\n'
