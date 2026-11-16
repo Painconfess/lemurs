@@ -50,6 +50,123 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def design_section(text):
+    sections = re.findall(r'^## Design[ \t]*\n(.*?)(?=^## |\Z)', text, re.M | re.S)
+    require(len(sections) <= 1, 'duplicate Design section')
+    return sections[0].strip() if sections else ''
+
+
+def design_reference(text):
+    section = design_section(text)
+    fields = re.findall(r'^- Artifacts:(.*)$', text, re.M)
+    if not fields:
+        return None
+    require(len(fields) == 1 and '- Artifacts:' in section and
+            re.fullmatch(r' [0-9a-f]{64}', fields[0]), 'invalid Design Artifacts reference')
+    return fields[0].strip()
+
+
+def design_manifest(root, directory, *, retained=False):
+    directory = safe(root, directory)
+    require(directory.is_dir(), f'missing design bundle: {directory}')
+    manifest = {}
+    def visit(path):
+        safe(root, path)
+        if path.is_dir():
+            for child in sorted(path.iterdir()):
+                visit(child)
+        else:
+            require(path.is_file(), f'unsupported design artifact: {path}')
+            if retained:
+                require(path.stat().st_mode & 0o777 == 0o444, f'design snapshot permissions changed: {path}')
+            manifest[path.relative_to(directory).as_posix()] = digest(read(root, path, limit=None))
+    visit(directory)
+    require(manifest, 'empty design bundle')
+    return dict(sorted(manifest.items()))
+
+
+def design_bundle(root, plan, text, *, candidate=False):
+    reference = design_reference(text)
+    if not reference:
+        return None
+    owners = [plan]
+    if safe(root, plan / 'delivery-link.json').exists():
+        owners.append(delivery_state(root, plan)[0])
+    for owner in owners:
+        directory = safe(root, owner / 'design/snapshots' / reference)
+        if (directory / 'manifest.json').exists():
+            require((directory / 'manifest.json').stat().st_mode & 0o777 == 0o444, 'design manifest permissions changed')
+            require({p.name for p in directory.iterdir()} == {'files', 'manifest.json'}, 'unexpected design snapshot entries')
+            manifest = design_manifest(root, directory / 'files', retained=True)
+            require(read(root, directory / 'manifest.json', limit=None) == (canonical(manifest) + '\n').encode(),
+                    'design snapshot manifest changed')
+            require(digest(canonical(manifest).encode()) == reference, 'design snapshot bytes changed')
+            return directory / 'files', manifest
+    require(candidate, 'missing approved design snapshot')
+    directory = plan / 'design/candidate'
+    manifest = design_manifest(root, directory)
+    require(digest(canonical(manifest).encode()) == reference, 'design candidate bytes changed; fingerprint and approve again')
+    return directory, manifest
+
+
+def design_freeze(root, plan, text):
+    bundle = design_bundle(root, plan, text, candidate=True)
+    if not bundle:
+        return
+    source, manifest = bundle
+    reference = design_reference(text)
+    destination = safe(root, plan / 'design/snapshots' / reference)
+    if source != plan / 'design/candidate':
+        return
+    design_publish(root, source, manifest, destination)
+    design_bundle(root, plan, text)
+
+
+def design_publish(root, source, manifest, destination):
+    destination = safe(root, destination)
+    encoded = (canonical(manifest) + '\n').encode()
+    if destination.exists():
+        require(design_manifest(root, destination / 'files', retained=True) == manifest and
+                read(root, destination / 'manifest.json', limit=None) == encoded, 'design snapshot collision')
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Rename a complete bundle; a killed writer leaves only an unreferenced staging directory.
+    with tempfile.TemporaryDirectory(prefix='.publish-design-', dir=destination.parent) as temporary:
+        staged = Path(temporary) / 'bundle'
+        for name in manifest:
+            data = read(root, source / name, limit=None)
+            require(digest(data) == manifest[name], 'design candidate changed during publication')
+            atomic(root, staged / 'files' / name, data, immutable=True, limit=None)
+        require(design_manifest(root, source) == manifest, 'design candidate changed during publication')
+        require(design_manifest(root, staged / 'files', retained=True) == manifest, 'incomplete design snapshot')
+        atomic(root, staged / 'manifest.json', encoded, immutable=True, limit=None)
+        os.rename(staged, destination)
+
+
+def design_context(root, plan, path=None):
+    text = read(root, path or plan / 'plan.md').decode()
+    if path is None and safe(root, plan / 'delivery.json').exists():
+        state = load(root, plan / 'delivery.json')
+        if state.get('contract'):
+            text = current_contract(root, plan).decode()
+    bundle = design_bundle(root, plan, text, candidate=path is not None)
+    section = design_section(text)
+    result = '\nApproved Design requirements:\n' + section if section else ''
+    if bundle:
+        directory, manifest = bundle
+        result += '\nApproved design artifacts (private reference; disposable prototype code):\n' + str(directory)
+        result += '\n' + '\n'.join(f'- {name} ({hashed})' for name, hashed in manifest.items())
+    if safe(root, plan / 'delivery-link.json').exists():
+        parent, _ = delivery_state(root, plan)
+        contract = current_contract(root, parent).decode()
+        result += '\nParent approved Design requirements:\n' + design_section(contract)
+        bundle = design_bundle(root, parent, contract)
+        if bundle:
+            directory, manifest = bundle
+            result += '\n' + str(directory) + '\n' + '\n'.join(f'- {name} ({hashed})' for name, hashed in manifest.items())
+    return result
+
+
 def load(root, path):
     value = json.loads(read(root, path))
     require(isinstance(value, dict) and value.get("format") == FORMAT,
@@ -646,10 +763,18 @@ def snapshot(root, plan, evidence, knowledge_hash=None, instructions_hash=None, 
     decisions = decision_evidence(root, plan) if decisions is None else decisions
     validate_decisions(root, decisions)
     values = [contents, text, guidance, evidence]
+    bundle = design_bundle(root, plan, text)
+    if bundle:
+        values.append(bundle[1])
     if safe(root, plan / 'delivery.json').exists() or safe(root, plan / 'delivery-link.json').exists():
         _, delivery = delivery_state(root, plan)
         if delivery.get('contract'):
-            values.append(digest(current_contract(root, plan)))
+            contract = current_contract(root, plan)
+            values.append(digest(contract))
+            parent, _ = delivery_state(root, plan)
+            contract_design = design_bundle(root, parent, contract.decode())
+            if contract_design:
+                values.append(contract_design[1])
     if decisions:
         values.append(decisions)
     values.append(tdd_evidence(root, plan))
@@ -1136,9 +1261,12 @@ def current_contract(root, plan):
     parent, state = delivery_state(root, plan)
     record = state.get('contract')
     if not record:
-        return read(root, parent / 'plan.md')
+        data = read(root, parent / 'plan.md')
+        design_bundle(root, parent, data.decode())
+        return data
     data = read(root, record['path'])
     require(digest(data) == record['hash'], 'approved delivery contract changed')
+    design_bundle(root, parent, data.decode())
     return data
 
 
@@ -1401,8 +1529,28 @@ def refresh_target(root, plan, state):
                 for key in ('repository', 'remote', 'base', 'start', 'author')), 'pinned target record changed')
 
 
+def design_snapshot_tree(root, plan):
+    directory = safe(root, plan / 'design/snapshots')
+    result = {}
+    def visit(path):
+        safe(root, path)
+        if path.is_dir():
+            result[str(path)] = ['directory']
+            for child in sorted(path.iterdir()):
+                visit(child)
+        else:
+            result[str(path)] = [path.stat().st_mode, digest(read(root, path, limit=None))]
+    if directory.exists():
+        visit(directory)
+    return result
+
+
 def meeting_integrity(root, plan, *files):
     values = {str(Path(path)): read(root, path) for path in files}
+    designs = design_snapshot_tree(root, plan)
+    if safe(root, plan / 'delivery-link.json').exists():
+        designs.update(design_snapshot_tree(root, delivery_state(root, plan)[0]))
+    values['design-snapshots'] = canonical(designs).encode()
     records = refresh_records(root, plan)
     for record in reversed(records):
         require(record['status'] == 'complete', 'interrupted draft refresh blocks approval')
@@ -1569,6 +1717,12 @@ def revision_check(root, plan, *, applied=False):
 
 
 def revision_contract(root, parent, state, plan, directory, data):
+    bundle = design_bundle(root, plan, data.decode())
+    if bundle and parent != plan:
+        source, manifest = bundle
+        destination = parent / 'design/snapshots' / design_reference(data.decode())
+        if source != destination / 'files':
+            design_publish(root, source, manifest, destination)
     contract = Path(directory) / 'approved.md'
     atomic(root, contract, data, immutable=True)
     state['contract'] = {'path': str(contract), 'hash': digest(data)}
@@ -1789,6 +1943,7 @@ def preparation_specification(root, parent, plan, state):
 
 
 def activate_delivery(root, plan, candidate):
+    design_freeze(root, plan, read(root, candidate).decode())
     parent, state = delivery_state(root, plan)
     if refresh_records(root, parent):
         refresh_target(root, parent, state)
@@ -1924,6 +2079,8 @@ def select_branch(root, plan):
 
 
 def start_delivery(root, plan):
+    design_bundle(root, plan, read(root, plan / "plan.md").decode())
+    current_contract(root, plan)
     parent, state = delivery_open(root, plan)
     require((state.get('pending') or {}).get('operation') != 'revision-inputs',
             'interrupted revision input application; reopen Maurice for fresh approval and inspect retained revision evidence')
@@ -3343,6 +3500,8 @@ def pr_review(root, plan, operation, provider_status='0'):
             ids = [e['id'] for e in review['inputs']['feedback']]
             require(sorted(value['actionable'] + value['ignored']) == sorted(ids), 'classify each captured comment exactly once')
             proposed = read(root, directory / 'revision.md').decode()
+            require(design_section(proposed) == design_section(after), 'correction proposal must preserve approved Design')
+            design_bundle(root, parent, proposed)
             for key, expected in [('name', review['plan']), ('status', 'draft'), ('created', review['created'])]:
                 require(re.findall(rf'^{key}: (.+)$', proposed, re.M) == [expected], 'PR review changed correction metadata')
             for section in ('Goal', 'Acceptance Criteria', 'Scope'):
@@ -3529,6 +3688,8 @@ def correction_template(root, parent, child, state, created):
         found = re.search(rf'^## {section}\n(.*?)(?=^## |\Z)', original, re.M | re.S)
         require(found, f'original plan is missing {section}')
         sections.append(f'## {section}\n' + found[1].strip())
+    if design_section(original):
+        sections.append('## Design\n' + design_section(original))
     used = {g['id'] for g in state['groups']}
     used.update(g['id'] for owner in state.get('verification_contributions', {}).values() for g in owner['groups'])
     identity = next(f'C{i:03d}' for i in range(1, 1000) if f'C{i:03d}' not in used)
@@ -3787,6 +3948,8 @@ def feedback_validate(root, plan, value=None):
     before = read(root, plan / 'plan.md').decode()
     if round.get('pr_review'):
         before = read(root, Path(round['pr_review']['directory']) / 'contract.md').decode()
+    require(design_section(before) == design_section(text), 'corrections cannot alter approved Design; use interactive plan revision')
+    design_bundle(root, plan, text)
     for section in ('Goal', 'Acceptance Criteria', 'Scope'):
         pattern = rf'^## {section}\n(.*?)(?=^## |\Z)'
         original = re.search(pattern, before, re.M | re.S)
@@ -4340,7 +4503,20 @@ def main():
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == 'delivery-base':
+    if command == 'design-prepare':
+        safe(root, plan / 'design/candidate').mkdir(parents=True, exist_ok=True)
+    elif command == 'design-fingerprint':
+        manifest = design_manifest(root, plan / 'design/candidate')
+        print(canonical(manifest))
+        print('- Artifacts: ' + digest(canonical(manifest).encode()))
+    elif command == 'design-check':
+        design_bundle(root, plan, read(root, args[0]).decode(), candidate=True)
+    elif command == 'design-context':
+        print(design_context(root, plan, *args))
+    elif command == 'design-revision':
+        require(design_section(read(root, args[0]).decode()) == design_section(read(root, args[1]).decode()),
+                'autonomous Design changes require interactive approval')
+    elif command == 'delivery-base':
         print(delivery_base(root, plan))
     elif command == 'base-begin':
         print(compatibility_begin(root, plan, *args))
