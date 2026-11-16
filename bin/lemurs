@@ -2192,6 +2192,7 @@ cmd_validate_plan() (
   done
   [ ! -L "${path%/*}" ] || die "symlinked plan storage is not supported: ${path%/*}"
   [ -f "$path" ] || die "missing candidate: $path"
+  delivery design-check "$name" "$path" || return 1
   if [ "$selected" = feedback-candidate/revision.md ]; then
     validate_feedback_candidate "$name" || return 1
     say "Plan validation passed: $name/$selected (schema 5). No approval or activation performed."
@@ -2935,6 +2936,14 @@ build_base_prompt() {
   append_repository_instructions "$selected_agent"
   append_private_repository_instructions
   append_repository_knowledge "$role"
+  if [ -n "${plan_dir:-}" ] && [ -f "$plan_dir/plan.md" ]; then
+    local design_context
+    if [ "$(plan_status "$plan_dir/plan.md")" != draft ]; then
+      design_context=$(delivery design-context "${plan_dir##*/}") || die "cannot verify approved design"
+      PROMPT="$PROMPT
+$design_context"
+    fi
+  fi
   if [ -n "${plan_dir:-}" ] && { [ -f "$plan_dir/delivery.json" ] || [ -f "$plan_dir/delivery-link.json" ]; }; then
     local decisions
     decisions=$(delivery decision-context "${plan_dir##*/}") || die "cannot verify guidance decision evidence"
@@ -4232,6 +4241,9 @@ cmd_maurice_retrospective() {
   [ -n "$retrospective_worktree" ] || retrospective_worktree=clean
   begin_maurice_guidance
   build_retrospective_prompt "$retrospective_agent"
+  retrospective_design=$(delivery design-context "$retrospective_plan") || die "cannot verify retrospective design"
+  PROMPT="$PROMPT
+$retrospective_design"
   append_coordination_prompt "$retrospective_plan" maurice
   begin_retrospective_protection "$retrospective_plan_file" "$retrospective_file" retrospective
   PROMPT="$PROMPT
@@ -5990,6 +6002,7 @@ Maurice may change only its source_retrospective field. Use none unless one arch
       maurice_origin_guidance="Immutable origin: $maurice_origin_file
 Do not edit this authoritative lineage or its source evidence."
     fi
+    maurice_parent_design=$(delivery design-context "$maurice_parent_plan") || die "cannot verify historical parent design"
     maurice_lineage_context="
 --- Interactive follow-up ancestry ---
 Root plan: $maurice_root_plan
@@ -5999,6 +6012,9 @@ $maurice_origin_guidance
 
 --- Root plan ---
 $(sed -n '1,$p' "$maurice_root_plan_file")
+
+--- Historical parent design (context only, not new requirements) ---
+$maurice_parent_design
 
 --- Completed immediate parent ---
 $(sed -n '1,$p' "$maurice_parent_plan_file")
@@ -6068,6 +6084,7 @@ $maurice_revision_context"
 Only when the user explicitly asks to refresh this unactivated draft onto the latest recorded base, run this internal controller operation:
 $(printf '%q ' python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" draft-refresh "$maurice_plan" "$$" "$MAURICE_PLANNING_TOKEN")
 It rejects activated or approved plans. Its returned authoritative pin supersedes the initial pin above. Continue this same conversation, reread affected code and applicable guidance at the same source path, revise affected tasks, and obtain normal explicit approval. Never edit refresh records yourself."
+  delivery design-prepare "$maurice_plan" || die "cannot prepare design candidate"
   maurice_supplied_schema=$(plan_schema "$meeting_file")
   require_planning_python || die "cannot launch schema-5 planning"
   begin_maurice_guidance
@@ -6088,6 +6105,10 @@ All plan artifacts and commands target the controller root; this detached view c
 Plan name: $maurice_plan
 Meeting kind: $meeting_kind
 Edit this file directly: $meeting_file
+Optional design artifacts may be created or imported only in: $plan_dir/design/candidate
+Inspect existing UI conventions and recommend written design, mockups, a standalone HTML/CSS/JavaScript prototype, or a combination. Use local assets and sample data, no dependencies, backend, or build. Present local preview paths through available tooling. Remove discarded alternatives before approval. Record layout, states, interactions, responsive behavior, entry points and required visual verification in ## Design. Prototype code is disposable unless this plan explicitly authorizes reuse. Fingerprint the entire candidate with this read-only internal operation:
+$(printf '%q ' python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" design-fingerprint "$maurice_plan")
+Record its exact - Artifacts: digest beneath ## Design. Run preflight before approval. Walk through the design with scope, tasks and verification in the single approval request; unresolved design choices remain draft. Do not change artifacts after approval. Never edit snapshots, application source, or the detached inspection checkout.
 Earlier instruction proposals are retained under $plan_dir/history/guidance-session-*/candidate.md. If resuming a requested instruction edit, compare the prior proposal with its instructions.md baseline and current captured guidance, reconcile explicitly with the user, and place the reviewed proposal in the new candidate.
 ${MAURICE_REVISION_SUMMARY:+Maintain a concise change summary and rationale in: $MAURICE_REVISION_SUMMARY}
 
@@ -6280,6 +6301,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   if [ "$maurice_delivery_revision" -eq 1 ]; then
     delivery revision-check "$maurice_plan" || die "revision baseline changed; fresh Maurice approval required"
   fi
+  rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot retain activation candidate"
   if ! delivery activate "$maurice_plan" "$meeting_file"; then
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" || true
     die "delivery outline or target validation failed; candidate retained"
@@ -7888,8 +7910,11 @@ Approved private guidance evidence: $plan_dir/history/planning-guidance.json (ab
         run_lifecycle "$REVIEW_EVIDENCE"
         return 0
       fi
+      local candidate_design
+      candidate_design=$(delivery design-context "$mort_plan" "$review_candidate") || return 1
       review_candidate_block="--- Candidate and verified source contracts ---
-$review_before"
+$review_before
+$candidate_design"
       review_instruction="The user has approved this complete candidate. Review every explicit cross-project scheduling constraint in Decisions, scope, task text, Open Questions, and current messages. Require Requires entries on every affected task with the correct connection identity, source plan, handoff revision, and readiness condition. Deployment gates must require reviewed readiness from the task that performs and verifies deployment; reject specification, implementation-only, notification, or prose-only substitutes. Validate the source contract and producer structurally, without requiring unfinished implementations to be ready. Reject unresolved source contracts and missing producers. Approve only the unchanged candidate with all explicit prerequisites represented. Return revise with exact affected tasks and required corrections; never edit the candidate."
       if [ "$review_kind" = feedback ]; then
         review_heading="Julien feedback planning review"
@@ -8203,6 +8228,7 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
     if ! replan_validation=$({
       validate_created_unchanged "$replan_candidate" "$(frontmatter_value "$plan_file" created)" &&
       validate_draft_identity "$replan_candidate" "$mort_plan" &&
+      delivery design-revision "$mort_plan" "$plan_file" "$replan_candidate" &&
       validate_revision_safety "$plan_file" "$replan_candidate"
     } 2>&1); then
       REPLAN_RESULT=retry
@@ -8251,6 +8277,7 @@ LEMURS_DETAILS: exact user decision required for escalation, or none"
 
 apply_review_revision() {
   apply_candidate=$1
+  delivery design-revision "$mort_plan" "$plan_file" "$apply_candidate" || return 1
   apply_task=${2:-}
   rewrite_metadata "$apply_candidate" active "$(utc_iso)" || return 1
   validate_active_plan "$apply_candidate" "$mort_plan" || return 1

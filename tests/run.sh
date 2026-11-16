@@ -1115,6 +1115,25 @@ PYGROUP
         ;;
       save) ;;
     esac
+    if [ -n "${MOCK_UI_DESIGN:-}" ]; then
+      python3 -B - "$plan_file" "$MOCK_UI_DESIGN" <<'PYDESIGN'
+from pathlib import Path
+import hashlib, json, re, sys
+plan = Path(sys.argv[1]); candidate = plan.parent / 'design/candidate'
+candidate.mkdir(parents=True, exist_ok=True)
+(candidate / 'index.html').write_text('<button>Preview</button>')
+(candidate / 'mockup with spaces.png').write_bytes(b'\x89PNG\x00\xff')
+manifest = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(candidate.iterdir())}
+reference = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+s = re.sub(r'^## Design\n.*?(?=^## |\Z)', '', plan.read_text(), flags=re.M | re.S)
+s = s.replace('## Tasks', '## Design\n- Artifacts: ' + reference + '\n- Entry: index.html\n- Verify: inspect at 400 and 1200 pixels\n\n## Tasks')
+if sys.argv[2] == 'draft':
+    s = s.replace('status: active', 'status: draft')
+plan.write_text(s)
+if sys.argv[2] == 'changed':
+    (candidate / 'index.html').write_text('changed after approval')
+PYDESIGN
+    fi
     [ -z "${MOCK_COORDINATION_CANDIDATE:-}" ] || cp "$MOCK_COORDINATION_CANDIDATE" "$plan_file"
     if [ -n "${MOCK_SCHEMA:-}" ]; then
       sed "s/^lemurs: .*/lemurs: $MOCK_SCHEMA/" "$plan_file" >"$plan_file.tmp"
@@ -6506,6 +6525,51 @@ EOF
   assert_file "$TEST_REPO/.lemurs/plans/safe-revision/revision.md"
 }
 
+test_ui_design_meetings() (
+  local provider=$1 name=ui-design plan reference output
+  new_repo "UI design $provider"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
+  plan="$TEST_REPO/.lemurs/plans/$name"
+  HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_UI_DESIGN=draft "$LEMURS" maurice --new "$name" >/dev/null || return 1
+  assert_contains "$plan/plan.md" 'status: draft' || return 1
+  [ ! -d "$plan/design/snapshots" ] || return 1
+  HOME="$TEST_HOME" "$LEMURS" validate-plan "$name" >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "$name" >/dev/null || return 1
+  [ -f "$plan/design/candidate/mockup with spaces.png" ] || return 1
+  if HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_EXIT=7 "$LEMURS" maurice "$name" >/dev/null 2>&1; then return 1; fi
+  assert_contains "$plan/plan.md" 'status: draft' || return 1
+  [ ! -d "$plan/design/snapshots" ] || return 1
+  if HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_EXIT=130 "$LEMURS" maurice "$name" >/dev/null 2>&1; then return 1; fi
+  assert_contains "$plan/plan.md" 'status: draft' || return 1
+  if HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_UI_DESIGN=changed "$LEMURS" maurice "$name" >/dev/null 2>&1; then return 1; fi
+  assert_contains "$plan/plan.md" 'status: draft' || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing MOCK_UI_DESIGN=approved "$LEMURS" maurice "$name" >/dev/null || return 1
+  reference=$(sed -n 's/^- Artifacts: //p' "$plan/plan.md")
+  cmp "$plan/design/candidate/index.html" "$plan/design/snapshots/$reference/files/index.html" || return 1
+  printf 'later candidate' >"$plan/design/candidate/index.html"
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "$name" >/dev/null || return 1
+  assert_contains "$MOCK_LOG" "$plan/design/snapshots/$reference/files" || return 1
+  assert_contains "$MOCK_LOG" 'mockup with spaces.png' || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice "$name" >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_OUTCOME=done MOCK_REVIEW=approve "$LEMURS" mort "$name" >/dev/null || return 1
+  assert_contains "$MOCK_LOG" 'Approved design artifacts' || return 1
+  python3 - "$MOCK_LOG" "$plan/design/snapshots/$reference/files" <<'PYCONTEXT' || return 1
+from pathlib import Path
+import sys
+sessions = Path(sys.argv[1]).read_text().split('PROVIDER=')
+for role in ('mort', 'julien', 'clover'):
+    matching = [session for session in sessions if 'Lemurs ' + role + ' instructions' in session]
+    assert matching and all(sys.argv[2] in session and 'mockup with spaces.png' in session for session in matching), role
+PYCONTEXT
+  HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice "$name" --retro >/dev/null || return 1
+  chmod u+w "$plan/design/snapshots/$reference/files/index.html"
+  printf tampered >"$plan/design/snapshots/$reference/files/index.html"
+  if output=$(HOME="$TEST_HOME" "$LEMURS" maurice "$name" --retro 2>&1); then return 1; fi
+  assert_output_contains "$output" 'design' || return 1
+)
+
 test_revision_candidates_and_single_approval() {
   new_repo "single approval"
   cd "$TEST_REPO" || return 1
@@ -9884,6 +9948,9 @@ run_test "schema-5 feedback provenance and guidance publication recovery" python
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision continuation and merge boundary" test_delivery_revision
+run_test "UI design storage integrity and recoverable publication" python3 "$PROJECT_DIR/tests/ui_design.py"
+run_test "UI design meetings and retained provider contexts codex" test_ui_design_meetings codex
+run_test "UI design meetings and retained provider contexts claude" test_ui_design_meetings claude
 run_test "concurrent meeting sources reach both providers and prerequisite review" test_concurrent_meeting_sources
 run_test "quiet PR preparation before lookup and checks" test_quiet_pr_preparation
 run_test "draft refresh same provider conversation codex" test_draft_refresh_meeting codex
