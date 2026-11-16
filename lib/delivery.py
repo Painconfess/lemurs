@@ -3603,7 +3603,19 @@ def pr_review(root, plan, operation, provider_status='0'):
 
 def feedback_begin(root, plan, internal=None, materialize=True, guidance=None):
     parent, state = delivery_open(root, plan)
-    require(state['stage'] in ('author-review', 'colleague-review', 'corrections') or (internal and state['stage'] in ('draft-preparation', 'colleague-preparation')), 'feedback is available during human review or failed preparation only')
+    recover_handoff = not internal and state['stage'] == 'colleague-preparation'
+    require(state['stage'] in ('author-review', 'colleague-review', 'corrections') or recover_handoff or (internal and state['stage'] in ('draft-preparation', 'colleague-preparation')), 'feedback is available during human review or failed preparation only')
+    if recover_handoff:
+        require(state.get('active_role') == 'draft' and not state['prs'].get('colleague'),
+                'colleague publication has started; recover handoff before correcting it')
+        require(not state.get('pending'), 'recover pending operations before correcting handoff')
+        require(all(r['status'] in ('completed', 'noop', 'superseded') for r in state['rounds']),
+                'finish existing corrections before recovering handoff')
+        assert_accepted(root, state)
+        require_unpublished_preparation(root, state)
+        matches = gh_json(root, state, 'pr', 'list', '--state', 'all', '--head', state['branches']['colleague'],
+                          '--json', 'number', '--limit', '100')
+        require(not matches, 'colleague PR already exists; recover handoff before correcting it')
     carried = []
     carried_plans = []
     if internal and not guidance and state['rounds'] and state['rounds'][-1]['status'] in ('active', 'preparation-only'):
@@ -3655,7 +3667,8 @@ def feedback_begin(root, plan, internal=None, materialize=True, guidance=None):
         if internal:
             entries = carried + [internal]
         else:
-            pr = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,state')
+            pr = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,state,baseRefName')
+            require(pr['baseRefName'] == state['base'], 'delivery PR base changed; inspect before correcting it')
             require(pr['state'] == 'OPEN' and pr['headRefOid'] == state['accepted']['head'], 'review PR changed; inspect before correcting it')
             entries = feedback(root, parent)
         if not entries:
@@ -3667,6 +3680,13 @@ def feedback_begin(root, plan, internal=None, materialize=True, guidance=None):
         if carried_plans:
             round['carried'] = carried_plans
         state['rounds'].append(round)
+        if recover_handoff:
+            state.pop('author_approval', None)
+            state.pop('ci', None)
+            for key, history in (('preparation', 'preparations'), ('compatibility', 'compatibilities')):
+                if state.get(key):
+                    state.setdefault(history, []).append(state[key])
+                    state[key] = None
         if guidance:
             round['guidance'] = guidance
             state['guidance_revalidation'].update(status='correction', round=round['plan'])

@@ -7434,7 +7434,7 @@ verify_delivery_base() {
 Edit only: $candidate
 $(delivery base-context "$mort_plan")
 Inspect the accepted feature and the exact advanced base in the isolated merge checkout. Propose focused compatibility commands and their rationale as JSON with commands (list of shell commands), rationale (string), and no_tests (string). Commands will run from the isolated checkout with HEAD at the merged snapshot after the configured worktree setup. An empty commands list requires an explicit no_tests justification. Preserve every permanent group check and the original plan pin. Do not change source, Git state, plans, guidance, or delivery records.
-Prior review: $REVIEW_FEEDBACK
+Prior review: ${REVIEW_FEEDBACK:-none}
 Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationale or required intervention."
       delivery protected-refs "$mort_plan" >"$captures/refs-before" || return 1
       capture_autonomous_planning_worktree_state "$captures/source-before"

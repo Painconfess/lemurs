@@ -44,7 +44,7 @@ elif args[:1] == ['api'] and '--paginate' in args:
     endpoint = args[1].removeprefix('repos/example/project/')
     result = state['feedback'].get(endpoint, [[], []])
 elif args[:2] == ['pr', 'list']:
-    result = [pr for pr in state['prs'] if pr['headRefName'] == option('--head') and pr['baseRefName'] == option('--base')]
+    result = [pr for pr in state['prs'] if pr['headRefName'] == option('--head') and (not option('--base') or pr['baseRefName'] == option('--base'))]
 elif args[:2] == ['pr', 'create']:
     assert '--draft' in args and option('--repo') == 'example/project'
     number = len(state['prs']) + 1
