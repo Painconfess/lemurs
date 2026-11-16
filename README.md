@@ -535,10 +535,15 @@ provider. `TEST_FILTER` matches the displayed test name:
 TEST_FILTER="Mort model" bash tests/run.sh
 ```
 
-GitHub Actions runs 20 sequential shards in parallel. Locally,
+Local runs are sequential by default (`TEST_JOBS=1`). Opt in to isolated workers
+with `TEST_JOBS=4 bash tests/run.sh`; this also supports `TEST_FILTER`. Concurrent
+output is prefixed by worker, and any worker failure fails the run.
+
+GitHub Actions runs 20 sequential shards in parallel with `TEST_JOBS=1`. Locally,
 `TEST_SHARD_INDEX` is zero-based (default `0`) and `TEST_SHARD_COUNT` defaults
-to `1`, which runs every group. Groups are assigned round-robin in registration
-order before `TEST_FILTER` is applied, so filtering preserves shard ownership:
+to `1`, which runs every group. Groups are assigned longest-first to the least-loaded shard, with
+deterministic ties, before substring `TEST_FILTER` is applied. Explicit shard
+settings cannot be combined with multiple local workers:
 
 ```bash
 TEST_SHARD_INDEX=0 TEST_SHARD_COUNT=20 TEST_FILTER="Mort model" bash tests/run.sh
@@ -546,6 +551,21 @@ TEST_SHARD_INDEX=0 TEST_SHARD_COUNT=20 TEST_FILTER="Mort model" bash tests/run.s
 
 Shard settings must be decimal integers without leading zeros, within the shell
 integer range; the count must be positive and the index smaller than the count.
+
+Every run writes elapsed seconds and outcome per completed group to
+`test-timings.json` (override with `TEST_TIMING_REPORT`). CI uploads each shard's
+report even after failures. Estimates in `tests/durations.json` were seeded from
+successful November 6 run [42278425995](https://github.com/painconfess/lemurs/actions/runs/42278425995);
+split groups share their former estimate. Unmeasured groups use the median known
+duration. Refresh estimates from downloaded reports with:
+
+```bash
+python3 tests/schedule.py refresh path/to/shard-*/test-timings.json
+```
+
+Only passing measurements update estimates; repeated samples use their median.
+Historical balancing suggested roughly 43% shorter CI elapsed time; that is a
+simulation, not a measured speedup or a prediction of local runtime.
 
 For repository changes, push a descriptive feature branch and open a pull request against `master`. Its 20 CI shards provide full-suite verification; wait for that exact PR's checks before merging. Do not manually dispatch the full suite for this workflow.
 
@@ -563,7 +583,7 @@ An ordinary bug report is sufficient for Maurice to begin read-only investigatio
 
 Mort preserves useful work across retries and evaluates feedback against the approved contract. Julien independently checks behavioral evidence and the integrated goal; Clover checks agreed conventions and concrete readability, keeping personal preferences advisory. Retrospectives preserve successful practices and supported prevention lessons while separating repository facts from human-owned policy. Reviewed TDD and its correction flow retain unfinished implementation. Verification is proportionate: no universal full-suite rule or automatic repetition of still-applicable evidence after a session change.
 
-`TEST_FILTER=principles bash tests/run.sh` deterministically checks installation/upgrades, instruction overrides, single inclusion, and precedence across both providers, all roles, and completed-plan retrospectives. These mocked tests establish prompt delivery and compatibility, not model compliance.
+`TEST_FILTER=principles bash tests/run.sh` deterministically checks instruction overrides, single inclusion, and precedence across both providers, all roles, and completed-plan retrospectives. Installation/upgrades have a separate test group. These mocked tests establish prompt delivery and compatibility, not model compliance.
 
 `tests/principles.py live` is an opt-in, standard-library behavioral runner. Capture prompts with `PRINCIPLES_CAPTURE_DIR=/tmp/candidate-prompts TEST_FILTER=principles bash tests/run.sh`. For a pinned baseline source checkout, use the same test harness and runner with `PRINCIPLES_BASELINE=1`; this suppresses candidate-only assertions while retaining source-built provider capture. Live fixtures reuse those captured instruction prefixes with fixed synthetic session contexts; they do not exercise the entire interactive controller.
 
