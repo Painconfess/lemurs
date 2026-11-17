@@ -43,9 +43,6 @@ if [ "$provider" = codex ] && [ "${1:-}" = --version ]; then
   printf 'codex-cli %s\n' "${MOCK_CODEX_VERSION:-0.134.0}"
   exit 0
 fi
-printf 'PROVIDER=%s\n' "$provider" >>"${MOCK_LOG:?}"
-printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
-
 if [ "$provider" = codex ] && [ "${1:-}" = doctor ] && [ "${2:-}" = --json ]; then
   printf '{"checks":{"config.load":{"details":{"model":"%s"}}}}\n' "${MOCK_CODEX_MODEL:-mock-default-model}"
   exit 0
@@ -55,6 +52,10 @@ if [ "$provider" = codex ] && [ "${1:-}" = debug ] && [ "${2:-}" = models ]; the
   printf '%s\n' '{"models":[{"slug":"mock-default-model","default_reasoning_level":"low"},{"slug":"mock-medium-model","default_reasoning_level":"medium"},{"slug":"mock-high-model","default_reasoning_level":"high"}]}'
   exit 0
 fi
+
+# Discovery probes do not start an agent session.
+printf 'PROVIDER=%s\n' "$provider" >>"${MOCK_LOG:?}"
+printf 'ARGS=%s\n' "$*" >>"$MOCK_LOG"
 
 prompt=""
 visible_prompt=""
@@ -9811,7 +9812,7 @@ CHECK
     blocked)
       command='test "$(cat feature.txt)" = corrected'
       export MOCK_GROUPING_RESULT=blocked MOCK_GROUPING_DETAILS='Concrete code defect: feature.txt must contain corrected'
-      export MOCK_IMPLEMENT_SEQUENCE=initial,corrected ;;
+      export MOCK_IMPLEMENT_SEQUENCE=initial,corrected MOCK_FEEDBACK_GROUP=C001 ;;
   esac
   MOCK_GROUP_VERIFY="$command" activate_plan feature || return 1
   : >"$MOCK_LOG"
