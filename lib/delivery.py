@@ -1665,6 +1665,7 @@ def meeting_source(root, plan, operation, kind='planning'):
 
 def revision_escalation_context(root, baseline):
     plan = safe(root, f".lemurs/plans/{baseline['plan']}")
+    context = baseline.get('planning_escalation', '')
     latest = None
     # Include later non-escalating reviews so resolved decisions are not revived.
     for report in sorted((plan / 'reviews').glob('*.md'),
@@ -1674,8 +1675,8 @@ def revision_escalation_context(root, baseline):
                 f"- Plan: `{plan.name}`" in body.splitlines()):
             latest = report, body
     if not latest or report_fields(root, latest[0])[0] != 'escalate':
-        return ''
-    return (f"\n\n--- Inherited base escalation ---\nReport: {latest[0]}\n" + latest[1] +
+        return context
+    return context + (f"\n\n--- Inherited base escalation ---\nReport: {latest[0]}\n" + latest[1] +
             "\nThis unresolved decision supplies the continuation's purpose, even when its tasks are placeholders. "
             "Resolve it with the user and update the designated candidate through normal explicit approval.")
 
@@ -1703,7 +1704,8 @@ def revision_begin(root, plan):
         before = read(root, plan / 'plan.md')
         atomic(root, directory / 'before.md', before, immutable=True)
         baseline = {'plan': plan.name, 'path': str(directory / 'before.md'),
-                    'hash': digest(before), 'delivery': state}
+                    'hash': digest(before), 'delivery': state,
+                    'planning_escalation': compatibility_escalation_context(root, parent, state)}
     value = {'format': FORMAT, 'plan': plan.name, 'source': source, 'tree': tree,
              'directory': str(directory), 'baseline': baseline,
              'contract_hash': digest(current_contract(root, parent))}
@@ -2037,6 +2039,7 @@ def delivery_status(root, plan):
     if state.get('compatibility'):
         record = state['compatibility']
         print(f"Base compatibility: {record['status']} at {record['inputs']['base']}")
+        print(compatibility_escalation_context(root, parent, state), end='')
     if state.get('accepted') and digest(read(root, '.lemurs/instructions.md')) != state['accepted']['guidance']['instructions.md']:
         print('Guidance: .lemurs/instructions.md changed; revalidation required on the next delivery action')
     retained = tdd_state(root, plan)
@@ -2777,7 +2780,37 @@ def compatibility_begin(root, plan, maximum):
 
 def compatibility_context(root, plan):
     parent, state = delivery_state(root, plan)
-    return canonical({'compatibility': state.get('compatibility'), 'contract': current_contract(root, parent).decode()})
+    return canonical({'compatibility': state.get('compatibility'), 'contract': current_contract(root, parent).decode(),
+                      'verification_context': 'Compatibility commands run on the merged snapshot. Group checks run on their prepared logical commits, according to the approved grouping and correction scope. A test’s approved deletion in a later group does not alone invalidate its earlier check. Real incompatibilities, including runbook/convention conflicts, still require review.'})
+
+
+def compatibility_planning_result(root, plan, outcome, details, provider_status, report):
+    parent, state = delivery_state(root, plan)
+    record = state['compatibility']
+    require(record['status'] == 'selection', 'compatibility selection is not pending')
+    require(outcome in ('proposed', 'escalate', 'failed', 'cancelled'), 'invalid compatibility planning outcome')
+    require(provider_status.isdigit(), 'invalid compatibility provider status')
+    path = safe(root, report)
+    require(path.parent == Path(record['candidate']).parent and
+            re.fullmatch(r'planning-[A-Za-z0-9-]+\.md', path.name),
+            'planning report does not belong to compatibility attempt')
+    record['planning_result'] = {'outcome': outcome, 'details': details, 'provider_status': int(provider_status),
+                                 'path': str(path), 'hash': digest(read(root, path, limit=None))}
+    store_delivery(root, parent, state)
+
+
+def compatibility_escalation_context(root, parent, state):
+    record = state.get('compatibility') or {}
+    result = record.get('planning_result') or {}
+    if result.get('outcome') != 'escalate' or record.get('status') != 'selection':
+        return ''
+    if record['inputs'] != compatibility_inputs(root, parent, state, delivery_base(root, parent)):
+        return ''
+    body = read(root, result['path'], limit=None)
+    require(digest(body) == result['hash'], 'compatibility planning evidence changed')
+    return (f"\n--- Retained Maurice base compatibility escalation ---\n{result['details']}\n"
+            f"Report: {result['path']}\nRecovery: lemurs maurice {parent.name}\n" + body.decode() +
+            '\nResolve this decision through normal explicit revision approval.\n')
 
 
 def compatibility_selection(root, plan):
@@ -4560,6 +4593,8 @@ def main():
         print(compatibility_begin(root, plan, *args))
     elif command == 'base-context':
         print(compatibility_context(root, plan))
+    elif command == 'base-planning-result':
+        compatibility_planning_result(root, plan, *args)
     elif command == 'base-selection':
         print(compatibility_selection(root, plan))
     elif command == 'base-approve':

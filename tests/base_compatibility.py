@@ -67,6 +67,38 @@ with tempfile.TemporaryDirectory() as temporary:
     d.save(root, record['candidate'], [{'commands': ['true']}])
     rejected(lambda: d.compatibility_selection(root, plan), 'invalid compatibility selection fields')
 
+    # Planning evidence is scoped to this attempt; newer results supersede escalation.
+    planner = Path(record['candidate']).parent / 'planning-test.md'
+    planner.write_text('LEMURS_BASE_CHECKS: escalate\nLEMURS_DETAILS: Resolve runbook conflict.\n')
+    rejected(lambda: d.compatibility_planning_result(root, plan, 'escalate', 'Conflict', '0', str(plan / 'foreign.md')),
+             'does not belong')
+    d.compatibility_planning_result(root, plan, 'escalate', 'Resolve runbook conflict.', '0', str(planner))
+    current = d.delivery_state(root, plan)[1]
+    context = d.compatibility_escalation_context(root, plan, current)
+    assert 'Resolve runbook conflict.' in context and 'lemurs maurice feature' in context
+    baseline = {'plan': plan.name, 'planning_escalation': context}
+    assert context in d.revision_escalation_context(root, baseline)
+    planner.write_text(planner.read_text() + 'tampered')
+    rejected(lambda: d.compatibility_escalation_context(root, plan, current), 'planning evidence changed')
+    planner.write_text('LEMURS_BASE_CHECKS: escalate\nLEMURS_DETAILS: Resolve runbook conflict.\n')
+    (root / '.lemurs/instructions.md').write_text('Changed compatibility inputs.\n')
+    assert not d.compatibility_escalation_context(root, plan, current)
+    assert context in d.revision_escalation_context(root, baseline), 'frozen context lost on reopening'
+    assert d.compatibility_begin(root, plan, '3') == 'selection'
+    assert d.delivery_state(root, plan)[1]['compatibilities'][-1]['planning_result']['outcome'] == 'escalate'
+    rejected(lambda: d.compatibility_planning_result(root, plan, 'proposed', 'Checks', '0', str(planner)),
+             'does not belong')
+    record = d.delivery_state(root, plan)[1]['compatibility']
+    directory = Path(record['path'])
+    planner = Path(record['candidate']).parent / 'planning-next.md'
+    planner.write_text('New escalation')
+    d.compatibility_planning_result(root, plan, 'escalate', 'New conflict', '0', str(planner))
+    proposed = planner.with_name('planning-proposed.md')
+    proposed.write_text('Proposed commands')
+    d.compatibility_planning_result(root, plan, 'proposed', 'Checks', '0', str(proposed))
+    assert not d.compatibility_escalation_context(root, plan, d.delivery_state(root, plan)[1])
+    assert planner.exists(), 'superseded report deleted'
+
     def approve(commands, no_tests=''):
         current = d.delivery_state(root, plan)[1]
         current['compatibility']['status'] = 'selection'

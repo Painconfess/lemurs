@@ -155,11 +155,24 @@ with tempfile.TemporaryDirectory() as temporary:
 
     # Empty groups still verify, including physical changes that cancel out.
     d.git(root, 'switch', '--detach', third)
-    (root / 'temporary.txt').write_text('temporary')
+    (root / 'temporary.txt').write_text('test -f renamed.txt\n')
     added = commit('temporary addition')
     (root / 'temporary.txt').unlink()
     removed = commit('temporary removal')
     d.git(root, 'switch', '--detach', third)
+    # A later approved group deletes a test checked at its earlier logical commit.
+    historical = copy.deepcopy(original)
+    historical['groups'] += [
+        {'id': 'C004', 'title': 'Add historical test', 'tasks': [], 'verify': 'bash temporary.txt'},
+        {'id': 'C005', 'title': 'Remove historical test', 'tasks': [], 'verify': 'test ! -f temporary.txt'}]
+    historical['commits'] += [
+        {'plan': 'example', 'task': task, 'group': group, 'head': head, 'empty': False}
+        for task, group, head in [('T004', 'C004', added), ('T005', 'C005', removed)]]
+    d.store_delivery(root, plan, historical)
+    history = Path(d.prepare_history(root, plan, 'draft'))
+    assert not (history / 'temporary.txt').exists()
+    assert d.git(history, 'show', 'HEAD^:temporary.txt') == 'test -f renamed.txt'
+    assert len(d.delivery_state(root, plan)[1]['preparation']['verified']) == 4
     mixed = copy.deepcopy(original)
     mixed['groups'].insert(0, {'id': 'C003', 'title': 'Already satisfied', 'tasks': [], 'verify': 'test ! -f temporary.txt'})
     mixed['groups'].append({'id': 'C004', 'title': 'Cancel temporary changes', 'tasks': [], 'verify': 'test ! -f temporary.txt'})

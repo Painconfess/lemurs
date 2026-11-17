@@ -7423,7 +7423,7 @@ finish_delivery() {
 }
 
 verify_delivery_base() {
-  local base_status candidate captures result selection planner prior="" attempt=0
+  local base_status candidate captures result selection planner outcome details parent prior="" attempt=0
   local BASE_COMPATIBILITY_PLANNING=1
   local REVIEWER_ID=julien REVIEWER_NAME=Julien REVIEW_EXTRA_ROOT=""
   while [ "$attempt" -le "$mort_max_retries" ]; do
@@ -7459,8 +7459,38 @@ Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationa
       cp "$ROLE_OUTPUT_FILE" "$planner" && chmod 444 "$planner" || return 1
       discard_repository_knowledge_candidate
       ROLE_OUTPUT_FILE=""
-      [ "$result" -eq 0 ] && [ "$(parse_result_field "$planner" LEMURS_BASE_CHECKS:)" = proposed ] || return 1
-      selection=$(delivery base-selection "$mort_plan") || return 1
+      outcome=$(parse_result_field "$planner" LEMURS_BASE_CHECKS:)
+      details=$(parse_result_field "$planner" LEMURS_DETAILS:)
+      if [ "$result" -eq 130 ] || [ "${mort_interrupted:-0}" -eq 1 ]; then
+        outcome=cancelled
+      elif [ "$result" -ne 0 ]; then
+        outcome=failed
+        details="Compatibility planning provider failed (exit status $result). ${details}"
+      elif { [ "$outcome" != proposed ] && [ "$outcome" != escalate ]; } || [ -z "$details" ]; then
+        outcome=failed
+        details="Compatibility planning returned missing or invalid output. ${details}"
+      fi
+      delivery base-planning-result "$mort_plan" "$outcome" "$details" "$result" "$planner" || return 1
+      case "$outcome" in
+        cancelled) return 130 ;;
+        escalate)
+          parent=$(delivery parent "$mort_plan") || return 1
+          run_lifecycle "Maurice base compatibility escalation: $details"
+          run_lifecycle "Report: $planner"
+          run_lifecycle "Recovery: lemurs maurice $parent"
+          run_summary escalated
+          return 1 ;;
+        failed)
+          run_lifecycle "$details"
+          run_lifecycle "Report: $planner"
+          return 1 ;;
+      esac
+      if ! selection=$(delivery base-selection "$mort_plan"); then
+        details="Compatibility planning returned invalid commands."
+        delivery base-planning-result "$mort_plan" failed "$details" "$result" "$planner" || return 1
+        run_lifecycle "$details Report: $planner"
+        return 1
+      fi
       review_attempt=$((attempt + 1)) review_attempt_total=$((mort_max_retries + 1))
       run_reviewer_review base-checks "" "$candidate" "$prior"
       write_review_report "$plan_dir" "$mort_plan" base-checks base-checks "Base compatibility commands" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
@@ -8988,10 +9018,12 @@ cmd_mort_impl() {
           delivery accept "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "cannot record accepted implementation"
           complete_plan_after_review "$plan_dir" "$mort_plan" "$LAST_REVIEW_REPORT" || die "cannot complete reviewed plan"
           run_lifecycle "Implementation approved; preparing delivery."
-          if ! finish_delivery; then
+          local delivery_result=0
+          finish_delivery || delivery_result=$?
+          if [ "$delivery_result" -ne 0 ]; then
             release_lock
             cleanup_mort
-            return 1
+            return "$delivery_result"
           fi
           release_lock
           cleanup_mort
