@@ -1663,6 +1663,23 @@ def meeting_source(root, plan, operation, kind='planning'):
     return str(directory)
 
 
+def revision_escalation_context(root, baseline):
+    plan = safe(root, f".lemurs/plans/{baseline['plan']}")
+    latest = None
+    # Include later non-escalating reviews so resolved decisions are not revived.
+    for report in sorted((plan / 'reviews').glob('*.md'),
+                         key=lambda p: re.sub(r'-review(?:-(\d+))?\.md$', lambda m: f'-review-{int(m[1] or 0):010d}.md', p.name)):
+        body = read(root, report).decode()
+        if (re.match(r'^# Julien base-(checks|failure) review\n', body) and
+                f"- Plan: `{plan.name}`" in body.splitlines()):
+            latest = report, body
+    if not latest or report_fields(root, latest[0])[0] != 'escalate':
+        return ''
+    return (f"\n\n--- Inherited base escalation ---\nReport: {latest[0]}\n" + latest[1] +
+            "\nThis unresolved decision supplies the continuation's purpose, even when its tasks are placeholders. "
+            "Resolve it with the user and update the designated candidate through normal explicit approval.")
+
+
 def revision_begin(root, plan):
     """Freeze the recorded delivery checkpoint without touching the caller checkout."""
     parent, state = delivery_open(root, plan, revision=True)
@@ -1703,7 +1720,8 @@ def revision_begin(root, plan):
             "Use git show TREE:path and git ls-tree TREE for this revision. Discuss the complete goal, "
             "revised scope, acceptance criteria, and remaining work. Preserve completed task history. "
             "Unexpected edits are evidence, not authorization to include them in execution. "
-            "To abandon this proposal, write abandon to " + str(plan / 'revision-decision.txt') + ".")
+            "To abandon this proposal, write abandon to " + str(plan / 'revision-decision.txt') + "." +
+            revision_escalation_context(root, baseline))
 
 
 def revision_check(root, plan, *, applied=False):
