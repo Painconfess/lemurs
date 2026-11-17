@@ -7,10 +7,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'bin/lemurs').read_text()
+evidence = re.search(r'^plan_review_evidence\(\) \{\n.*?^\}', source, re.M | re.S)[0]
 review = re.search(r'^run_reviewer_review\(\) \{\n.*?^\}', source, re.M | re.S)[0]
 
 with tempfile.TemporaryDirectory() as temporary:
-    root = Path(temporary).resolve()
+    root = Path(temporary).resolve() / "repo with spaces and 'quotes'"
+    root.mkdir()
     def git(*args):
         return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
     git('init', '-q')
@@ -33,7 +35,16 @@ with tempfile.TemporaryDirectory() as temporary:
     state = {'format': 1, 'checkout': str(root), 'start': start}
     (parent / 'delivery.json').write_text(json.dumps(state))
     (child / 'delivery-link.json').write_text(json.dumps({'format': 1, 'parent': 'feature'}))
-    script = review + r'''
+    for plan in (parent, child):
+        (plan / 'runs').mkdir()
+        (plan / 'reviews').mkdir()
+        (plan / 'runs/big report.md').write_text('RETAINED_BULK' * 60000)
+        (plan / 'reviews/current.md').write_text('CURRENT_JULIEN_UNIQUE')
+    (root / 'large.txt').write_text('DIFF_BULK' * 60000)
+    git('add', 'large.txt')
+    git('commit', '-qm', 'large change')
+    head = git('rev-parse', 'HEAD')
+    script = evidence + '\n' + review + r'''
 ROOT=$1 mort_plan=$2 REVIEWER_ID=$3 GUIDANCE_REVALIDATION=$4
 library=$5
 plan_dir="$ROOT/.lemurs/plans/$mort_plan" plan_file="$ROOT/.lemurs/plans/$mort_plan/plan.md"
@@ -43,13 +54,14 @@ reset_compactions() { :; }
 coordination_boundary() { COORDINATION_EVIDENCE=ready; }
 build_base_prompt() { PROMPT=base; }
 append_coordination_prompt() { :; }
-plan_review_evidence() { echo retained; }
+if [ "$REVIEWER_ID" = clover ]; then CURRENT_JULIEN_REPORT="$plan_dir/reviews/current.md"; fi
+gate_coordination=ready REVIEW_SNAPSHOT=snapshot
 run_lifecycle() { :; }
 tdd_session() { :; }
 delivery() { python3 -B "$library" "$ROOT" "$@"; }
 die() { echo "$*" >&2; exit 1; }
 run_autonomous_role_agent() { printf 'PROVIDER_LAUNCHED\n%s\n' "$PROMPT"; rm "$ROLE_OUTPUT_FILE"; exit 0; }
-run_reviewer_review "$6"
+run_reviewer_review "$6" "" "" "$plan_dir/runs/big report.md"
 '''
     def run(plan='feature', role='julien', guidance='0', kind='final'):
         return subprocess.run(['bash', '-c', script, 'test', str(root), plan, role, guidance,
@@ -62,8 +74,14 @@ run_reviewer_review "$6"
                 prompt = result.stdout
                 assert f'Delivery-start SHA: {start}' in prompt
                 assert f'Current HEAD: {head}' in prompt
-                assert '+earlier committed consumer' in prompt
-                assert prompt.count('--- Complete delivery diff against the pinned base ---') == 1
+                assert 'DIFF_BULK' not in prompt and 'RETAINED_BULK' not in prompt
+                assert str((parent if plan == 'feature' else child).relative_to(root) / 'runs/big report.md') in prompt
+                commands = [line for line in prompt.splitlines() if line.startswith('git -C ')]
+                inspected = ''.join(subprocess.check_output(['bash', '-c', command], text=True) for command in commands)
+                assert '+earlier committed consumer' in inspected and 'DIFF_BULK' in inspected
+                assert len(prompt) < 15000
+                assert prompt.count('CURRENT_JULIEN_UNIQUE') == (role == 'clover')
+                assert prompt.count('--- Complete delivery inspection against the pinned base ---') == 1
                 if role == 'clover':
                     assert 'Review agreed conventions and concrete readability problems only' in prompt
     # Guidance-only reviews use the same path, including staged and unstaged work.
@@ -75,9 +93,39 @@ run_reviewer_review "$6"
         for role in ('julien', 'clover'):
             result = run(role=role, guidance='1', kind=kind)
             assert result.returncode == 0, result.stderr
-            assert '+current consumer' in result.stdout
+            commands = [line for line in result.stdout.splitlines() if line.startswith('git -C ')]
+            inspected = ''.join(subprocess.check_output(['bash', '-c', command], text=True) for command in commands)
+            assert '+current consumer' in inspected and '+staged consumer' in inspected
+            assert 'new-test.txt' in inspected
             assert '?? new-test.txt' in result.stdout
-            assert result.stdout.count('--- Complete delivery diff against the pinned base ---') == 1
+            assert result.stdout.count('--- Complete delivery inspection against the pinned base ---') == 1
+    inline = subprocess.check_output(['bash', '-c', evidence + '\nROOT=$1; plan_review_evidence "$2"',
+                                      'test', str(root), str(parent)], text=True)
+    assert 'RETAINED_BULK' in inline
+    # Every review kind escalates size rejection without charging recovery; transient failures still retry.
+    rejection = script.replace('run_autonomous_role_agent() {', 'unused_provider() {')
+    rejection = rejection.replace('run_reviewer_review "$6" "" "" "$plan_dir/runs/big report.md"', r'''
+TASK_ID=T001 TASK_TITLE=task
+coordination() { echo ready; }
+task_section() { echo task; }
+delivery() { if [ "$1" = field ]; then git -C "$ROOT" rev-parse HEAD; else echo context; fi; }
+parse_result_field() { return 1; }
+tdd_session() { [ "$1" != retry ] || echo RECOVERY_CHARGED; }
+run_autonomous_role_agent() { SESSION_CONTEXT_LIMIT=${REJECTION:-complete-size-diagnostic}; SESSION_PROVIDER_ERROR=$SESSION_CONTEXT_LIMIT; return 1; }
+run_reviewer_review "$6" "$plan_file" "$plan_file"
+printf '%s\n' "$REVIEW_RESULT" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION"
+''')
+    for kind in ('base-checks', 'base-failure', 'compatibility', 'prerequisites', 'feedback',
+                 'task', 'blocker', 'revision', 'history', 'final'):
+        result = subprocess.run(['bash', '-c', rejection, 'test', str(root), 'feature', 'julien', '0',
+                                 str(ROOT / 'lib/delivery.py'), kind], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert 'escalate\ncomplete-size-diagnostic' in result.stdout, (kind, result.stdout)
+        assert 'RECOVERY_CHARGED' not in result.stdout
+    transient = rejection.replace('SESSION_CONTEXT_LIMIT=${REJECTION:-complete-size-diagnostic}', 'SESSION_CONTEXT_LIMIT=')
+    result = subprocess.run(['bash', '-c', transient, 'test', str(root), 'feature', 'julien', '0',
+                             str(ROOT / 'lib/delivery.py'), 'final'], capture_output=True, text=True)
+    assert result.returncode == 0 and 'retry\n' in result.stdout and 'RECOVERY_CHARGED' in result.stdout
     # Missing state, invalid commit, and diff failure all stop before launch.
     for invalid in ({'format': 1, 'checkout': str(root), 'start': '0' * 40}, {'format': 1, 'checkout': str(root)}):
         (parent / 'delivery.json').write_text(json.dumps(invalid))

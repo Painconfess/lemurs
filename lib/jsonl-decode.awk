@@ -384,8 +384,8 @@ function codex_quota(info,    code,message) {
     emit_text("provider_error", diagnostic)
     if ((type == "assistant" && json_top_string($0, "error") == "invalid_request" && index(text, "Prompt is too long")) ||
         ((type == "error" || type == "turn.failed") &&
-         (json_top_string(error, "code") == "context_length_exceeded" ||
-          json_top_string($0, "code") == "context_length_exceeded")))
+         (json_top_string(error, "code") ~ /^(context_length_exceeded|input_too_large)$/ ||
+          json_top_string($0, "code") ~ /^(context_length_exceeded|input_too_large)$/)))
       emit_text("context_limit", diagnostic)
   }
 

@@ -694,6 +694,15 @@ mock_review_output() {
   fi
 }
 
+if [ -n "${MOCK_SIZE_ERROR:-}" ] && [[ "$prompt" == *"--- ${MOCK_SIZE_ROLE} final goal review ---"* ]]; then
+  if [ "${MOCK_SIZE_STDERR:-0}" = 1 ]; then
+    cat "$MOCK_SIZE_ERROR" >&2
+    exit 1
+  fi
+  cat "$MOCK_SIZE_ERROR"
+  exit 0
+fi
+
 case "$prompt" in
   *"--- Clover "*" review ---"*)
     if [ -n "${MOCK_REVIEW_HANDOFF_CHECK:-}" ]; then
@@ -8316,6 +8325,39 @@ assert 'Commit reading order:' not in remote['prs'][0]['body']
 PYDRAFT
 )
 
+test_final_context_limit() (
+  local role=$1 mode=$2 output fixture
+  new_repo "final-context-$role-$mode"
+  cd "$TEST_REPO" || return 1
+  init_repo && activate_plan feature || return 1
+  fixture="$TEST_HOME/size-error"
+  if [ "$mode" = 1 ]; then
+    printf '%s\n' 'ERROR: Your input exceeds the context window of this model.' 'Request id: full-size-diagnostic' >"$fixture"
+  else
+    printf '%s\n' '{"type":"turn.failed","error":{"code":"input_too_large","message":"Request id: full-size-diagnostic"}}' >"$fixture"
+  fi
+  if output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_SIZE_ROLE="$role" MOCK_SIZE_ERROR="$fixture" MOCK_SIZE_STDERR="$mode" "$LEMURS" mort feature --max-retries 2 2>&1); then
+    fail 'size rejection published'; return 1
+  fi
+  assert_output_contains "$output" full-size-diagnostic || return 1
+  assert_contains .lemurs/plans/feature/plan.md '### T001 [done]' || return 1
+  python3 - "$role" <<'PYSIZE' || return 1
+import json, sys
+from pathlib import Path
+plan = Path('.lemurs/plans/feature')
+state = json.loads((plan / 'delivery.json').read_text())
+assert not state['prs']
+reports = [p.read_text() for p in (plan / 'reviews').glob('*.md') if p.read_text().startswith('# ' + sys.argv[1] + ' final review')]
+assert len(reports) == 1, reports
+assert 'full-size-diagnostic' in reports[0] and '## Outcome\n\nescalate' in reports[0]
+assert not (plan / 'history/completion.md').exists()
+PYSIZE
+  : >"$MOCK_LOG"
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort feature --max-retries 2 2>&1) || { fail "$output"; return 1; }
+  assert_not_contains "$MOCK_LOG" 'Work only on feature T001' || return 1
+  assert_contains .lemurs/plans/feature/plan.md 'status: completed' || return 1
+)
+
 test_history_context_limit() (
   local provider=$1 output
   new_repo "history-context-$provider"
@@ -10076,6 +10118,8 @@ run_test "reviewer evidence controller restart" python3 -B "$PROJECT_DIR/tests/r
 run_test "schema-5 commit failures prevent completion" test_schema5_approval_gate commit-failure
 run_test "Clover preflight rejects missing and invalid settings before launch" test_clover_preflight
 run_test "Clover configuration aliases defaults and precedence" test_clover_config
+run_test "final review size rejection Julien structured" test_final_context_limit Julien 0
+run_test "final review size rejection Clover stderr" test_final_context_limit Clover 1
 run_test "PR summary context limit codex" test_history_context_limit codex
 run_test "PR summary context limit claude" test_history_context_limit claude
 run_test "PR summary malformed results retry without regrouping or session leakage" test_pr_summary_retry
