@@ -397,8 +397,14 @@ PYBASE
 fi
 if [[ "$prompt" == *"--- Julien base compatibility review ---"* ]]; then
   outcome=approve
+  if [ -n "${MOCK_BASE_CHECKS_AFTER_FIRST:-}" ] && [[ "$prompt" == *'Review kind: base-checks'* ]]; then
+    if [ -f "$HOME/base-reviewed" ]; then outcome=$MOCK_BASE_CHECKS_AFTER_FIRST; fi
+    touch "$HOME/base-reviewed"
+  fi
   [[ "$prompt" != *'Review kind: base-failure'* ]] || outcome=${MOCK_BASE_FAILURE:-replan}
-  printf 'LEMURS_REVIEW: %s\nLEMURS_FEEDBACK: Correct the feature for the advanced base\nLEMURS_EVIDENCE: Inspected retained merge checks\nLEMURS_USER_DECISION: none\n' "$outcome"
+  decision=none
+  [ "$outcome" != escalate ] || decision=${MOCK_BASE_DECISION:-Choose the required base behavior.}
+  printf 'LEMURS_REVIEW: %s\nLEMURS_FEEDBACK: Correct the feature for the advanced base\nLEMURS_EVIDENCE: Inspected retained merge checks\nLEMURS_USER_DECISION: %s\n' "$outcome" "$decision"
   exit 0
 fi
 
@@ -9011,6 +9017,53 @@ PYREVISION
   cmp "$parent/plan.md" "$TEST_HOME/completed" || return 1
 )
 
+test_delivery_revision_escalation() (
+  new_repo revision-escalation
+  cd "$TEST_REPO" || return 1
+  init_repo && activate_plan feature || return 1
+  export MOCK_STATE_DIR="$TEST_HOME/base-sequence" MOCK_IMPLEMENT_SEQUENCE=initial,corrected
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >"$TEST_HOME/initial.log" 2>&1 ||
+    { cat "$TEST_HOME/initial.log"; return 1; }
+  local draft
+  draft=$(git branch --show-current)
+  git switch -q master || return 1
+  printf 'advanced\n' >base.txt
+  git add base.txt && git commit -qm 'Advance base' && git push -q origin master || return 1
+  git switch -q "$draft" || return 1
+  export MOCK_BASE_CHECK='test "$(git show HEAD:feature.txt)" = corrected'
+  export MOCK_BASE_CHECKS_AFTER_FIRST=escalate MOCK_BASE_DECISION='Choose whether the advanced-base behavior is required.'
+  local parent=.lemurs/plans/feature prior=.lemurs/plans/feature-fix-001 child=.lemurs/plans/feature-fix-002 output target report
+  if HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/mort.log" 2>&1; then
+    fail 'expected base escalation'; return 1
+  fi
+  assert_contains "$prior/plan.md" 'status: completed' || { cat "$TEST_HOME/mort.log"; return 1; }
+  cp "$prior/plan.md" "$TEST_HOME/completed"
+  git rev-parse HEAD >"$TEST_HOME/completed-head"
+  report=$(find "$prior/reviews" -name '*base-checks-review*.md' | sort | tail -1)
+  [ -n "$report" ] || { cat "$TEST_HOME/mort.log"; fail "missing correction base review"; return 1; }
+  for target in feature feature-fix-001 feature-fix-002 --latest; do
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "$target" 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Activation has not occurred; delivery remains paused.' || return 1
+    assert_output_contains "$output" 'Reopen with: lemurs maurice feature-fix-002' || return 1
+    assert_contains "$MOCK_LOG" '--- Inherited base escalation ---' || return 1
+    assert_contains "$MOCK_LOG" "$report" || return 1
+    assert_contains "$MOCK_LOG" "$MOCK_BASE_DECISION" || return 1
+    assert_contains "$MOCK_LOG" 'Correct the feature for the advanced base' || return 1
+    assert_contains "$MOCK_LOG" 'Inspected retained merge checks' || return 1
+    [ -f "$child/plan.md" ] && [ ! -e .lemurs/plans/feature-fix-003 ] || return 1
+    cmp "$prior/plan.md" "$TEST_HOME/completed" || return 1
+    [ "$(git rev-parse HEAD)" = "$(cat "$TEST_HOME/completed-head")" ] || return 1
+  done
+  if output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1); then return 1; fi
+  assert_output_contains "$output" 'pending delivery revision' || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice feature >"$TEST_HOME/meeting.log" 2>&1 ||
+    { cat "$TEST_HOME/meeting.log"; return 1; }
+  [ ! -f "$parent/revision-session.json" ] || return 1
+  assert_contains "$child/plan.md" 'status: active' || return 1
+  cmp "$prior/plan.md" "$TEST_HOME/completed" || return 1
+)
+
 test_delivery_revision_interrupt() (
   new_repo delivery-revision-interrupt
   cd "$TEST_REPO" || return 1
@@ -9971,6 +10024,7 @@ run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
+run_test "delivery revision inherited base escalation" test_delivery_revision_escalation
 run_test "delivery revision continuation and merge boundary" test_delivery_revision
 run_test "UI design storage integrity and recoverable publication" python3 "$PROJECT_DIR/tests/ui_design.py"
 run_test "UI design meetings and retained provider contexts codex" test_ui_design_meetings codex

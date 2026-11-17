@@ -69,6 +69,42 @@ Original requirement.
 - TDD: exception
 '''
     (plan / 'plan.md').write_text(original)
+    # Only the latest base review for the frozen baseline can supply a decision.
+    reviews = plan / 'reviews'
+    reviews.mkdir()
+    def base_report(name, kind, outcome='escalate', owner=plan.name):
+        report = reviews / name
+        report.write_text(f'# Julien {kind} review\n\n- Plan: `{owner}`\n\n'
+                          f'## Outcome\n\n{outcome}\n\n## Feedback\n\nRetained feedback\n\n'
+                          '## Evidence\n\nExact evidence path\n\n## User Decision\n\nExact decision?\n')
+        return report
+    baseline = {'plan': plan.name}
+    cli = (Path(__file__).resolve().parents[1] / 'bin/lemurs').read_text()
+    reader = 'maurice_escalation_evidence() {' + cli.split('maurice_escalation_evidence() {', 1)[1].split('\n}', 1)[0] + '\n}'
+    def read_escalation(report):
+        return subprocess.run(['bash', '-c', reader + '\nwarn() { echo "$*" >&2; }\nROOT=$1\nmaurice_escalation_evidence "$2"',
+                               'test', str(root), str(report)], text=True, capture_output=True)
+    for kind in ('base-checks', 'base-failure'):
+        report = base_report('20261117-' + kind + '-review.md', kind)
+        context = d.revision_escalation_context(root, baseline)
+        assert all(value in context for value in (str(report), 'Retained feedback', 'Exact evidence path', 'Exact decision?'))
+        evidence = read_escalation(report)
+        assert evidence.returncode == 0 and 'Exact decision?' in evidence.stdout, evidence.stderr
+        unrelated = base_report('20990101-review.md', kind, owner='unrelated')
+        assert d.revision_escalation_context(root, baseline) == context
+        resolved = base_report('20261118-review.md', kind, outcome='approve')
+        assert d.revision_escalation_context(root, baseline) == ''
+        for path in (report, unrelated, resolved):
+            path.unlink()
+    invalid = base_report('invalid.md', 'task')
+    assert read_escalation(invalid).returncode != 0, 'task reports still require Mort evidence'
+    invalid.unlink()
+    # Numeric report suffixes must not resurrect escalation after review 10.
+    base_report('20261117-base-checks-review-9.md', 'base-checks')
+    base_report('20261117-base-checks-review-10.md', 'base-checks', outcome='approve')
+    assert d.revision_escalation_context(root, baseline) == ''
+    for path in reviews.iterdir():
+        path.unlink()
     state = {'format': 1, 'checkout': str(root), 'repository': 'example/project', 'base': 'master',
              'start': head, 'started': True, 'stage': 'implementation', 'active_role': 'work',
              'branches': {'work': 'work'}, 'rounds': [], 'commits': [], 'pending': None,
@@ -80,6 +116,7 @@ Original requirement.
     (root / 'source').write_text('unstaged\n')
     (root / 'new-file').write_text('retained\n')
     d.work_checkpoint(root, plan, 'finish')
+    inherited = base_report('20261117-base-failure-review.md', 'base-failure')
     index = (root / '.git/index').read_bytes()
     source = d.revision_source(root)
     for phase in ('implementation', 'corrections', 'draft-preparation', 'colleague-preparation', 'author-review', 'colleague-review'):
@@ -88,6 +125,7 @@ Original requirement.
         d.store_delivery(root, plan, state)
         context = d.revision_begin(root, plan)
         value = d.load(root, plan / 'revision-session.json')
+        assert 'Exact decision?' in context and str(inherited) in context
         assert 'Frozen current source tree:' in context
         assert d.git(root, 'show', value['tree'] + ':source') == 'unstaged'
         assert d.git(root, 'show', value['tree'] + ':new-file') == 'retained'
@@ -97,6 +135,7 @@ Original requirement.
         d.revision_finish(root, plan, 'abandon')
         assert d.current_contract(root, plan).decode() == original
     state = d.delivery_state(root, plan)[1]
+    inherited.unlink()
     state['pending'] = {'operation': 'compact', 'role': 'draft'}
     state['preparation'] = {'path': 'retained preparation evidence'}
     d.store_delivery(root, plan, state)
