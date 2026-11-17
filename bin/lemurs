@@ -6065,7 +6065,7 @@ $(cat "$prerequisite_review")"
   fi
   maurice_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") || die "cannot protect delivery target"
   maurice_target_context="Pinned delivery target: $maurice_target_context
-Another workflow may edit source files and switch this shared checkout throughout the meeting. Ground all starting-code decisions in the pinned start Git tree with git show START:path, git ls-tree START, and commit-qualified searches; checkout observations are not evidence of this plan's starting code. Never switch branches or refresh the pin implicitly. Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: executable focused shell command per group. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
+Another workflow may edit source files and switch this shared checkout throughout the meeting. Ground all starting-code decisions in the pinned start Git tree with git show START:path, git ls-tree START, and commit-qualified searches; checkout observations are not evidence of this plan's starting code. Never switch branches or refresh the pin implicitly. Show this repository, target branch, and starting commit in the approval walkthrough. Preserve the target record. Include an ordered Review Commits outline before Tasks using level-four headings (#### C001 Logical title), one - Tasks: T001 T002 mapping per group, and one - Verify: raw executable focused shell command per group, without enclosing Markdown backticks or code fences. Map every task exactly once. Explain the resulting logical reading order and meaningful intermediate verification before approval."
   if [ "$meeting_kind" = revision ]; then
     maurice_target_context="$maurice_target_context
 Optional supplied prerequisite inputs: $plan_dir/revision-inputs.json
@@ -7582,7 +7582,7 @@ prepare_and_review_delivery() {
 
 help_pr() {
   cat <<'EOF'
-Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff] [--fast]
+Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast]
 
 Read-only delivery status: stage, active task, pinned target, PR, checks,
 blocker, and next action. Plain status does not acquire locks or launch agents.
@@ -7602,6 +7602,11 @@ proposal. No comments are required. It never starts Mort; run --fix afterward.
 Unfinished proposals block execution and handoff until approved or abandoned.
 Escalated guidance opens Maurice using retained findings; fresh Julien and Clover
 code approval is still required. --review, --fix, and --handoff are exclusive.
+--repair-verify OWNER:C001 removes one enclosing Markdown backtick pair from
+that owner's saved verification command before initial publication. It requires
+exclusive locks, a terminal, and explicit default-No approval. It can close an
+unused preparation recovery; it preserves evidence and requires fresh preparation.
+All PR actions are mutually exclusive. It runs no verification or providers.
 The former pr --interactive option is rejected.
 --handoff approves this snapshot, compacts the colleague PR, waits for its CI,
 and closes the author draft only after reported checks pass, without merging.
@@ -7700,10 +7705,25 @@ Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\
   esac
 }
 
+cmd_pr_repair_verify() {
+  local owner locks token
+  acquire_lock "$ROOT/.lemurs/.lock"
+  locks=$(delivery repair-verify-locks "$1" "$2") || return 1
+  while IFS= read -r owner; do acquire_plan_lock "$owner"; done <<< "$locks"
+  token=$(delivery repair-verify "$1" "$2" token) || return 1
+  delivery repair-verify "$1" "$2" preview || return 1
+  if confirm "Apply this verification repair and close the displayed unused recovery?"; then
+    delivery repair-verify "$1" "$2" apply "$token" || return 1
+  else
+    say "Verification repair declined; nothing changed."
+  fi
+  release_lock
+}
+
 cmd_pr() {
   printf 'Preparing PR…\n' >&2
   require_initialized
-  local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_REVIEW=0
+  local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_REVIEW=0 pr_repair=""
   local -a pr_speed_args=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -7711,6 +7731,11 @@ cmd_pr() {
       --latest)
         [ "$pr_latest" -eq 0 ] || die "duplicate --latest"
         pr_latest=1 ;;
+      --repair-verify)
+        [ -z "$DELIVERY_ACTION" ] || die "choose one pr action"
+        [ "$#" -ge 2 ] || die "--repair-verify requires OWNER:C001"
+        DELIVERY_ACTION=repair-verify
+        pr_repair=$2; shift ;;
       --review|--fix|--handoff)
         [ -z "$DELIVERY_ACTION" ] || die "choose one pr action"
         DELIVERY_ACTION=${1#--} ;;
@@ -7725,10 +7750,10 @@ cmd_pr() {
   if [ "$pr_latest" -eq 1 ]; then
     [ -z "$pr_plan" ] || die "choose a plan or --latest, not both"
   else
-    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff] [--fast]"
+    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast]"
   fi
-  if [ "$DELIVERY_ACTION" = review ]; then
-    [ -t 0 ] && [ -t 1 ] || die "--review requires a terminal"
+  if [ "$DELIVERY_ACTION" = review ] || [ "$DELIVERY_ACTION" = repair-verify ]; then
+    [ -t 0 ] && [ -t 1 ] || die "--$DELIVERY_ACTION requires a terminal"
   fi
   if [ "$pr_latest" -eq 1 ]; then
     pr_plan=$(latest_plan pr) || return 1
@@ -7740,6 +7765,7 @@ cmd_pr() {
   case "$DELIVERY_ACTION" in
     "") delivery status "$pr_plan" ;;
     review) cmd_pr_review "$pr_plan" ;;
+    repair-verify) cmd_pr_repair_verify "$pr_plan" "$pr_repair" ;;
     *)
       delivery pr-review "$pr_plan" "$([ "$DELIVERY_ACTION" = handoff ] && printf handoff || printf guard)" >/dev/null || return 1
       cmd_mort "$pr_plan" ${pr_speed_args[@]+"${pr_speed_args[@]}"} ;;
