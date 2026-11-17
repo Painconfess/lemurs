@@ -1277,6 +1277,8 @@ def delivery_open(root, plan, *, revision=False):
         require(value['baseRefName'] == state['base'], 'delivery PR base changed; inspect before resuming')
         require(value['state'] != 'MERGED',
                 f"delivery {role} PR was merged; retained work is preserved; use maurice {parent.name} --follow-up")
+    require((state.get('pending') or {}).get('operation') != 'repair-verify',
+            'pending verification repair; rerun pr --repair-verify before resuming')
     if not revision:
         require(not safe(root, parent / 'revision-session.json').exists(),
                 f'pending delivery revision; reopen Maurice: lemurs maurice {parent.name}')
@@ -1862,8 +1864,168 @@ def target(root, plan, base):
     return state
 
 
+def unwrap_verification(command):
+    require(isinstance(command, str) and len(command) > 2 and command.startswith('`') and command.endswith('`') and
+            command.count('`') == 2 and command[1:-1].strip(),
+            'verification repair requires exactly one enclosing backtick pair and a nonempty command')
+    return command[1:-1]
+
+
+def verification_repair_record(root, reference):
+    data = read(root, reference['path'])
+    require(digest(data) == reference['hash'] and safe(root, reference['path']).stat().st_mode & 0o777 == 0o444,
+            'verification repair record changed')
+    record = json.loads(data)
+    require(record['approval']['token'] == digest(canonical(record['inputs']).encode()) and
+            record['source_fingerprint'] == digest(canonical(record['inputs']['source']).encode()) and
+            record['contribution_fingerprint'] == digest(canonical(record['inputs']['contributions']).encode()) and
+            unwrap_verification(record['before']) == record['after'], 'invalid verification repair approval')
+    return record
+
+
+def verification_repair_inputs(root, parent, state, selector):
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*:C\d{3}', selector), 'use OWNER:C001')
+    owner, identity = selector.split(':')
+    require(not state['prs'] and not state.get('publication_base') and state.get('active_role', 'work') == 'work',
+            'verification repair requires an unpublished delivery')
+    require(state['stage'] in ('draft-preparation', 'corrections'), 'verification repair requires accepted preparation')
+    require_unpublished_preparation(root, state)
+    assert_accepted(root, state)
+    require(not state.get('guidance_revalidation') or state['guidance_revalidation']['status'] == 'complete',
+            'unrelated guidance recovery is pending')
+    require(not state.get('pr_review') and not state.get('history_decision'), 'unrelated review recovery is pending')
+    require(not state.get('blocker_phase'), 'unrelated environment recovery is pending')
+    unfinished = [r for r in state['rounds'] if r['status'] not in ('completed', 'noop', 'superseded')]
+    require(len(unfinished) <= 1, 'unrelated recovery rounds are pending')
+    recovery = unfinished[0] if unfinished else None
+    pending = state.get('pending')
+    if recovery:
+        child = safe(root, parent.with_name(recovery['plan']))
+        require(recovery == state['rounds'][-1] and recovery['status'] == 'planning' and recovery.get('internal') and
+                recovery['role'] == 'work' and not recovery.get('carried') and not recovery.get('guidance') and
+                recovery['feedback'] and all(f['id'].startswith('preparation:') for f in recovery['feedback']) and
+                not (child / 'history/activation.md').exists() and
+                not any(c['plan'] == child.name for c in state['commits']),
+                'only an unactivated preparation recovery can be closed')
+        require(pending in (None, {'operation': 'feedback-plan', 'plan': child.name}), 'unrelated pending operation')
+    else:
+        require(not pending or (pending.get('operation') == 'compact' and pending.get('role') == 'draft' and
+                pending.get('path') == (state.get('preparation') or {}).get('path')), 'unrelated pending operation')
+    session_path = parent / 'revision-session.json'
+    session = load(root, session_path) if session_path.exists() else None
+    if session:
+        require(recovery and session['plan'] == recovery['plan'] and
+                session['source'] == selected_source(root, parent.with_name(session['plan'])) and
+                session['contract_hash'] == digest(current_contract(root, parent)), 'stale or unrelated revision session')
+    contributions = verification_contributions(root, parent, state)
+    require(owner in contributions, 'missing verification owner')
+    matches = [g for g in contributions[owner]['groups'] if g['id'] == identity]
+    require(len(matches) == 1, 'missing or ambiguous verification group')
+    before = matches[0]['verify']
+    after = unwrap_verification(before)
+    files = {}
+    for name in dict.fromkeys([parent.name, owner] + ([recovery['plan']] if recovery else [])):
+        directory = safe(root, parent.with_name(name))
+        for pattern in ('plan.md', 'revision.md', 'classification.json', 'feedback-candidate/*', 'history/activation.md', 'history/revisions/**/*'):
+            for path in directory.glob(pattern):
+                if path.is_file():
+                    files[str(path)] = digest(read(root, path))
+    if session:
+        require(not safe(root, Path(session['directory']) / 'outcome.json').exists(), 'revision session already resolved')
+        for path in safe(root, session['directory']).rglob('*'):
+            if path.is_file():
+                files[str(path)] = digest(read(root, path))
+    return {'state': state, 'source': selected_source(root, parent), 'contributions': contributions,
+            'files': files, 'session': session, 'recovery': recovery, 'owner': owner, 'group': identity,
+            'before': before, 'after': after}
+
+
+def finish_verification_repair(root, parent, state):
+    pending = state.get('pending') or {}
+    require(pending.get('operation') == 'repair-verify', 'no verification repair is pending')
+    record = verification_repair_record(root, pending['record'])
+    expected = json.loads(canonical(record['result']))
+    expected['verification_contributions'][record['owner']].setdefault('repairs', {})[record['group']] = pending['record']
+    expected['pending'] = pending
+    require(state == expected, 'pending verification repair state changed')
+    assert_accepted(root, state)
+    require(selected_source(root, parent) == record['inputs']['source'], 'verification repair source changed')
+    for path, expected in record['inputs']['files'].items():
+        require(digest(read(root, path)) == expected, 'verification repair inputs changed')
+    session = record['inputs']['session']
+    if session:
+        path = parent / 'revision-session.json'
+        require(not path.exists() or load(root, path) == session, 'pending revision session changed')
+        atomic(root, Path(session['directory']) / 'outcome.json',
+               (canonical({'format': FORMAT, 'action': 'repair-verify', 'record': pending['record']}) + '\n').encode(), immutable=True)
+        if path.exists():
+            path.unlink()
+    state['pending'] = None
+    store_delivery(root, parent, state)
+
+
+def repair_verification(root, plan, selector, operation, approval_token=''):
+    parent, state = delivery_state(root, plan)
+    pending = state.get('pending') or {}
+    if pending.get('operation') == 'repair-verify':
+        record = verification_repair_record(root, pending['record'])
+        require(selector == record['owner'] + ':' + record['group'], 'another verification repair is pending')
+        if operation == 'apply':
+            finish_verification_repair(root, parent, state)
+            return 'Verification repair recovered; run Mort to prepare and verify again.'
+        require(operation in ('preview', 'token'), 'invalid verification repair operation')
+        return (f"Previously approved repair awaiting recovery: {selector}\n"
+                f"Old: {json.dumps(record['before'])}\nNew: {json.dumps(record['after'])}\n"
+                f"Close recovery: {(record['inputs']['recovery'] or {}).get('plan', 'none')}" if operation == 'preview' else
+                digest(canonical(record['inputs']).encode()))
+    inputs = verification_repair_inputs(root, parent, state, selector)
+    token = digest(canonical(inputs).encode())
+    if operation == 'token':
+        return token
+    if operation == 'preview':
+        return (f"Repair {selector}\nOld: {json.dumps(inputs['before'])}\nNew: {json.dumps(inputs['after'])}\n"
+                f"Close recovery: {inputs['recovery']['plan'] if inputs['recovery'] else 'none'}\n"
+                'Retain failure evidence; invalidate prepared verification and downstream approval. No commands will run.')
+    require(operation == 'apply' and approval_token == token, 'verification repair inputs changed; preview and approve again')
+    result = json.loads(canonical(state))
+    result['verification_contributions'] = json.loads(canonical(inputs['contributions']))
+    contribution = result['verification_contributions'][inputs['owner']]
+    for group in contribution['groups']:
+        if group['id'] == inputs['group']:
+            group['verify'] = inputs['after']
+    if inputs['recovery']:
+        result['rounds'][-1]['status'] = 'superseded'
+    result.update(stage='draft-preparation', pending=None)
+    for key in ('blocker', 'blocker_phase', 'author_approval', 'ci'):
+        result.pop(key, None)
+    if result.get('preparation'):
+        result.setdefault('preparations', []).append(result.pop('preparation'))
+    reconcile_verification(root, parent, result)
+    record = {**{k: inputs[k] for k in ('owner', 'group', 'before', 'after')}, 'format': FORMAT,
+              'inputs': inputs, 'source_fingerprint': digest(canonical(inputs['source']).encode()),
+              'contribution_fingerprint': digest(canonical(inputs['contributions']).encode()),
+              'approval': {'token': token, 'decision': 'explicit terminal confirmation'}, 'result': result}
+    path = parent / 'history/verification-repairs' / (uuid.uuid4().hex + '.json')
+    data = (canonical(record) + '\n').encode()
+    atomic(root, path, data, immutable=True)
+    reference = {'path': str(path), 'hash': digest(data)}
+    # Persist the replacement and its recovery intent together, after immutable evidence exists.
+    contribution.setdefault('repairs', {})[inputs['group']] = reference
+    result['pending'] = {'operation': 'repair-verify', 'record': reference}
+    store_delivery(root, parent, result)
+    finish_verification_repair(root, parent, result)
+    return 'Verification repaired; run Mort to prepare and verify again.'
+
+
 def verification_contributions(root, parent, state):
     if 'verification_contributions' in state:
+        for owner, contribution in state['verification_contributions'].items():
+            for identity, reference in contribution.get('repairs', {}).items():
+                record = verification_repair_record(root, reference)
+                expected = record['result']['verification_contributions'][owner]['groups']
+                require(record['owner'] == owner and record['group'] == identity and
+                        [g for g in contribution['groups'] if g['id'] == identity] ==
+                        [g for g in expected if g['id'] == identity], 'repaired verification contribution changed')
         return state['verification_contributions']
     owners = list(dict.fromkeys([parent.name] + [r['plan'] for r in state.get('rounds', [])
         if (r['status'] in ('active', 'completed', 'activating') and not r.get('preparation_only')) or
@@ -4721,6 +4883,20 @@ def main():
         else:
             raise Invalid('unknown TDD session operation')
         save(root, plan / 'tdd.json', state)
+    elif command == "repair-verify":
+        print(repair_verification(root, plan, *args))
+    elif command == "repair-verify-locks":
+        parent, state = delivery_state(root, plan)
+        require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*:C\d{3}', args[0]), 'use OWNER:C001')
+        names = [parent.name, args[0].split(':')[0]] + [r['plan'] for r in state['rounds'] if r['status'] == 'planning']
+        pending = state.get('pending') or {}
+        if pending.get('operation') == 'repair-verify':
+            record = verification_repair_record(root, pending['record'])
+            if record['inputs']['recovery']:
+                names.append(record['inputs']['recovery']['plan'])
+        for name in dict.fromkeys(names):
+            require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name), 'invalid repair plan')
+            print(name)
     elif command == "revision-inputs":
         revision_inputs(root, plan, *args)
     elif command == "revision-inputs-prepare":

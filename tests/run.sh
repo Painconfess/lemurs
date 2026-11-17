@@ -2552,7 +2552,7 @@ test_pr_fast_validation() (
   assert_output_contains "$output" 'every agent session' || return 1
   assert_output_contains "$output" 'It is not saved' || return 1
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --fix --fast 2>&1) && return 1
-  assert_output_contains "$output" 'usage: lemurs pr PLAN|--latest [--review|--fix|--handoff] [--fast]'
+  assert_output_contains "$output" 'usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast]'
 )
 
 test_pr_fast_delivery() (
@@ -10176,6 +10176,7 @@ run_test "base compatibility revision recovery Maurice" test_delivery_revision_e
 run_test "base compatibility CLI clean merge" test_base_compatibility clean
 run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
 run_test "base compatibility isolated verification and recovery" python3 "$PROJECT_DIR/tests/base_compatibility.py"
+run_test "verification command repair" python3 "$PROJECT_DIR/tests/verification_repair.py"
 run_test "correction preparation ownership grouping and recovery" python3 "$PROJECT_DIR/tests/correction_preparation.py"
 run_test "reviewed TDD and schema-5 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
 run_test "schema-5 automatic draft recovers lost PR responses" test_draft_delivery_recovery
