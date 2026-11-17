@@ -1,4 +1,4 @@
-"""Remote tracking and new tags are allowed; baseline refs stay protected."""
+"""Unrelated branches, remote tracking and new tags may change."""
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +10,7 @@ import delivery as d
 
 
 with tempfile.TemporaryDirectory() as temporary:
-    root = Path(temporary) / 'repo'
+    root = Path(temporary).resolve() / 'repo'
     subprocess.run(['git', 'init', '-q', '-b', 'work', str(root)], check=True)
     for key, value in [('user.name', 'Test'), ('user.email', 'test@example.invalid'), ('commit.gpgsign', 'false')]:
         d.git(root, 'config', key, value)
@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as temporary:
     plan = root / '.lemurs/plans/feature'
     plan.mkdir(parents=True)
     (plan / 'plan.md').write_text('lemurs: 5\n### T001 [pending] Feature\n')
-    state = dict(format=1, checkout=str(root), started=True, branches={'work': 'work'},
+    state = dict(format=1, checkout=str(root), started=True, branches={'work': 'work', 'review': 'review'}, base='base',
                  start=head, commits=[], accepted=None)
     d.store_delivery(root, plan, state)
     d.save(root, plan / 'tdd.json', {'format': 1, 'inflight': {'role': 'mort'}})
@@ -75,6 +75,39 @@ with tempfile.TemporaryDirectory() as temporary:
         assert source() == edits
         assert d.load(root, plan / 'delivery.json')['working']['refs'] == saved['refs']
 
+    # Shared branch refs can move through a real second worktree.
+    peer = Path(temporary) / 'peer'
+    d.git(root, 'worktree', 'add', '-b', 'unrelated', str(peer), head)
+    d.work_checkpoint(root, plan, 'begin')
+    (peer / 'peer-source').write_text('independent work\n')
+    d.git(peer, 'add', '.')
+    d.git(peer, 'commit', '-qm', 'independent commit')
+    d.work_checkpoint(root, plan, 'finish')
+    assert source() == edits
+    d.git(root, 'worktree', 'remove', str(peer))
+
+    for phase in ('finish', 'recover'):
+        for old, new in ((None, start), (start, head), (head, None)):
+            d.git(root, 'update-ref', '-d', 'refs/heads/unrelated')
+            if old:
+                d.git(root, 'update-ref', 'refs/heads/unrelated', old)
+            d.work_checkpoint(root, plan, 'begin')
+            saved = d.load(root, plan / 'delivery.json')['working']
+            assert set(saved) == {'head', 'refs'}
+            d.git(root, 'update-ref', *(['-d', 'refs/heads/unrelated'] if new is None
+                                      else ['refs/heads/unrelated', new]))
+            if phase == 'finish':
+                d.work_checkpoint(root, plan, 'finish')
+            else:
+                d.start_delivery(root, plan)
+            retained = d.load(root, plan / 'delivery.json')['working']
+            assert retained['refs'] == saved['refs']
+            assert retained['source']['content'] == retained['content']
+            assert d.git(root, 'show', retained['source']['tree'] + ':untracked') == 'precious'
+            assert d.git(root, 'show', retained['source']['tree'] + ':source') == 'unstaged'
+            assert d.git(root, 'show', retained['source']['index_tree'] + ':source') == 'staged'
+            assert source() == edits
+
     def rejected(change, diagnostic, restore):
         d.work_checkpoint(root, plan, 'begin')
         baseline = (plan / 'delivery.json').read_bytes()
@@ -92,7 +125,7 @@ with tempfile.TemporaryDirectory() as temporary:
         restore()
         d.git(root, 'tag', '-d', 'allowed-addition')
 
-    for ref in ('refs/heads/other', 'refs/tags/v1', 'refs/stash', 'refs/lemurs/history', 'refs/remotes-other/prod'):
+    for ref in ('refs/heads/review', 'refs/heads/base', 'refs/tags/v1', 'refs/stash', 'refs/lemurs/history', 'refs/remotes-other/prod'):
         for old, new in ((None, start), (start, head), (head, None)):
             if ref.startswith('refs/tags/') and old is None:
                 continue
@@ -113,7 +146,25 @@ with tempfile.TemporaryDirectory() as temporary:
     after_path.write_text(before_path.read_text())
     command = [sys.executable, '-B', d.__file__, str(root), 'check-protected-refs', 'feature',
                str(before_path), str(after_path)]
-    assert subprocess.run(command, capture_output=True).returncode == 0
+    result = subprocess.run(command, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    # The meeting CLI resolves correction plans to the same protected parent.
+    correction = root / '.lemurs/plans/correction'
+    correction.mkdir()
+    d.save(root, correction / 'delivery-link.json', {'format': 1, 'parent': 'feature'})
+    baseline_refs = before_path.read_text()
+    for selected in ('feature', 'correction'):
+        command[5] = selected
+        for ref in ('refs/heads/unrelated-cli', 'refs/heads/review', 'refs/heads/base',
+                    'refs/tags/cli-tag', 'refs/stash', 'refs/lemurs/cli'):
+            for old, new in ((None, start), (start, head), (head, None)):
+                before_path.write_text(baseline_refs + (f'\n{old} {ref}' if old else ''))
+                after_path.write_text(baseline_refs + (f'\n{new} {ref}' if new else ''))
+                allowed = ref == 'refs/heads/unrelated-cli' or (ref.startswith('refs/tags/') and old is None)
+                result = subprocess.run(command, capture_output=True)
+                assert (result.returncode == 0) == allowed, (selected, ref, old, new, result.stderr)
+    before_path.write_text(baseline_refs)
+    after_path.write_text(baseline_refs)
     for path in (before_path, after_path):
         original = path.read_text()
         path.unlink()

@@ -8062,6 +8062,37 @@ test_revision_inputs_recovery() (
   done
 )
 
+test_unrelated_branch_mort_resume() (
+  new_repo unrelated-branch-resume
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  prepare_commit_repo || return 1
+  activate_plan resume 2 || return 1
+  HOME="$TEST_HOME" "$LEMURS" mort resume --one-task >"$TEST_HOME/first.log" 2>&1 || { cat "$TEST_HOME/first.log"; return 1; }
+  local plan="$TEST_REPO/.lemurs/plans/resume" output
+  cp "$plan/tdd.json" "$TEST_HOME/completed.json"
+  python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" work-checkpoint resume begin || return 1
+  python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" tdd-session resume T002 begin-mort || return 1
+  printf 'retained partial work\n' >partial.txt
+  git branch unrelated || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort resume --max-retries 0 2>&1) && return 1
+  assert_output_contains "$output" 'recovery allowance exhausted' || { fail "$output"; return 1; }
+  python3 - "$plan" "$TEST_HOME/completed.json" <<'PYRESUME' || return 1
+import json, sys
+from pathlib import Path
+plan = Path(sys.argv[1])
+old = json.loads(Path(sys.argv[2]).read_text())
+state = json.loads((plan / 'tdd.json').read_text())
+assert state['tasks']['T001'] == old['tasks']['T001']
+assert state['budgets']['T002'] == old['budgets'].get('T002', 0) + 1
+assert not state.get('inflight')
+assert '### T001 [done]' in (plan / 'plan.md').read_text()
+assert '### T002 [pending]' in (plan / 'plan.md').read_text()
+assert json.loads((plan / 'delivery.json').read_text())['working']['source']['tree']
+assert Path('partial.txt').read_text() == 'retained partial work\n'
+PYRESUME
+)
+
 test_schema5_mort_recovery_context() (
   local output
   for scenario in retry resume; do
@@ -10348,6 +10379,8 @@ run_test "review loop final review adds in-scope tasks or leaves escalation resu
 run_test "test runner sharding validates settings and preserves filtering and failures" python3 -B "$PROJECT_DIR/tests/runner.py" "$PROJECT_DIR/tests/run.sh"
 
 run_test "remote ref checkpoint protection and recovery" python3 "$PROJECT_DIR/tests/remote_refs.py"
+
+run_test "unrelated branch Mort resume recovery accounting" test_unrelated_branch_mort_resume
 
 printf '\n%s passed; %s failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
