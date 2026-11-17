@@ -392,10 +392,19 @@ if [[ "$prompt" == *"--- Base compatibility check selection ---"* ]]; then
 import json, os, pathlib, sys
 pathlib.Path(sys.argv[1]).write_text(json.dumps({'commands': [os.environ.get('MOCK_BASE_CHECK', 'git cat-file -e HEAD:base.txt && git cat-file -e HEAD:feature.txt')], 'rationale': 'Check the feature with the advanced base.', 'no_tests': ''}))
 PYBASE
-  printf 'LEMURS_BASE_CHECKS: proposed\nLEMURS_DETAILS: Check merged feature and base\n'
-  exit 0
+  printf '%s\n' "$prompt" >"$HOME/base-planner-prompt"
+  outcome=${MOCK_BASE_PLANNING:-proposed}
+  if [ -n "${MOCK_BASE_PLANNING_AFTER_FIRST:-}" ]; then
+    if [ -f "$HOME/base-planned" ]; then outcome=$MOCK_BASE_PLANNING_AFTER_FIRST; fi
+    touch "$HOME/base-planned"
+  fi
+  if [ "$outcome" = missing ]; then exit 0; fi
+  if [ "$outcome" = malformed ]; then printf '[]' >"$candidate"; outcome=proposed; fi
+  printf 'LEMURS_BASE_CHECKS: %s\nLEMURS_DETAILS: %s\n' "$outcome" "${MOCK_BASE_DETAILS:-Check merged feature and base}"
+  exit "${MOCK_BASE_STATUS:-0}"
 fi
 if [[ "$prompt" == *"--- Julien base compatibility review ---"* ]]; then
+  printf '%s\n' "$prompt" >"$HOME/base-reviewer-prompt"
   outcome=approve
   if [ -n "${MOCK_BASE_CHECKS_AFTER_FIRST:-}" ] && [[ "$prompt" == *'Review kind: base-checks'* ]]; then
     if [ -f "$HOME/base-reviewed" ]; then outcome=$MOCK_BASE_CHECKS_AFTER_FIRST; fi
@@ -9060,6 +9069,7 @@ PYREVISION
 )
 
 test_delivery_revision_escalation() (
+  local planner=${1:-0}
   new_repo revision-escalation
   cd "$TEST_REPO" || return 1
   init_repo && activate_plan feature || return 1
@@ -9074,6 +9084,10 @@ test_delivery_revision_escalation() (
   git switch -q "$draft" || return 1
   export MOCK_BASE_CHECK='test "$(git show HEAD:feature.txt)" = corrected'
   export MOCK_BASE_CHECKS_AFTER_FIRST=escalate MOCK_BASE_DECISION='Choose whether the advanced-base behavior is required.'
+  if [ "$planner" = 1 ]; then
+    unset MOCK_BASE_CHECKS_AFTER_FIRST
+    export MOCK_BASE_PLANNING_AFTER_FIRST=escalate MOCK_BASE_DETAILS="$MOCK_BASE_DECISION"
+  fi
   local parent=.lemurs/plans/feature prior=.lemurs/plans/feature-fix-001 child=.lemurs/plans/feature-fix-002 output target report
   if HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/mort.log" 2>&1; then
     fail 'expected base escalation'; return 1
@@ -9082,17 +9096,29 @@ test_delivery_revision_escalation() (
   cp "$prior/plan.md" "$TEST_HOME/completed"
   git rev-parse HEAD >"$TEST_HOME/completed-head"
   report=$(find "$prior/reviews" -name '*base-checks-review*.md' | sort | tail -1)
+  if [ "$planner" = 1 ]; then
+    report=$(python3 -c 'import json; print(json.load(open(".lemurs/plans/feature/delivery.json"))["compatibility"]["planning_result"]["path"])')
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature-fix-001 2>&1) || return 1
+    assert_output_contains "$output" "$MOCK_BASE_DECISION" || return 1
+    assert_output_contains "$output" 'Recovery: lemurs maurice feature' || return 1
+  fi
   [ -n "$report" ] || { cat "$TEST_HOME/mort.log"; fail "missing correction base review"; return 1; }
   for target in feature feature-fix-001 feature-fix-002 --latest; do
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "$target" 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'Activation has not occurred; delivery remains paused.' || return 1
     assert_output_contains "$output" 'Reopen with: lemurs maurice feature-fix-002' || return 1
-    assert_contains "$MOCK_LOG" '--- Inherited base escalation ---' || return 1
+    if [ "$planner" = 1 ]; then
+      assert_contains "$MOCK_LOG" '--- Retained Maurice base compatibility escalation ---' || return 1
+    else
+      assert_contains "$MOCK_LOG" '--- Inherited base escalation ---' || return 1
+    fi
     assert_contains "$MOCK_LOG" "$report" || return 1
     assert_contains "$MOCK_LOG" "$MOCK_BASE_DECISION" || return 1
-    assert_contains "$MOCK_LOG" 'Correct the feature for the advanced base' || return 1
-    assert_contains "$MOCK_LOG" 'Inspected retained merge checks' || return 1
+    if [ "$planner" != 1 ]; then
+      assert_contains "$MOCK_LOG" 'Correct the feature for the advanced base' || return 1
+      assert_contains "$MOCK_LOG" 'Inspected retained merge checks' || return 1
+    fi
     [ -f "$child/plan.md" ] && [ ! -e .lemurs/plans/feature-fix-003 ] || return 1
     cmp "$prior/plan.md" "$TEST_HOME/completed" || return 1
     [ "$(git rev-parse HEAD)" = "$(cat "$TEST_HOME/completed-head")" ] || return 1
@@ -9847,6 +9873,51 @@ assert s['compatibility']['status'] == 'passed'
 PYHANDOFF
 )
 
+test_base_planning_result() (
+  local scenario=$1 output status=0
+  new_repo "base-planning-$scenario"
+  cd "$TEST_REPO" || return 1
+  init_repo && activate_plan feature || return 1
+  printf 'advanced\n' >base.txt
+  git add base.txt && git commit -qm 'Advance base' && git push -q origin master || return 1
+  export MOCK_BASE_PLANNING=$scenario MOCK_BASE_DETAILS='Resolve the runbook convention conflict.'
+  case "$scenario" in
+    failed) export MOCK_BASE_STATUS=23 ;;
+    cancelled) export MOCK_BASE_STATUS=130 ;;
+  esac
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
+  [ "$status" -ne 0 ] || { fail 'planning failure published'; return 1; }
+  case "$scenario" in
+    escalate)
+      assert_output_contains "$output" "$MOCK_BASE_DETAILS" || return 1
+      assert_output_contains "$output" 'Recovery: lemurs maurice feature' || return 1
+      assert_output_contains "$output" 'Run summary: escalated' || return 1 ;;
+    cancelled) assert_equals "$status" 130 || return 1 ;;
+    failed) assert_output_contains "$output" 'provider failed (exit status 23)' || return 1 ;;
+    malformed) assert_output_contains "$output" 'invalid commands' || return 1 ;;
+    *) assert_output_contains "$output" 'missing or invalid output' || return 1 ;;
+  esac
+  if [ "$scenario" != cancelled ]; then assert_output_contains "$output" 'Report:' || return 1; fi
+  assert_not_contains "$MOCK_LOG" '--- Julien base compatibility review ---' || return 1
+  python3 - "$scenario" <<'PYRESULT' || return 1
+import hashlib, json, pathlib, sys
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+r = s['compatibility']; p = r['planning_result']
+assert not s['prs'] and not r['results'] and r['status'] == 'selection'
+assert p['outcome'] == (sys.argv[1] if sys.argv[1] in ('escalate', 'cancelled') else 'failed')
+assert hashlib.sha256(pathlib.Path(p['path']).read_bytes()).hexdigest() == p['hash']
+PYRESULT
+  if [ "$scenario" = escalate ]; then
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature 2>&1) || return 1
+    assert_output_contains "$output" "$MOCK_BASE_DETAILS" || return 1
+    unset MOCK_BASE_PLANNING
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Author draft ready:' || return 1
+    output=$(HOME="$TEST_HOME" "$LEMURS" pr feature 2>&1) || return 1
+    [[ "$output" != *'Retained Maurice base compatibility escalation'* ]] || return 1
+  fi
+)
+
 test_base_compatibility() (
   local scenario=$1 output original
   new_repo "base-compatibility-$scenario"
@@ -9864,6 +9935,12 @@ test_base_compatibility() (
   assert_output_contains "$output" 'Author draft ready:' || return 1
   assert_contains "$MOCK_LOG" '--- Base compatibility check selection ---' || return 1
   assert_contains "$MOCK_LOG" '--- Julien base compatibility review ---' || return 1
+  for prompt in "$TEST_HOME/base-planner-prompt" "$TEST_HOME/base-reviewer-prompt"; do
+    assert_contains "$prompt" 'Group checks run on their prepared logical commits' || return 1
+    assert_contains "$prompt" 'Compatibility commands run on the merged snapshot' || return 1
+    assert_contains "$prompt" 'does not alone invalidate its earlier check' || return 1
+    assert_contains "$prompt" 'runbook/convention conflicts' || return 1
+  done
   assert_not_contains "$MOCK_LOG" '--- Logical commit grouping adjustment ---' || return 1
   python3 - "$original" "$scenario" <<'PYBASE'
 import json, pathlib, subprocess, sys
@@ -10089,6 +10166,13 @@ run_test "correction preparation CLI setup" test_correction_preparation_recovery
 run_test "handoff recovery fresh process with advanced base" test_handoff_recovery fresh
 run_test "handoff recovery paused selection corrections and handoff" test_handoff_recovery paused
 run_test "handoff recovery boundaries retained preparation no-op and retry" python3 "$PROJECT_DIR/tests/feedback.py" handoff-recovery
+run_test "base compatibility planning escalate" test_base_planning_result escalate
+run_test "base compatibility planning failed" test_base_planning_result failed
+run_test "base compatibility planning cancelled" test_base_planning_result cancelled
+run_test "base compatibility planning missing" test_base_planning_result missing
+run_test "base compatibility planning invalid" test_base_planning_result invalid
+run_test "base compatibility planning malformed" test_base_planning_result malformed
+run_test "base compatibility revision recovery Maurice" test_delivery_revision_escalation 1
 run_test "base compatibility CLI clean merge" test_base_compatibility clean
 run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
 run_test "base compatibility isolated verification and recovery" python3 "$PROJECT_DIR/tests/base_compatibility.py"
