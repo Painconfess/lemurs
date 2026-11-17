@@ -4502,6 +4502,11 @@ normalize_autonomous_session() {
         ;;
     esac
   done <"$decoded_file"
+  if [ "$selected_agent" = codex ] && [ "$cli_status" -ne 0 ] &&
+     grep -Eq 'input_too_large|Your input exceeds the context window of this model' "$stderr_file"; then
+    SESSION_CONTEXT_LIMIT=$(cat "$stderr_file")
+    SESSION_PROVIDER_ERROR=$SESSION_CONTEXT_LIMIT
+  fi
   if [ -z "$SESSION_FINAL_RESPONSE" ] && [ -z "$SESSION_PROVIDER_ERROR" ]; then
     SESSION_FINAL_RESPONSE=$(awk -v raw_fallback=1 -f "$(jsonl_decoder)" "$raw_stdout")
   fi
@@ -6817,7 +6822,7 @@ review_report_feedback() {
 }
 
 plan_review_evidence() {
-  local evidence_plan_dir=$1 evidence_task=${2:-} evidence_exclude=${3:-} evidence_file
+  local evidence_plan_dir=$1 evidence_task=${2:-} evidence_exclude=${3:-} evidence_mode=${4:-inline} evidence_file
   for evidence_file in "$evidence_plan_dir/runs/"*.md "$evidence_plan_dir/reviews/"*.md; do
     [ -f "$evidence_file" ] || continue
     [ "$evidence_file" != "$evidence_exclude" ] || continue
@@ -6830,7 +6835,7 @@ plan_review_evidence() {
       ' "$evidence_file" || continue
     fi
     printf '\n--- %s ---\n' "${evidence_file#"$ROOT"/}"
-    sed -n '1,$p' "$evidence_file"
+    [ "$evidence_mode" = paths ] || sed -n '1,$p' "$evidence_file"
   done
 }
 
@@ -7843,7 +7848,7 @@ run_reviewer_review() {
   LAST_REVIEWER_NAME=$REVIEWER_NAME
   reset_compactions
   local review_before review_after review_contract_status review_outcomes
-  local review_start review_head review_delivery_diff
+  local review_start review_head review_files review_state review_repository review_git review_prior_block
   while :; do
   PR_GOAL="" PR_SOLUTION="" PR_VALIDATION="" PR_LIMITATIONS=""
   review_kind=$1
@@ -7968,7 +7973,7 @@ $(sed -n '1,$p' "$review_candidate")"
       review_target=goal
       review_title="Goal acceptance"
       review_evidence_block="--- Retained execution and review evidence ---
-$(plan_review_evidence "$plan_dir" "" "${CURRENT_JULIEN_REPORT:-}")"
+$(plan_review_evidence "$plan_dir" "" "${CURRENT_JULIEN_REPORT:-}" paths)"
       review_instruction="Approve only if the complete goal and every acceptance criterion are achieved, with independently assessed affected-test coverage from the complete delivery diff. Passing planned checks alone cannot justify approval with a concrete coverage gap. Use replan for narrow in-scope additional work and escalate for a required user decision."
       ;;
   esac
@@ -7991,12 +7996,38 @@ Julien's findings inform this review without determining Clover's independent ve
     review_start=$(delivery field "$mort_plan" start) || die "cannot read delivery review baseline"
     git -C "$ROOT" cat-file -e "$review_start^{commit}" || die "cannot read delivery review baseline commit"
     review_head=$(git -C "$ROOT" rev-parse --verify HEAD) || die "cannot read delivery review HEAD"
-    review_delivery_diff=$(git -C "$ROOT" diff --no-ext-diff --no-textconv "$review_start" --) || die "cannot read complete delivery review diff"
+    review_files=$(git -C "$ROOT" diff --no-ext-diff --no-textconv --name-status "$review_start" --) || die "cannot read complete delivery review diff"
+    review_state=$(git -C "$ROOT" status --short --untracked-files=all) || die "cannot read delivery review status"
+    printf -v review_git '%q ' git -C "$ROOT"
+    review_repository="--- Repository state ---
+$review_state"
+    review_instruction="$review_instruction Inspect the complete committed, staged and unstaged changes using every Git command below, and read relevant untracked files explicitly. Read the retained report paths for supporting acceptance and verification evidence; references are not proof of completion."
     review_evidence_block="$review_evidence_block
---- Complete delivery diff against the pinned base ---
+--- Complete delivery inspection against the pinned base ---
 Delivery-start SHA: $review_start
 Current HEAD: $review_head
-$review_delivery_diff"
+Changed-file inventory (delivery start to worktree):
+$review_files
+Run these safely quoted Bash commands to inspect the complete evidence:
+${review_git}diff --no-ext-diff --no-textconv $(printf '%q ' "$review_start" "$review_head")--
+${review_git}diff --no-ext-diff --no-textconv --cached $(printf '%q ' "$review_head")--
+${review_git}diff --no-ext-diff --no-textconv --
+${review_git}ls-files --others --exclude-standard
+Read relevant untracked files in full."
+  else
+    review_repository="--- Repository state ---
+$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
+
+--- Repository diff against HEAD ---
+$(git -C "$ROOT" diff --no-ext-diff HEAD 2>/dev/null || true)"
+  fi
+  review_prior_block=None.
+  if [ -n "$review_prior" ] && [ -f "$review_prior" ]; then
+    if [ "$review_kind" = final ] || [ "${GUIDANCE_REVALIDATION:-0}" -eq 1 ]; then
+      review_prior_block="Read prior feedback: $review_prior"
+    else
+      review_prior_block=$(cat "$review_prior")
+    fi
   fi
   PROMPT="$PROMPT
 
@@ -8015,13 +8046,9 @@ $review_evidence_block
 $review_candidate_block
 
 --- Prior review feedback ---
-$(if [ -n "$review_prior" ] && [ -f "$review_prior" ]; then sed -n '1,$p' "$review_prior"; else printf '%s\n' 'None.'; fi)
+$review_prior_block
 
---- Repository state ---
-$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
-
---- Repository diff against HEAD ---
-$(git -C "$ROOT" diff --no-ext-diff HEAD 2>/dev/null || true)
+$review_repository
 
 $review_instruction Review independently. Follow your role-specific verification discipline with the shared tooling access, preserving implementation and plan state. Keep feedback and evidence concise and concrete. ${REVIEWER_NAME} never edits plans or creates tasks directly.
 
@@ -8110,9 +8137,9 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
     REVIEW_EVIDENCE="The structured review contract was not satisfied."
     REVIEW_USER_DECISION=none
   fi
-  if [ "$review_kind" = history ] && [ -n "${SESSION_CONTEXT_LIMIT:-}" ]; then
+  if [ -n "${SESSION_CONTEXT_LIMIT:-}" ]; then
     REVIEW_RESULT=escalate
-    REVIEW_FEEDBACK="${REVIEWER_NAME} provider rejected the history prompt: $SESSION_CONTEXT_LIMIT"
+    REVIEW_FEEDBACK="${REVIEWER_NAME} provider rejected the $review_kind prompt: $SESSION_CONTEXT_LIMIT"
     REVIEW_EVIDENCE=$SESSION_CONTEXT_LIMIT
     REVIEW_USER_DECISION="Reduce the retained guidance or contract size, or select a provider with sufficient context, before resuming."
   fi
