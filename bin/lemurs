@@ -6818,7 +6818,9 @@ review_report_outcome() {
 review_report_feedback() {
   awk '
     $0 == "## Feedback" { capture=1; next }
-    capture && $0 !~ /^[[:space:]]*$/ { print; exit }
+    capture && /^## / { exit }
+    capture && (text != "" || $0 ~ /[^[:space:]]/) { text = text (text == "" ? "" : "\n") $0 }
+    END { sub(/\n[[:space:]\n]*$/, "", text); if (text != "") print text }
   ' "$1"
 }
 
@@ -8165,8 +8167,8 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
     die "$REVIEWER_INTEGRITY_DIAGNOSTIC Review: $LAST_REVIEW_REPORT"
   fi
   REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
-  REVIEW_FEEDBACK=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
-  REVIEW_EVIDENCE=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_EVIDENCE:' 2>/dev/null || true)
+  REVIEW_FEEDBACK=$(parse_result_block "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
+  REVIEW_EVIDENCE=$(parse_result_block "$ROLE_OUTPUT_FILE" 'LEMURS_EVIDENCE:' 2>/dev/null || true)
   REVIEW_USER_DECISION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_USER_DECISION:' 2>/dev/null || true)
   if [ "$review_kind" = task ] && [ "$REVIEWER_ID" = julien ] &&
      task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: (tests|correction T[0-9]{3})$'; then
