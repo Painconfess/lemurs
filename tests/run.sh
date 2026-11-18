@@ -5015,6 +5015,8 @@ test_mort_report_integrity_multiline_summary_and_stuck_review() {
   write_active_plan repeated-review || return 1
   : >"$MOCK_LOG"
   if repeated_output=$(env HOME="$TEST_HOME" MOCK_REVIEW=revise \
+    MOCK_REVIEW_FEEDBACK=$'\n- Repair the parser.\n- Keep the report.' \
+    MOCK_REVIEW_EVIDENCE=$'\n- **Merge state:** identical tree.\n- **Probes:** available.' \
     "$LEMURS" mort repeated-review 2>&1); then
     fail "identical revise feedback exhausted every retry"
     return 1
@@ -5027,6 +5029,8 @@ test_mort_report_integrity_multiline_summary_and_stuck_review() {
   assert_equals "$(grep -l '^# Julien task review' "$repeated_dir/reviews/"*.md | wc -l | tr -d ' ')" 2 || return 1
   grep -l '^# Clover task review' "$repeated_dir/reviews/"*.md >/dev/null || return 1
   assert_contains "$repeated_dir/plan.md" '### T001 [blocked]' || return 1
+  grep -Fl -- '- **Probes:** available.' "$repeated_dir/reviews/"*.md >/dev/null ||
+    fail "multiline review evidence was not retained" || return 1
   grep -Fl -- 'Repeated identical revise feedback after one correction attempt.' "$repeated_dir/reviews/"*.md >/dev/null ||
     fail "stuck review escalation omitted its reason"
 }
