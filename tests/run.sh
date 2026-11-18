@@ -9114,7 +9114,7 @@ PYREVISION
 
 test_delivery_revision_escalation() (
   local planner=${1:-0}
-  new_repo revision-escalation
+  new_repo "revision-escalation-$planner"
   cd "$TEST_REPO" || return 1
   init_repo && activate_plan feature || return 1
   export MOCK_STATE_DIR="$TEST_HOME/base-sequence" MOCK_IMPLEMENT_SEQUENCE=initial,corrected
