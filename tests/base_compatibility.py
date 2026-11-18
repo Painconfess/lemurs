@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
@@ -112,6 +113,25 @@ with tempfile.TemporaryDirectory() as temporary:
         report.write_text('# Julien base-checks review\n- Plan: `feature`\n\n## Outcome\n\napprove\n\n## Feedback\n\nReviewed\n\n## Evidence\n\nInspected merge\n\n## User Decision\n\nnone\n')
         d.compatibility_approve(root, plan, selection, str(planner), str(report))
         return report
+
+    for status in (0, 23):
+        approve([f'exit {status}'])
+        with patch.object(d.os, 'killpg', side_effect=PermissionError('injected cleanup denial')):
+            if status:
+                rejected(lambda: d.compatibility_run(root, plan), 'exit status 23')
+            else:
+                d.compatibility_run(root, plan)
+        retained = d.delivery_state(root, plan)[1]['compatibility']
+        assert retained['status'] == ('failed' if status else 'passed')
+        assert retained['commands_run'][-1]['exit_status'] == status
+        result = retained['results'][0]
+        assert result['exit_status'] == status
+        evidence = Path(result['evidence'])
+        assert f'retained exit status {status}' in evidence.read_text()
+        assert evidence.stat().st_mode & 0o777 == 0o444
+        assert d.digest(evidence.read_bytes()) == result['hash']
+        if status:
+            assert retained['failure']['exit_status'] == status
 
     # Altering the candidate after review selection cannot seal stale approval.
     approve(['true'])

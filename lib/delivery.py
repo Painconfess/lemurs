@@ -3093,26 +3093,37 @@ def verify_command(directory, command, log, evidence, *, argv=None, env=None, ph
     started = time.monotonic()
     process = subprocess.Popen(argv if argv is not None else ['bash', '-c', command], cwd=directory, env=env,
                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    status = None
     try:
         while True:
             try:
                 status = process.wait(timeout=30)
-                progress(f'{phase} {"passed" if status == 0 else "failed"} (exit status {status}): {command}')
-                return status
+                break
             except subprocess.TimeoutExpired:
                 progress(f'{phase} running ({int(time.monotonic() - started)}s elapsed): {command}; live log: {evidence}')
     finally:
         # Stop the whole check, including descendants, before sealing its evidence.
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+                os.killpg(process.pid, sig)
+            except ProcessLookupError:
+                break
+            except PermissionError as error:
+                if status is None:
+                    raise
+                warning = f'Warning: cleanup of process group {process.pid} failed: {error}; retained exit status {status}'
+                log.write((warning + '\n').encode())
+                log.flush()
+                progress(warning)
+                break
+            if sig == signal.SIGTERM:
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
         process.wait()
+    progress(f'{phase} {"passed" if status == 0 else "failed"} (exit status {status}): {command}')
+    return status
 
 
 def delivery_base(root, plan):
