@@ -750,3 +750,26 @@ Ordinary cleanup previews never fetch. Removal failures retain history and repor
 partial progress for retry. Branches are retained. Ignored dependencies, build
 output, and generated images inside removed worktrees are permanently lost unless
 another copy exists. Uncertain worktrees remain and may continue using storage.
+
+### Resume corrections that need an advanced base
+
+Run `lemurs pr dependabot-prs --fix` to resume the existing delivery after installing
+this build. Lemurs validates retained structured compatibility findings and the
+reviewed failure report, then replans in the same correction round. The original
+plan pin and completed tasks remain unchanged. Missing or contradictory evidence
+stops recovery without changing source.
+
+When Julien approves integration, the controller merges the exact reviewed base
+into the recorded execution branch. Mort resolves conflicts and repairs incoming
+callers; Julien and Clover review the result before the controller commits it.
+The integration is a dedicated first correction group and a fixed history boundary.
+Its two-parent commit is preserved through preparation, draft corrections and
+colleague handoff. Published history remains append-only.
+
+Interrupted merges retain working files, index stages and expected parents. Resume
+with the same `--fix` command; do not abort, reset or manually commit the merge.
+A changed base before planning approval requires fresh compatibility findings.
+After integration, fresh compatibility commands and approval are required even
+though the updated base is already an ancestor. Further base movement never
+silently changes an in-progress merge's parents. Backend correction execution is
+a separate action from installing this Lemurs update.

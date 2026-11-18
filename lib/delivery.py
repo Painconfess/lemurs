@@ -512,6 +512,7 @@ def deletion_delivery(root, plan, force=False):
 
 
 def cleanup_index_tree(directory):
+    require(not merge_head(directory), 'unfinished merge evidence must be retained')
     with tempfile.TemporaryDirectory() as temporary:
         index = Path(temporary) / 'index'
         index.write_bytes(Path(git(directory, 'rev-parse', '--path-format=absolute', '--git-path', 'index')).read_bytes())
@@ -756,8 +757,11 @@ def snapshot(root, plan, evidence, knowledge_hash=None, instructions_hash=None, 
                 for name in ("instructions.md", "knowledge.md")]
     correction = []
     if safe(root, plan / 'delivery-link.json').exists():
-        parent, _ = delivery_state(root, plan)
-        correction = [current_contract(root, parent).decode(),
+        parent, delivery = delivery_state(root, plan)
+        record = integration_record(delivery, plan)
+        if record:
+            integration_evidence(root, record)
+        correction = ([integration_identity(record)] if record else []) + [current_contract(root, parent).decode(),
                       read(root, plan / 'feedback.json').decode(), read(root, plan / 'classification.json').decode(),
                       read(root, plan / 'lessons.json').decode() if safe(root, plan / 'lessons.json').exists() else '']
     decisions = decision_evidence(root, plan) if decisions is None else decisions
@@ -817,6 +821,7 @@ def approval_knowledge(root, plan, value):
 
 
 def approval_begin(root, plan, kind, target, evidence):
+    require(not git(root, "ls-files", "--unmerged"), "unresolved index cannot receive code approval")
     path = plan / "approval.json"
     knowledge = read(root, '.lemurs/knowledge.md')
     knowledge_hash = digest(knowledge)
@@ -1416,17 +1421,20 @@ def revision_source(root):
     return {'head': git(root, 'rev-parse', 'HEAD'),
             'branch': git(root, 'branch', '--show-current'),
             'content': digest(canonical(source_content(root)).encode()),
-            'index': digest(run(root, 'git', 'diff', '--cached', '--binary'))}
+            'index': digest(run(root, 'git', 'diff', '--cached', '--binary')),
+            **({'merge_head': merge_head(root)} if merge_head(root) else {})}
 
 
 def capture_source(root, plan):
     before = revision_source(root)
     tree = source_tree(root)
-    index_tree = git(root, 'write-tree')
+    unresolved = bool(git(root, 'ls-files', '--unmerged'))
+    index_tree = None if unresolved else git(root, 'write-tree')
     require(before == revision_source(root), 'source changed during checkpoint capture')
     return {**before, 'execution': plan.name, 'tree': tree, 'index_tree': index_tree,
             'patch': tdd_blob(root, plan, tdd_patch(root, before['head'], tree)),
-            'index_patch': tdd_blob(root, plan, tdd_patch(root, before['head'], index_tree))}
+            'index_patch': tdd_blob(root, plan, tdd_patch(root, before['head'], index_tree)) if index_tree else None,
+            'index_stages': tdd_blob(root, plan, run(root, 'git', 'ls-files', '--stage', '-z'))}
 
 
 def committed_content(root, head):
@@ -1435,7 +1443,7 @@ def committed_content(root, head):
 
 def restore_source_trees(root, source):
     for tree, patch in (('tree', 'patch'), ('index_tree', 'index_patch')):
-        if patch not in source:
+        if not source.get(patch):
             continue
         data = tdd_read(root, source[patch], limit=None)
         if subprocess.run(['git', 'cat-file', '-e', source[tree]], cwd=root, capture_output=True).returncode == 0:
@@ -1471,6 +1479,7 @@ def selected_source(root, plan):
                 'missing reconstructable partial-work evidence; preserve the candidate and resume Mort on its recorded branch')
         if retained:
             require(retained['head'] == head, 'retained source checkpoint changed')
+            require(retained.get('index_tree'), 'unfinished merge retained; resume Mort to resolve it before revision recovery')
             restore_source_trees(root, retained)
             source.update({k: retained[k] for k in ('tree', 'index_tree', 'patch', 'index_patch')})
     return source
@@ -2083,6 +2092,26 @@ def reconcile_verification(root, parent, state, plan=None, outline=None):
     state['groups'] = effective
 
 
+def integration_boundaries(state, outline):
+    order = [g['id'] for g in state['groups']]
+    selected = {source for group in outline for source in group['sources']}
+    for round in state.get('rounds', []):
+        record = round.get('base_integration')
+        if not record or record.get('group') not in selected:
+            continue
+        boundary = record['group']
+        position = order.index(boundary)
+        before, after = set(order[:position]), set(order[position + 1:])
+        passed = False
+        for group in outline:
+            if boundary in group['sources']:
+                require(group['sources'] == [boundary], 'integration group is a fixed history boundary')
+                passed = True
+            else:
+                require(set(group['sources']) <= (after if passed else before),
+                        'grouping cannot move work across integration boundary')
+
+
 def preparation_specification(root, parent, plan, state):
     decision = history_decision(root, state)
     if decision and state['rounds'][-1]['status'] == 'preparation-only':
@@ -2094,6 +2123,12 @@ def preparation_specification(root, parent, plan, state):
         require([c for c in state['commits'] if c['plan'] in recovery['owners']] == recovery['commits'] and
                 verification_contributions(root, parent, state) == recovery['contributions'], 'history recovery contributions changed')
     reconcile_verification(root, parent, state)
+    for round in state.get('rounds', []):
+        record = round.get('base_integration')
+        if record and record.get('group'):
+            require(all(c['plan'] == round['plan'] and c['task'] == record['task']
+                        for c in state['commits'] if c['group'] == record['group']),
+                    'integration group cannot contain other tasks')
     incremental = parent != plan and bool(tdd_tasks(root, plan / 'plan.md'))
     plans = []
     selected = state['groups']
@@ -2120,6 +2155,7 @@ def preparation_specification(root, parent, plan, state):
     if (grouping and grouping_scope == scope and
             sorted(source for g in grouping for source in g['sources']) == sorted(g['id'] for g in selected)):
         outline = grouping
+    integration_boundaries(state, outline)
     checks = {g['id']: g.get('checks', [g['verify']]) for g in state['groups'] if g['id'] in {g['id'] for g in selected}}
     return {'verification': 'committed-snapshot-v1', 'scope': scope, 'outline': outline, 'checks': checks, 'tree': (state.get('accepted') or {}).get('tree')}
 
@@ -2233,6 +2269,18 @@ def delivery_status(root, plan):
         else:
             print(f'Next: revision paused; lemurs maurice {parent.name}')
         return
+    if state['stage'] == 'corrections':
+        round = state['rounds'][-1]
+        if state.get('blocker_phase') == 'environment':
+            print('Next: repair the recorded integrity/environment blocker, then resume --fix')
+        elif round.get('base_integration') or (round.get('internal') and state.get('compatibility') and
+                any(e['body'].startswith('# Julien base-failure review\n') for e in round['feedback'])):
+            print(f'Next: resumable base integration; lemurs pr {parent.name} --fix')
+        elif round['status'] == 'planning' and state.get('blocker'):
+            print(f'Next: pending planning decision; lemurs pr {parent.name} --review')
+        else:
+            print(f'Next: lemurs pr {parent.name} --fix')
+        return
     print(f"Next: {actions[state['stage']]}")
 
 
@@ -2286,6 +2334,10 @@ def start_delivery(root, plan):
         store_delivery(root, parent, state)
     else:
         require(current == branch, f'delivery expects active branch {branch}; inspect checkout before resuming')
+        record = integration_record(state, plan)
+        if record and record['phase'] in ('merging', 'resolving', 'committing'):
+            integration_begin(root, plan, record['task'])
+            _, state = delivery_state(root, plan)
         inflight = {}
         if safe(root, plan / 'tdd.json').exists():
             inflight = tdd_state(root, plan).get('inflight', {})
@@ -2298,6 +2350,10 @@ def start_delivery(root, plan):
         head = git(root, 'rev-parse', 'HEAD')
         if head != expected:
             require(retained.get('head') == expected and retained.get('content') == digest(canonical(source_content(root)).encode()) and git(root, 'rev-parse', 'HEAD^') == expected, 'unexplained committed source changes block execution')
+        if retained.get('source', {}).get('merge_head') and head == retained['head']:
+            require(revision_source(root) == {k: retained['source'][k] for k in revision_source(root)} and
+                    run(root, 'git', 'ls-files', '--stage', '-z') == tdd_read(root, retained['source']['index_stages'], limit=None),
+                    'retained merge checkpoint changed')
         if git(root, 'status', '--porcelain'):
             require(retained.get('head') == git(root, 'rev-parse', 'HEAD') and retained.get('content') == digest(canonical(source_content(root)).encode()), 'unexplained source changes block execution; for newly supplied prerequisite files reopen Maurice and explicitly approve revision inputs; preserve other changes for inspection')
     return state
@@ -2425,12 +2481,212 @@ def check_protected_refs(before, after, state):
     require(not changed, 'checkpoint protected refs changed: ' + ', '.join(changed))
 
 
+def integration_record(state, plan):
+    return next((r['base_integration'] for r in state.get('rounds', [])
+                 if r['plan'] == plan.name and r.get('base_integration')), None)
+
+
+def integration_identity(record):
+    return {k: record[k] for k in ('feature', 'base', 'branch', 'evidence', 'task', 'group')}
+
+
+def integration_evidence(root, record):
+    evidence = record['evidence']
+    require(record['feature'] == evidence['inputs']['feature'] and record['base'] == evidence['inputs']['base'],
+            'base integration evidence contradicts approved parents')
+    require(digest(read(root, evidence['path'])) == evidence['hash'], 'base integration failure evidence changed')
+    require(report_fields(root, evidence['path'])[0] == 'replan' and
+            read(root, evidence['path']).decode().startswith('# Julien base-failure review\n'),
+            'base integration requires reviewed compatibility failure')
+
+
+def integration_recover(root, plan):
+    parent, state = delivery_state(root, plan)
+    if not state.get('rounds'):
+        return ''
+    round = state['rounds'][-1]
+    if round['status'] != 'planning' or not round.get('internal'):
+        return ''
+    record = round.get('base_integration')
+    if record:
+        integration_evidence(root, record)
+        require(record['feature'] == state['accepted']['head'], 'base integration source changed')
+        return 'refresh' if delivery_base(root, parent) != record['base'] else 'ready'
+    compatibility = state.get('compatibility')
+    if round.get('base_refreshed') and round['base_refreshed'] == (compatibility or {}).get('inputs'):
+        return ''
+    # Earlier entries may belong to carried, already integrated corrections.
+    entries = [e for e in round['feedback'][-1:] if e.get('path') and
+               e['body'].startswith('# Julien base-failure review\n')]
+    if compatibility:
+        matched = [e for e in entries if e.get('compatibility') == compatibility['inputs']]
+        retained = [e for e in entries if 'compatibility' not in e]
+        require(not entries or matched or retained, 'retained compatibility report identity contradicts current inputs')
+        entries = matched or retained
+    if not entries:
+        return ''
+    require(compatibility and compatibility['status'] in ('conflict', 'failed'),
+            'missing structured compatibility failure for retained correction')
+    require(len(entries) == 1, 'contradictory retained base failure evidence')
+    entry = entries[0]
+    body = read(root, entry['path'])
+    require(body.decode() == entry['body'] and entry['id'] == 'preparation:' + digest(body) and
+            entry['hash'] == digest(canonical({k: v for k, v in entry.items() if k != 'hash'}).encode()),
+            'retained base failure evidence changed')
+    inputs = compatibility['inputs']
+    require(inputs == compatibility_inputs(root, parent, state, inputs['base']),
+            'retained compatibility inputs contradict current source or contract')
+    assert_feedback_baseline(root, state)
+    ancestor = subprocess.run(['git', 'merge-base', '--is-ancestor', inputs['base'], inputs['feature']], cwd=root).returncode
+    require(ancestor in (0, 1), 'cannot determine integration base ancestry')
+    if ancestor == 0:
+        return ''  # Correct the integrated source without attempting a duplicate merge.
+    require(not any(c['plan'] == round['plan'] for c in state['commits']),
+            'cannot attach base integration after correction commits')
+    record = dict(feature=inputs['feature'], base=inputs['base'],
+                  branch=state['branches'][state.get('active_role', 'work')],
+                  evidence={'path': entry['path'], 'hash': digest(body), 'inputs': inputs},
+                  task=None, group=None, phase='planning', head=None)
+    integration_evidence(root, record)
+    round['base_integration'] = record
+    store_delivery(root, parent, state)
+    return 'refresh' if delivery_base(root, parent) != record['base'] else 'ready'
+
+
+def integration_refresh(root, plan, report=None):
+    parent, state = delivery_state(root, plan)
+    round = state['rounds'][-1]
+    old = round.get('base_integration')
+    require(round['status'] == 'planning' and old and old['phase'] == 'planning',
+            'only unactivated base integration can refresh its base')
+    integration_evidence(root, old)
+    current = state['compatibility']
+    require(current['inputs'] == compatibility_inputs(root, parent, state, delivery_base(root, parent)),
+            'refreshed compatibility inputs changed')
+    if report:
+        evidence = {'path': report, 'hash': digest(read(root, report)), 'inputs': current['inputs']}
+        record = dict(old, base=current['inputs']['base'], evidence=evidence)
+        record.pop('proposal', None)
+        integration_evidence(root, record)
+        require(current['status'] in ('failed', 'conflict'), 'base refresh requires compatibility failure')
+    else:
+        require(current['status'] == 'passed', 'base refresh still requires reviewed findings')
+        record = None
+    round.setdefault('base_integration_history', []).append(old)
+    if record:
+        round['base_integration'] = record
+    else:
+        del round['base_integration']
+    round['base_refreshed'] = current['inputs']
+    state.pop('blocker', None)
+    store_delivery(root, parent, state)
+
+
+def integration_context(root, plan):
+    parent, state = delivery_state(root, plan)
+    record = integration_record(state, plan)
+    if not record:
+        return ''
+    integration_evidence(root, record)
+    return (f"Original immutable plan pin: {state['start']}\nBase integration: {canonical(record)}\n"
+            'Execution starts at the recorded feature head and integrates the exact base above. '
+            'Make integration the first task, alone in a new dedicated group, using TDD: exception '
+            'for merge resolution and mechanical compatibility repair. Later behavioral work uses normal TDD. '
+            'The controller starts and commits the merge; Mort resolves and stages conflicts and repairs incoming callers. '
+            'Never abort the merge, commit, change parents or switch branches. '
+            'Review incoming base changes separately from feature changes and conflict resolutions.\n'
+            f"Incoming base: git diff {state['start']} {record['base']} --\n"
+            f"Feature before integration: git diff {state['start']} {record['feature']} --\n"
+            + (f"Conflict resolutions: git show --remerge-diff {record['head']} --\n" if record.get('head') else ''))
+
+
+def merge_head(root):
+    path = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD'))
+    return path.read_text().strip() if path.exists() else ''
+
+
+def integration_begin(root, plan, task):
+    parent, state = delivery_state(root, plan)
+    record = integration_record(state, plan)
+    if not record or record['task'] != task or record['phase'] == 'completed':
+        return
+    integration_evidence(root, record)
+    require(not git(root, 'diff', '--name-only', record['feature'], record['base'], '--', '.lemurs'),
+            'integration base changes protected Lemurs records')
+    require(record.get('approved') == integration_identity(record), 'base integration planning approval changed')
+    require(git(root, 'branch', '--show-current') == record['branch'], 'base integration branch changed')
+    head = git(root, 'rev-parse', 'HEAD')
+    if record['phase'] == 'committing' and head != record['feature']:
+        require(git(root, 'rev-list', '--parents', '-n', '1', head).split() ==
+                [head, record['feature'], record['base']] and
+                git(root, 'rev-parse', 'HEAD^{tree}') == record['tree'] and
+                not git(root, 'status', '--porcelain') and not merge_head(root),
+                'unrecorded integration commit has wrong parents or content')
+        return
+    require(head == record['feature'], 'base integration feature head changed')
+    if merge_head(root):
+        require(record['phase'] in ('merging', 'resolving', 'committing') and merge_head(root) == record['base'],
+                'base integration merge parents changed')
+        if record['phase'] == 'merging':
+            record['phase'] = 'resolving'
+            state['working'] = {'head': head, 'refs': git(root, 'show-ref'), 'source': capture_source(root, parent)}
+            state['working']['content'] = state['working']['source']['content']
+            store_delivery(root, parent, state)
+        return
+    require(record['phase'] in ('approved', 'merging'), 'retained base integration merge state is missing')
+    require(not git(root, 'status', '--porcelain'), 'base integration requires its recorded clean feature source')
+    record['phase'] = 'merging'
+    store_delivery(root, parent, state)
+    result = subprocess.run(['git', 'merge', '--no-commit', '--no-ff', record['base']], cwd=root,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    require(merge_head(root) == record['base'], 'base integration did not retain expected merge: ' + result.stdout.decode())
+    record['phase'] = 'resolving'
+    state['working'] = {'head': head, 'refs': git(root, 'show-ref'), 'source': capture_source(root, parent)}
+    state['working']['content'] = state['working']['source']['content']
+    store_delivery(root, parent, state)
+
+
+def integration_commit(root, plan, task, title, evidence):
+    parent, state = delivery_state(root, plan)
+    record = integration_record(state, plan)
+    if not record or record['task'] != task:
+        return False
+    integration_begin(root, plan, task)
+    require(not git(root, 'ls-files', '--unmerged'), 'resolve and stage all integration conflicts before code approval')
+    approval_check(root, plan, evidence)
+    if git(root, 'rev-parse', 'HEAD') == record['feature']:
+        git(root, 'add', '-A')
+        record.update(phase='committing', tree=git(root, 'write-tree'))
+        state['working'] = {'head': record['feature'], 'refs': git(root, 'show-ref'), 'source': capture_source(root, parent)}
+        state['working']['content'] = state['working']['source']['content']
+        store_delivery(root, parent, state)
+        control = [planning_tree(root, owner.name) for owner in (parent, plan)]
+        before = source_content(root)
+        index = run(root, 'git', 'ls-files', '--stage', '-v', '-z')
+        git(root, 'commit', '-m', title)
+        head = git(root, 'rev-parse', 'HEAD')
+        before_refs = '\n'.join(head + ' ' + ref if ref == 'refs/heads/' + record['branch'] else oid + ' ' + ref
+                                for oid, ref in (line.split() for line in state['working']['refs'].splitlines()))
+        check_protected_refs(before_refs, git(root, 'show-ref'), state)
+        require([planning_tree(root, owner.name) for owner in (parent, plan)] == control and
+                source_content(root) == before and run(root, 'git', 'ls-files', '--stage', '-v', '-z') == index,
+                'integration commit hook changed intended snapshot')
+    integration_begin(root, plan, task)
+    approval_check(root, plan, evidence)
+    return True
+
+
 def work_checkpoint(root, plan, phase):
     parent, state = delivery_state(root, plan)
     head, refs = git(root, 'rev-parse', 'HEAD'), git(root, 'show-ref')
     branch = state['branches'][state.get('active_role', 'work')]
     current = git(root, 'branch', '--show-current')
     require(current == branch, f'checkpoint branch mismatch: expected {branch}, found {current or "detached HEAD"}')
+    record = integration_record(state, plan)
+    if record and record['phase'] in ('merging', 'resolving', 'committing'):
+        require(head == record['feature'] and merge_head(root) == record['base'], 'base integration merge parents changed')
+    else:
+        require(not merge_head(root), 'unexpected merge during ordinary task')
     if phase == 'begin':
         state['working'] = {'head': head, 'refs': refs}
     else:
@@ -2457,7 +2713,15 @@ def task_commit(root, plan, task, approval):
     # Draft compaction changes commit ancestry; corrections begin at the recorded accepted head.
     if parent != plan:
         previous = state.get('correction_head', state['accepted']['head'])
-    require(git(root, 'rev-list', '--count', f'{previous}..{head}') in ('0', '1'), 'unexpected commits appeared during task execution')
+    record = integration_record(state, plan)
+    if record and record['task'] == task:
+        require(record['phase'] == 'committing' and
+                git(root, 'rev-list', '--parents', '-n', '1', head).split() == [head, record['feature'], record['base']] and
+                git(root, 'rev-parse', 'HEAD^{tree}') == record['tree'], 'integration commit parents or tree changed')
+        record.update(phase='completed', head=head)
+    else:
+        require(head == previous or git(root, 'rev-list', '--parents', '-n', '1', head).split() == [head, previous],
+                'unexpected commits appeared during task execution')
     state['commits'].append({'plan': plan.name, 'task': task, 'group': group, 'head': head,
                              'empty': previous == head, 'approval': approval})
     state['commits'][-1]['corrections'] = [key for key, record in tdd_state(root, plan)['tasks'].items() if record.get('deferred') == task]
@@ -2907,6 +3171,7 @@ def compatibility_begin(root, plan, maximum):
         state.setdefault('compatibilities', []).append(previous)
     ancestor = subprocess.run(['git', 'merge-base', '--is-ancestor', base, inputs['feature']], cwd=root).returncode
     require(ancestor in (0, 1), 'cannot determine base ancestry')
+    ancestor = ancestor if not any(r.get('base_integration') for r in state.get('rounds', [])) else 1
     record = {'inputs': inputs, 'status': 'passed' if ancestor == 0 else 'merging', 'results': [],
               'merged_tree': inputs['tree'] if ancestor == 0 else None, 'ancestral': ancestor == 0}
     state['compatibility'] = record
@@ -3172,11 +3437,29 @@ def prepare_history(root, plan, role):
         if publication_base and publication_base['role'] == role:
             published = set(git(root, 'rev-list', publication_base['source_head']).splitlines())
             commits = [c for c in commits if c['head'] not in published]
+        integration = None
         for commit in commits:
             if commit['head'] in seen:
                 continue
             seen.add(commit['head'])
-            git(directory, 'cherry-pick', '--no-commit', commit['head'])
+            record = integration_record(state, Path(commit['plan']))
+            if record and record['task'] == commit['task']:
+                integration_evidence(root, record)
+                require(len(commits) == 1 and record['phase'] == 'completed' and
+                        record.get('approved') == integration_identity(record) and
+                        git(root, 'rev-parse', commit['head'] + '^{tree}') == record['tree'] and
+                        record['head'] == commit['head'] and
+                        git(root, 'rev-list', '--parents', '-n', '1', commit['head']).split() ==
+                        [commit['head'], record['feature'], record['base']], 'integration history identity changed')
+                require(git(directory, 'write-tree') == git(root, 'rev-parse', record['feature'] + '^{tree}'),
+                        'prepared feature tree differs at integration boundary')
+                integration = record
+                subprocess.run(['git', 'merge', '--no-commit', '--no-ff', record['base']],
+                                        cwd=directory, capture_output=True)
+                require(merge_head(directory) == record['base'], 'prepared integration parents changed')
+                git(directory, 'read-tree', '--reset', '-u', record['tree'])
+            else:
+                git(directory, 'cherry-pick', '--no-commit', commit['head'])
         expected_tree = git(directory, 'write-tree')
         evidence = parent / 'preparation' / f'{directory.name}-{group_id}.log'
         safe(root, evidence).parent.mkdir(parents=True, exist_ok=True)
@@ -3189,14 +3472,14 @@ def prepare_history(root, plan, role):
                 prior_head = git(directory, 'rev-parse', 'HEAD')
                 expected_source = source_content(directory)
                 expected_index = run(directory, 'git', 'ls-files', '--stage', '-v', '-z')
-                empty = expected_tree == git(directory, 'rev-parse', 'HEAD^{tree}')
+                empty = integration is None and expected_tree == git(directory, 'rev-parse', 'HEAD^{tree}')
                 if not empty:
                     git(directory, 'commit', '-m', group['title'])
                 prep['head'] = git(directory, 'rev-parse', 'HEAD')
                 store_delivery(root, parent, state)
                 require(source_before_commit == checkout_identity(root) and
                         (prep['head'] == prior_head if empty else
-                         git(directory, 'rev-list', '--parents', '-n', '1', 'HEAD').split() == [prep['head'], prior_head]) and
+                         git(directory, 'rev-list', '--parents', '-n', '1', 'HEAD').split() == [prep['head'], prior_head] + ([integration['base']] if integration else [])) and
                         run(directory, 'git', 'ls-files', '--stage', '-v', '-z') == expected_index and
                         git(directory, 'rev-parse', 'HEAD^{tree}') == expected_tree and
                         git(directory, 'write-tree') == expected_tree and
@@ -3415,6 +3698,7 @@ def apply_grouping(root, plan):
     proposed = json.loads(read(root, parent / 'grouping-candidate.json'))
     specification = preparation_specification(root, parent, plan, state)
     validate_outline(proposed, specification['checks'])
+    integration_boundaries(state, proposed)
     if not (state.get('preparation') or {}).get('complete'):
         current = specification['outline']
         require([sorted(g['sources']) for g in proposed] != [sorted(g['sources']) for g in current],
@@ -3437,7 +3721,8 @@ def preparation_context(root, plan):
     context = canonical({'accepted': state['accepted'], 'preparation': prep, 'groups': state['groups'], 'specification': specification,
                          'verification_contributions': verification_contributions(root, parent, state),
                          'history_decision': history_decision(root, state),
-                         'compatibility': state.get('compatibility')})
+                         'compatibility': state.get('compatibility'),
+                         'base_integrations': [r['base_integration'] for r in state.get('rounds', []) if r.get('base_integration')]})
     if not prep or not prep.get('complete'):
         return context
     retained = {}
@@ -3448,7 +3733,9 @@ def preparation_context(root, plan):
             retained[str(path)] = dict(item, evidence=str(path), scope=scope)
     comparison = shlex.join(['git', '-C', str(root), 'diff', '--no-ext-diff', '--no-textconv',
                              state['start'], prep['head'], '--'])
-    return (context + '\n--- Current approved delivery contract ---\n' + current_contract(root, parent).decode()
+    integrations = '\n'.join(integration_context(root, parent.with_name(r['plan']))
+                             for r in state.get('rounds', []) if r.get('base_integration'))
+    return (context + '\n' + integrations + '\n--- Current approved delivery contract ---\n' + current_contract(root, parent).decode()
             + f"\n--- Complete feature diff: {state['start']}..{prep['head']} ---\n"
             + f'Repository: {root}\nInspect exact range: {comparison}\n'
             + '\n--- Retained verification evidence ---\n' + canonical(list(retained.values())))
@@ -3912,6 +4199,7 @@ def feedback_begin(root, plan, internal=None, materialize=True, guidance=None):
         state.pop('blocker', None)
         state.update(stage='corrections', pending={'operation': 'feedback-plan', 'plan': round['plan']})
         store_delivery(root, parent, state)
+    integration_recover(root, parent)
     if materialize:
         feedback_materialize(root, parent)
     return round['plan']
@@ -4089,6 +4377,12 @@ def feedback_meeting(root, plan, operation, knowledge=None):
 
 def feedback_meeting_ready(root, plan, action=None, details=None):
     parent, state = delivery_state(root, plan)
+    record = integration_record(state, plan)
+    if record:
+        record['proposal'] = {'identity': integration_identity(record),
+                              'candidate': digest(read(root, plan / 'feedback-candidate/revision.md')),
+                              'classification': digest(read(root, plan / 'classification.json'))}
+        store_delivery(root, parent, state)
     meeting = state['rounds'][-1].get('meeting')
     if not meeting:
         review = state['rounds'][-1].get('pr_review')
@@ -4177,6 +4471,18 @@ def feedback_validate(root, plan, value=None):
     text = read(root, candidate).decode()
     require(re.search(r'^lemurs: (.+)$', text, re.M)[1] == re.search(r'^lemurs: (.+)$', read(root, parent / 'plan.md').decode(), re.M)[1], 'feedback must preserve parent schema')
     tasks = tdd_tasks(root, candidate)
+    order = [g['id'] for g in state['groups']]
+    boundaries = {r['base_integration']['group'] for r in state['rounds']
+                  if r.get('base_integration', {}).get('phase') == 'completed'}
+    last = max((i for i, group in enumerate(order) if group in boundaries), default=-1)
+    require(not {g['id'] for g in outline}.intersection(order[:last + 1]),
+            'corrections cannot reuse groups across an integration boundary')
+    record = round.get('base_integration')
+    if record:
+        first = next(iter(tasks))
+        require(outline[0]['tasks'] == [first] and tasks[first]['kind'] == 'exception' and
+                outline[0]['id'] not in {g['id'] for g in state['groups']},
+                'base integration must be the first exception task alone in a new dedicated group')
     require(not re.search(r'^## Open Questions\s*$', text, re.M), 'unresolved Open Questions require another feedback meeting')
     covered = [link for task in tasks.values() for link in re.findall(r'^- Feedback: (.+)$', task['body'], re.M)]
     covered = set(' '.join(covered).split())
@@ -4210,6 +4516,7 @@ def feedback_approve(root, plan, report, action):
     round['classification'] = str(plan / 'classification.json')
     round['review'] = report
     if action == 'none':
+        require(not round.get('base_integration'), 'reviewed base integration requires a corrective task')
         require(not value['lessons'], 'lessons require a reviewed correction round')
         for entry in round['feedback']:
             state['feedback'][entry['id']] = entry['hash']
@@ -4226,6 +4533,17 @@ def feedback_approve(root, plan, report, action):
             contract = read(root, Path(review['directory']) / 'contract.md')
             if contract != current_contract(root, parent):
                 revision_contract(root, parent, state, plan, review['directory'], contract)
+        record = round.get('base_integration')
+        if record:
+            require(delivery_base(root, parent) == record['base'], 'base advanced before integration approval; refresh compatibility')
+            integration_evidence(root, record)
+            require((round['status'] == 'activating' and record.get('approved') == integration_identity(record)) or
+                    record.get('proposal') == {'identity': integration_identity(record),
+                    'candidate': digest(read(root, candidate)),
+                    'classification': digest(read(root, plan / 'classification.json'))},
+                    'base integration proposal changed since planning review')
+            record.update(task=outline[0]['tasks'][0], group=outline[0]['id'], phase='approved')
+            record['approved'] = integration_identity(record)
         round.update(status='activating', candidate_hash=digest(read(root, candidate)), classification_hash=digest(read(root, plan / 'classification.json')), review_hash=digest(read(root, report)))
         store_delivery(root, parent, state)
         lessons_prepare(root, plan)
@@ -4327,6 +4645,9 @@ def preparation_issue(root, plan, report, budget):
     state['pending'] = None
     body = read(root, report).decode()
     entry = {'id': 'preparation:' + digest(body.encode()), 'body': body, 'author': 'Lemurs', 'path': str(report)}
+    if body.startswith('# Julien base-failure review\n'):
+        require(state.get('compatibility'), 'missing structured compatibility failure')
+        entry['compatibility'] = state['compatibility']['inputs']
     entry['hash'] = digest(canonical(entry).encode())
     if state.get('preparation'):
         state.setdefault('preparations', []).append(state['preparation'])
@@ -4981,6 +5302,16 @@ def main():
         start_delivery(root, plan)
     elif command == "select-branch":
         select_branch(root, plan)
+    elif command == "integration-refresh":
+        integration_refresh(root, plan, *args)
+    elif command == "integration-context":
+        print(integration_context(root, plan))
+    elif command == "integration-recover":
+        print(integration_recover(root, plan))
+    elif command == "integration-begin":
+        integration_begin(root, plan, *args)
+    elif command == "integration-commit":
+        print('committed' if integration_commit(root, plan, *args) else '')
     elif command == "task-commit":
         task_commit(root, plan, *args)
     elif command == "accept":

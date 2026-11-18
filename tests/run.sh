@@ -1217,6 +1217,15 @@ fi
 if [ -n "${MOCK_IMPLEMENT_FILE:-}" ]; then
   printf '%s\n' "$(sequence_value MOCK_IMPLEMENT_SEQUENCE "${MOCK_IMPLEMENT_CONTENT:-implemented}")" >"$MOCK_IMPLEMENT_FILE"
 fi
+if [ "${MOCK_RESOLVE_BASE_API:-0}" = 1 ] && git rev-parse --verify MERGE_HEAD >/dev/null 2>&1; then
+  python3 - <<'PYRESOLVE'
+from pathlib import Path
+Path('api.py').write_text('def new(): return 2\n')
+for path in Path('.').glob('caller*.py'):
+    path.write_text('import api\nassert api.new() == 2\n')
+PYRESOLVE
+  git add -A || exit 97
+fi
 if [ -n "${MOCK_IMPLEMENT_DIR:-}" ]; then
   selected_plan=$(printf '%s\n' "$prompt" | awk '
     /^--- Active plan ---$/ { active = 1; next }
@@ -9904,6 +9913,64 @@ assert s['compatibility']['status'] == 'passed'
 PYHANDOFF
 )
 
+test_base_integration_retained() (
+  local output pin base i
+  new_repo base-integration-retained
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  printf 'def old(): return 1\n' >api.py
+  printf 'import api, pathlib\nassert api.new() == 2\nfor p in pathlib.Path(".").glob("caller*.py"): exec(p.read_text())\n' >check.py
+  printf '__pycache__/\n' >>.gitignore
+  git add -A && git commit -qm 'Initial API' && git push -q origin master || return 1
+  export MOCK_GROUP_VERIFY='python3 check.py' MOCK_BASE_CHECK='python3 check.py'
+  activate_plan feature || return 1
+  pin=$(git rev-parse HEAD)
+  for i in {1..14}; do
+    printf 'import api\nassert api.old() == 1\n' >"caller$i.py"
+    printf 'def old(): return 1\n# base change %s\n' "$i" >api.py
+    git add -A && git commit -qm "Base change $i" || return 1
+  done
+  base=$(git rev-parse HEAD)
+  git push -q origin master || return 1
+  export MOCK_IMPLEMENT_FILE="$TEST_REPO/api.py" MOCK_IMPLEMENT_CONTENT='def new(): return 2'
+  if output=$(HOME="$TEST_HOME" MOCK_FEEDBACK_RESULT=escalate "$LEMURS" mort feature 2>&1); then
+    fail 'expected retained blocked correction'; return 1
+  fi
+  python3 - "$pin" <<'PYSAVED' || return 1
+import json, pathlib, sys
+p = pathlib.Path('.lemurs/plans/feature/delivery.json')
+s = json.loads(p.read_text())
+r = s['rounds'][-1]
+assert s['start'] == sys.argv[1] and r['status'] == 'planning' and r['internal']
+assert len(s['commits']) == 1
+assert 'status: completed' in pathlib.Path('.lemurs/plans/feature/plan.md').read_text()
+assert pathlib.Path('.lemurs/plans', r['plan'], 'feedback-candidate/revision.md').exists()
+del r['base_integration']
+p.write_text(json.dumps(s) + '\n')
+PYSAVED
+  output=$(HOME="$TEST_HOME" MOCK_RESOLVE_BASE_API=1 "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Author draft ready:' || return 1
+  python3 - "$pin" "$base" <<'PYRESUMED' || return 1
+import json, pathlib, subprocess, sys
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+r = s['rounds'][0]; m = r['base_integration']
+assert len(s['rounds']) == 1 and r['status'] == 'completed' and m['phase'] == 'completed'
+assert s['start'] == sys.argv[1] and m['base'] == sys.argv[2]
+assert len(s['commits']) == 2 and s['commits'][0]['head'] == m['feature']
+parents = subprocess.check_output(['git', 'rev-list', '--parents', '-n', '1', m['head']], text=True).split()
+assert parents == [m['head'], m['feature'], m['base']]
+assert s['compatibility']['status'] == 'passed' and not s['compatibility']['ancestral']
+assert s['compatibility']['results'] and s['compatibility']['review']
+assert s['prs']['draft']['headRefOid'] == subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+assert subprocess.check_output(['git', 'rev-parse', 'HEAD^2'], text=True).strip() == m['base']
+subprocess.run(['python3', 'check.py'], check=True)
+PYRESUMED
+  local head
+  head=$(git rev-parse HEAD)
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(git rev-parse HEAD)" "$head" || return 1
+)
+
 test_base_planning_result() (
   local scenario=$1 output status=0
   new_repo "base-planning-$scenario"
@@ -9978,7 +10045,7 @@ import json, pathlib, subprocess, sys
 s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
 r = s['compatibility']
 assert s['start'] == sys.argv[1] and r['status'] == 'passed' and r['review']
-assert not pathlib.Path('base.txt').exists(), 'advanced base leaked into feature branch'
+assert pathlib.Path('base.txt').exists() == (sys.argv[2] == 'correction'), 'base integration policy changed'
 assert r['inputs']['base'] == subprocess.check_output(['git', 'rev-parse', 'master'], text=True).strip()
 assert s['prs']['draft']['headRefOid'] == subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 if sys.argv[2] == 'correction':
@@ -10206,6 +10273,8 @@ run_test "base compatibility planning malformed" test_base_planning_result malfo
 run_test "base compatibility revision recovery Maurice" test_delivery_revision_escalation 1
 run_test "base compatibility CLI clean merge" test_base_compatibility clean
 run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
+run_test "base integration CLI retained planning recovery" test_base_integration_retained
+run_test "base integration retained correction and history" python3 "$PROJECT_DIR/tests/base_integration.py"
 run_test "base compatibility isolated verification and recovery" python3 "$PROJECT_DIR/tests/base_compatibility.py"
 run_test "verification command repair" python3 "$PROJECT_DIR/tests/verification_repair.py"
 run_test "correction preparation ownership grouping and recovery" python3 "$PROJECT_DIR/tests/correction_preparation.py"
