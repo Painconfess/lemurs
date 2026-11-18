@@ -10280,6 +10280,7 @@ run_test "base compatibility CLI reviewed correction" test_base_compatibility co
 run_test "base integration CLI retained planning recovery" test_base_integration_retained
 run_test "base integration retained correction and history" python3 "$PROJECT_DIR/tests/base_integration.py"
 run_test "base compatibility isolated verification and recovery" python3 "$PROJECT_DIR/tests/base_compatibility.py"
+run_test "verification cleanup preserves completed command exit status" python3 "$PROJECT_DIR/tests/verify_command.py"
 run_test "verification command repair" python3 "$PROJECT_DIR/tests/verification_repair.py"
 run_test "correction preparation ownership grouping and recovery" python3 "$PROJECT_DIR/tests/correction_preparation.py"
 run_test "reviewed TDD and schema-5 native compaction preserves content and recovers failures" python3 "$PROJECT_DIR/tests/preparation.py"
