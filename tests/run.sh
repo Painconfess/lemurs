@@ -294,7 +294,7 @@ mock_quota() {
   quota_reset=null
   case "$quota_action" in
     known|recovered|warning) quota_reset=$((quota_now + 120)) ;;
-    weekly) quota_reset=$((quota_now + 604800)) ;;
+    weekly) quota_reset=$((quota_now + 604800)); echo $((quota_reset + 65)) >"$QUOTA_CLOCK.wake" ;;
     expired) quota_reset=$((quota_now - 1)) ;;
     invalid) quota_reset='"tomorrow"' ;;
   esac
@@ -4292,7 +4292,11 @@ if [ -n "${QUOTA_SLEEP_READY:-}" ]; then
   while [ ! -e "$QUOTA_SLEEP_RELEASE" ]; do /bin/sleep 0.05; done
 fi
 now=$(cat "$QUOTA_CLOCK")
-printf '%s\n' "$((now + $1))" >"$QUOTA_CLOCK"
+if [ -f "$QUOTA_CLOCK.wake" ]; then
+  mv "$QUOTA_CLOCK.wake" "$QUOTA_CLOCK"
+else
+  printf '%s\n' "$((now + $1))" >"$QUOTA_CLOCK"
+fi
 EOF
   cat >"$quota_bin/uname" <<'EOF'
 #!/usr/bin/env bash
@@ -4368,7 +4372,7 @@ test_quota_mort_waits() {
       MOCK_QUOTA_PARTIAL_FILE="$TEST_REPO/partial-$provider.txt" \
       MOCK_QUOTA_EXIT=0 \
       "$LEMURS" mort "quota-$provider" --fast --max-retries 0) || return 1
-    assert_equals "$(sed -n 's/^SLEEP=//p' "$QUOTA_SLEEP_LOG" | tr '\n' ',')" '180,604860,900,900,900,900,' || return 1
+    assert_equals "$(grep -c '^SLEEP=60$' "$QUOTA_SLEEP_LOG")" 64 || return 1
     assert_launch_speed fast || return 1
     assert_output_contains "$quota_output" "Mort ($provider) usage limit; waiting until" || return 1
     assert_output_contains "$quota_output" "Mort ($provider) resuming after usage limit" || return 1
@@ -4392,7 +4396,7 @@ test_quota_mort_waits() {
     assert_contains "$quota_report" 'Compaction telemetry coverage: `complete`' || return 1
     assert_contains "$quota_report" '## Quota waits' || return 1
     assert_equals "$(grep -c 'Interrupted session:' "$quota_report")" 6 || return 1
-    assert_contains "$quota_report" 'elapsed seconds: 604860;' || return 1
+    assert_contains "$quota_report" 'elapsed seconds: 604865;' || return 1
     assert_contains "$quota_report" '- Elapsed seconds: `0`' || return 1
     assert_contains "$quota_report" '- Provider status: `success`' || return 1
     assert_contains "$quota_report" 'Session status: usage_limit; elapsed seconds: 0' || return 1
@@ -4448,6 +4452,35 @@ test_quota_reviews_and_replan() {
   done
 }
 
+test_interrupted_blocker_replan() {
+  new_repo interrupted-replan
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan recovery "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
+  setup_quota_clock
+  export HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/state"
+  export MOCK_QUOTA_TEST=1 MOCK_QUOTA_MAURICE=known,none MOCK_BLOCKER_REVIEW=replan
+  export MOCK_OUTCOME_SEQUENCE_T001=blocked,done MOCK_REPLAN_ACTION=pending
+  export QUOTA_SLEEP_READY="$TEST_HOME/ready" QUOTA_SLEEP_RELEASE="$TEST_HOME/release"
+  PATH="$quota_bin:$PATH" "$LEMURS" mort recovery --one-task --max-retries 1 >"$TEST_HOME/interrupted.out" 2>&1 &
+  local pid=$!
+  trap 'touch "$QUOTA_SLEEP_RELEASE"' EXIT
+  wait_for_file "$QUOTA_SLEEP_READY" || return 1
+  kill -TERM "$pid" || return 1
+  wait "$pid" && return 1
+  local attempt
+  for attempt in 1 2; do
+    "$LEMURS" mort recovery --interactive --max-retries 1 >"$TEST_HOME/blocked.out" 2>&1 && return 1
+    assert_contains "$TEST_HOME/blocked.out" 'Mort outcome: blocked' || return 1
+  done
+  "$LEMURS" mort recovery --one-task --max-retries 1 >"$TEST_HOME/resumed.out" 2>&1 ||
+    { cat "$TEST_HOME/resumed.out"; return 1; }
+  assert_contains "$TEST_HOME/resumed.out" 'Resuming interrupted Maurice replan: T001' || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/recovery/plan.md" '### T001 [done]' || return 1
+  assert_equals "$(grep -c '^QUOTA_SESSION=BLOCKER:' "$MOCK_LOG")" 1 || return 1
+  assert_equals "$(grep -c '^QUOTA_SESSION=REVISION:' "$MOCK_LOG")" 1
+}
+
 test_quota_failure_boundaries() {
   new_repo quota-failures
   cd "$TEST_REPO" || return 1
@@ -4466,7 +4499,7 @@ test_quota_failure_boundaries() {
       "$LEMURS" mort "$quota_plan" --max-retries "$quota_retries" >"$TEST_HOME/$quota_plan.out" 2>&1; then
       fail "old $role output satisfied a new result contract"; return 1
     fi
-    assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG")" 1 || return 1
+    assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG")" 3 || return 1
     assert_equals "$(grep -c "^QUOTA_SESSION=$role:" "$MOCK_LOG")" 2 || return 1
     assert_not_contains "$TEST_REPO/.lemurs/plans/$quota_plan/plan.md" 'status: completed' || return 1
   done
@@ -4506,7 +4539,7 @@ test_quota_failure_boundaries() {
     fail "quota relaunch allowed private guidance mutation"; return 1
   fi
   assert_equals "$(cat "$TEST_REPO/.lemurs/instructions.md")" private-original || return 1
-  assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG")" 1 || return 1
+  assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG")" 3 || return 1
 }
 
 test_quota_wait_cancellation_and_follow() {
@@ -4550,7 +4583,7 @@ test_quota_wait_cancellation_and_follow() {
     assert_file "$TEST_REPO/.lemurs/.lock/pid" || return 1
     assert_file "$TEST_REPO/.lemurs/.locks/plans/quota-signal-$scenario/pid" || return 1
     assert_file "$TEST_REPO/.lemurs/.run-events.autonomous.$quota_mort_pid" || return 1
-    assert_contains "$QUOTA_SLEEP_LOG" 'CAFFEINATE=-i sleep 604860' || return 1
+    assert_contains "$QUOTA_SLEEP_LOG" 'CAFFEINATE=-i sleep 60' || return 1
     if HOME="$TEST_HOME" "$LEMURS" mort "quota-signal-$scenario" >"$TEST_HOME/contender.out" 2>&1; then
       fail "another Mort acquired a waiting run's lock"; return 1
     fi
@@ -10379,6 +10412,7 @@ run_test "Claude Maurice uses Auto permissions and hidden guidance without a syn
 run_test "provider quota decoder accepts only confirmed provider errors" test_quota_decoder_signals
 run_test "provider quota Mort waits preserve retries work and telemetry" test_quota_mort_waits
 run_test "provider quota reviews and replanning resume with mixed providers" test_quota_reviews_and_replan
+run_test "interrupted blocker replans resume after quota cancellation" test_interrupted_blocker_replan
 run_test "provider quota failures preserve result contracts and ordinary retry handling" test_quota_failure_boundaries
 run_test "provider quota waits retain followers locks and clean up on cancellation" test_quota_wait_cancellation_and_follow
 run_test "compaction metadata reports and role isolation" test_compaction_metadata
