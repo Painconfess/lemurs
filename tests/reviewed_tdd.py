@@ -48,6 +48,12 @@ with tempfile.TemporaryDirectory() as temporary:
         (root / '.lemurs' / name).write_text('guidance\n')
     (root / '.gitignore').write_text('/.lemurs/\n')
     (root / 'source.py').write_text('answer = 0\n')
+    shared = root / 'widget.py'
+    original_widget = ('class Widget:\n    declared = False\n\n'
+                       '    def label(self):\n        return "widget"\n\n'
+                       '    def value(self):\n        return 0\n')
+    owner_widget = original_widget.replace('return 0', 'return 2')
+    shared.write_text(original_widget)
     d.git(root, 'add', '-A')
     d.git(root, 'commit', '-qm', 'base')
     base = d.git(root, 'rev-parse', 'HEAD')
@@ -94,11 +100,12 @@ with tempfile.TemporaryDirectory() as temporary:
     file.write_text(document(task('T001', 'tests', 'done') + task('T002', 'implementation T001'), 'T001 T002'))
     d.tdd_enter(root, plan, 'T002')
     (root / 'source.py').write_text('answer = 2\n')
+    shared.write_text(owner_widget)
     before_revision = file.read_text()
     file.write_text(document(task('T001', 'tests', 'done') + task('T003', 'correction T002') + task('T002', 'implementation T001'), 'T001 T003 T002'))
     (root / 'check.py').write_text('from source import answer\nassert answer == 99  # dirty implementation expectation\n')
     d.tdd_enter(root, plan, 'T003')
-    d.git(root, 'add', 'source.py')  # Preserve an already-staged production delta too.
+    d.git(root, 'add', 'source.py', 'widget.py')  # Preserve an already-staged production delta too.
     index = (root / '.git/index').read_bytes()
     refs = d.git(root, 'show-ref')
     (root / 'check.py').write_text('from source import answer\nassert answer == 2\n')
@@ -107,12 +114,26 @@ with tempfile.TemporaryDirectory() as temporary:
     unusual = ':(glob)* test\nfile.bin'
     (root / unusual).write_bytes(b'\x00new binary test')
     (root / 'check.py').chmod(0o755)
+    shared.write_text(owner_widget.replace('declared = False', 'declared = True'))
+    # Resume a saved pre-fix guard failure with the original entry and retry count.
+    assert d.tdd_budget(root, plan, 'T002', 'charge', '5') == 1
+    saved = d.tdd_state(root, plan)
+    entry = saved['tasks']['T003']
+    entry['patch'] = d.tdd_blob(root, plan, d.tdd_patch(root, entry['entry_tree'], d.source_tree(root)))
+    entry['red_error'] = 'correction would incorporate retained production changes'
+    d.save(root, plan / 'tdd.json', saved)
     d.tdd_review(root, plan, 'T003')
     state = d.tdd_state(root, plan)
     correction = state['tasks']['T003']
     d.tdd_review(root, plan, 'T003')
     assert d.tdd_state(root, plan) == state
+    assert 'red_error' not in correction and state['budgets'] == saved['budgets']
+    assert correction['entry'] == entry['entry'] and correction['entry_tree'] == entry['entry_tree']
     red = Path(correction['red']['path'])
+    red_widget = original_widget.replace('declared = False', 'declared = True')
+    assert (red / 'widget.py').read_text() == red_widget
+    assert shared.read_text() == owner_widget.replace('declared = False', 'declared = True')
+    assert (red / 'check.py').read_text() == 'from source import answer\nassert answer == 2\n'
     assert (red / unusual).read_bytes() == b'\x00new binary test'
     assert (red / 'source.py').read_text() == 'answer = 0\n'
     assert (root / 'source.py').read_text() == 'answer = 2\n'
@@ -151,7 +172,6 @@ with tempfile.TemporaryDirectory() as temporary:
     file.write_text(file.read_text().replace('implementation T001', 'exception'))
     rejected(lambda: d.tdd_revision(root, original, file))
     file.write_text(original.read_text())
-    assert d.tdd_budget(root, plan, 'T002', 'charge', '5') == 1
     assert d.tdd_budget(root, plan, 'T003', 'get', '5') == 1
     assert d.tdd_budget(root, plan, 'T003', 'charge', '5') == 2
     assert d.tdd_budget(root, plan, 'T002', 'get', '10') == 2
@@ -164,6 +184,7 @@ with tempfile.TemporaryDirectory() as temporary:
     retained = d.tdd_state(root, plan)
     assert Path(retained['tasks']['T004']['entry']['path']).stat().st_size > d.LIMIT
     replay = Path(retained['tasks']['T004']['red']['path'])
+    assert (replay / 'widget.py').read_text() == red_widget
     assert (replay / 'new-test.bin').read_bytes() == binary[::-1]
     assert not (replay / 'old-test.bin').exists()
     # Resume the old size-limit failure with its patch, approvals and retries intact.
@@ -187,6 +208,8 @@ with tempfile.TemporaryDirectory() as temporary:
     d.tdd_review(root, plan, 'T004')
     failed = d.tdd_state(root, plan)['tasks']['T004']
     assert failed.get('red_error') and not failed.get('red')
+    assert 'source.py' in failed['red_error']
+    assert b'+answer = 3' in Path(failed['patch']['path']).read_bytes()
     assert (root / 'source.py').read_text() == 'answer = 3\n'
     (root / 'source.py').write_text('answer = 2\n')
     d.tdd_review(root, plan, 'T004')
