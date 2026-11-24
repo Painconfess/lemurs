@@ -1125,19 +1125,26 @@ def tdd_review(root, plan, task):
                 names = run(root, 'git', 'apply', '--numstat', '-z', '-', input=data) if data else b''
                 approved_paths.update(os.fsdecode(row.split(b'\t', 2)[2]) for row in names.split(b'\0') if row)
             inherited = tdd_paths(root, red_tree, record['entry_tree'])
-            require(not (touched & inherited) - approved_paths,
-                    'correction would incorporate retained production changes')
-            patch = tdd_blob(root, plan, tdd_patch(root, red_tree, current, sorted(touched)) if touched else b'')
+            shared = (touched & inherited) - approved_paths
+            overlay = touched - shared
+            data = tdd_patch(root, record['entry_tree'], current, sorted(shared)) if shared else b''
+            if overlay:
+                data += tdd_patch(root, red_tree, current, sorted(overlay))
+            patch = tdd_blob(root, plan, data)
+        else:
+            data = tdd_read(root, patch, limit=None)
+        if data:
+            run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
+        result_tree = git(directory, 'write-tree')
+        if item['kind'] == 'correction':
+            patch = tdd_blob(root, plan, tdd_patch(root, red_tree, result_tree))
             if record.get('patch') == patch and record.get('red'):
                 tdd_evidence(root, plan)
                 git(root, 'worktree', 'remove', '--force', str(directory))
                 worktree_setup(root, plan, worktree_path(root, record['red']['path'], plan))
                 return
         record['patch'] = patch
-        data = tdd_read(root, patch, limit=None)
-        if data:
-            run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
-        record['red'] = {'path': str(directory), 'head': baseline, 'tree': git(directory, 'write-tree'),
+        record['red'] = {'path': str(directory), 'head': baseline, 'tree': result_tree,
                          'content': digest(canonical(source_content(directory)).encode())}
         record.pop('red_error', None)
     except Invalid as error:
