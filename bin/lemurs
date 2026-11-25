@@ -4570,11 +4570,20 @@ wait_for_provider_quota() {
   run_lifecycle "$quota_role ($quota_provider) usage limit; waiting until $(epoch_iso "$quota_retry") to resume."
   quota_traps=$(trap -p HUP INT TERM)
   trap 'quota_interrupted=1; stop_quota_wait' HUP INT TERM
-  run_autonomous_provider sleep "$((quota_retry - quota_started))" &
-  QUOTA_WAIT_PID=$!
-  wait "$QUOTA_WAIT_PID"
-  quota_status=$?
-  QUOTA_WAIT_PID=""
+  local remaining
+  quota_status=0
+  while [ "$quota_interrupted" -eq 0 ]; do
+    remaining=$((quota_retry - $(date +%s)))
+    [ "$remaining" -gt 0 ] || break
+    [ "$remaining" -le 60 ] || remaining=60
+    run_autonomous_provider sleep "$remaining" &
+    QUOTA_WAIT_PID=$!
+    [ "$quota_interrupted" -eq 0 ] || { stop_quota_wait; break; }
+    wait "$QUOTA_WAIT_PID"
+    quota_status=$?
+    QUOTA_WAIT_PID=""
+    [ "$quota_status" -eq 0 ] || break
+  done
   eval "$quota_traps"
   quota_finished=$(date +%s)
   SESSION_QUOTA_WAITS="$SESSION_QUOTA_WAITS
@@ -8501,16 +8510,48 @@ review_retry_exhausted() {
   run_lifecycle "Review: $LAST_REVIEW_REPORT"
 }
 
+interrupted_blocker_replan() {
+  local history record source review_name
+  [ "$mort_mode" = autonomous ] && [ -f "$plan_dir/revision.md" ] && [ ! -L "$plan_dir/revision.md" ] || return 1
+  validate_draft_identity "$plan_dir/revision.md" "$mort_plan" || return 1
+  latest_task_review "$plan_dir/reviews" "$TASK_ID" || return 1
+  [ "$(head -n 1 "$LATEST_TASK_REVIEW")" = '# Julien blocker review' ] &&
+    [ "$(review_report_outcome "$LATEST_TASK_REVIEW")" = replan ] || return 1
+  review_name=${LATEST_TASK_REVIEW##*/}
+  source=$(sed -n 's/^- Source: `\(.*\)`$/\1/p' "$LATEST_TASK_REVIEW")
+  case "$source" in ".lemurs/plans/$mort_plan/runs/"*) ;; *) return 1 ;; esac
+  [ "$source" = ".lemurs/plans/$mort_plan/runs/${source##*/}" ] &&
+    validate_mort_report "$ROOT/$source" "$mort_plan" &&
+    [ "$MORT_REPORT_TASK:$MORT_REPORT_OUTCOME" = "$TASK_ID:blocked" ] || return 1
+  local -a revisions=("$plan_dir/history/revisions/"*)
+  history=${revisions[${#revisions[@]}-1]}
+  [ -d "$history" ] && [ ! -L "$history" ] || return 1
+  record="$history/record.md"
+  [ -f "$record" ] && [ ! -L "$record" ] &&
+    cmp -s "$history/before.md" "$plan_file" &&
+    grep -Fxq -- '- Source: `review-replan`' "$record" &&
+    grep -Fxq -- "- Task: \`$TASK_ID\`" "$record" &&
+    grep -Fxq -- "- Triggering Julien review: [\`$review_name\`](../../../reviews/$review_name)" "$record" &&
+    ! grep -q '^### ' "$record" &&
+    [ ! -e "$history/proposal-1.md" ] && [ ! -e "$history/applied.md" ] || return 1
+  RESUME_REPLAN_HISTORY=$history
+}
+
 mort_follow_replan() {
   replan_follow_source=$1
   replan_follow_feedback=$2
-  MORT_REPLAN_HISTORY_DIR=""
+  MORT_REPLAN_HISTORY_DIR=${3:-}
+  MORT_REPLAN_PROPOSALS=0
+  local resume_attempt=${3:-}
   while :; do
-    if [ "$mort_retry_count" -ge "$mort_max_retries" ]; then
+    if [ -n "$resume_attempt" ]; then
+      resume_attempt=""
+    elif [ "$mort_retry_count" -ge "$mort_max_retries" ]; then
       review_retry_exhausted revision "$replan_follow_source"
       return 1
+    else
+      charge_mort_retry
     fi
-    charge_mort_retry
     mort_run_replan_cycle "$replan_follow_source" "$replan_follow_feedback"
     replan_cycle_status=$?
     run_lifecycle "Review: $LAST_REVIEW_REPORT"
@@ -8997,22 +9038,32 @@ cmd_mort_impl() {
     fi
   fi
   if [ "$mort_has_task" -eq 1 ] && [ "$TASK_STATUS" = blocked ]; then
-    reset_automatic_commit_result 1
-    automatic_commit_not_attempted blocked
-    REPORT_SESSION_STARTED_AT="not run"
-    REPORT_SESSION_FINISHED_AT="not run"
-    REPORT_SESSION_ELAPSED_SECONDS="not run"
-    REPORT_SESSION_STATUS="not run"
-    REPORT_SESSION_INPUT_TOKENS="not run"
-    REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
-    REPORT_SESSION_OUTPUT_TOKENS="not run"
-    REPORT_SESSION_CONTEXT_REMAINING="not run"
-    write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it." "None reported"
-    release_lock
-    warn "$TASK_ID is blocked; later tasks will not be skipped"
-    say "Mort outcome: blocked"
-    say "Report: $LAST_REPORT"
-    return 1
+    if interrupted_blocker_replan; then
+      tdd_session recover
+      mort_retry_count=$(delivery tdd-budget "$mort_plan" "$TASK_ID" get "$mort_max_retries") || return 1
+      [ "$mort_retry_count" -gt 0 ] && [ "$mort_retry_count" -le "$mort_max_retries" ] ||
+        die "interrupted recovery requires its original retry allowance"
+      run_lifecycle "Resuming interrupted Maurice replan: $TASK_ID"
+      mort_follow_replan "$LATEST_TASK_REVIEW" "$(review_report_feedback "$LATEST_TASK_REVIEW")" "$RESUME_REPLAN_HISTORY" || return 1
+      mort_resume_report=$LAST_REVIEW_REPORT
+    else
+      reset_automatic_commit_result 1
+      automatic_commit_not_attempted blocked
+      REPORT_SESSION_STARTED_AT="not run"
+      REPORT_SESSION_FINISHED_AT="not run"
+      REPORT_SESSION_ELAPSED_SECONDS="not run"
+      REPORT_SESSION_STATUS="not run"
+      REPORT_SESSION_INPUT_TOKENS="not run"
+      REPORT_SESSION_CACHED_INPUT_TOKENS="not run"
+      REPORT_SESSION_OUTPUT_TOKENS="not run"
+      REPORT_SESSION_CONTEXT_REMAINING="not run"
+      write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it." "None reported"
+      release_lock
+      warn "$TASK_ID is blocked; later tasks will not be skipped"
+      say "Mort outcome: blocked"
+      say "Report: $LAST_REPORT"
+      return 1
+    fi
   fi
   if [ "$current_status" = completed ]; then
     finish_delivery
