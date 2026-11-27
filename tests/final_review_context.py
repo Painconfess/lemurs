@@ -56,12 +56,18 @@ build_base_prompt() { PROMPT=base; }
 append_coordination_prompt() { :; }
 if [ "$REVIEWER_ID" = clover ]; then CURRENT_JULIEN_REPORT="$plan_dir/reviews/current.md"; fi
 gate_coordination=ready REVIEW_SNAPSHOT=snapshot
+TASK_ID=T001 TASK_TITLE=task
+task_section() { echo task; }
 run_lifecycle() { :; }
 tdd_session() { :; }
-delivery() { python3 -B "$library" "$ROOT" "$@"; }
+delivery() {
+  case "$1" in integration-context|tdd-context) echo context ;; *) python3 -B "$library" "$ROOT" "$@" ;; esac
+}
 die() { echo "$*" >&2; exit 1; }
 run_autonomous_role_agent() { printf 'PROVIDER_LAUNCHED\n%s\n' "$PROMPT"; rm "$ROLE_OUTPUT_FILE"; exit 0; }
-run_reviewer_review "$6" "" "" "$plan_dir/runs/big report.md"
+prior="$plan_dir/runs/big report.md"
+[ "$6" != task ] || prior=""
+run_reviewer_review "$6" "$plan_file" "" "$prior"
 '''
     def run(plan='feature', role='julien', guidance='0', kind='final'):
         return subprocess.run(['bash', '-c', script, 'test', str(root), plan, role, guidance,
@@ -99,12 +105,22 @@ run_reviewer_review "$6" "" "" "$plan_dir/runs/big report.md"
             assert 'new-test.txt' in inspected
             assert '?? new-test.txt' in result.stdout
             assert result.stdout.count('--- Complete delivery inspection against the pinned base ---') == 1
+    (root / 'large.txt').write_text('TASK_DIFF_BULK' * 90000)
+    for role in ('julien', 'clover'):
+        result = run(role=role, kind='task')
+        assert result.returncode == 0, result.stderr
+        prompt = result.stdout
+        assert len(prompt) < 15000 and 'TASK_DIFF_BULK' not in prompt
+        assert 'MM consumer.txt' in prompt and '?? new-test.txt' in prompt
+        commands = [line for line in prompt.splitlines() if line.startswith('git -C ')]
+        inspected = ''.join(subprocess.check_output(['bash', '-c', command], text=True) for command in commands)
+        assert all(item in inspected for item in ('+staged consumer', '+current consumer', 'TASK_DIFF_BULK', 'new-test.txt'))
     inline = subprocess.check_output(['bash', '-c', evidence + '\nROOT=$1; plan_review_evidence "$2"',
                                       'test', str(root), str(parent)], text=True)
     assert 'RETAINED_BULK' in inline
     # Every review kind escalates size rejection without charging recovery; transient failures still retry.
     rejection = script.replace('run_autonomous_role_agent() {', 'unused_provider() {')
-    rejection = rejection.replace('run_reviewer_review "$6" "" "" "$plan_dir/runs/big report.md"', r'''
+    rejection = rejection.replace('run_reviewer_review "$6" "$plan_file" "" "$prior"', r'''
 TASK_ID=T001 TASK_TITLE=task
 coordination() { echo ready; }
 task_section() { echo task; }
