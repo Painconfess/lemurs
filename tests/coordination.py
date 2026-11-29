@@ -831,6 +831,76 @@ def uppercase():
     assert planfile(source, parent).read_bytes() == parent_bytes
 
 
+def local_guidance():
+    root = repo("standalone")
+    active(root, "work")
+    active(root, "other")
+    process, release = waiting(root, "work", "mort", MOCK_GUIDANCE_BIN=BINARY, MOCK_GUIDANCE_ROOT=str(root))
+    def send(i):
+        result = run(root, "messages", "guide", "work", "--body-file", "-", input=f"hint {i}")
+        identifier, status = result.split()
+        assert status == "queued"
+        return identifier
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+        ids = list(executor.map(send, range(3)))
+    inbox = run(root, "messages", "inbox", "work")
+    assert all(identifier in inbox for identifier in ids)
+    assert "hint 1" in run(root, "messages", "show", ids[1])
+    assert "hint" not in run(root, "messages", "inbox", "other")
+    output = finish(process, release, 0)
+    assert all(identifier in output for identifier in ids)
+    assert any(ids[0] in path.read_text() for path in planfile(root, "work").parent.glob("runs/*.md"))
+    assert ids[0] in LOG.read_text()
+    assert "intake closed" in run(root, "messages", "guide", "work", "late", status=1)
+    retained = planfile(root, "work").parent / "messages" / (ids[0] + ".md")
+    original = retained.read_bytes()
+    retained.chmod(0o644)
+    retained.write_bytes(original + b"altered")
+    assert "immutable record collision" in run(root, "messages", "inbox", "work", status=1)
+    retained.write_bytes(original)
+    retained.chmod(0o444)
+    retained_execution(root, "work")
+    assert ids[0] not in run(root, "messages", "inbox", "work")
+    process, release = waiting(root, "other", "final-review", retries="0", MOCK_GUIDANCE_BIN=BINARY, MOCK_GUIDANCE_ROOT=str(root))
+    identifier = run(root, "messages", "guide", "other", "Verify the seed fixture").split()[0]
+    output = finish(process, release, 0)
+    assert "refreshing final reviews" in output and identifier in output
+    cutoff = json.loads(planfile(root, "other").with_name("history").joinpath("guidance-cutoff.json").read_text())
+    assert cutoff["guidance"] == [identifier]
+
+
+def local_guidance_recovery():
+    root = repo("recovery")
+    active(root, "work")
+    hint = "Check the seed fixture for unfinished work"
+    question = "Should the new external data source be added to scope?"
+    settings = {"MOCK_GUIDANCE_BIN": BINARY, "MOCK_GUIDANCE_ROOT": str(root)}
+    process, release = waiting(root, "work", "final-review", **settings)
+    identifier = run(root, "messages", "guide", "work", hint).split()[0]
+    process.send_signal(signal.SIGTERM)
+    try:
+        process.communicate(timeout=20)
+        assert process.returncode == 130
+    finally:
+        release.touch()
+    state_dir = str(BASE / "review-sequence")
+    output = run(root, "mort", "work", env=dict(settings, MOCK_STATE_DIR=state_dir,
+                 MOCK_FINAL_REVIEW_SEQUENCE="replan,approve", MOCK_REPLAN_ACTION="add-task"))
+    text = planfile(root, "work").read_text()
+    assert "T001 [done]" in text and "T002 [done]" in text
+    assert identifier in output and "--- Julien plan revision review ---" in LOG.read_text()
+    active(root, "scope")
+    request = "Add an external data source"
+    run(root, "messages", "guide", "scope", request)
+    run(root, "mort", "scope", status=1, env=dict(settings, MOCK_FINAL_REVIEW="escalate",
+        MOCK_FINAL_USER_DECISION=question))
+    LOG.write_text("")
+    run(root, "maurice", "scope", env={"MOCK_ACTION": "save"})
+    discussion = LOG.read_text()
+    assert request in discussion and question in discussion
+    assert "T001 [done]" in planfile(root, "scope").read_text()
+
+
 def messaging():
     source, client = repo("backend"), repo("client")
     active(source, "api")

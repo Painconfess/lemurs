@@ -695,6 +695,12 @@ enrich_unfinished_approaches() {
   mv -f "$approach_file.tmp" "$approach_file"
 }
 
+mock_guidance_feedback() {
+  [ -n "${MOCK_GUIDANCE_BIN:-}" ] || return 0
+  (cd "$MOCK_GUIDANCE_ROOT" && "$MOCK_GUIDANCE_BIN" messages inbox "$LEMURS_MESSAGE_PLAN") |
+    sed -n 's/^--- Attention: \([a-f0-9]*\) ---$/ \1 checked the seed fixture./p' | tr -d '\n'
+}
+
 mock_review_output() {
   if [ "${MOCK_COMPACTIONS:-0}" = 1 ] && [ "$structured_output" = 1 ]; then
     python3 -c 'import json, sys; print(json.dumps({"type": "result", "status": "success", "result": sys.stdin.read()}))'
@@ -725,7 +731,7 @@ case "$prompt" in
     [ -z "${MOCK_CLOVER_FILE:-}" ] || printf "mutation\n" >>"$MOCK_CLOVER_FILE"
     {
       printf 'LEMURS_REVIEW: %s\n' "$(sequence_value MOCK_CLOVER_SEQUENCE "${MOCK_CLOVER_REVIEW:-approve}")"
-      printf 'LEMURS_FEEDBACK: conventions and readability reviewed\n'
+      printf 'LEMURS_FEEDBACK: conventions and readability reviewed%s\n' "$(mock_guidance_feedback)"
       printf 'LEMURS_EVIDENCE: shared guidance and current diff\n'
       printf 'LEMURS_USER_DECISION: none\n'
       if [[ "$prompt" == *'--- Clover compact history review ---'* ]]; then
@@ -800,7 +806,7 @@ case "$prompt" in
     final_review=$(sequence_value MOCK_FINAL_REVIEW_SEQUENCE "${MOCK_FINAL_REVIEW:-approve}")
     {
       printf 'LEMURS_REVIEW: %s\n' "$final_review"
-      printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_FINAL_REVIEW_FEEDBACK:-all acceptance criteria have complete evidence}"
+      printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_FINAL_REVIEW_FEEDBACK:-all acceptance criteria have complete evidence}$(mock_guidance_feedback)"
       printf 'LEMURS_EVIDENCE: %s\n' "${MOCK_FINAL_REVIEW_EVIDENCE:-task reviews and repository state establish the goal}"
       if [ "$final_review" = escalate ]; then
         printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_FINAL_USER_DECISION:-decide the unresolved goal-level behavior}"
@@ -1255,6 +1261,7 @@ if [ -n "${MOCK_PROGRESS:-}" ]; then
   fi
 fi
 mock_pause mort
+if [ -n "${MOCK_GUIDANCE_BIN:-}" ]; then MOCK_SUMMARY="Verified seed fixture.$(mock_guidance_feedback)"; fi
 if [ -n "${MOCK_MORT_FILE:-}" ]; then
   chmod 644 "$MOCK_MORT_FILE" 2>/dev/null || true
   printf '%s\n' mort-mutation >>"$MOCK_MORT_FILE"
@@ -10357,6 +10364,8 @@ run_test "coordination waiting survives restarts at every review boundary" test_
 run_test "coordination waiting survives blocker recovery and stops after escalation" test_coordination blocker_recovery
 run_test "coordination blocker ownership validation and recovery races" test_coordination blocker_ownership
 run_test "coordination connection aliases and argument validation" test_coordination connections
+run_test "local guidance recovery and reviewed changes" test_coordination local_guidance_recovery
+run_test "local guidance in standalone execution" test_coordination local_guidance
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
 run_test "coordination corrections revisions and dependency cycles" test_coordination corrections
