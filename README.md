@@ -604,6 +604,18 @@ changes or Windows-specific work. Linux compatibility is best-effort; no
 multi-platform CI matrix is maintained.
 
 
+## Guide a running plan
+
+From a second terminal in the controller checkout, send a hint or request a change to the current execution.
+
+```bash
+lemurs messages guide registration "The seed task generates the failing fixture."
+lemurs messages guide registration --body-file guidance.md
+lemurs messages inbox registration
+```
+
+Use `--body-file -` to read stdin. The command prints the immutable message ID and `queued` once saved. The current command can finish before the agent checks its inbox. Follow the run or read its retained reports for the ID and disposition. In-scope changes to unfinished work go through reviewed replanning. Scope changes require an interactive Maurice decision. Final code approval closes intake for that execution.
+
 ## Connected local projects
 
 Coordination supports initialized Git checkouts on the same machine and requires Python 3 (standard library only). Connect once from either project; the command explicitly records both directions, pins stable checkout identities, and rejects ambiguous aliases:

@@ -14,7 +14,7 @@ import time
 import uuid
 from urllib.parse import quote
 
-from coordination import LIMIT, Invalid, atomic, canonical, read, require, safe
+from coordination import local_guidance, mailbox, LIMIT, Invalid, atomic, canonical, read, require, safe
 
 FORMAT = 1
 REVIEWERS = ["julien", "clover"]
@@ -828,11 +828,15 @@ def approval_begin(root, plan, kind, target, evidence):
     current = {"format": FORMAT, "plan": plan.name,
                "kind": kind, "target": target, "required": REVIEWERS, "reports": {},
                "decisions": decision_evidence(root, plan)}
+    if kind == "final":
+        with mailbox(root):
+            current["guidance"] = [path.stem for path, _ in local_guidance(root, plan.name)]
     if safe(root, path).exists():
         previous = load(root, path)
         previous_hash = approval_knowledge(root, plan, previous) or knowledge_hash
         if (all(previous.get(key) == current[key] for key in ("plan", "kind", "target", "required")) and
                 previous.get("decisions", []) == current["decisions"] and
+                previous.get("guidance", []) == current.get("guidance", []) and
                 previous['snapshot'] == snapshot(root, plan, evidence, previous_hash)):
             current = previous
         else:
@@ -882,6 +886,9 @@ def approval_record(root, plan, reviewer, report, expected, evidence):
         if task.get('kind') in ('tests', 'correction'):
             require(tdd_state(root, plan)['tasks'][value['target']].get('red') and
                     fields[2].startswith('Reviewed red verification: '), 'meaningful red verification is required')
+    if value["kind"] == "final" and fields[0] == "approve":
+        for identifier in value.get("guidance", []):
+            require(identifier in fields[1], f"final review feedback needs a disposition for local guidance {identifier}")
     value["reports"][reviewer] = {"path": str(report), "hash": digest(text.encode()), "outcome": fields[0]}
     save(root, plan / "approval.json", value)
 
@@ -907,6 +914,14 @@ def approval_check(root, plan, evidence):
 def approval_seal(root, plan, evidence):
     approval_check(root, plan, evidence)
     data = read(root, plan / "approval.json")
+    value = json.loads(data)
+    if value["kind"] == "final":
+        with mailbox(root):
+            if value.get("guidance", []) != [path.stem for path, _ in local_guidance(root, plan.name)]:
+                return "refresh"
+            cutoff = plan / "history/guidance-cutoff.json"
+            if not safe(root, cutoff).exists():
+                atomic(root, cutoff, data, immutable=True)
     path = plan / "history" / "approvals" / f"{digest(data)}.json"
     atomic(root, path, data, immutable=True)
     return str(path)

@@ -375,7 +375,7 @@ def message(root, path):
     for key in ("from_plan", "to_plan"):
         require(match(PLAN_NAME, item[key]), f"invalid message plan: {path}")
     require(item["from_role"] in ROLES + ("user",) and item["to_role"] in ROLES, f"invalid message role: {path}")
-    require(item["kind"] in ("message", "correction", "spec", "reviewed"), f"invalid message kind: {path}")
+    require(item["kind"] in ("message", "guidance", "correction", "spec", "reviewed"), f"invalid message kind: {path}")
     for key in ("reply_to", "supersedes"):
         require(item[key] == "none" or match(MESSAGE_ID, item[key]), f"invalid message reference: {path}")
     require(match(r"[A-Za-z0-9-]+", item["session"]) and "\n" not in item["subject"], f"invalid session or subject: {path}")
@@ -389,6 +389,11 @@ def message(root, path):
         require(entry["encoding"] in ("utf-8", "base64"), f"invalid evidence encoding: {path}")
         content = entry["content"].encode() if entry["encoding"] == "utf-8" else base64.b64decode(entry["content"], validate=True)
         require(digest(content) == entry["sha256"], f"corrupt evidence: {path}")
+    if item["kind"] == "guidance":
+        require(item["from_role"] == "user" and item["to_role"] == "all"
+                and all(item["from_" + key] == item["to_" + key] for key in ("checkout", "plan", "created"))
+                and match(r"[0-9]+-[a-f0-9]{64}-[a-f0-9]{32}", item["session"])
+                and item["reply_to"] == "none" and not item["evidence"], f"invalid local guidance: {path}")
     if item["kind"] == "correction":
         require(item["evidence"] and item["supersedes"] != "none" and item["reply_to"] == item["supersedes"], "corrections require evidence and an exact superseded handoff")
     else:
@@ -407,9 +412,16 @@ def publish_record(root, record):
     return identifier
 
 
+def local_address(root):
+    # Standalone plans have no connected-project identity.
+    return digest(str(root).encode())[:32]
+
+
 def new_record(root, source_plan, source_role, other, target_plan, target_role, subject, body, paths, kind="message", reply_to="none", supersedes="none", proof=None):
     source, target = plan(root, source_plan), plan(other, target_plan)
-    return {"from_checkout": identity(root), "from_plan": source_plan, "from_created": source["metadata"]["created"], "from_role": source_role, "to_checkout": identity(other), "to_plan": target_plan, "to_created": target["metadata"]["created"], "to_role": target_role, "session": os.environ.get("LEMURS_MESSAGE_SESSION", "manual-" + uuid.uuid4().hex), "sent": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "subject": subject, "body": body, "kind": kind, "reply_to": reply_to, "supersedes": supersedes, "evidence": evidence(root, source_plan, paths), "proof": proof or {}}
+    sender = local_address(root) if kind == "guidance" else identity(root)
+    recipient = sender if kind == "guidance" else identity(other)
+    return {"from_checkout": sender, "from_plan": source_plan, "from_created": source["metadata"]["created"], "from_role": source_role, "to_checkout": recipient, "to_plan": target_plan, "to_created": target["metadata"]["created"], "to_role": target_role, "session": os.environ.get("LEMURS_MESSAGE_SESSION", "manual-" + uuid.uuid4().hex), "sent": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "subject": subject, "body": body, "kind": kind, "reply_to": reply_to, "supersedes": supersedes, "evidence": evidence(root, source_plan, paths), "proof": proof or {}}
 
 
 def outbox(root):
@@ -421,17 +433,58 @@ def outbox(root):
                 continue
             require(path.suffix == ".md" and match(MESSAGE_ID, path.stem), f"invalid outbox entry: {path}")
             item = message(root, path)
-            require(item["from_checkout"] == identity(root), f"mismatched outbox identity: {path}")
+            expected = local_address(root) if item["kind"] == "guidance" else identity(root)
+            require(item["from_checkout"] == expected, f"mismatched outbox identity: {path}")
             yield path, item
 
 
+def local_guidance(root, name):
+    generation = None
+    result = []
+    for path, item in outbox(root):
+        if item["kind"] != "guidance" or item["to_plan"] != name:
+            continue
+        generation = generation or execution(root, name).replace(":", "-")
+        if item["session"].startswith(generation + "-"):
+            result.append((path, item))
+    return result
+
+
+def guide(root, name, body):
+    require(body.strip(), "guidance body is empty")
+    require(not os.environ.get("LEMURS_MESSAGE_ROLE"), "guide requires a human sender")
+    with mailbox(root):
+        current = plan(root, name)
+        directory = Path(current["path"]).parent
+        closed = safe(root, directory / "history/guidance-cutoff.json").exists()
+        approval = safe(root, directory / "approval.json")
+        if not closed and approval.exists():
+            # Older executions may already have sealed final approval before upgrading.
+            data = read(root, approval)
+            value = json.loads(data)
+            closed = (value["kind"] == "final" and "guidance" not in value
+                      and all(value["reports"].get(role, {}).get("outcome") == "approve" for role in ("julien", "clover"))
+                      and safe(root, directory / "history/approvals" / f"{digest(data)}.json").exists())
+        require(current["metadata"]["status"] == "active" and not closed,
+                f"guidance intake closed; use lemurs maurice {name} for revision or lemurs pr {name} --review")
+        generation = execution(root, name)
+        record = new_record(root, name, "user", root, name, "all", "Local plan guidance", body, [], "guidance")
+        record["session"] = generation.replace(":", "-") + "-" + uuid.uuid4().hex
+        print(publish_record(root, record), "queued")
+
+
 def collect(root, name):
-    own = identity(root)
+    own = identity(root) if safe(root, ".lemurs/project.json").exists() else None
     target = plan(root, name)
     retained = safe(root, f".lemurs/plans/{name}/messages")
     with mailbox(root):
         retained.mkdir(parents=True, exist_ok=True)
-        for alias in connections(root):
+        if safe(root, f".lemurs/plans/{name}/history/activation.md").exists():
+            for path, item in local_guidance(root, name):
+                atomic(root, retained / path.name, encoded(item), True)
+        peers = connections(root)
+        require(own is not None or not peers, "missing checkout identity; reconnect explicitly")
+        for alias in peers:
             try:
                 other = peer(root, alias)
                 for path, item in outbox(other):
@@ -444,9 +497,25 @@ def collect(root, name):
         result = []
         for path in sorted(retained.iterdir()):
             item = message(root, path)
-            require(item["to_checkout"] == own and item["to_plan"] == name and item["to_created"] == target["metadata"]["created"], f"mismatched retained recipient: {path}")
+            recipient = local_address(root) if item["kind"] == "guidance" else own
+            require(item["to_checkout"] == recipient and item["to_plan"] == name and item["to_created"] == target["metadata"]["created"], f"mismatched retained recipient: {path}")
+            if item["kind"] == "guidance":
+                require(read(root, path) == read(root, f".lemurs/messages/outbox/{path.name}"), "modified local guidance")
             result.append((path, item))
     return result
+
+
+def guidance_history(root, name, identifiers):
+    if not identifiers:
+        return
+    directory = safe(root, f".lemurs/plans/{name}")
+    pattern = re.compile(r"(?m)^## (?:Implementation Summary|Feedback)\n(.*?)(?=^## |\Z)", re.S)
+    for folder in ("runs", "reviews"):
+        for report in sorted(safe(root, directory / folder).glob("*.md")):
+            for section in pattern.findall(read(root, report, limit=None).decode()):
+                for line in section.splitlines():
+                    if any(identifier in line for identifier in identifiers):
+                        print(f"Retained disposition ({folder}/{report.name}): {line}")
 
 
 def find_message(root, identifier):
@@ -737,15 +806,19 @@ def audit(root, name, before_file):
         require(all(after.get(path) == value for path, value in before.items()), "protected mailbox evidence was modified or removed")
         for path in after.keys() - before.keys():
             item = message(root, path)
+            own = local_address(root) if item["kind"] == "guidance" else identity(root)
             if path.startswith(".lemurs/messages/outbox/"):
-                require(item["from_checkout"] == identity(root) and item["kind"] in ("message", "correction"), "only immutable ordinary messages and evidence-backed corrections may be added during a role session")
+                require(item["from_checkout"] == own and item["kind"] in ("message", "correction", "guidance"), "only immutable ordinary messages and evidence-backed corrections may be added during a role session")
                 source = plan(root, item["from_plan"])
                 require(source["metadata"]["created"] == item["from_created"], "invalid sender plan identity")
+                if item["kind"] == "guidance":
+                    require(item["session"].startswith(execution(root, item["from_plan"]).replace(":", "-") + "-"), "stale guidance execution")
+                    continue
                 other = peer(root, alias_for(root, item["to_checkout"]), item["to_checkout"])
                 require(plan(other, item["to_plan"])["metadata"]["created"] == item["to_created"], "invalid recipient identity")
             else:
-                require(item["to_checkout"] == identity(root) and item["to_plan"] == name, "invalid retained message recipient")
-                other = peer(root, alias_for(root, item["from_checkout"]), item["from_checkout"])
+                require(item["to_checkout"] == own and item["to_plan"] == name, "invalid retained message recipient")
+                other = root if item["kind"] == "guidance" else peer(root, alias_for(root, item["from_checkout"]), item["from_checkout"])
                 require(read(root, path) == read(other, f".lemurs/messages/outbox/{Path(path).name}"), "retained evidence is not an exact published message")
 
 
@@ -797,6 +870,17 @@ def main():
         other = peer(root, rest[0])
         result = subprocess.run(["bash", os.environ["LEMURS_COORD_BIN"], "list-plans", *rest[1:]], cwd=str(other))
         raise SystemExit(result.returncode)
+    elif action == "guide":
+        options = argparse.ArgumentParser(prog="lemurs messages guide")
+        options.add_argument("plan")
+        source = options.add_mutually_exclusive_group(required=True)
+        source.add_argument("text", nargs="?")
+        source.add_argument("--body-file")
+        options = options.parse_args(rest)
+        body = options.text
+        if options.body_file:
+            body = sys.stdin.read() if options.body_file == "-" else Path(options.body_file).read_text(encoding="utf-8")
+        guide(root, options.plan, body)
     elif action in ("send", "reply"):
         options = argparse.ArgumentParser()
         if action == "send":
@@ -843,9 +927,12 @@ def main():
         require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|clover|all]")
         name, role = rest[0], rest[1] if len(rest) > 1 else "all"
         require(role in ROLES, "invalid recipient role")
-        for path, item in collect(root, name):
+        items = collect(root, name)
+        for path, item in items:
             attention = role == "all" or item["to_role"] in (role, "all")
             print(f"\n--- {'Attention' if attention else 'Retained plan evidence'}: {path.stem} ---\n{render(item)}")
+        if action == "context":
+            guidance_history(root, name, [path.stem for path, item in items if item["kind"] == "guidance"])
     elif action == "show":
         require(len(rest) == 1, "usage: lemurs messages show MESSAGE-ID")
         _, item = find_message(root, rest[0])
