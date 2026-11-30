@@ -8115,6 +8115,89 @@ test_revision_inputs_recovery() (
   done
 )
 
+test_control_checkpoint_recovery() (
+  new_repo control-checkpoint
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  git rm -q .gitignore || return 1
+  echo base >README.md
+  git add README.md && git commit -qm 'README only' && git push -q origin master || return 1
+  git checkout HEAD^ -- .gitignore && git commit -qm 'Ignore local controls' || return 1
+  export HOME="$TEST_HOME"
+  echo 'plans/' >"$TEST_HOME/global-ignore"
+  git config core.excludesFile "$TEST_HOME/global-ignore"
+  printf 'existing-rule' >>.git/info/exclude
+  MOCK_ACTION=activate MOCK_PLAN_TASKS=2 "$LEMURS" maurice --new recovery >/dev/null || return 1
+  local plan=.lemurs/plans/recovery output pid
+  MOCK_IMPLEMENT_FILE="$TEST_REPO/application" MOCK_WAIT_ROLE=julien-review MOCK_READY_FILE="$TEST_HOME/ready" \
+    MOCK_RELEASE_FILE="$TEST_HOME/release" "$LEMURS" mort recovery >"$TEST_HOME/start.log" 2>&1 &
+  pid=$!
+  wait_for_file "$TEST_HOME/ready" || { cat "$TEST_HOME/start.log"; return 1; }
+  kill -TERM "$pid"
+  touch "$TEST_HOME/release"
+  wait "$pid" 2>/dev/null || true
+  assert_contains "$plan/plan.md" 'T001 [review]' || return 1
+  [ ! -e .gitignore ] && git check-ignore -q .lemurs/ || return 1
+  assert_contains .git/info/exclude existing-rule || return 1
+  sed '/^\/\.lemurs\/$/d' .git/info/exclude >"$TEST_HOME/old-rules"
+  cp "$TEST_HOME/old-rules" .git/info/exclude
+  PYTHONPATH="$PROJECT_DIR/lib" python3 -B - "$TEST_REPO" <<'PYOLD' || return 1
+import sys
+from pathlib import Path
+import delivery as d
+root = Path(sys.argv[1])
+plan = root / '.lemurs/plans/recovery'
+parent, state = d.delivery_state(root, plan)
+old = d.capture_source(root, parent)
+assert d.git(root, 'ls-tree', old['tree'], '--', '.lemurs')
+state['working'].update(source=old, content=old['content'])
+d.store_delivery(root, parent, state)
+PYOLD
+  cp "$plan/delivery.json" "$TEST_HOME/legacy"
+  cp application "$TEST_HOME/original"
+  echo changed >>application
+  if "$LEMURS" mort recovery >"$TEST_HOME/error" 2>&1; then return 1; fi
+  assert_contains "$TEST_HOME/error" 'legacy checkpoint application files or Git state changed' || return 1
+  cp "$TEST_HOME/original" application
+  git add application || return 1
+  if "$LEMURS" mort recovery >"$TEST_HOME/error" 2>&1; then return 1; fi
+  assert_contains "$TEST_HOME/error" 'legacy checkpoint application files or Git state changed' || return 1
+  git restore --staged application || return 1
+  git add -f .lemurs/config || return 1
+  if "$LEMURS" mort recovery >"$TEST_HOME/error" 2>&1; then return 1; fi
+  assert_contains "$TEST_HOME/error" 'tracked or staged .lemurs' || return 1
+  git restore --staged .lemurs/config || return 1
+  cmp "$TEST_HOME/legacy" "$plan/delivery.json" || return 1
+  python3 - "$plan/delivery.json" <<'PYBAD' || return 1
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+state = json.loads(path.read_text())
+state['working']['source']['content'] = 'damaged'
+path.write_text(json.dumps(state))
+PYBAD
+  if "$LEMURS" mort recovery >"$TEST_HOME/error" 2>&1; then return 1; fi
+  assert_contains "$TEST_HOME/error" 'legacy checkpoint content digest mismatch' || return 1
+  cp "$TEST_HOME/legacy" "$plan/delivery.json"
+  : >"$MOCK_LOG"
+  output=$("$LEMURS" mort recovery --one-task 2>&1) || { fail "$output"; return 1; }
+  assert_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+  assert_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+  assert_not_contains "$MOCK_LOG" 'Work only on recovery T001' || return 1
+  assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+  assert_contains "$plan/plan.md" 'T002 [pending]' || return 1
+  assert_equals "$(git rev-list --count origin/master..HEAD)" 1 || return 1
+  assert_equals "$(git diff --name-only origin/master HEAD)" application || return 1
+  "$LEMURS" mort recovery --one-task >"$TEST_HOME/next.log" 2>&1 || { cat "$TEST_HOME/next.log"; return 1; }
+  assert_contains "$plan/plan.md" 'T002 [done]' || return 1
+  python3 - "$TEST_HOME/legacy" "$plan"/history/legacy-checkpoint-*.json <<'PYARCHIVE'
+import json, sys
+from pathlib import Path
+original, archived = map(Path, sys.argv[1:])
+assert json.loads(original.read_text())['working'] == json.loads(archived.read_text())
+PYARCHIVE
+)
+
 test_unrelated_branch_mort_resume() (
   new_repo unrelated-branch-resume
   cd "$TEST_REPO" || return 1
@@ -10297,6 +10380,7 @@ run_test "draft refresh same provider conversation claude" test_draft_refresh_me
 run_test "draft refresh and batched startup snapshots" python3 "$PROJECT_DIR/tests/draft_refresh.py"
 run_test "meeting sources isolate revisions completion and concurrent audits" python3 "$PROJECT_DIR/tests/meeting_sources.py"
 run_test "delivery revision dirty snapshots and approval guards" python3 "$PROJECT_DIR/tests/delivery_revisions.py"
+run_test "legacy control checkpoint recovery" test_control_checkpoint_recovery
 run_test "delivery revision stops execution children before checkpointing" test_delivery_revision_interrupt
 run_test "schema-5 release acceptance: feedback learning and compact colleague handoff" test_feedback_delivery
 run_test "correction preparation CLI history" test_correction_preparation_recovery history

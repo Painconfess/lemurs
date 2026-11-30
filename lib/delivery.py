@@ -1448,6 +1448,7 @@ def revision_source(root):
 
 
 def capture_source(root, plan):
+    check_control_files(root)
     before = revision_source(root)
     tree = source_tree(root)
     unresolved = bool(git(root, 'ls-files', '--unmerged'))
@@ -2314,15 +2315,69 @@ def gh_json(root, state, *args):
     return json.loads(gh(root, state, *args))
 
 
+def check_control_files(root, head='HEAD'):
+    require(not git(root, 'ls-files', '--', '.lemurs') and
+            not git(root, 'ls-tree', head, '--', '.lemurs'),
+            'tracked or staged .lemurs control files block delivery')
+
+
+def ensure_control_exclude(root):
+    exclude = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'))
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open('a+b') as stream:
+        stream.seek(0)
+        rules = stream.read()
+        if b'/.lemurs/' not in rules.splitlines():
+            stream.write((b'\n' if rules and not rules.endswith(b'\n') else b'') + b'/.lemurs/\n')
+
+
+def verify_control_exclude(root):
+    check_control_files(root)
+    require(subprocess.run(['git', 'check-ignore', '-q', '--', '.lemurs/'], cwd=root).returncode == 0,
+            'delivery branch must ignore the root .lemurs directory')
+
+
+def recover_control_checkpoint(root, parent, state, expected):
+    working = state.get('working', {})
+    old = working.get('source')
+    if not old or not old.get('tree'):
+        return
+    if subprocess.run(['git', 'cat-file', '-e', old['tree']], cwd=root, capture_output=True).returncode:
+        restore_source_trees(root, old)
+    if not git(root, 'ls-tree', old['tree'], '--', '.lemurs'):
+        return
+    restore_source_trees(root, old)
+    entries = source_content(root, old['tree'])
+    require(digest(canonical(entries).encode()) == old['content'] == working['content'],
+            'legacy checkpoint content digest mismatch')
+    require(old['head'] == working['head'] == expected and not old.get('merge_head') and
+            old['execution'] == parent.name, 'legacy checkpoint identity mismatch')
+    check_protected_refs(working['refs'], git(root, 'show-ref'), state)
+    application = [entry for entry in entries if not entry[0].startswith('.lemurs/')]
+    require(len(application) < len(entries), 'legacy checkpoint has invalid control directory')
+    corrected = capture_source(root, parent)
+    require(corrected['content'] == digest(canonical(application).encode()) and
+            not corrected.get('merge_head') and
+            all(old[key] == corrected[key] for key in ('branch', 'head', 'index', 'index_tree')) and
+            tdd_read(root, old['index_stages'], limit=None) == tdd_read(root, corrected['index_stages'], limit=None),
+            'legacy checkpoint application files or Git state changed')
+    original = canonical(working).encode()
+    atomic(root, parent / 'history' / ('legacy-checkpoint-' + digest(original) + '.json'), original, immutable=True)
+    working.update(source=corrected, content=corrected['content'])
+    store_delivery(root, parent, state)
+
+
 def select_branch(root, plan):
     _, state = delivery_state(root, plan)
     if not state.get('started'):
         return
     branch = state['branches'][state.get('active_role', 'work')]
+    ensure_control_exclude(root)
     if git(root, 'branch', '--show-current') == branch:
         return
     try:
         git(root, 'show-ref', '--verify', f'refs/heads/{branch}')
+        check_control_files(root, branch)
         require(not git(root, 'status', '--porcelain', '--untracked-files=all'),
                 'switching requires a clean index and working tree, including untracked files')
         git(root, 'switch', '--no-guess', '--no-overwrite-ignore', branch)
@@ -2340,7 +2395,9 @@ def start_delivery(root, plan):
     role = state.get('active_role', 'work')
     branch = state['branches'][role]
     current = git(root, 'branch', '--show-current')
+    ensure_control_exclude(root)
     if not state.get('started'):
+        check_control_files(root, state['start'])
         require(not git(root, 'status', '--porcelain'), 'new delivery requires a clean working tree')
         require(state['stage'] == 'implementation', 'delivery is not approved for implementation')
         state['pending'] = {'operation': 'start', 'branch': branch}
@@ -2351,11 +2408,14 @@ def start_delivery(root, plan):
             git(root, 'switch', branch)
         else:
             git(root, 'switch', '-c', branch, state['start'])
-        require(subprocess.run(['git', 'check-ignore', '-q', '.lemurs/plans/' + parent.name + '/plan.md'], cwd=root).returncode == 0, 'the recorded base must ignore .lemurs; configure local Git excludes before resuming')
+        verify_control_exclude(root)
         state.update(started=True, pending=None)
         store_delivery(root, parent, state)
     else:
         require(current == branch, f'delivery expects active branch {branch}; inspect checkout before resuming')
+        verify_control_exclude(root)
+        expected = state.get('correction_head', state['accepted']['head']) if parent != plan else (state['commits'][-1]['head'] if state['commits'] else state['start'])
+        recover_control_checkpoint(root, parent, state, expected)
         record = integration_record(state, plan)
         if record and record['phase'] in ('merging', 'resolving', 'committing'):
             integration_begin(root, plan, record['task'])
@@ -2368,7 +2428,6 @@ def start_delivery(root, plan):
             _, state = delivery_state(root, plan)
         state = apply_revision_inputs(root, parent, state)
         retained = state.get('working', {})
-        expected = state.get('correction_head', state['accepted']['head']) if parent != plan else (state['commits'][-1]['head'] if state['commits'] else state['start'])
         head = git(root, 'rev-parse', 'HEAD')
         if head != expected:
             require(retained.get('head') == expected and retained.get('content') == digest(canonical(source_content(root)).encode()) and git(root, 'rev-parse', 'HEAD^') == expected, 'unexplained committed source changes block execution')
@@ -2669,6 +2728,7 @@ def integration_begin(root, plan, task):
 
 
 def integration_commit(root, plan, task, title, evidence):
+    verify_control_exclude(root)
     parent, state = delivery_state(root, plan)
     record = integration_record(state, plan)
     if not record or record['task'] != task:
