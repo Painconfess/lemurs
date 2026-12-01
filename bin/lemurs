@@ -27,6 +27,8 @@ FOLLOW_TEMP_DIR=""
 FOLLOW_CAPTURE_OPEN=0
 DELIVERY_PID=""
 DELIVERY_PREPARE_OUTPUT_FILE=""
+STOP_PLAN=""
+STOP_CHECKPOINT=0
 MORT_OUTPUT_FILE=""
 RUN_EVENT_FILE=""
 MORT_TASK_OUTPUT_FILE=""
@@ -206,6 +208,7 @@ Commands:
   init         Initialize Lemurs in a Git repository.
   config       Show, get, or set Lemurs configuration.
   maurice      Create, revise, or retrospect on a plan with a coding agent.
+  stop PLAN    Wait for Mort to release the checkout at a clean task boundary.
   mort         Execute remaining tasks in an active plan.
   pr           Show status, review implementation, correct feedback, or hand off a PR.
   follow       Follow autonomous Mort runs and their reviews.
@@ -648,6 +651,7 @@ command_help() {
     messages) help_messages ;;
     maurice) help_maurice ;;
     mort) help_mort ;;
+    stop) say "Usage: lemurs stop PLAN"; say "Wait for a clean task checkpoint and release of Mort’s locks." ;;
     pr) help_pr ;;
     follow) help_follow ;;
     list-plans) help_list_plans ;;
@@ -680,8 +684,11 @@ release_lock() {
         delivery planning-session "${held_lock##*/}" finish "$$" "$MAURICE_PLANNING_TOKEN" ||
           warn "planning ownership completion failed for ${held_lock##*/}; overlapping retrospective needs recovery"
       fi
+      if [ "$held_lock" = "$ROOT/.lemurs/.lock" ]; then
+        rm -f "$held_lock/mort-stop" "$held_lock/mort-stop-start"
+      fi
       rm -f "$held_lock/planning-session.json" "$held_lock/concurrent-publication.json" "$held_lock/pid" 2>/dev/null || true
-      rmdir "$held_lock" 2>/dev/null || true
+      rmdir "$held_lock" 2>/dev/null || STOP_CHECKPOINT=0
     fi
   done
   LOCK_DIRS=()
@@ -1213,6 +1220,10 @@ run_lifecycle() {
   if [[ "$text" =~ ^(Mort|Julien|Clover|Maurice)\ session\ (started|finished): ]]; then
     text="${text%%:*} [$(date '+%H:%M:%S')]:${text#*:}"
   fi
+  case "$text" in
+    "Prerequisite wait"*|*"usage limit;"*|"Prerequisites ready"*|*"resuming after usage limit."*)
+      [ -z "$STOP_PLAN" ] || delivery mort-stop "$STOP_PLAN" status "$text" || return 1 ;;
+  esac
   run_event_emit lifecycle "$text"
   format_lifecycle "$text"
 }
@@ -1265,7 +1276,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'finish_mort_run $?; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock' EXIT
+trap 'exit_status=$?; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock; finish_stop_record "$exit_status"' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1317,6 +1328,9 @@ try_acquire_lock_directory() {
     if ! rm -f "$requested_pid_file" 2>/dev/null; then
       rm -f "$requested_claim" 2>/dev/null || true
       return 1
+    fi
+    if [ "$requested_lock" = "$ROOT/.lemurs/.lock" ]; then
+      rm -f "$requested_lock/mort-stop" "$requested_lock/mort-stop-start"
     fi
     if ! rm -f "$requested_lock/planning-session.json" "$requested_lock/planning-audit.json" "$requested_lock/concurrent-publication.json" 2>/dev/null ||
        ! rmdir "$requested_lock" 2>/dev/null; then
@@ -8832,6 +8846,24 @@ cmd_follow() {
   done
 }
 
+finish_stop_record() {
+  [ -n "$STOP_PLAN" ] || return 0
+  if [ "$1" -eq 0 ] && [ "$STOP_CHECKPOINT" -eq 1 ]; then
+    delivery mort-stop "$STOP_PLAN" finish || warn "stop handoff cleanup failed"
+  fi
+  exec 7>&-
+}
+
+mort_stop_boundary() {
+  [ -n "$STOP_PLAN" ] && [ "$mort_plan" = "$STOP_PLAN" ] || return 0
+  local outcome
+  outcome=$(delivery mort-stop "$mort_plan" boundary "$1") || return 1
+  if [ "$outcome" = stop ]; then
+    STOP_CHECKPOINT=1
+    run_lifecycle "Stopping $mort_plan at a clean task checkpoint."
+  fi
+}
+
 cmd_mort() {
   if [ "${MORT_RUN_ACTIVE:-0}" -eq 1 ]; then
     cmd_mort_impl "$@"
@@ -8845,7 +8877,14 @@ cmd_mort() {
   RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
   exec 9>&1
   cmd_mort_impl "$@"
-  local result=$?
+  local result=$? checkout_status
+  if [ "$STOP_CHECKPOINT" -eq 1 ]; then
+    if ! checkout_status=$(git -C "$ROOT" status --porcelain --untracked-files=all) || [ -n "$checkout_status" ]; then
+      delivery mort-stop "$STOP_PLAN" status "The checkout could not be confirmed clean before lock release."
+      STOP_CHECKPOINT=0
+      result=1
+    fi
+  fi
   finish_mort_run "$result"
   release_lock
   cleanup_mort
@@ -8957,6 +8996,11 @@ cmd_mort_impl() {
   [ -f "$plan_file" ] || die "plan not found: $mort_plan"
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$mort_plan"
+  if [ "$command_name" = mort ] && [ -z "$STOP_PLAN" ]; then
+    STOP_PLAN=$mort_plan
+    delivery mort-stop "$mort_plan" start "$$" || return 1
+    exec 7<>"$ROOT/.lemurs/.lock/mort-stop" || return 1
+  fi
   resolve_autonomous_role_runtime "$mort_julien_agent" "$mort_julien_model" "$mort_julien_effort"
   mort_julien_launch_effort=$ROLE_LAUNCH_EFFORT
   mort_julien_model_display=$ROLE_MODEL_DISPLAY
@@ -9086,6 +9130,7 @@ cmd_mort_impl() {
     fi
   fi
   if [ "$current_status" = completed ]; then
+    [ -z "$STOP_PLAN" ] || delivery mort-stop "$STOP_PLAN" closed || return 1
     finish_delivery
     local delivery_result=$?
     [ "$delivery_result" -ne 0 ] || RUN_OUTCOME=completed
@@ -9104,6 +9149,8 @@ cmd_mort_impl() {
 
   while :; do
     if ! select_task "$plan_file"; then
+      mort_stop_boundary goal || return 1
+      [ "$STOP_CHECKPOINT" -eq 0 ] || return 0
       coordination_boundary all || return 2
       current_status=$(plan_status "$plan_file")
       [ "$current_status" = active ] || die "active plan contains no unfinished task"
@@ -9203,6 +9250,10 @@ cmd_mort_impl() {
       return 1
     fi
     if [ "$mort_current_task" != "$TASK_ID" ]; then
+      if [ "$TASK_STATUS" = pending ] && ! latest_task_report "$plan_dir/runs" "$TASK_ID"; then
+        mort_stop_boundary next || return 1
+        [ "$STOP_CHECKPOINT" -eq 0 ] || return 0
+      fi
       mort_current_task=$TASK_ID
       mort_retry_count=0
       mort_previous_report=""
@@ -9269,10 +9320,13 @@ cmd_mort_impl() {
       case "$REVIEW_RESULT" in
         approve)
           if [ "$mort_one_task" -eq 1 ] && select_task "$plan_file"; then
+            mort_stop_boundary one || return 1
             release_lock
             cleanup_mort
             return 0
           fi
+          mort_stop_boundary next || return 1
+          [ "$STOP_CHECKPOINT" -eq 0 ] || return 0
           continue
           ;;
         revise)
@@ -9286,6 +9340,7 @@ cmd_mort_impl() {
           if mort_follow_replan "$LAST_REVIEW_REPORT" "$REVIEW_FEEDBACK"; then
             mort_previous_report=$LAST_REVIEW_REPORT
             if [ "$mort_one_task" -eq 1 ] && [ "$(task_state "$plan_file" "$mort_current_task")" = done ]; then
+              mort_stop_boundary one || return 1
               release_lock
               cleanup_mort
               return 0
@@ -9711,7 +9766,7 @@ main() {
     esac
   fi
   case "$command_name" in
-    init|config|maurice|mort|pr|follow|list-plans|delete-plan|messages|validate-plan)
+    init|config|maurice|mort|stop|pr|follow|list-plans|delete-plan|messages|validate-plan)
       case "${2:-}" in
         --help|-h)
           command_help "$command_name"
@@ -9730,6 +9785,11 @@ main() {
     messages) shift; cmd_messages "$@" ;;
     maurice) shift; cmd_maurice "$@" ;;
     mort) shift; cmd_mort "$@" ;;
+    stop)
+      [ "$#" -eq 2 ] || die "usage: lemurs stop PLAN"
+      validate_plan_name "$2"
+      require_initialized
+      exec python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" mort-stop "$2" wait ;;
     pr) shift; cmd_pr "$@" ;;
     follow) shift; require_initialized; cmd_follow "$@" ;;
     list-plans) shift; cmd_list_plans "$@" ;;
