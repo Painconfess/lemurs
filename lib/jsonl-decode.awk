@@ -10,6 +10,7 @@ function json_string(raw,    out,i,c,n,h) {
       if (n == "n") out = out "\\n"
       else if (n == "r") out = out "\\r"
       else if (n == "t") out = out "\\t"
+      else if (n == "\\") out = out "\\\\"
       else if (n == "b") out = out "\b"
       else if (n == "f") out = out "\f"
       else if (n == "u") {
@@ -21,7 +22,7 @@ function json_string(raw,    out,i,c,n,h) {
         else if (h == "00e9" || h == "00E9") out = out "é"
         else if (h == "03bb" || h == "03BB") out = out "λ"
         else if (h == "2603") out = out "☃"
-        else out = out "\\u" h
+        else out = out "\\\\u" h
       } else {
         out = out n
       }

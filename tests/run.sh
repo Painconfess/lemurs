@@ -4695,7 +4695,7 @@ test_jsonl_decoder_provider_fixtures() {
   decoded="$TEST_TMP/jsonl-provider-fixtures.out"
   cat >"$fixture" <<'EOF'
 {"type":"item.completed","item":{"type":"reasoning","text":"hidden thought"}}
-{"type":"item.completed","item":{"type":"agent_message","text":"First caf\u00e9 \u03bb"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"First caf\u00e9 \u03bb literal\\nline\nnext"}}
 {"usage":{"item":{"type":"wrong"},"input_tokens":77},"type":"item.completed","item":{"type":"agent_message","content":[{"type":"output_text","text":"Second message with snowman \u2603"}]}}
 {"type":"item.started","item":{"type":"command_execution","status":"in_progress","command":"printf hi"}}
 {"type":"item.completed","item":{"type":"command_execution","status":"completed","command":"printf hi"}}
@@ -4707,7 +4707,7 @@ test_jsonl_decoder_provider_fixtures() {
 {"type":"turn.completed","status":"success","usage":{"input_tokens":12,"cached_input_tokens":3,"output_tokens":4},"item":{"status":"completed"}}
 {"item":{"status":"completed","error":{"message":"nested item error must not win"}},"type":"turn.failed","status":"failed","error":{"message":"provider failed"}}
 {"type":"assistant","message":"Claude narration with tab\tand quote \"ok\""}
-{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"Claude nested narration"}]}}
+{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"Claude nested narration literal\\nline\nnext"}]}}
 {"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"bash -n bin/lemurs"}}]}}
 {"type":"result","subtype":"success","result":"Claude final","total_cost_usd":0,"usage":{"input_tokens":5,"cache_creation_input_tokens":6,"cache_read_input_tokens":7,"output_tokens":8,"context_window":20}}
 not json
@@ -4715,7 +4715,7 @@ not json
 {"type":"unknown.event","message":"raw json should not leak"}
 EOF
   awk -f "$decoder" "$fixture" >"$decoded" || return 1
-  assert_contains "$decoded" "narration	First café λ" || return 1
+  assert_contains "$decoded" 'narration	First café λ literal\\nline\nnext' || return 1
   assert_contains "$decoded" "narration	Second message with snowman ☃" || return 1
   assert_contains "$decoded" "tool	printf hi" || return 1
   assert_contains "$decoded" "tool	apply_patch" || return 1
@@ -4728,7 +4728,7 @@ EOF
   assert_contains "$decoded" "usage	12	3	4" || return 1
   assert_contains "$decoded" "provider_error	provider failed" || return 1
   assert_contains "$decoded" 'narration	Claude narration with tab\tand quote "ok"' || return 1
-  assert_contains "$decoded" "narration	Claude nested narration" || return 1
+  assert_contains "$decoded" 'narration	Claude nested narration literal\\nline\nnext' || return 1
   assert_contains "$decoded" "tool	bash -n bin/lemurs" || return 1
   assert_contains "$decoded" "final	Claude final" || return 1
   assert_contains "$decoded" "usage	5		8	6	7	20" || return 1
@@ -8437,6 +8437,30 @@ test_reviewed_tdd() (
     export MOCK_TDD=$scenario MOCK_GROUP_VERIFY='python3 -B check.py'
     activate_plan behavior 2 || return 1
     local plan="$TEST_REPO/.lemurs/plans/behavior"
+    if [[ "$scenario" == png-* ]]; then
+      HOME="$TEST_HOME" "$LEMURS" config set julien-agent claude >/dev/null || return 1
+      HOME="$TEST_HOME" "$LEMURS" follow --verbose >"$TEST_HOME/transcript" 2>"$TEST_HOME/follow-status" &
+      local follower=$!
+      trap 'kill "$follower" 2>/dev/null || true' EXIT
+      wait_for_contains "$TEST_HOME/follow-status" 'waiting for autonomous runs' || return 1
+      local status=0
+      output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task --max-retries 0 2>&1) || status=$?
+      wait_for_contains "$TEST_HOME/transcript" '\x89PNG' || return 1
+      kill "$follower"
+      wait "$follower" || true
+      trap - EXIT
+      assert_equals "$(printf '%s\n' "$output" | grep -c 'Julien task review [0-9]')" 1 || return 1
+      assert_output_not_contains "$output" 'awk:' || return 1
+      if [ "$scenario" = png-complete ]; then
+        grep -Fq 'Reviewed red verification:' "$plan"/reviews/*-T001-review.md || return 1
+        [ "$status" = 0 ] || { fail "$output"; return 1; }
+        assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+      else
+        [ "$status" != 0 ] || return 1
+        assert_output_contains "$output" 'Julien review outcome: retry' || return 1
+      fi
+      continue
+    fi
     if [ "$scenario" != correction ]; then
       if output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task --max-retries 0 2>&1); then
         fail "unsafe TDD review completed: $scenario"; return 1
@@ -10488,6 +10512,7 @@ run_test "external worktree migration and traversal isolation" python3 "$PROJECT
 run_test "worktree setup integrity TDD reuse and delivery eligibility" python3 "$PROJECT_DIR/tests/worktree_setup.py"
 run_test "worktree setup CLI configuration failure and completed recovery" test_worktree_setup_recovery
 run_test "completion evidence precedes status and resumes interruption" python3 "$PROJECT_DIR/tests/completion.py"
+run_test "PNG command in Claude review transcript" test_reviewed_tdd png-complete png-incomplete
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"
 run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper

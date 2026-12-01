@@ -47,6 +47,11 @@ elif re.search(r'--- (Julien|Clover) .*review ---', prompt):
     if '--- Clover task review ---' in prompt and mode == 'cancel':
         raise SystemExit(130)
     result = f'LEMURS_REVIEW: {outcome}\nLEMURS_FEEDBACK: {outcome} selected work\nLEMURS_EVIDENCE: {evidence}\nLEMURS_USER_DECISION: none{extra}'
+    if mode.startswith('png-') and '--- Julien task review ---' in prompt:
+        tool = {'type': 'tool_use', 'name': 'Bash', 'input': {'command': r"printf '\x89PNG'" + '\n' + result}}
+        print(json.dumps({'type': 'assistant', 'message': {'content': [tool]}}))
+        if mode == 'png-incomplete':
+            result = re.sub(r'^LEMURS_EVIDENCE: .*\n', '', result, flags=re.M)
     if '--- Clover compact history review ---' in prompt:
         result += ('\nLEMURS_PR_GOAL: Return the approved answer.\n'
                    'LEMURS_PR_SOLUTION: Correct the answer and retain behavioral coverage.\n'
