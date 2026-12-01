@@ -1,5 +1,6 @@
 """Durable schema-5 review and delivery operations; provider execution stays in Bash."""
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -5148,12 +5149,104 @@ def handoff_finish(root, plan):
 
 
 
+def stop_checkpoint(root, plan, boundary):
+    if not git(root, 'status', '--porcelain', '--untracked-files=all'):
+        return 'checkpoint', ''
+    require(boundary != 'one', 'Checkout is still dirty after --one-task.')
+    records = tdd_state(root, plan)['tasks'].values()
+    require(boundary == 'next' and any(r.get('deferred') and not r.get('covered_by') for r in records),
+            'Unexpected dirty checkout at task boundary.')
+    working = delivery_state(root, plan)[1]['working']['source']
+    require(all(working.get(k) == v for k, v in revision_source(root).items()),
+            'Checkout changed since deferred correction approval.')
+    return 'tasks', 'Waiting for the implementation owner to commit deferred correction edits.'
+
+
+def wait_for_stop(handle, pid):
+    previous = ''
+    while True:
+        try:
+            os.kill(pid, 0)
+            exited = False
+        except ProcessLookupError:
+            exited = True
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        handle.seek(0)
+        state = json.loads(handle.readline())
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        message = state.get('message', '')
+        require(state['phase'] not in ('closed', 'failed'), message)
+        if message and message != previous:
+            print(message, flush=True)
+        previous = message
+        if exited:
+            require(state['phase'] == 'released', 'Mort exited without confirming a clean handoff')
+            return
+        time.sleep(.15)
+
+
+def mort_stop(root, plan, action, *args):
+    lock = safe(root, '.lemurs/.lock')
+    path = safe(root, lock / 'mort-stop')
+    if action == 'start':
+        pending = safe(root, lock / 'mort-stop-start')
+        with pending.open('x') as handle:
+            json.dump(dict(plan=plan.name, pid=int(args[0]), phase='tasks', requested=False), handle)
+        pending.rename(path)
+        return
+    if action == 'wait':
+        require(path.exists(), 'no active Mort run supports stop in this checkout')
+    # Waiters and Mort keep this inode open across unlink and subsequent invocations.
+    with (os.fdopen(7, 'r+') if action == 'finish' else path.open('r+')) as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        state = json.loads(handle.readline())
+        require(state['plan'] == plan.name, f"Mort is running plan {state['plan']}")
+        if action == 'finish':
+            require(state['phase'] == 'checkpoint', 'missing Mort checkpoint')
+            state['phase'] = 'released'
+        elif action == 'wait':
+            require(state['phase'] not in ('closed', 'failed'), state.get('message', 'Mort run ended'))
+            locks = [lock, safe(root, '.lemurs/.locks/plans') / plan.name]
+            require(all((item / 'pid').read_text().strip() == str(state['pid']) for item in locks),
+                    'Mort no longer owns the checkout')
+            os.kill(state['pid'], 0)
+            state['requested'] = True
+        elif action == 'closed' or (action == 'boundary' and args[0] != 'next' and not state['requested']):
+            state['phase'] = 'closed'
+            state['message'] = ('The --one-task run is finishing.' if args == ('one',)
+                                else 'The last task boundary has passed.')
+        elif action == 'status':
+            state['message'] = args[0]
+        elif action == 'boundary':
+            if not state['requested'] or state['phase'] != 'tasks':
+                return
+            try:
+                phase, message = stop_checkpoint(root, plan, args[0])
+            except (Invalid, OSError) as error:
+                phase, message = 'failed', str(error)
+            state.update(phase=phase, message=message)
+        handle.seek(0)
+        handle.write(canonical(state) + '\n')
+        handle.flush()
+        handle.truncate()
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        if action == 'boundary' and state['phase'] == 'checkpoint':
+            print('stop')
+        if action == 'boundary' and args[0] != 'one':
+            require(state['phase'] != 'failed', state.get('message', 'failed handoff'))
+        if action == 'wait':
+            print(f"Stop requested for {plan.name}. Waiting for a clean task checkpoint.", flush=True)
+            wait_for_stop(handle, state['pid'])
+
+
 def main():
     root = Path(sys.argv[1]).resolve()
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
-    if command == 'design-prepare':
+    if command == 'mort-stop':
+        mort_stop(root, plan, *args)
+    elif command == 'design-prepare':
         safe(root, plan / 'design/candidate').mkdir(parents=True, exist_ok=True)
     elif command == 'design-fingerprint':
         manifest = design_manifest(root, plan / 'design/candidate')

@@ -2009,7 +2009,8 @@ test_command_specific_help() {
   assert_output_not_contains "$root_help" "restart-plan" || return 1
   assert_output_not_contains "$root_help" "validate-plan" || return 1
   assert_output_not_contains "$root_help" "messages" || return 1
-  assert_output_contains "$("$LEMURS" messages --help)" "Usage: lemurs messages send" || return 1
+  assert_output_contains "$("$LEMURS" stop --help)" "Usage: lemurs stop PLAN" || return 1
+  assert_output_contains "$("$LEMURS" messages --help)" "lemurs messages send PEER PLAN ROLE" || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan, safe worktrees, and retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
   assert_output_contains "$root_help" "-V, --version" || return 1
@@ -4595,14 +4596,18 @@ test_quota_wait_cancellation_and_follow() {
       fail "another Mort acquired a waiting run's lock"; return 1
     fi
     assert_contains "$TEST_HOME/contender.out" 'state is locked' || return 1
+    HOME="$TEST_HOME" "$LEMURS" stop "quota-signal-$scenario" >"$TEST_HOME/stop-$scenario" 2>&1 &
+    local stop_waiter=$!
+    wait_for_contains "$TEST_HOME/stop-$scenario" 'usage limit; waiting until' || return 1
     if [ "$scenario" = resume ]; then
       touch "$quota_release"
-      wait "$quota_mort_pid" || return 1
+      wait "$quota_mort_pid" && wait "$stop_waiter" || return 1
       wait_for_contains "$TEST_HOME/quota-follow.out" 'resuming after usage limit' || return 1
     else
       kill -TERM "$quota_mort_pid"
       wait "$quota_mort_pid"
       quota_exit=$?
+      wait "$stop_waiter" && return 1
       [ "$quota_exit" -ne 0 ] || fail "cancelled quota wait succeeded" || return 1
       if [ "$scenario" = mort ]; then expected_state=pending; else expected_state=review; fi
       assert_contains "$TEST_REPO/.lemurs/plans/quota-signal-$scenario/plan.md" "### T001 [$expected_state]" || return 1
@@ -5150,6 +5155,130 @@ test_mort_repository_learnings_contract_and_reports() {
   assert_contains "$omitted_report" "None reported" || return 1
   assert_contains "$omitted_report" "malformed or missing outcome data" || return 1
 
+}
+
+test_mort_stop_protocol() (
+  new_repo stop-protocol
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local record=.lemurs/.lock/mort-stop plan_lock=.lemurs/.locks/plans/protocol
+  local helper="$PROJECT_DIR/lib/delivery.py" owner waiter
+  mkdir -p .lemurs/.lock "$plan_lock" || return 1
+  sleep 60 &
+  owner=$!
+  echo "$owner" >.lemurs/.lock/pid
+  echo "$owner" >"$plan_lock/pid"
+  HOME="$TEST_HOME" "$LEMURS" stop protocol >"$TEST_HOME/unsupported" 2>&1 && return 1
+  python3 -B "$helper" "$PWD" mort-stop protocol start "$owner" || return 1
+  HOME="$TEST_HOME" "$LEMURS" stop protocol >"$TEST_HOME/stale" 2>&1 &
+  waiter=$!
+  wait_for_contains "$TEST_HOME/stale" 'Stop requested' || return 1
+  # Replace the lock record while the original waiter still has the old inode open.
+  mv "$record" "$TEST_HOME/old"
+  python3 -B "$helper" "$PWD" mort-stop protocol start "$$" || return 1
+  echo "$$" >.lemurs/.lock/pid
+  echo "$$" >"$plan_lock/pid"
+  kill "$owner"
+  wait "$owner" 2>/dev/null
+  wait "$waiter" && return 1
+  assert_contains "$TEST_HOME/stale" 'without confirming a clean handoff' || return 1
+  assert_equals "$(python3 -B "$helper" "$PWD" mort-stop protocol boundary next)" '' || return 1
+  HOME="$TEST_HOME" "$LEMURS" stop protocol >"$TEST_HOME/dirty" 2>&1 &
+  waiter=$!
+  wait_for_contains "$TEST_HOME/dirty" 'Stop requested' || return 1
+  touch unexpected
+  python3 -B "$helper" "$PWD" mort-stop protocol boundary next 2>/dev/null && return 1
+  wait "$waiter" && return 1
+  assert_contains "$TEST_HOME/dirty" 'Unexpected dirty checkout' || return 1
+  python3 -B "$helper" "$PWD" mort-stop protocol closed || return 1
+  HOME="$TEST_HOME" "$LEMURS" stop protocol >"$TEST_HOME/late" 2>&1 && return 1
+  assert_contains "$TEST_HOME/late" 'last task boundary has passed' || return 1
+  mv "$record" "$TEST_HOME/closed"
+  python3 -B "$helper" "$PWD" mort-stop protocol start "$$" || return 1
+  HOME="$TEST_HOME" "$LEMURS" stop protocol >"$TEST_HOME/bad-index" 2>&1 &
+  waiter=$!
+  wait_for_contains "$TEST_HOME/bad-index" 'Stop requested' || return 1
+  echo invalid >"$TEST_HOME/index"
+  GIT_INDEX_FILE="$TEST_HOME/index" python3 -B "$helper" "$PWD" mort-stop protocol boundary next 2>/dev/null && return 1
+  wait "$waiter" && return 1
+  assert_contains "$TEST_HOME/bad-index" 'git failed'
+)
+
+test_mort_stop_boundaries() (
+  new_repo stop-boundaries
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan boundary || return 1
+  export HOME="$TEST_HOME"
+  local run waiter
+  "$LEMURS" stop boundary >"$HOME/missing" 2>&1 && return 1
+  assert_contains "$HOME/missing" 'no active Mort' || return 1
+  "$LEMURS" mort boundary >"$HOME/run" 2>&1 &
+  run=$!
+  wait_for_file .lemurs/.lock/mort-stop || return 1
+  "$LEMURS" stop boundary >"$HOME/between" 2>&1 || return 1
+  wait "$run" || return 1
+  assert_contains .lemurs/plans/boundary/plan.md 'T001 [pending]' || return 1
+  MOCK_WAIT_ROLE=mort MOCK_READY_FILE="$HOME/ready" MOCK_RELEASE_FILE="$HOME/go" \
+    MOCK_OUTCOME=blocked "$LEMURS" mort boundary --max-retries 0 >"$HOME/blocker" 2>&1 &
+  run=$!
+  wait_for_file "$HOME/ready" || return 1
+  "$LEMURS" stop boundary >"$HOME/wait" 2>&1 &
+  waiter=$!
+  wait_for_contains "$HOME/wait" 'Stop requested' || return 1
+  touch "$HOME/go"
+  wait "$run" && return 1
+  wait "$waiter" && return 1
+  assert_contains "$HOME/wait" 'without confirming a clean handoff'
+)
+
+test_mort_stop_handoff() {
+  new_repo mort-stop
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan plan-two || return 1
+  write_active_plan plan-one '2030-01-01T00:00:00Z' 2 || return 1
+  export HOME="$TEST_HOME"
+  local run waiter duplicate interrupted
+  MOCK_WAIT_ROLE=clover-review MOCK_READY_FILE="$HOME/ready" MOCK_RELEASE_FILE="$HOME/go" \
+    "$LEMURS" mort --latest >"$HOME/mort.log" 2>&1 &
+  run=$!
+  wait_for_file "$HOME/ready" || return 1
+  "$LEMURS" stop plan-two >"$HOME/wrong" 2>&1 && return 1
+  ("$LEMURS" stop plan-one && "$LEMURS" mort plan-two) >"$HOME/chain" 2>&1 &
+  waiter=$!
+  "$LEMURS" stop plan-one >"$HOME/duplicate" 2>&1 &
+  duplicate=$!
+  wait_for_contains "$HOME/chain" 'Stop requested' || return 1
+  wait_for_contains "$HOME/duplicate" 'Stop requested' || return 1
+  "$LEMURS" stop plan-one >"$HOME/interrupted" 2>&1 &
+  interrupted=$!
+  wait_for_contains "$HOME/interrupted" 'Stop requested' || return 1
+  kill -INT "$interrupted"
+  wait "$interrupted"
+  assert_equals "$?" 130 || return 1
+  touch "$HOME/go"
+  wait "$run" || { cat "$HOME/mort.log"; return 1; }
+  wait "$duplicate" && wait "$waiter" || { cat "$HOME/duplicate" "$HOME/chain"; return 1; }
+  assert_contains .lemurs/plans/plan-one/plan.md '### T002 [pending]' || return 1
+  assert_contains .lemurs/plans/plan-two/plan.md 'status: completed' || return 1
+  local baseline
+  baseline=$(mock_provider_done_count)
+  send_interactive_confirmations 1 "$baseline" |
+    env MOCK_WAIT_ROLE=clover-review MOCK_READY_FILE="$HOME/last" MOCK_RELEASE_FILE="$HOME/finish" \
+      "$LEMURS" mort plan-one --interactive >"$HOME/interactive" 2>&1 &
+  run=$!
+  wait_for_file "$HOME/last" || return 1
+  "$LEMURS" stop plan-one >"$HOME/final-stop" 2>&1 &
+  waiter=$!
+  wait_for_contains "$HOME/final-stop" 'Stop requested' || return 1
+  touch "$HOME/finish"
+  wait "$run" && wait "$waiter" || { cat "$HOME/interactive" "$HOME/final-stop"; return 1; }
+  assert_contains .lemurs/plans/plan-one/plan.md '### T002 [done]' || return 1
+  assert_contains .lemurs/plans/plan-one/plan.md 'status: active' || return 1
+  "$LEMURS" mort plan-one >"$HOME/resume" 2>&1 || { cat "$HOME/resume"; return 1; }
+  assert_contains .lemurs/plans/plan-one/plan.md 'status: completed' || return 1
+  assert_output_not_contains "$(cat "$HOME/resume")" 'for task 1/2: T001'
 }
 
 test_mort_one_task_composes_with_execution_options() {
@@ -8327,7 +8456,25 @@ test_reviewed_tdd() (
     assert_contains "$plan/plan.md" 'T001 [done]' || return 1
     local checkpoint
     checkpoint=$(git rev-parse HEAD)
-    output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task 2>&1) || { fail "$output"; return 1; }
+    local run waiter
+    local correction_args=()
+    [ -n "${STOP_DEFERRED_TEST:-}" ] || correction_args+=(--one-task)
+    HOME="$TEST_HOME" "$LEMURS" mort behavior ${correction_args[@]+"${correction_args[@]}"} >"$TEST_HOME/correction" 2>&1 &
+    run=$!
+    wait_for_contains "$TEST_HOME/correction" 'Julien task review' || return 1
+    HOME="$TEST_HOME" "$LEMURS" stop behavior >"$TEST_HOME/stop" 2>&1 &
+    waiter=$!
+    wait "$run" || { cat "$TEST_HOME/correction"; return 1; }
+    if [ -n "${STOP_DEFERRED_TEST:-}" ]; then
+      wait "$waiter" || { cat "$TEST_HOME/stop"; return 1; }
+      assert_contains "$TEST_HOME/stop" 'deferred correction edits' || return 1
+      assert_contains "$plan/plan.md" 'T002 [done]' || return 1
+      assert_contains "$plan/plan.md" 'status: active' || return 1
+      continue
+    fi
+    wait "$waiter" && return 1
+    assert_contains "$TEST_HOME/stop" 'still dirty' || return 1
+    output=$(cat "$TEST_HOME/correction")
     assert_contains "$plan/plan.md" 'T003 [done]' || return 1
     assert_contains "$plan/plan.md" 'T002 [pending]' || return 1
     assert_equals "$(git rev-parse HEAD)" "$checkpoint" || return 1
@@ -10521,6 +10668,11 @@ run_test "Mort reports are immutable multiline snapshots and identical reviews s
 run_test "restrained terminal colors and replay" env LEMURS="$LEMURS" python3 "$PROJECT_DIR/tests/colors.py"
 run_test "lifecycle telemetry groups numbers and omits only unavailable context" test_lifecycle_telemetry_readability
 run_test "Mort repository learnings are required and persist across reviewed outcomes" test_mort_repository_learnings_contract_and_reports
+test_stop_deferred() { STOP_DEFERRED_TEST=1 test_reviewed_tdd correction; }
+run_test "Mort stop waits for deferred correction ownership" test_stop_deferred
+run_test "Mort stop rejects stale, dirty and late handoffs" test_mort_stop_protocol
+run_test "Mort stop between tasks and at a blocker" test_mort_stop_boundaries
+run_test "Mort stop hands the checkout to another plan" test_mort_stop_handoff
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "Mort commits approved tasks and rejects unexplained work" test_mort_default_commits
 run_test "Mort resumes retained commit-enabled retry and blocker work" test_mort_resumes_retained_commit_work

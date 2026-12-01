@@ -335,7 +335,7 @@ def live_waiting():
     revision(client, "client", text)
     LOG.write_text("")
     process, output = start_mort(client, "client", "--latest")
-    follower = None
+    follower = waiter = None
     try:
         until(lambda: "Prerequisite wait" in output.read_text(), process)
         assert not LOG.read_text()
@@ -345,9 +345,15 @@ def live_waiting():
         polls = poll_count(client)
         until(lambda: poll_count(client) >= polls + 2, process)
         assert output.read_text().count("Prerequisite wait") == 1
+        stop_output = BASE / "prerequisite-stop.output"
+        with stop_output.open("w") as stream:
+            waiter = subprocess.Popen([BINARY, "stop", "client"], cwd=client, env=ENV,
+                                      stdout=stream, stderr=subprocess.STDOUT)
+        until(lambda: "deployment@1 reviewed" in stop_output.read_text(), waiter)
         started = time.monotonic()
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=4) == 130 and time.monotonic() - started < 4
+        assert waiter.wait(timeout=4) != 0
         unlocked(client, "client")
         follower.terminate()
         stdout, stderr = follower.communicate(timeout=10)
@@ -356,6 +362,9 @@ def live_waiting():
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=10)
+        if waiter and waiter.poll() is None:
+            waiter.terminate()
+            waiter.wait(timeout=10)
         if follower and follower.poll() is None:
             follower.terminate()
             follower.communicate(timeout=10)
