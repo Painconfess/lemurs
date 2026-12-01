@@ -73,12 +73,16 @@ def run(runner):
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 children.append(child)
                 streams.register(child.stdout, selectors.EVENT_READ, worker)
+            finished_before_cancel = set()
             deadline = None
             descendants = set()
             buffers = {worker: b"" for worker in range(jobs)}
             while streams.get_map() or any(child.poll() is None for child in children) or descendants:
                 if interrupted and deadline is None:
                     deadline = time.monotonic() + 5
+                    # A signalled provider can return to its worker before the worker receives TERM.
+                    for timing in root.glob('*/timings'):
+                        finished_before_cancel.update(line.split('\t', 2)[-1] for line in timing.read_text().splitlines())
                     # Providers may start their own sessions, outside the worker group.
                     table = subprocess.check_output(['ps', '-axo', 'pid=,ppid='], text=True)
                     parents = {int(pid): int(parent) for pid, parent in
@@ -140,6 +144,8 @@ def run(runner):
             for timing in sorted(root.glob('*/timings')):
                 for line in timing.read_text().splitlines():
                     elapsed, outcome, name = line.split('\t', 2)
+                    if interrupted and name not in finished_before_cancel:
+                        outcome = 'interrupted'
                     records.append(dict(name=name, seconds=int(elapsed), outcome=outcome))
             completed = {row['name'] for row in records}
             for name, start in started.items():
