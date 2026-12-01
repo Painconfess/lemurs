@@ -4473,7 +4473,11 @@ normalize_autonomous_session() {
   while IFS= read -r session_record; do
     IFS='	' read -r record_kind record_value <<<"$session_record"
     case "$record_kind" in
+      session_end)
+        SESSION_FINAL_RESPONSE=""
+        ;;
       narration|tool)
+        if [ "$record_kind" = tool ]; then SESSION_FINAL_RESPONSE=""; fi
         [ -n "$record_value" ] && printf '%b\n' "$record_value" >>"$normalized_output"
         ;;
       final)
@@ -4526,7 +4530,8 @@ normalize_autonomous_session() {
     SESSION_CONTEXT_LIMIT=$(cat "$stderr_file")
     SESSION_PROVIDER_ERROR=$SESSION_CONTEXT_LIMIT
   fi
-  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ -z "$SESSION_PROVIDER_ERROR" ]; then
+  if [ -z "$SESSION_FINAL_RESPONSE" ] && [ -z "$SESSION_PROVIDER_ERROR" ] &&
+     { [ -z "${quota_role:-}" ] || ! role_is_reviewer "$quota_role" || ! grep -Eq '^[[:space:]]*\{' "$raw_stdout"; }; then
     SESSION_FINAL_RESPONSE=$(awk -v raw_fallback=1 -f "$(jsonl_decoder)" "$raw_stdout")
   fi
   if [ -n "$SESSION_FINAL_RESPONSE" ]; then
@@ -4747,6 +4752,7 @@ run_autonomous_role_agent() {
   fi
   append_launch_permissions "$quota_role" "$1" autonomous
   original_prompt=$PROMPT
+  SESSION_FINAL_RESPONSE=""
   REVIEWER_INTEGRITY_DIAGNOSTIC=""
   if role_is_reviewer "$quota_role"; then
     review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
@@ -8209,6 +8215,7 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
       "Inspect the retained changes and diagnostics before resuming execution." "$review_source"
     die "$REVIEWER_INTEGRITY_DIAGNOSTIC Review: $LAST_REVIEW_REPORT"
   fi
+  printf '%s\n' "$SESSION_FINAL_RESPONSE" >"$ROLE_OUTPUT_FILE" || die "cannot capture final review response"
   REVIEW_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REVIEW:' 2>/dev/null || true)
   REVIEW_FEEDBACK=$(parse_result_block "$ROLE_OUTPUT_FILE" 'LEMURS_FEEDBACK:' 2>/dev/null || true)
   REVIEW_EVIDENCE=$(parse_result_block "$ROLE_OUTPUT_FILE" 'LEMURS_EVIDENCE:' 2>/dev/null || true)
