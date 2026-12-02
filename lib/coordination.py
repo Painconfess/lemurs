@@ -246,7 +246,7 @@ def lines(value):
     return [line.strip() for line in value.splitlines() if line.strip()]
 
 
-def plan(root, name, path=None):
+def plan(root, name, path=None, *, include_sections=False):
     require(match(PLAN_NAME, name), f"unsafe plan name: {name}")
     path = path or root / f".lemurs/plans/{name}/plan.md"
     text = read(root, path).decode("utf-8")
@@ -265,6 +265,8 @@ def plan(root, name, path=None):
         end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
         data = fields(body[heading.end():end])
         result["tasks"][heading[1]] = {"state": heading[2], "requires": lines(data.get("Requires", "")), "produces": lines(data.get("Produces", ""))}
+        if include_sections:
+            result["tasks"][heading[1]]["section"] = body[heading.start():end].split("\n## ", 1)[0].strip()
         for key in ("Requires", "Produces"):
             require(key not in data or data[key], f"{heading[1]} has empty {key}")
     for key, internal in (("Requires", "requires"), ("Produces", "produces")):
@@ -349,9 +351,14 @@ def evidence(root, name, paths):
     return result
 
 
-def render(record):
+def render(record, summary=False):
+    if summary:
+        record = dict(record, body=record["body"][:320], subject=record["subject"][:200])
     output = f"# {record['subject']}\n\nFrom: {record['from_checkout']}/{record['from_plan']}/{record['from_role']}\nTo: {record['to_checkout']}/{record['to_plan']}/{record['to_role']}\nSession: {record['session']}\nSent: {record['sent']}\nKind: {record['kind']}\nReply: {record['reply_to']}\nSupersedes: {record['supersedes']}\n\n{record['body']}\n"
     for item in record["evidence"]:
+        if summary:
+            output += f"\nAttachment: {item['path']} (SHA256 {item['sha256']})\n"
+            continue
         fence = "~" * (max([len(run) for run in re.findall(r"~+", item["content"])] + [2]) + 1)
         output += f"\n## Source evidence: {item['checkout']}/{item['plan']}/{item['path']}\nSHA256: {item['sha256']} ({item['encoding']})\n\n{fence}\n{item['content']}\n{fence}\n"
     return output
@@ -600,13 +607,13 @@ def supported(root, name):
     require(result.returncode == 0 and any(line in (f"{name} [active]", f"{name} [completed]") for line in result.stdout.splitlines()), f"source plan is missing, unapproved, or invalid: {root}/{name}")
 
 
-def source_contract(root, name, requirement):
+def source_contract(root, name, requirement, *, include_sections=False):
     address = re.fullmatch(REQUIREMENT, requirement)
     require(address, f"invalid requirement: {requirement}")
     alias, checkout, source_name, ref, level = address.groups()
     other = peer(root, alias, checkout)
     supported(other, source_name)
-    source = plan(other, source_name)
+    source = plan(other, source_name, include_sections=include_sections)
     approved(other, source_name, source)
     require(ref in source["handoffs"], f"missing handoff {alias}/{source_name}/{ref}")
     require(latest_handoff(source, ref) == ref, f"superseded handoff {alias}/{source_name}/{ref}; resolve the new revision with Maurice")
@@ -638,7 +645,7 @@ def selected_requirements(value, task):
     return requirements
 
 
-def prerequisite_context(root, name, path):
+def prerequisite_context(root, name, path, *, digest_only=False):
     candidate = plan(root, name, Path(path))
     peers = connections(root)
     for alias in peers:
@@ -650,15 +657,23 @@ def prerequisite_context(root, name, path):
         other = peer(root, recipient[1], recipient[2])
         plan(other, recipient[3])
     sources = {}
+    source_hashes = {}
     requirements = selected_requirements(candidate, "all")
     for task in candidate["tasks"].values():
         if task["state"] != "done":
             requirements.extend(task["requires"])
     for requirement in dict.fromkeys(requirements):
-        other, source, _ = source_contract(root, name, requirement)
-        sources[requirement] = read(other, source["path"]).decode("utf-8")
-    messages = {path.stem: item for path, item in collect(root, name)} if peers else {}
-    return canonical({"connections": peers, "candidate": read(root, path).decode("utf-8"), "sources": sources, "messages": messages})
+        _, source, definition = source_contract(root, name, requirement, include_sections=not digest_only)
+        source_hashes[requirement] = source["sha256"]
+        if digest_only:
+            continue
+        ref = re.fullmatch(REQUIREMENT, requirement)[4]
+        sources[requirement] = {"definition": definition, "path": source["path"],
+                                "producers": [task["section"] for task in source["tasks"].values() if ref in task["produces"]]}
+    # collect verifies each immutable filename against the complete record digest.
+    messages = [path.stem for path, _ in collect(root, name)]
+    fingerprint = digest(canonical([peers, candidate["sha256"], source_hashes, messages]).encode())
+    return fingerprint if digest_only else canonical({"connections": peers, "sources": sources}) + "\n" + fingerprint
 
 
 def source_execution(root, name):
@@ -924,13 +939,18 @@ def main():
         with mailbox(root):
             print(publish_record(root, record))
     elif action in ("inbox", "context"):
-        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|clover|all]")
+        summary = action == "context" or "--summary" in rest
+        if action == "inbox" and summary:
+            rest.remove("--summary")
+        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|clover|all] [--summary]")
         name, role = rest[0], rest[1] if len(rest) > 1 else "all"
         require(role in ROLES, "invalid recipient role")
         items = collect(root, name)
         for path, item in items:
             attention = role == "all" or item["to_role"] in (role, "all")
-            print(f"\n--- {'Attention' if attention else 'Retained plan evidence'}: {path.stem} ---\n{render(item)}")
+            print(f"\n--- {'Attention' if attention else 'Retained plan evidence'}: {path.stem} ---\n{render(item, summary)}")
+            if summary:
+                print(f"Retained file: {path}")
         if action == "context":
             guidance_history(root, name, [path.stem for path, item in items if item["kind"] == "guidance"])
     elif action == "show":
@@ -940,7 +960,7 @@ def main():
     elif action == "publish":
         publish_handoffs(root, rest[0], rest[1] if len(rest) > 1 else None, rest[2] if len(rest) > 2 else None)
     elif action == "prerequisites":
-        print(prerequisite_context(root, rest[0], rest[1]))
+        print(prerequisite_context(root, rest[0], rest[1], digest_only=rest[2:] == ["--digest"]))
     elif action == "check":
         print(canonical(check(root, rest[0], rest[1])))
     elif action == "snapshot":

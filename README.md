@@ -633,7 +633,7 @@ lemurs list-plans --connected backend
 ```bash
 lemurs messages send backend accounts maurice --from-plan registration \
   --subject 'Account setup question' --body-file question.md --evidence client-check.md
-lemurs messages inbox registration maurice
+lemurs messages inbox registration maurice --summary
 lemurs messages show MESSAGE-ID
 lemurs messages reply MESSAGE-ID --body-file answer.md --evidence local-check.md
 lemurs messages reply HANDOFF-MESSAGE-ID --correction \
