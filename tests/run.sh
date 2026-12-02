@@ -10654,6 +10654,10 @@ run_test "local guidance recovery and reviewed changes" test_coordination local_
 run_test "local guidance in standalone execution" test_coordination local_guidance
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
+run_test "superseded consumer contract recovers while waiting" test_coordination superseded_recovery
+run_test "superseded consumer rechecks replacement during revision review" test_coordination superseded_rereview
+run_test "superseded consumer resumes interrupted replan" test_coordination superseded_interrupted
+run_test "superseded consumer task discards review and escalates" test_coordination superseded_task_review
 run_test "coordination corrections revisions and dependency cycles" test_coordination corrections
 run_test "coordination rechecks task review and final boundaries after restart" test_coordination boundaries
 run_test "coordination integrity permits messages and protects immutable evidence" test_coordination integrity

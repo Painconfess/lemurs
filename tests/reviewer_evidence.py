@@ -78,7 +78,7 @@ run_code_reviews task
 [ -z "${CURRENT_JULIEN_REPORT:-}" ]
 '''
     # A boundary change must return to the gate before building a stale Clover prompt.
-    script += function('run_reviewer_review') + r'''
+    script += function('review_coordination_boundary') + '\n' + function('run_reviewer_review') + r'''
 select_reviewer_runtime() { :; }
 reset_compactions() { :; }
 build_base_prompt() { die 'stale evidence reached prompt construction'; }

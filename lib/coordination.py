@@ -24,6 +24,10 @@ class Invalid(Exception):
     pass
 
 
+class Superseded(Invalid):
+    pass
+
+
 class Pending(Invalid):
     pass
 
@@ -607,19 +611,28 @@ def supported(root, name):
     require(result.returncode == 0 and any(line in (f"{name} [active]", f"{name} [completed]") for line in result.stdout.splitlines()), f"source plan is missing, unapproved, or invalid: {root}/{name}")
 
 
-def source_contract(root, name, requirement, *, include_sections=False):
+def source_contract(root, name, requirement, *, include_sections=False, recover=False):
     address = re.fullmatch(REQUIREMENT, requirement)
     require(address, f"invalid requirement: {requirement}")
     alias, checkout, source_name, ref, level = address.groups()
     other = peer(root, alias, checkout)
     supported(other, source_name)
     source = plan(other, source_name, include_sections=include_sections)
-    approved(other, source_name, source)
+    snapshot = approved(other, source_name, source)
     require(ref in source["handoffs"], f"missing handoff {alias}/{source_name}/{ref}")
-    require(latest_handoff(source, ref) == ref, f"superseded handoff {alias}/{source_name}/{ref}; resolve the new revision with Maurice")
     definition = source["handoffs"][ref]
     recipient = re.fullmatch(ADDRESS, definition["Recipient"])
     require(recipient[2] == identity(root) and recipient[3] == name and peer(other, recipient[1], recipient[2]) == root, f"handoff {ref} declares a different recipient")
+    current = latest_handoff(source, ref)
+    if current != ref:
+        replacement = requirement.replace(f"/{ref} ", f"/{current} ")
+        if recover and source["handoffs"][current]["Recipient"] == definition["Recipient"]:
+            if level == "reviewed":
+                require(any(current in task["produces"] for task in source["tasks"].values()),
+                        f"missing producer for {replacement}")
+            raise Superseded(canonical({"obsolete": requirement, "replacement": replacement,
+                                        "definitions": snapshot["path"], "sha256": snapshot["sha256"]}))
+        raise Invalid(f"superseded handoff {alias}/{source_name}/{ref}; resolve the new revision with Maurice")
     if level == "reviewed":
         require(any(ref in task["produces"] for task in source["tasks"].values()), f"missing producer for {requirement}; declare Produces on the delivering task")
     records = list(outbox(other))
@@ -628,6 +641,37 @@ def source_contract(root, name, requirement, *, include_sections=False):
     participants = {(identity(root), name), (checkout, source_name)}
     require(not any(item["kind"] == "correction" and item["supersedes"] in related_ids and {(item["from_checkout"], item["from_plan"]), (item["to_checkout"], item["to_plan"])} == participants for _, item in corrections), f"material correction supersedes handoff {requirement}; resolve prerequisites and contract with Maurice")
     return other, source, definition
+
+
+def recovery_contract(root, name, task, recorded, candidate_path=None):
+    evidence = json.loads(recorded)
+    before = plan(root, name)
+    approved(root, name, before)
+    old = evidence["obsolete"]
+    require(old in before["tasks"][task]["requires"], "obsolete requirement no longer applies")
+    alias, checkout, source_name, ref, _ = re.fullmatch(REQUIREMENT, old).groups()
+    other = peer(root, alias, checkout)
+    require(digest(read(other, evidence["definitions"])) == evidence["sha256"],
+            "recorded approved handoff definitions changed")
+    try:
+        source_contract(root, name, old, recover=True)
+    except Superseded as change:
+        current = str(change)
+    else:
+        raise Invalid("recorded handoff is no longer superseded")
+    if candidate_path:
+        require(current == recorded, f"replacement definition changed: {current}")
+        candidate = plan(root, name, Path(candidate_path))
+        for key, item in before["tasks"].items():
+            if item["state"] == "done":
+                continue
+            for requirement in item["requires"]:
+                _, owner, source, handoff, level = re.fullmatch(REQUIREMENT, requirement).groups()
+                if (owner, source, handoff.split("@")[0]) == (checkout, source_name, ref.split("@")[0]):
+                    replacement = evidence["replacement"].split()[0] + " " + level
+                    require(replacement in candidate["tasks"][key]["requires"], f"{key} must adopt {replacement}")
+        prerequisite_context(root, name, candidate_path, digest_only=True)
+    return current
 
 
 def selected_requirements(value, task):
@@ -707,8 +751,8 @@ def source_execution(root, name):
     return owners, active
 
 
-def ready(root, name, requirement, trail=(), retain=True):
-    other, source, definition = source_contract(root, name, requirement)
+def ready(root, name, requirement, trail=(), retain=True, recover=False):
+    other, source, definition = source_contract(root, name, requirement, recover=recover)
     alias, checkout, source_name, ref, level = re.fullmatch(REQUIREMENT, requirement).groups()
     key = (checkout, source_name, ref, level)
     if key in trail:
@@ -793,7 +837,9 @@ def check(root, name, task):
     evidence, pending = [], []
     for requirement in requirements:
         try:
-            evidence.append(ready(root, name, requirement))
+            evidence.append(ready(root, name, requirement, recover=task != "all" and value["tasks"][task]["state"] != "done"))
+        except Superseded:
+            raise
         except Pending as error:
             pending.append(str(error))
         except (Invalid, OSError, ValueError) as error:
@@ -961,6 +1007,8 @@ def main():
         publish_handoffs(root, rest[0], rest[1] if len(rest) > 1 else None, rest[2] if len(rest) > 2 else None)
     elif action == "prerequisites":
         print(prerequisite_context(root, rest[0], rest[1], digest_only=rest[2:] == ["--digest"]))
+    elif action == "recovery-contract":
+        print(recovery_contract(root, *rest))
     elif action == "check":
         print(canonical(check(root, rest[0], rest[1])))
     elif action == "snapshot":
@@ -978,6 +1026,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))
     try:
         main()
+    except Superseded as error:
+        print(error)
+        sys.exit(3)
     except (Invalid, OSError, ValueError, KeyError, TypeError, IndexError) as error:
         print(f"lemurs: coordination: {error}", file=sys.stderr)
         sys.exit(2 if isinstance(error, Pending) else 1)
