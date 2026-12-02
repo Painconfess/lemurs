@@ -725,7 +725,7 @@ Manually marking the author draft ready or merging it does not invalidate its re
 
 ### Resuming beta work after upgrading
 
-Install 3.1.0 from the release checkout using `bash install.sh` (or the same `--prefix DIR` used previously). Use `lemurs --version` to confirm `lemurs 3.1.0`; if you used a beta-only prefix or shell alias, point `lemurs` at the upgraded executable. Installation does not rewrite project state.
+Install 3.2.0 from the release checkout using `bash install.sh` (or the same `--prefix DIR` used previously). Use `lemurs --version` to confirm `lemurs 3.2.0`; if you used a beta-only prefix or shell alias, point `lemurs` at the upgraded executable. Installation does not rewrite project state.
 
 Resume schema-5 work in its existing project checkout with `lemurs mort PLAN`, `lemurs pr PLAN --fix`, or `lemurs pr PLAN --handoff` as appropriate. Preserve its `.lemurs/` directory and recorded local branches; do not copy plans, delivery records, connections, or execution locks into another checkout. No new `init` or state migration is required. Delivery format 1 remains supported. Only plan schema 5 with reviewed TDD is supported. Plan schemas are independent of the software version. Unknown newer formats are rejected without mutation. Active v3 work is not supported by older binaries.
 
