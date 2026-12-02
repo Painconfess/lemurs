@@ -2727,6 +2727,7 @@ publish_plan_handoffs() {
 coordination_boundary() {
   local boundary_task=$1 boundary_output boundary_status boundary_previous="" boundary_state=""
   COORDINATION_EVIDENCE=""
+  HANDOFF_CHANGE=""
   while :; do
     boundary_output=$(coordination check "$mort_plan" "$boundary_task" 2>&1)
     boundary_status=$?
@@ -2739,6 +2740,10 @@ coordination_boundary() {
         fi
       fi
       return 0
+    fi
+    if [ "$boundary_status" -eq 3 ] && [ "${mort_mode:-}" = autonomous ] && [ "$boundary_task" != all ]; then
+      HANDOFF_CHANGE=$boundary_output
+      return 3
     fi
     if [ "$boundary_task" != all ] && [ "$(task_state "$plan_file" "$boundary_task")" = review ]; then
       boundary_state=review
@@ -7874,7 +7879,7 @@ run_code_reviews() {
   local gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none
   local candidate_rank result_rank=0 gate_coordination
   local REVIEW_EXTRA_ROOT=${REVIEW_EXTRA_ROOT:-}
-  coordination_boundary "${TASK_ID:-all}" || exit 2
+  coordination_boundary "${TASK_ID:-all}" || { [ "$?" = 3 ] && return 3; exit 2; }
   REVIEW_APPROVAL_SET=""
   if [ "$gate_kind" = task ]; then
     delivery tdd-review "$mort_plan" "$gate_target" || die "cannot prepare TDD review evidence"
@@ -7897,7 +7902,7 @@ run_code_reviews() {
         REVIEW_USER_DECISION=none
         run_lifecycle "$REVIEWER_NAME approval reused for $gate_target: $REVIEW_SNAPSHOT"
       else
-        run_reviewer_review "$@"
+        run_reviewer_review "$@" || return "$?"
         if [ "$gate_coordination" != "$COORDINATION_EVIDENCE" ]; then
           [ "$review_status" -ne 130 ] || return 130
           run_lifecycle "Readiness evidence changed; restarting code approvals (no retry consumed)."
@@ -7956,6 +7961,19 @@ select_reviewer_runtime() {
   done
 }
 
+review_coordination_boundary() {
+  case "$1" in
+    blocker|revision)
+      if [ -n "${HANDOFF_CHANGE:-}" ]; then
+        COORDINATION_EVIDENCE=$(coordination recovery-contract "$mort_plan" "$TASK_ID" "$HANDOFF_CHANGE") || exit 2
+        HANDOFF_CHANGE=$COORDINATION_EVIDENCE
+        return 0
+      fi
+      ;;
+  esac
+  coordination_boundary "${TASK_ID:-all}" || { [ "$?" = 3 ] && return 3; exit 2; }
+}
+
 run_reviewer_review() {
   select_reviewer_runtime
   LAST_REVIEWER_NAME=$REVIEWER_NAME
@@ -7966,7 +7984,7 @@ run_reviewer_review() {
   PR_GOAL="" PR_SOLUTION="" PR_VALIDATION="" PR_LIMITATIONS=""
   review_kind=$1
   if [ "$review_kind" != prerequisites ] && [ "$review_kind" != feedback ]; then
-    coordination_boundary "${TASK_ID:-all}" || exit 2
+    review_coordination_boundary "$review_kind" || return "$?"
     review_before=$COORDINATION_EVIDENCE
     if [ -n "${CURRENT_JULIEN_REPORT:-}" ] && [ "$review_before" != "$gate_coordination" ]; then
       review_status=0
@@ -8206,6 +8224,11 @@ $(delivery tdd-context "$mort_plan" "$TASK_ID")" || die "cannot read TDD review 
 For approval, run the specified verification in RED CHECKOUT, never in the unfinished implementation checkout. Require a behavioral assertion failure for the intended missing behavior. Tooling failures, skipped tests, unconditional failures, patch conflicts, missing prerequisites, unrelated failures, and unexpected passes cannot establish red. Record checkout identity, exact commands, exit results, observed assertion and why it is intended in LEMURS_EVIDENCE. Also return LEMURS_RED: verified only after this independent verification; otherwise LEMURS_RED: unverified. Do not import production code into this checkout."
     fi
   fi
+  if [ -n "${HANDOFF_CHANGE:-}" ]; then
+    PROMPT="$PROMPT
+Controller-detected prerequisite blocker: $HANDOFF_CHANGE
+For blocker diagnosis return replan or escalate. Read both handoff sections in the referenced approved snapshot. Require a reviewed revision updating every affected unfinished task, including its setup and verification instructions. Escalate a consequential choice with its exact question."
+  fi
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-reviewer-review.XXXXXX") || die "cannot create ${REVIEWER_NAME} output capture"
   run_lifecycle "${REVIEWER_NAME} $review_kind review $review_attempt/$review_attempt_total: $review_target"
   run_lifecycle "${REVIEWER_NAME} session started: $reviewer_agent (model: $reviewer_model_display, reasoning effort: $reviewer_effort_display)"
@@ -8263,6 +8286,10 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
     REVIEW_EVIDENCE="The blocker review contract was not satisfied."
     REVIEW_USER_DECISION=none
   fi
+  if [ "$review_kind" = blocker ] && [ -n "${HANDOFF_CHANGE:-}" ] && [ "$REVIEW_RESULT" = revise ]; then
+    REVIEW_RESULT=retry
+    REVIEW_FEEDBACK="The obsolete requirement needs a reviewed replan or an exact user decision."
+  fi
   if { [ "$REVIEW_RESULT" = escalate ] && [ "$REVIEW_USER_DECISION" = none ]; } ||
      { [ "$REVIEW_RESULT" != escalate ] && [ "$REVIEW_USER_DECISION" != none ]; }; then
     REVIEW_RESULT=retry
@@ -8302,8 +8329,15 @@ For approval, run the specified verification in RED CHECKOUT, never in the unfin
       REVIEW_USER_DECISION=none
     fi
   elif [ "$REVIEW_RESULT" != escalate ]; then
-    coordination_boundary "${TASK_ID:-all}" || exit 2
+    review_coordination_boundary "$review_kind" || return "$?"
     if [ "$review_before" != "$COORDINATION_EVIDENCE" ]; then
+      if [ "$review_kind" = revision ] && [ -n "${HANDOFF_CHANGE:-}" ]; then
+        REVIEW_RESULT=revise
+        REVIEW_FEEDBACK="The producer approved a newer handoff during revision review. Update the candidate against $HANDOFF_CHANGE"
+        REVIEW_EVIDENCE=$COORDINATION_EVIDENCE
+        REVIEW_USER_DECISION=none
+        return 0
+      fi
       write_review_report "$plan_dir" "$mort_plan" "$review_kind" "$review_target" "$review_title" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" revise \
         "Readiness evidence changed during ${REVIEWER_NAME} review; fresh review required, no retry consumed." "$REVIEW_EVIDENCE" none "$review_source"
       run_lifecycle "Readiness evidence changed; discarding ${REVIEWER_NAME} result and repeating $review_kind review (no retry consumed)."
@@ -8360,6 +8394,12 @@ End with exactly these three single-line fields:
 LEMURS_REPLAN: proposed|escalate
 LEMURS_SUMMARY: concise revision summary
 LEMURS_DETAILS: exact user decision required for escalation, or none"
+  if [ -n "${HANDOFF_CHANGE:-}" ]; then
+    review_coordination_boundary revision || return "$?"
+    PROMPT="$PROMPT
+Read the obsolete and replacement definitions in this approved snapshot: $HANDOFF_CHANGE
+Update every affected unfinished task's Requires, setup instructions and verification for the replacement. Preserve readiness levels."
+  fi
   append_plan_preflight_prompt "$mort_plan" "$replan_candidate"
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-replan.XXXXXX") || die "cannot create Maurice output capture"
   run_lifecycle "Maurice replan started: ${replan_task:-goal}"
@@ -8449,6 +8489,9 @@ apply_review_revision() {
       [ "$(task_state "$apply_candidate" "$apply_task")" = pending ] || return 1
     fi
   fi
+  if [ -n "${HANDOFF_CHANGE:-}" ]; then
+    coordination recovery-contract "$mort_plan" "$apply_task" "$HANDOFF_CHANGE" "$apply_candidate" || return 1
+  fi
   delivery activate "$mort_plan" "$apply_candidate" || return 1
   apply_replacement="$plan_file.replacement.$$"
   cp "$apply_candidate" "$apply_replacement" || return 1
@@ -8459,7 +8502,9 @@ apply_review_revision() {
   fi
   rm -f "$apply_candidate"
   validate_active_plan "$plan_file" "$mort_plan" || return 1
-  [ -z "$apply_task" ] || coordination_boundary "$apply_task" || exit 2
+  if [ -z "${HANDOFF_CHANGE:-}" ] && [ -n "$apply_task" ]; then
+    coordination_boundary "$apply_task" || { [ "$?" = 3 ] && return 3; exit 2; }
+  fi
   publish_plan_handoffs "$mort_plan"
 }
 
@@ -8496,12 +8541,17 @@ mort_run_replan_cycle() {
 
   review_attempt=$((mort_retry_count + 1))
   review_attempt_total=$((mort_max_retries + 1))
-  run_julien_review revision "$replan_source" "$replan_candidate" "$replan_source"
+  run_julien_review revision "$replan_source" "$replan_candidate" "$replan_source" || return "$?"
   reset_automatic_commit_result "$mort_commit"
   case "$REVIEW_RESULT" in
     approve)
       replan_validation_file=$(mktemp "${TMPDIR:-/tmp}/lemurs-revision-validation.XXXXXX") || return 1
-      if ! apply_review_revision "$replan_candidate" "${TASK_ID:-}" >"$replan_validation_file" 2>&1; then
+      apply_review_revision "$replan_candidate" "${TASK_ID:-}" >"$replan_validation_file" 2>&1
+      local apply_status=$?
+      if [ "$apply_status" = 3 ]; then
+        rm -f "$replan_validation_file"
+        return 3
+      elif [ "$apply_status" != 0 ]; then
         REVIEW_RESULT=retry
         REVIEW_EVIDENCE=$(cat "$replan_validation_file")
         REVIEW_FEEDBACK="The approved revision failed Lemurs validation: $REVIEW_EVIDENCE"
@@ -8604,7 +8654,7 @@ mort_follow_replan() {
     [ "$REVIEW_RESULT" != escalate ] || run_lifecycle "User action required: $REVIEW_USER_DECISION"
     case "$replan_cycle_status" in
       0) return 0 ;;
-      1) return 1 ;;
+      1|3) return "$replan_cycle_status" ;;
       2)
         replan_follow_feedback="$REVIEW_FEEDBACK
 
@@ -8620,7 +8670,7 @@ mort_review_blocker() {
   while :; do
     review_attempt=$((mort_retry_count + 1))
     review_attempt_total=$((mort_max_retries + 1))
-    run_julien_review blocker "$blocker_source" "" "$blocker_prior"
+    run_julien_review blocker "$blocker_source" "" "$blocker_prior" || return "$?"
     reset_automatic_commit_result "$mort_commit"
     [ "$mort_commit" -eq 0 ] || automatic_commit_not_attempted "blocker review requires Mort recovery"
     write_review_report "$plan_dir" "$mort_plan" blocker "$TASK_ID" "$TASK_TITLE" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$blocker_source" "$blocker_prior"
@@ -8629,7 +8679,7 @@ mort_review_blocker() {
     case "$REVIEW_RESULT" in
       escalate) return 1 ;;
       replan)
-        mort_follow_replan "$LAST_REVIEW_REPORT" "$REVIEW_FEEDBACK" || return 1
+        mort_follow_replan "$LAST_REVIEW_REPORT" "$REVIEW_FEEDBACK" || return "$?"
         mort_previous_report=$LAST_REVIEW_REPORT
         run_lifecycle "Blocker recovery approved: resume Mort for $TASK_ID"
         return 0
@@ -8908,6 +8958,7 @@ cmd_mort_impl() {
   reset_automatic_commit_result 0
   mort_plan=""
   mort_agent=""
+  local HANDOFF_CHANGE=""
   mort_mode=autonomous
   mort_model=""
   mort_reasoning_effort=""
@@ -9087,7 +9138,7 @@ cmd_mort_impl() {
   mort_has_task=0
   select_task "$plan_file" && mort_has_task=1
   if [ "$mort_has_task" -eq 1 ]; then
-    coordination_boundary "$TASK_ID" || return 2
+    coordination_boundary "$TASK_ID" || { [ "$?" = 3 ] || return 2; }
   else
     coordination_boundary all || return 2
   fi
@@ -9121,6 +9172,7 @@ cmd_mort_impl() {
         die "interrupted recovery requires its original retry allowance"
       run_lifecycle "Resuming interrupted Maurice replan: $TASK_ID"
       mort_follow_replan "$LATEST_TASK_REVIEW" "$(review_report_feedback "$LATEST_TASK_REVIEW")" "$RESUME_REPLAN_HISTORY" || return 1
+      HANDOFF_CHANGE=""
       mort_resume_report=$LAST_REVIEW_REPORT
     else
       reset_automatic_commit_result 1
@@ -9241,8 +9293,8 @@ cmd_mort_impl() {
       cleanup_mort
       return 1
     fi
-    coordination_boundary "$TASK_ID" || return 2
-    if [ "$TASK_STATUS" = blocked ]; then
+    coordination_boundary "$TASK_ID" || { [ "$?" = 3 ] || return 2; }
+    if [ "$TASK_STATUS" = blocked ] && [ -z "$HANDOFF_CHANGE" ]; then
       reset_automatic_commit_result 1
       automatic_commit_not_attempted blocked
       REPORT_SESSION_STARTED_AT="not run"
@@ -9276,6 +9328,21 @@ cmd_mort_impl() {
     mort_retry_count=$(delivery tdd-budget "$mort_plan" "$TASK_ID" get "$mort_max_retries") || die "cannot read recovery budget"
     run_lifecycle "Reviewed TDD: $TASK_ID; $(delivery tdd-owner "$mort_plan" "$TASK_ID"); recovery remaining $((mort_max_retries - mort_retry_count))."
     [ "$mort_retry_count" -le "$mort_max_retries" ] || die "recovery allowance exhausted; explicitly increase --max-retries to continue"
+    if [ -n "$HANDOFF_CHANGE" ]; then
+      delivery approval-invalidate "$mort_plan" || die "cannot invalidate superseded approvals"
+      reset_automatic_commit_result 1
+      automatic_commit_not_attempted blocked
+      run_lifecycle "Controller-detected prerequisite blocker for $TASK_ID: $HANDOFF_CHANGE"
+      REPORT_SESSION_STARTED_AT="not run" REPORT_SESSION_FINISHED_AT="not run" REPORT_SESSION_STATUS="not run" \
+      REPORT_SESSION_ELAPSED_SECONDS="not run" REPORT_SESSION_INPUT_TOKENS="not run" REPORT_SESSION_OUTPUT_TOKENS="not run" \
+      REPORT_SESSION_CACHED_INPUT_TOKENS="not run" REPORT_SESSION_CONTEXT_REMAINING="not run" \
+        write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" controller "$mort_mode" none none blocked \
+        "The controller detected a superseded prerequisite." "Approved handoff definitions checked." "$HANDOFF_CHANGE" "None reported"
+      update_task_state "$plan_file" "$TASK_ID" blocked || die "cannot retain prerequisite blocker"
+      mort_review_blocker "$LAST_REPORT" "$mort_previous_report" || return "$?"
+      HANDOFF_CHANGE=""
+      continue
+    fi
     if [ "$TASK_STATUS" = review ]; then
       latest_task_report "$plan_dir/runs" "$TASK_ID" || die "review task has no retained Mort report: $TASK_ID"
       validate_mort_report "$LATEST_TASK_REPORT" "$mort_plan" || die "review task has an invalid Mort report: $TASK_ID"
@@ -9286,7 +9353,11 @@ cmd_mort_impl() {
       fi
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
-      run_code_reviews task "$LATEST_TASK_REPORT" "" "$review_prior" || return "$?"
+      run_code_reviews task "$LATEST_TASK_REPORT" "" "$review_prior" || {
+        local gate_status=$?
+        [ "$gate_status" != 3 ] || continue
+        return "$gate_status"
+      }
       # ponytail: exact feedback catches stuck loops; add structured defect kinds if semantic matching is needed.
       if [ "$REVIEW_RESULT" = revise ] && [ -f "$review_prior" ] &&
          [ "$(review_report_outcome "$review_prior")" = revise ] &&
@@ -9299,6 +9370,11 @@ cmd_mort_impl() {
       reset_automatic_commit_result 1
       case "$REVIEW_RESULT" in
         approve)
+          coordination_boundary "$TASK_ID" || { [ "$?" = 3 ] && continue; return 2; }
+          if [ "$REVIEW_COORDINATION_EVIDENCE" != "$COORDINATION_EVIDENCE" ]; then
+            run_lifecycle "Readiness evidence changed before commit; repeating task review."
+            continue
+          fi
           delivery approval-check "$mort_plan" "$COORDINATION_EVIDENCE" >/dev/null || die "fresh code approvals required"
           if task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: correction T[0-9]{3}$'; then
             delivery tdd-complete "$mort_plan" "$TASK_ID" "$REVIEW_APPROVAL_SET" || die "cannot defer correction commit"
@@ -9357,6 +9433,8 @@ cmd_mort_impl() {
               cleanup_mort
               return 0
             fi
+            continue
+          elif [ "$?" = 3 ]; then
             continue
           fi
           ;;
@@ -9536,7 +9614,7 @@ Execution stopped with the task pending; no automatic retry or review was starte
       discard_repository_knowledge_candidate
     fi
     if [ "$result_outcome" = done ]; then
-      coordination_boundary "$TASK_ID" || return 2
+      coordination_boundary "$TASK_ID" || { [ "$?" = 3 ] && continue; return 2; }
       update_task_state "$plan_file" "$TASK_ID" review || die "cannot queue task review"
     elif [ "$result_outcome" = blocked ]; then
       update_task_state "$plan_file" "$TASK_ID" blocked || die "cannot update plan task state"
@@ -9566,6 +9644,8 @@ Execution stopped with the task pending; no automatic retry or review was starte
     fi
     if [ "$result_outcome" = blocked ] && [ "$mort_mode" = autonomous ]; then
       if mort_review_blocker "$LAST_REPORT" "$mort_recovery_prior"; then
+        continue
+      elif [ "$?" = 3 ]; then
         continue
       fi
       run_summary escalated

@@ -214,10 +214,10 @@ def until(predicate, process=None):
         time.sleep(0.05)
 
 
-def start_mort(root, name, *args, **env):
+def start_mort(root, name, *args, retries="0", **env):
     output = BASE / f"{name}-{time.time_ns()}.output"
     with output.open("w") as stream:
-        process = subprocess.Popen([BINARY, "mort", *args, "--max-retries", "0"], cwd=str(root),
+        process = subprocess.Popen([BINARY, "mort", *args, "--max-retries", retries], cwd=str(root),
                                    env=dict(ENV, **env), stdout=stream, stderr=subprocess.STDOUT, text=True)
     return process, output
 
@@ -682,8 +682,8 @@ def blocker_ownership():
     run(source, "mort", "api")
     # Recovery published and released its locks between the snapshot and ownership reads.
     current_contract = coordination.source_contract
-    with patch.object(coordination, "source_contract", side_effect=lambda root, name, item:
-                      stale if root == client else current_contract(root, name, item)):
+    with patch.object(coordination, "source_contract", side_effect=lambda root, name, item, **options:
+                      stale if root == client else current_contract(root, name, item, **options)):
         check(coordination.Pending, "source plan or execution ownership changed")
     assert coordination.check(client, "client", "T001")
 
@@ -1087,6 +1087,124 @@ def handoffs():
     run(source, "mort", "api")
     run(client, "mort", "client")
     assert len(records(source, "reviewed")) == 2
+
+
+def supersede(source, client, version, producer="T001"):
+    text = planfile(source, "api").read_text()
+    ref = f"api@{version}"
+    setup = f"Run ./tools/seed-v{version} before verification."
+    text = text.replace("## Tasks", definition(client, "client", ref, setup) + "## Tasks")
+    if "- Produces:" in text.split("### " + producer)[1].split("### ")[0]:
+        text = text.replace("- Produces:\n", f"- Produces:\n  - {ref}\n", 1)
+    else:
+        text = task_field(text, producer, "Produces", ref)
+    revision(source, "api", text)
+
+
+def propose_handoff(path, candidate, version):
+    header, tasks = path.read_text().split("## Tasks\n")
+    tasks = (tasks.replace("[blocked]", "[pending]").replace("api@1 reviewed", f"api@{version} reviewed")
+             .replace("- Verify: ", f"- Verify: Run ./tools/seed-v{version}, then ")
+             .replace("- Approach:\n", f"- Approach:\n  - Prepare with ./tools/seed-v{version}.\n"))
+    candidate.write_text(header.replace("status: active", "status: draft") + "## Tasks\n" + tasks)
+
+
+def superseded_recovery(rereview=False):
+    source, client = pair(client_tasks=3)
+    path = planfile(client, "client")
+    text = path.read_text()
+    for task in ("T001", "T002", "T003"):
+        text = task_field(text, task, "Requires", f"backend/{checkout(source)}/api/api@1 reviewed")
+    revision(client, "client", text)
+    candidate = client / "proposal.md"
+    propose_handoff(path, candidate, 2)
+    LOG.write_text("")
+    ready, release = BASE / "revision.ready", BASE / "revision.release"
+    process, output = start_mort(client, "client", "client", retries="2", MOCK_BLOCKER_REVIEW="replan",
+                                 MOCK_COORDINATION_CANDIDATE=str(candidate), MOCK_WAIT_ROLE="revision-review",
+                                 MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release))
+    try:
+        until(lambda: "Prerequisite wait" in output.read_text(), process)
+        supersede(source, client, 2)
+        until(ready.exists, process)
+        version = 3 if rereview else 2
+        if rereview:
+            supersede(source, client, version)
+            propose_handoff(path, candidate, version)
+        release.touch()
+        requirement = f"api@{version} reviewed"
+        until(lambda: requirement in path.read_text() or process.poll() is not None, process)
+        assert process.poll() is None, output.read_text()
+        until(lambda: "waiting for backend/" in output.read_text().split("Blocker recovery approved:")[-1]
+              and requirement in output.read_text().split("Blocker recovery approved:")[-1], process)
+        assert path.read_text().count(requirement) == 3
+        assert path.read_text().count(f"./tools/seed-v{version}") == 6
+        assert "Work only on client T001" not in LOG.read_text()
+        assert "Controller-detected prerequisite blocker" in output.read_text()
+        run(source, "mort", "api")
+        assert process.wait(timeout=180) == 0, output.read_text()
+        assert "status: completed" in path.read_text()
+        applied = list((path.parent / "history/revisions").glob("*/applied.md"))
+        assert sum(requirement in p.read_text() for p in applied) == 1
+        if rereview:
+            assert all("api@2 reviewed" not in p.read_text() for p in applied)
+    finally:
+        release.touch()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=15)
+
+
+def superseded_rereview():
+    superseded_recovery(rereview=True)
+
+
+def superseded_interrupted():
+    source, client = pair()
+    coordinate_client(client, source)
+    supersede(source, client, 2)
+    path = planfile(client, "client")
+    candidate = client / "proposal.md"
+    propose_handoff(path, candidate, 2)
+    settings = dict(MOCK_BLOCKER_REVIEW="replan", MOCK_COORDINATION_CANDIDATE=str(candidate))
+    process, output = start_mort(client, "client", "client", retries="1", MOCK_QUOTA_TEST="1",
+                                 MOCK_STATE_DIR=str(BASE / "quota"), MOCK_QUOTA_MAURICE="known", **settings)
+    try:
+        until(lambda: "usage limit; waiting until" in output.read_text(), process)
+        process.terminate()
+        assert process.wait(timeout=20) == 130, output.read_text()
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=15)
+    run(source, "mort", "api")
+    output = run(client, "mort", "client", "--max-retries", "1", env=settings)
+    assert "Resuming interrupted Maurice replan: T001" in output
+    assert "status: completed" in path.read_text() and "api@2 reviewed" in path.read_text()
+    assert LOG.read_text().count("--- Julien blocker review ---") == 1
+
+
+def superseded_task_review():
+    source, client = pair(source_tasks=2)
+    coordinate_client(client, source)
+    run(source, "mort", "api", "--one-task")
+    decision = "Which tenant setup should the consumer support?"
+    process, release = waiting(client, "client", "julien-review", retries="0",
+                               MOCK_IMPLEMENT_FILE=str(client / "retained.txt"),
+                               MOCK_BLOCKER_REVIEW="escalate", MOCK_BLOCKER_DECISION=decision)
+    try:
+        head = subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"])
+        supersede(source, client, 2, producer="T002")
+        output = finish(process, release, 1)
+        assert decision in output and "Controller-detected prerequisite blocker" in output
+        assert subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"]) == head
+        assert "T001 [blocked]" in planfile(client, "client").read_text()
+        assert (client / "retained.txt").exists()
+    finally:
+        release.touch()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=15)
 
 
 def corrections():
