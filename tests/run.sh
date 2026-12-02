@@ -720,6 +720,9 @@ fi
 
 case "$prompt" in
   *"--- Clover "*" review ---"*)
+    if [ -n "${MOCK_CLOVER_TASK_PROMPT:-}" ] && [[ "$prompt" == *'--- Clover task review ---'* ]]; then
+      printf '%s\n' "$prompt" >"$MOCK_CLOVER_TASK_PROMPT"
+    fi
     if [ -n "${MOCK_REVIEW_HANDOFF_CHECK:-}" ]; then
       printf '%s' "$prompt" | python3 -B "$MOCK_REVIEW_HANDOFF_CHECK" || exit 96
     fi
@@ -4810,6 +4813,32 @@ test_mort_retry_prompt_handoffs() {
 
 }
 
+test_review_rule_correction() (
+  new_repo review-rule-correction
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  printf '%s\n' 'Use single-word status labels.' >>.lemurs/instructions.md
+  printf '%s\n' ready >tracked.txt
+  printf '%s\n' mort-mutation >legacy.txt
+  git add tracked.txt legacy.txt && git commit -qm 'Seed status labels' || return 1
+  write_active_plan correction || return 1
+  local prompts="$TEST_HOME/mort-prompts"
+  local clover_prompt="$TEST_HOME/clover-task.txt"
+  HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/state" MOCK_REVIEW_SEQUENCE=revise,approve \
+    MOCK_REVIEW_FEEDBACK='Use single-word status labels in tracked.txt.' \
+    MOCK_CLOVER_TASK_PROMPT="$clover_prompt" \
+    MOCK_IMPLEMENT_FILE="$TEST_REPO/tracked.txt" MOCK_IMPLEMENT_CONTENT=mort-mutation \
+    MOCK_MORT_FILE="$TEST_REPO/new.txt" MOCK_MORT_PROMPTS="$prompts" \
+    "$LEMURS" mort correction --one-task >/dev/null || return 1
+  assert_contains "$prompts/2.txt" 'Use single-word status labels in tracked.txt.' || return 1
+  assert_contains "$prompts/2.txt" 'verify the rule against current repository guidance' || return 1
+  assert_contains "$prompts/2.txt" 'record the rule, the scope inspected, and any additional occurrences' || return 1
+  assert_contains "$prompts/2.txt" 'inspect the complete task diff, including new files' || return 1
+  assert_contains "$clover_prompt" 'added and modified content, including new files' || return 1
+  assert_contains "$clover_prompt" 'group all confirmed occurrences into one finding' || return 1
+  assert_contains "$clover_prompt" 'name every affected file and give representative locations' || return 1
+)
+
 test_large_autonomous_prompts() {
   for provider in codex claude; do
     new_repo "large-prompt-$provider"
@@ -7062,6 +7091,12 @@ test_retrospective_selection_options_and_prompt() {
   activate_plan active-plan || return 1
   complete_plan completed-old || return 1
   complete_plan completed-latest || return 1
+  # A narrow task correction left another occurrence for a later review.
+  local reviews="$TEST_REPO/.lemurs/plans/completed-latest/reviews"
+  printf '%s\n' '# Julien task review' 'Use descriptive labels in tracked.txt.' >"$reviews/01-early.md"
+  printf '%s\n' '# Lemurs task review' 'Julien: Use descriptive labels in tracked.txt.' >"$reviews/02-combined.md"
+  printf '%s\n' '# Clover task review' 'new.txt also needs descriptive labels.' >"$reviews/03-later.md"
+  printf '%s\n' '# Clover final review' 'The same label remains in report.txt.' >"$reviews/04-goal.md"
   # Older reports omit optional compaction metadata and remain valid evidence.
   for old_report in "$TEST_REPO/.lemurs/plans/completed-latest/"{runs,reviews}/*.md; do
     sed '/^- Context compactions observed:/d; /^- Compaction telemetry /d' "$old_report" >"$old_report.tmp" || return 1
@@ -7088,6 +7123,21 @@ test_retrospective_selection_options_and_prompt() {
   assert_contains "$MOCK_LOG" "Never create, activate, or edit a follow-up plan" || return 1
   assert_contains "$MOCK_LOG" "ask the user explicitly to approve" || return 1
   assert_contains "$MOCK_LOG" "keep it exact and standalone even when the user also asks you to apply the candidate" || return 1
+
+  for review in 01-early 02-combined 03-later 04-goal; do
+    assert_contains "$MOCK_LOG" "archive link: \`../reviews/$review.md\`" || return 1
+  done
+  assert_contains "$MOCK_LOG" 'Before choosing the repository guidance candidate' || return 1
+  assert_contains "$MOCK_LOG" 'individual Julien and Clover findings' || return 1
+  assert_contains "$MOCK_LOG" 'Count combined summaries only through their underlying reviews' || return 1
+
+  reviews="$TEST_REPO/.lemurs/plans/completed-old/reviews"
+  printf '%s\n' '# Clover task review' 'Correct one misspelled label.' >"$reviews/isolated.md"
+  : >"$MOCK_LOG"
+  archive_plan_retrospective completed-old || return 1
+  assert_contains "$MOCK_LOG" 'archive link: `../reviews/isolated.md`' || return 1
+  assert_not_contains "$MOCK_LOG" 'reviews/03-later.md' || return 1
+  assert_contains "$ARCHIVED_RETROSPECTIVE" 'Repository guidance candidate: none' || return 1
 
   if HOME="$TEST_HOME" "$LEMURS" maurice active-plan --retro >/dev/null 2>&1; then
     fail "retrospective accepted an active plan"
@@ -10745,6 +10795,7 @@ run_test "autonomous blocker recovery shares bounded retries" test_autonomous_bl
 run_test "autonomous blocker recovery stops safely" test_autonomous_blocker_stops
 run_test "later blockers and retries stop whole-plan execution" test_mort_stops_on_later_blocker_and_retry
 run_test "autonomous Mort retries pending attempts and enforces per-task limits" test_mort_autonomous_retries_and_limits
+run_test "review rule correction reaches Clover and the Mort retry" test_review_rule_correction
 run_test "Mort retries hand off reports and worktree state" test_mort_retry_prompt_handoffs
 run_test "malformed output and interruptions remain pending" test_retry_malformed_and_interruption
 run_test "interactive Mort confirmation" test_interactive_confirmation
