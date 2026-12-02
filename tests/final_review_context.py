@@ -8,6 +8,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'bin/lemurs').read_text()
 evidence = re.search(r'^plan_review_evidence\(\) \{\n.*?^\}', source, re.M | re.S)[0]
+boundary = re.search(r'^review_coordination_boundary\(\) \{\n.*?^\}', source, re.M | re.S)[0]
 review = re.search(r'^run_reviewer_review\(\) \{\n.*?^\}', source, re.M | re.S)[0]
 
 with tempfile.TemporaryDirectory() as temporary:
@@ -44,7 +45,7 @@ with tempfile.TemporaryDirectory() as temporary:
     git('add', 'large.txt')
     git('commit', '-qm', 'large change')
     head = git('rev-parse', 'HEAD')
-    script = evidence + '\n' + review + r'''
+    script = evidence + '\n' + boundary + '\n' + review + r'''
 ROOT=$1 mort_plan=$2 REVIEWER_ID=$3 GUIDANCE_REVALIDATION=$4
 library=$5
 plan_dir="$ROOT/.lemurs/plans/$mort_plan" plan_file="$ROOT/.lemurs/plans/$mort_plan/plan.md"
