@@ -709,7 +709,7 @@ mock_review_output() {
   fi
 }
 
-if [ -n "${MOCK_SIZE_ERROR:-}" ] && [[ "$prompt" == *"--- ${MOCK_SIZE_ROLE} final goal review ---"* ]]; then
+if [ -n "${MOCK_SIZE_ERROR:-}" ] && { [[ "$prompt" == *"--- ${MOCK_SIZE_ROLE} final goal review ---"* ]] || { [ "$MOCK_SIZE_ROLE" = Mort ] && [[ "$prompt" == *"Execute exactly this one task in a fresh"* ]]; }; }; then
   if [ "${MOCK_SIZE_STDERR:-0}" = 1 ]; then
     cat "$MOCK_SIZE_ERROR" >&2
     exit 1
@@ -8705,6 +8705,33 @@ PYSIZE
   assert_contains .lemurs/plans/feature/plan.md 'status: completed' || return 1
 )
 
+test_mort_context_limit() (
+  local provider=$1 output fixture diagnostic mode=0
+  new_repo "mort-context-$provider"
+  cd "$TEST_REPO" || return 1
+  init_repo && activate_plan feature || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set mort-agent "$provider" >/dev/null || return 1
+  fixture="$TEST_HOME/size-error"
+  if [ "$provider" = claude ]; then
+    diagnostic="Prompt is too long: 250000 tokens"
+    printf '{"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$diagnostic" >"$fixture"
+  else
+    diagnostic="input_too_large: Expected a string with maximum length 1048576, but got a string with length 2129788 instead."
+    printf '%s\n' "$diagnostic" >"$fixture"
+    mode=1
+  fi
+  if output=$(HOME="$TEST_HOME" MOCK_SIZE_ROLE=Mort MOCK_SIZE_ERROR="$fixture" MOCK_SIZE_STDERR="$mode" "$LEMURS" mort feature --max-retries 2 2>&1); then
+    fail 'Mort accepted rejected input'; return 1
+  fi
+  assert_equals "$(printf '%s' "$output" | grep -c 'Mort session started')" 1 || return 1
+  assert_contains .lemurs/plans/feature/runs/*-T001.md "$diagnostic" || return 1
+  assert_contains .lemurs/plans/feature/plan.md '### T001 [pending]' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Julien blocker review ---' || return 1
+  python3 -c 'import json; s=json.load(open(".lemurs/plans/feature/tdd.json")); assert not any(s["budgets"].values()) and not s.get("inflight") and not s.get("pending_recovery"), s' || return 1
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature --max-retries 0 >/dev/null || return 1
+  assert_contains .lemurs/plans/feature/plan.md 'status: completed'
+)
+
 test_history_context_limit() (
   local provider=$1 output
   new_repo "history-context-$provider"
@@ -10613,6 +10640,9 @@ run_test "Clover mixed providers route reviews reports and history" test_clover_
 run_test "Clover independent reviewer execution rejects mutations" test_clover_role_foundation
 run_test "coordination unsafe names use the same ASCII contract across locales" test_coordination plan_names
 run_test "coordination uppercase follow-up drafts ancestry messages and handoffs" test_coordination uppercase
+run_test "compact coordination evidence and retained review recovery" test_coordination compact
+run_test "Mort prompt size rejection codex" test_mort_context_limit codex
+run_test "Mort prompt size rejection claude" test_mort_context_limit claude
 run_test "coordination activation prerequisite review" test_coordination activation
 run_test "coordination default waiting resumes reviewed deployment chains" test_coordination live_waiting
 run_test "coordination final replans preserve independent task order" test_coordination final_replan_order

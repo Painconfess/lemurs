@@ -234,6 +234,39 @@ def deployment_pair():
     return source, client
 
 
+def compact():
+    source, client = pair()
+    run(source, "mort", "api")
+    body = source / "message.txt"
+    body.write_text("Inspect the retained backend evidence.")
+    evidence = source / "notice.md"
+    evidence.write_text("LARGE_ATTACHMENT_MARKER " * 48000)
+    send = ("messages", "send", "client", "client", "all", "--from-plan", "api",
+            "--subject", "Deployment evidence", "--body-file", str(body))
+    baseline = run(client, "messages", "inbox", "client", "mort", "--summary")
+    key = run(source, *send, "--evidence", str(evidence)).strip()
+    retained = planfile(client, "client").parent / "messages" / (key + ".md")
+    summary = run(client, "messages", "inbox", "client", "mort", "--summary")
+    assert str(retained) in summary and "notice.md" in summary and len(summary) - len(baseline) < 1200
+    assert evidence.read_text() in run(client, "messages", "show", key)
+    assert evidence.read_text() in run(client, "messages", "inbox", "client")
+    proposed = client / "proposal.md"
+    proposed.write_text(task_field(planfile(client, "client").read_text(), "T001", "Requires",
+                                  f"backend/{checkout(source)}/api/api@1 reviewed"))
+    LOG.write_text("")
+    run(client, "maurice", "client", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(proposed),
+                                                   "MOCK_PREREQUISITE_REVIEW": "revise"})
+    assert "api@1 reviewed" in planfile(client, "client").with_name("revision.md").read_text()
+    run(client, "maurice", "client", env={"MOCK_ACTION": "approve_existing"})
+    run(client, "mort", "client")
+    for marker in ("--- Living plan ---", "--- Julien prerequisite review ---", "Execute exactly this one task in a fresh"):
+        prompts = [segment for segment in LOG.read_text().split("PROVIDER=") if marker in segment]
+        assert prompts, marker
+        for prompt in prompts:
+            assert retained.name in prompt and "LARGE_ATTACHMENT_MARKER" not in prompt, (marker, len(prompt), [line for line in prompt.splitlines() if line.startswith("Retained file:")])
+    assert "status: completed" in planfile(client, "client").read_text()
+
+
 def activation():
     source, client = deployment_pair()
     rejection = "T001 must require the reviewed backend deployment before rebuilding the frontend."
@@ -1041,7 +1074,8 @@ def handoffs():
     LOG.write_text("")
     run(client, "mort", "client")
     prompt = LOG.read_text()
-    assert "BACKEND_ONLY_PITFALL" in prompt and "./tools/seed-tenant" in prompt
+    assert reviewed_path.name in prompt and "backend-setup.md" in prompt
+    assert "BACKEND_ONLY_PITFALL" not in prompt
     assert "--- Julien task review ---" in prompt and "--- Julien final goal review ---" in prompt
     assert original in [path.read_bytes() for path in (planfile(client, "client").parent / "messages").glob("*.md")]
     assert "status: completed" in planfile(client, "client").read_text()
@@ -1083,9 +1117,13 @@ def corrections():
     revision(source, "api", updated)
     assert completed_task in planfile(source, "api").read_text()
     target = planfile(client, "client").read_text().replace("api@1 reviewed", "api@2 reviewed")
-    revision(client, "client", target)
-    run(client, "mort", "client", status=2)
+    candidate = client / "proposal.md"
+    candidate.write_text(target)
+    run(client, "maurice", "client", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(candidate),
+                                                   "MOCK_PREREQUISITE_REVIEW": "revise"})
+    assert "api@2 reviewed" in planfile(client, "client").with_name("revision.md").read_text()
     run(source, "mort", "api")
+    run(client, "maurice", "client", env={"MOCK_ACTION": "approve_existing"})
     run(client, "mort", "client")
     # Two pending implementations can form a diagnosed cycle; neither is launched.
     a, b = repo("cycle-a"), repo("cycle-b")
@@ -1242,7 +1280,7 @@ def compatibility():
     finding.write_text("The backend setup pitfall should remain in future handoffs.\n")
     LOG.write_text("")
     run(client, "maurice", "client", "--retro", env={"MOCK_RETROSPECTIVE_ACTION": "complete", "MOCK_MESSAGE_BIN": BINARY, "MOCK_MESSAGE_CHECKPOINT": "--- Retrospective draft ---", "MOCK_MESSAGE_PEER": "backend", "MOCK_MESSAGE_PLAN": "api", "MOCK_MESSAGE_ROLE": "maurice", "MOCK_MESSAGE_BODY": str(finding)})
-    assert "BACKEND_ONLY_PITFALL" in LOG.read_text()
+    assert "backend-setup.md" in LOG.read_text()
     assert any(item["from_role"] == "maurice" for _, item in records(client))
     # A semantically incomplete declared delivery cannot become ready after a failed review.
     run(source, "mort", "api", "--max-retries", "0", status=1, env={"MOCK_REVIEW": "revise", "MOCK_REVIEW_FEEDBACK": "The client cannot use this handoff: missing verified seed command context."})
