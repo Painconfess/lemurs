@@ -7053,9 +7053,11 @@ run_feedback_plan() {
   local attempt=0 action result details captures planner_report candidate="$plan_dir/feedback-candidate"
   local meeting_status planner_status=0 integration_status
   integration_status=$(delivery integration-recover "$mort_plan") || return 1
-  if [ "$integration_status" = refresh ]; then
+  if [ "$integration_status" = refresh ] || [ "$integration_status" = check ]; then
     local INTEGRATION_REFRESH=1
     verify_delivery_base || return "$?"
+    integration_status=$(delivery integration-recover "$mort_plan") || return 1
+    [ "$integration_status" != refresh ] && [ "$integration_status" != check ] || return 1
   fi
   meeting_status=$(delivery feedback-meeting "$mort_plan" status) || return 1
   if [ "$integration_status" = ready ] && [ "$meeting_status" = ready ]; then meeting_status=none; fi
@@ -7747,7 +7749,7 @@ Captured PR identity, head, guidance, and eligible comments: $directory/inputs.j
 Edit only these review files: $candidate/summary.md, $candidate/revision.md, $candidate/contract.md, $candidate/classification.json, $candidate/result.json
 Private instruction candidate (explicit requests only): $MAURICE_GUIDANCE_SESSION/candidate.md
 Keep correction metadata and all completed contract tasks immutable. The proposed contract may revise Goal, Scope, Acceptance Criteria, and Decisions only with explicit complete-proposal approval. Corrective tasks belong in revision.md, never in the historical contract tasks. Use the retained proposal as a starting point when reopening; reconcile it against current inputs. Classify each captured comment ID exactly once; additional comments remain pending. For proposed corrections use the existing corrective plan format, including Feedback links for actionable comments and concrete verification. Discussion-only corrections need no Feedback link. Do not invent tasks for a no-change conclusion.
-Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\"approval\":\"exact user decision, or empty when unfinished\"}. Only explicit in-session approval of the complete proposal permits approved. Explicit agreement that no changes are needed permits none. For history recovery, retain the unchanged contract and classify all feedback as requiring no implementation, with no proposed lessons. Add combine:true and correction and delivery outlines, each a list of {title,sources}, covering the respective source IDs exactly once. Obtain explicit acceptance of combined history and both complete outlines. Read recovery.contributions, commits, accepted source, published baseline, and revision evidence in inputs.json. The unused revision tasks remain historical evidence. Save unanswered questions as unfinished; abandon requires the user's explicit decision. End after saving; the CLI displays the next command."
+Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\"approval\":\"exact user decision, or empty when unfinished\"}. Include base_integration:true if the approved correction requires reconciling the feature with the target through the controller. Only explicit in-session approval of the complete proposal permits approved. Explicit agreement that no changes are needed permits none. For history recovery, retain the unchanged contract and classify all feedback as requiring no implementation, with no proposed lessons. Add combine:true and correction and delivery outlines, each a list of {title,sources}, covering the respective source IDs exactly once. Obtain explicit acceptance of combined history and both complete outlines. Read recovery.contributions, commits, accepted source, published baseline, and revision evidence in inputs.json. The unused revision tasks remain historical evidence. Save unanswered questions as unfinished; abandon requires the user's explicit decision. End after saving; the CLI displays the next command."
   captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-pr-review.XXXXXX") || return 1
   capture_tracked_worktree_state "$captures/source-before" "$ROOT" || return 1
   delivery pr-review "$maurice_plan" checkout >"$captures/checkout-before" || return 1
@@ -7755,6 +7757,7 @@ Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\
   delivery protected-refs "$maurice_plan" >"$captures/refs-before" || return 1
   say "Starting the meeting with Maurice for PR review: $maurice_plan..."
   run_maurice_agent_unprotected "$maurice_agent" "$maurice_model" "$maurice_effort" || session_status=$?
+  say "Validating the PR review session and saving the proposal…"
   delivery meeting-source "$maurice_plan" audit >/dev/null || return 1
   audit_maurice_guidance || return 1
   review_snapshot="$captures" audit_repository_knowledge || return 1
@@ -7784,7 +7787,7 @@ Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\
   release_lock
   case "$result" in
     approved)
-      if confirm "PR review proposal saved. Run \`lemurs pr $maurice_plan --fix\` now?"; then
+      if confirm "PR review proposal saved. Start Julien’s validation with \`lemurs pr $maurice_plan --fix\` now?"; then
         "$SCRIPT_DIR/lemurs" pr "$maurice_plan" --fix
         return $?
       fi

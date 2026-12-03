@@ -2687,12 +2687,27 @@ def integration_evidence(root, record):
             'base integration requires reviewed compatibility failure')
 
 
+def reviewed_integration(root, round):
+    review = round.get('pr_review') or {}
+    if review.get('action') != 'proposed':
+        return False
+    directory = Path(review['directory'])
+    for name in ('result.json', 'revision.md'):
+        path = directory / name
+        require(digest(read(root, path)) == review['files'].get(str(path)), 'retained PR review evidence changed')
+    result = json.loads(read(root, directory / 'result.json'))
+    if 'base_integration' in result:
+        return result['base_integration'] is True
+    # Earlier approved proposals named the controller flow in the task text.
+    return 'base-integration flow' in read(root, directory / 'revision.md').decode().lower()
+
+
 def integration_recover(root, plan):
     parent, state = delivery_state(root, plan)
     if not state.get('rounds'):
         return ''
     round = state['rounds'][-1]
-    if round['status'] != 'planning' or not round.get('internal'):
+    if round['status'] != 'planning':
         return ''
     record = round.get('base_integration')
     if record:
@@ -2700,10 +2715,11 @@ def integration_recover(root, plan):
         require(record['feature'] == state['accepted']['head'], 'base integration source changed')
         return 'refresh' if delivery_base(root, parent) != record['base'] else 'ready'
     compatibility = state.get('compatibility')
-    if round.get('base_refreshed') and round['base_refreshed'] == (compatibility or {}).get('inputs'):
+    if (round.get('base_refreshed') and round['base_refreshed'] == (compatibility or {}).get('inputs') and
+            round['base_refreshed'] == compatibility_inputs(root, parent, state, delivery_base(root, parent))):
         return ''
     # Earlier entries may belong to carried, already integrated corrections.
-    entries = [e for e in round['feedback'][-1:] if e.get('path') and
+    entries = [e for e in round['feedback'][-1:] if round.get('internal') and e.get('path') and
                e['body'].startswith('# Julien base-failure review\n')]
     if compatibility:
         matched = [e for e in entries if e.get('compatibility') == compatibility['inputs']]
@@ -2711,6 +2727,10 @@ def integration_recover(root, plan):
         require(not entries or matched or retained, 'retained compatibility report identity contradicts current inputs')
         entries = matched or retained
     if not entries:
+        if reviewed_integration(root, round):
+            current = compatibility_inputs(root, parent, state, delivery_base(root, parent))
+            if current != round.get('base_refreshed'):
+                return 'check'
         return ''
     require(compatibility and compatibility['status'] in ('conflict', 'failed'),
             'missing structured compatibility failure for retained correction')
@@ -2744,26 +2764,31 @@ def integration_refresh(root, plan, report=None):
     parent, state = delivery_state(root, plan)
     round = state['rounds'][-1]
     old = round.get('base_integration')
-    require(round['status'] == 'planning' and old and old['phase'] == 'planning',
+    require(round['status'] == 'planning' and (old and old['phase'] == 'planning' or not old and reviewed_integration(root, round)),
             'only unactivated base integration can refresh its base')
-    integration_evidence(root, old)
+    assert_feedback_baseline(root, state)
+    if old:
+        integration_evidence(root, old)
     current = state['compatibility']
     require(current['inputs'] == compatibility_inputs(root, parent, state, delivery_base(root, parent)),
             'refreshed compatibility inputs changed')
     if report:
         evidence = {'path': report, 'hash': digest(read(root, report)), 'inputs': current['inputs']}
-        record = dict(old, base=current['inputs']['base'], evidence=evidence)
+        initial = old or dict(feature=current['inputs']['feature'], branch=state['branches'][round['role']],
+                              task=None, group=None, phase='planning', head=None)
+        record = dict(initial, base=current['inputs']['base'], evidence=evidence)
         record.pop('proposal', None)
         integration_evidence(root, record)
         require(current['status'] in ('failed', 'conflict'), 'base refresh requires compatibility failure')
     else:
         require(current['status'] == 'passed', 'base refresh still requires reviewed findings')
         record = None
-    round.setdefault('base_integration_history', []).append(old)
+    if old:
+        round.setdefault('base_integration_history', []).append(old)
     if record:
         round['base_integration'] = record
     else:
-        del round['base_integration']
+        round.pop('base_integration', None)
     round['base_refreshed'] = current['inputs']
     state.pop('blocker', None)
     store_delivery(root, parent, state)
@@ -2773,6 +2798,10 @@ def integration_context(root, plan):
     parent, state = delivery_state(root, plan)
     record = integration_record(state, plan)
     if not record:
+        round = next((r for r in state['rounds'] if r['plan'] == plan.name), {})
+        checked = round.get('base_refreshed')
+        if checked and (state.get('compatibility') or {}).get('status') == 'passed':
+            return f"Compatibility passed for feature {checked['feature']} against base {checked['base']}. No merge repair is pending."
         return ''
     integration_evidence(root, record)
     return (f"Original immutable plan pin: {state['start']}\nBase integration: {canonical(record)}\n"
@@ -3346,15 +3375,22 @@ def prepared_head_published(root, state, head):
     return bool(remote and remote[0] == head)
 
 
+def correction_compatibility(state, plan):
+    return any(r['plan'] == plan.name and r['status'] == 'planning' for r in state['rounds'])
+
+
 def compatibility_begin(root, plan, maximum):
     parent, state = delivery_open(root, plan)
     if (state.get('pending') or {}).get('operation') == 'correction-compact':
         compact_correction(root, plan, state['preparation']['role'])
         parent, state = delivery_state(root, plan)
-    assert_accepted(root, state)
+    if correction_compatibility(state, plan):
+        assert_feedback_baseline(root, state)
+    else:
+        assert_accepted(root, state)
     base = delivery_base(root, plan)
     prep = state.get('preparation') or {}
-    if prepared_head_published(root, state, prep.get('head')):
+    if not correction_compatibility(state, plan) and prepared_head_published(root, state, prep.get('head')):
         return 'passed'  # Recover an existing remote head; this does not authorize a new push.
     inputs = compatibility_inputs(root, parent, state, base)
     previous = state.get('compatibility')
@@ -3448,7 +3484,10 @@ def compatibility_selection(root, plan):
     require(record['status'] == 'selection', 'compatibility selection is not pending')
     require(record['inputs'] == compatibility_inputs(root, parent, state, record['inputs']['base']),
             'compatibility inputs changed; select checks again')
-    assert_accepted(root, state)
+    if correction_compatibility(state, plan):
+        assert_feedback_baseline(root, state)
+    else:
+        assert_accepted(root, state)
     directory = worktree_path(root, record['path'], parent)
     require(git(directory, 'rev-parse', 'HEAD') == record['head'] and not git(directory, 'status', '--porcelain'),
             'compatibility planning changed merged snapshot')

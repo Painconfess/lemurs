@@ -12,7 +12,7 @@ import time
 reply, *command = sys.argv[1:]
 prompt = os.environ.get('TERMINAL_PROMPT', 'Continue autonomously with review, implementation, and publishing corrections? [y/N]').encode()
 if '--review' in command and 'TERMINAL_PROMPT' not in os.environ:
-    prompt = b'PR review proposal saved. Run `lemurs pr feature --fix` now? [y/N]'
+    prompt = 'PR review proposal saved. Start Julien’s validation with `lemurs pr feature --fix` now? [y/N]'.encode()
 pid, fd = pty.fork()
 if pid == 0:
     os.execvpe(command[0], command, os.environ)
