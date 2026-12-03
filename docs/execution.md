@@ -215,8 +215,23 @@ with the existing source-integrity audit. Bulk edits must still use explicit pat
 or Git-selected source files: relocation protects against accidental repository
 traversal, not explicit writes elsewhere on the filesystem.
 
-Verification worktrees can prepare ignored dependencies and local artifacts with
-`lemurs config set worktree-setup .lemurs/worktree-setup.sh`. This project-only
+## Prepare a fresh worktree
+
+After `lemurs init`, create a Bash script in the original checkout if your verification command needs files that Git leaves out. For example, a Node project with a committed `package-lock.json` and ignored `node_modules/` could put the following in `.lemurs/worktree-setup.sh`:
+
+```bash
+set -e
+npm ci
+```
+
+Use the setup command appropriate for your project. Register the script before starting Mort, then check the saved value:
+
+```bash
+lemurs config set worktree-setup .lemurs/worktree-setup.sh
+lemurs config get worktree-setup
+```
+
+This project-only
 setting defaults to `none` and also accepts `worktree_setup`. Supply a readable,
 repository-relative Bash script; absolute paths, traversal, and symlinks (including
 parent directories) are rejected. Lemurs resolves the script in the original

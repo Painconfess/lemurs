@@ -40,6 +40,14 @@ done
 lemurs config
 ```
 
+**Optional worktree setup.** Mort verifies changes in fresh Git worktrees. If your checks need ignored dependencies or a local test fixture, [create a setup script](docs/execution.md#prepare-a-fresh-worktree) after `lemurs init` and register it before your first run:
+
+```bash
+lemurs config set worktree-setup .lemurs/worktree-setup.sh
+```
+
+Skip this step if your checks already run in a fresh checkout.
+
 Start a meeting. Replace `main` with the remote branch you want the change to build on.
 
 ```bash
@@ -59,7 +67,7 @@ lemurs pr document-test-command
 
 Paste this into your coding agent from the project you want to use:
 
-> Help me set up Lemurs using https://github.com/painconfess/lemurs#install. Check prerequisites, GitHub access, the remote base branch, and available providers. Initialize this project and fill any unconfigured roles with my working provider. Show me what changed, the effective configuration, and the command to start my first Maurice meeting. I’ll lead the meeting and decide when to run Mort.
+> Help me set up Lemurs using https://github.com/painconfess/lemurs#install. Check prerequisites, GitHub access, the remote base branch, and available providers. Initialize this project and fill any unconfigured roles with my working provider. Check whether verification needs ignored dependencies or fixtures in a fresh worktree. If so, help me configure the worktree setup script before my first Mort run. Show me what changed, the effective configuration, and the command to start my first Maurice meeting. I’ll lead the meeting and decide when to run Mort.
 
 ## Guides
 
