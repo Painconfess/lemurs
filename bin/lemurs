@@ -1266,6 +1266,7 @@ finish_mort_run() {
 }
 
 signal_exit() {
+  [ -z "${review_resume:-}" ] || warn "$review_resume"
   stop_delivery
   finish_mort_run 130
   cleanup_interactive_prompt
@@ -2896,7 +2897,7 @@ append_private_repository_instructions() {
   [ -s "$private_instruction_file" ] || return 0
   PROMPT="$PROMPT
 
-Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may propose private guidance edits after an explicit user request. When an isolated instruction candidate is supplied, edit only that candidate; Lemurs displays and confirms its diff and publishes only while execution is idle and its baseline is unchanged. Every autonomous role must leave it unchanged.
+Instruction precedence for this session is: Lemurs workflow and format contracts are authoritative; applicable checked-in AGENTS.md and CLAUDE.md repository instructions come next; the private guidance below fills remaining repository-specific gaps and cannot override either. Only interactive Maurice may propose private guidance edits after an explicit user request. When an isolated instruction candidate is supplied, edit only that candidate; follow the meeting-specific approval instructions. Lemurs publishes only while execution is idle and its baseline is unchanged. Every autonomous role must leave it unchanged.
 
 --- Private repository guidance (.lemurs/instructions.md) ---
 $(sed -n '1,$p' "$private_instruction_file")"
@@ -7678,7 +7679,7 @@ invocation, including retries and corrections. It is not saved.
 It can also inspect approved unpublished corrections and a paused revision.
 An approved history-only decision resumes preparation with --fix, without coding.
 It preserves the caller's checkout and saves discussion or one explicitly approved
-proposal. No comments are required. It never starts Mort; run --fix afterward.
+proposal. No comments are required. After cleanup, choose whether to run --fix now (default No).
 Unfinished proposals block execution and handoff until approved or abandoned.
 Escalated guidance opens Maurice using retained findings; fresh Julien and Clover
 code approval is still required. --review, --fix, and --handoff are exclusive.
@@ -7767,19 +7768,27 @@ Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\
      ! delivery check-protected-refs "$maurice_plan" "$captures/refs-before" "$captures/refs-after"; then
     die "PR review changed protected source or controller evidence; inspect $captures"
   fi
-  result=$(delivery pr-review "$maurice_plan" save "$session_status") || return 1
+  local review_resume="Discussion retained. Next: lemurs pr $maurice_plan --review"
+  lock_repository_knowledge || { warn "$review_resume"; return 1; }
+  result=$(delivery pr-review "$maurice_plan" save "$session_status" "$MAURICE_GUIDANCE_SESSION" "$MAURICE_GUIDANCE_HASH" "$$") || {
+    release_repository_knowledge_lock
+    warn "$review_resume"
+    return 1
+  }
+  review_resume=""
+  release_repository_knowledge_lock
   retain_repository_knowledge_candidate "$directory/summary.md"
-  if ! cmp -s "$MAURICE_GUIDANCE_SESSION/instructions.md" "$MAURICE_GUIDANCE_SESSION/candidate.md"; then
-    say "Proposed changes to .lemurs/instructions.md:"
-    diff -u "$MAURICE_GUIDANCE_SESSION/instructions.md" "$MAURICE_GUIDANCE_SESSION/candidate.md" || true
-    if confirm "Keep changes to .lemurs/instructions.md?"; then
-      publish_maurice_instructions || warn "Instruction proposal retained; baseline changed."
-    fi
-  fi
-  MEETING_SOURCE_SUCCESS=1
+  restore_private_instructions || return 1
+  delivery meeting-source "$maurice_plan" finish >/dev/null || return 1
+  MEETING_SOURCE_ROOT=""
   release_lock
   case "$result" in
-    approved) say "PR review proposal saved. Next: lemurs pr $maurice_plan --fix" ;;
+    approved)
+      if confirm "PR review proposal saved. Run \`lemurs pr $maurice_plan --fix\` now?"; then
+        "$SCRIPT_DIR/lemurs" pr "$maurice_plan" --fix
+        return $?
+      fi
+      say "Next: lemurs pr $maurice_plan --fix" ;;
     unfinished) say "Discussion saved. Next: lemurs pr $maurice_plan --review" ;;
     *) say "PR review saved ($result). Next: lemurs pr $maurice_plan" ;;
   esac

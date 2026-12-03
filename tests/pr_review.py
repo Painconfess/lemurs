@@ -120,6 +120,54 @@ Implement feature.
             edits(candidate)
         return directory
 
+    # Approval is earned only after the reviewed candidate has been published and checked.
+    owner = str(os.getpid())
+    for defect in ('changed', 'publisher', 'interrupt', 'none'):
+        reset()
+        directory = meeting()
+        d.atomic(root, '.lemurs/.knowledge.lock/pid', owner.encode())
+        session = Path(d.guidance_session(root, plan, owner))
+        session_hash = d.digest((session / 'session.json').read_bytes())
+        approved = b'Approved wording.\n'
+        candidate = session / 'candidate.md'
+        candidate.write_bytes(approved)
+        result = directory / 'candidate/result.json'
+        result.write_text(json.dumps({**json.loads(result.read_text()), 'instructions_sha256': d.digest(approved)}))
+        def finalize():
+            return d.pr_review(root, plan, 'save', '0', str(session), session_hash, owner)
+        if defect == 'changed':
+            candidate.write_bytes(b'Other wording')
+            rejected(finalize, 'candidate changed')
+        elif defect == 'publisher':
+            d.atomic(root, '.lemurs/.knowledge.lock/pid', b'other')
+            rejected(finalize, 'publication lock')
+        elif defect == 'interrupt':
+            publish = d.instruction_proposal_publish
+            def interrupted(*args):
+                publish(*args)
+                raise KeyboardInterrupt
+            d.instruction_proposal_publish = interrupted
+            try:
+                finalize()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                d.instruction_proposal_publish = publish
+            assert (root / '.lemurs/instructions.md').read_bytes() == approved
+        else:
+            assert finalize() == 'approved'
+            assert (root / '.lemurs/instructions.md').read_bytes() == approved
+            comments.append(comment(12))
+            d.pr_review(root, plan, 'guard')
+            d.atomic(root, '.lemurs/instructions.md', b'Independent change')
+            rejected(lambda: d.pr_review(root, plan, 'guard'), 'stale')
+        if defect != 'none':
+            rejected(lambda: d.pr_review(root, plan, 'consume'), 'unfinished')
+            assert (directory / 'summary.md').exists()
+        reopened = Path(d.pr_review(root, plan, 'begin'))
+        assert (reopened / 'previous-summary.md').read_bytes() == (directory / 'summary.md').read_bytes()
+    reset()
+
     # The caller's branch and dirty source cannot substitute for the recorded PR.
     d.git(root, 'switch', '-qc', 'other')
     (root / 'feature.txt').write_text('unrelated caller edits')

@@ -4068,7 +4068,10 @@ def pr_review_check(root, parent, review):
     require(json.loads(read(root, directory / 'inputs.json')) == before and
             digest(read(root, directory / 'baseline.md')) == before['contract'],
             'retained PR review inputs changed; preserve evidence for investigation')
-    require(all(now[k] == before[k] for k in before if k != 'feedback'),
+    guidance = dict(before['guidance'])
+    if 'approved_instructions' in review:
+        guidance[str(root / '.lemurs/instructions.md')] = review['approved_instructions']
+    require(now['guidance'] == guidance and all(now[k] == before[k] for k in before if k not in ('guidance', 'feedback')),
             'PR review approval is stale (head, contract, or guidance); reopen with --review')
     comments = {e['id']: e['hash'] for e in now['feedback']}
     require(all(comments.get(e['id']) == e['hash'] for e in before['feedback']),
@@ -4113,7 +4116,7 @@ def resolve_history_revision(root, parent, state):
     store_delivery(root, parent, state)
 
 
-def pr_review(root, plan, operation, provider_status='0'):
+def pr_review(root, plan, operation, provider_status='0', session=None, session_hash=None, owner=None):
     parent, state = delivery_state(root, plan)
     if operation in ('guard', 'consume'):
         resolve_history_revision(root, parent, state)
@@ -4174,6 +4177,9 @@ def pr_review(root, plan, operation, provider_status='0'):
     directory = Path(review['directory'])
     candidate = directory / 'candidate'
     if operation == 'save':
+        require(review['status'] == 'unfinished', 'reopen with --review before saving another proposal')
+        if session:
+            review['instruction_candidate'] = str(Path(session) / 'candidate.md')
         files = dict(review.get('files', {}))
         for name in ('revision.md', 'contract.md', 'classification.json', 'summary.md', 'result.json'):
             path = candidate / name
@@ -4235,6 +4241,16 @@ def pr_review(root, plan, operation, provider_status='0'):
             require(result.get('combine') is True, 'history recovery needs explicit acceptance of combined history')
         elif review['inputs']['recovery'] and outcome in ('approved', 'none'):
             raise Invalid('unpublished corrections require history recovery; unresolved implementation must use the existing correction or revision commands')
+        if session and outcome in ('approved', 'none', 'history'):
+            private = str(root / '.lemurs/instructions.md')
+            original = review['inputs']['guidance'][private]
+            approved = result.get('instructions_sha256', original)
+            require(digest(read(root, Path(session) / 'candidate.md', limit=None)) == approved,
+                    'instruction candidate changed after approval')
+            if approved != original:
+                instruction_proposal_publish(root, session, session_hash, owner, approved)
+                review['approved_instructions'] = approved
+            pr_review_check(root, parent, review)
         if not review['inputs']['recovery'] and (outcome == 'abandon' or (outcome == 'none' and not review['inputs']['feedback'])):
             for round in state['rounds']:
                 if round['status'] == 'planning':
@@ -4990,7 +5006,7 @@ def guidance_session_audit(root, directory, expected):
         raise Invalid('unauthorized private instructions change restored; planning draft retained')
 
 
-def instruction_proposal_publish(root, directory, expected, owner):
+def instruction_proposal_publish(root, directory, expected, owner, approved=None):
     require(read(root, '.lemurs/.knowledge.lock/pid', limit=None).decode().strip() == owner,
             'instruction proposal requires publication lock')
     execution = safe(root, '.lemurs/.lock/pid')
@@ -5007,6 +5023,7 @@ def instruction_proposal_publish(root, directory, expected, owner):
     directory = safe(root, directory)
     guidance_session_audit(root, directory, expected)
     before, after = read(root, directory / 'instructions.md', limit=None), read(root, directory / 'candidate.md', limit=None)
+    require(approved is None or digest(after) == approved, 'instruction candidate changed after approval')
     require(read(root, '.lemurs/instructions.md', limit=None) == before, 'instructions baseline changed; reopen Maurice to review retained proposal')
     if before == after:
         return
