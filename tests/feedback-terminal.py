@@ -11,6 +11,8 @@ import time
 
 reply, *command = sys.argv[1:]
 prompt = os.environ.get('TERMINAL_PROMPT', 'Continue autonomously with review, implementation, and publishing corrections? [y/N]').encode()
+if '--review' in command and 'TERMINAL_PROMPT' not in os.environ:
+    prompt = b'PR review proposal saved. Run `lemurs pr feature --fix` now? [y/N]'
 pid, fd = pty.fork()
 if pid == 0:
     os.execvpe(command[0], command, os.environ)
@@ -48,6 +50,8 @@ while True:
         if os.environ.get('TERMINAL_CHECK_MAURICE_RELEASE'):
             assert not Path('.lemurs/.lock').exists()
             assert not any(Path('.lemurs/.locks/plans').iterdir())
+            if '--review' in command:
+                assert not Path('.lemurs/plans/feature/meeting-source.json').exists()
         if os.environ.get('TERMINAL_QUEUED_ARROWS'):
             assert queued, 'no review checkpoint for queued arrows'
             if reply == 'yes':

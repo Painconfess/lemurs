@@ -511,9 +511,13 @@ if os.environ.get('MOCK_PR_REVIEW_KNOWLEDGE'):
     assert match, sys.argv[2]
     pathlib.Path(match[1]).write_text('Verified: feature.txt records feature behavior.\n')
 if os.environ.get('MOCK_PR_REVIEW_INSTRUCTIONS'):
+    import hashlib
+    assert 'Show the exact proposed instruction wording alongside the corrections' in sys.argv[2]
     match = re.search(r'^Private instruction candidate \(explicit requests only\): (.+)$', sys.argv[2], re.M)
-    assert match
-    pathlib.Path(match[1]).write_text('Explicitly requested private convention.\n')
+    wording = os.environ['MOCK_PR_REVIEW_INSTRUCTIONS'].encode() + b'\n'
+    pathlib.Path(match[1]).write_bytes(wording)
+    result['instructions_sha256'] = hashlib.sha256(wording).hexdigest()
+    (candidate / 'result.json').write_text(json.dumps(result))
 defect = os.environ.get('MOCK_PR_REVIEW_DEFECT')
 if defect == 'source':
     pathlib.Path('feature.txt').write_text('unauthorized')
@@ -9204,7 +9208,7 @@ PYRECORD
           planning_pid=$!
           wait_for_file "$planning_ready" || return 1
         else
-          HOME="$TEST_HOME" MOCK_WAIT_ROLE=pr-review MOCK_READY_FILE="$review_ready" MOCK_RELEASE_FILE="$review_release" \
+          HOME="$TEST_HOME" MOCK_PR_REVIEW_INSTRUCTIONS="Deferred wording $order" MOCK_WAIT_ROLE=pr-review MOCK_READY_FILE="$review_ready" MOCK_RELEASE_FILE="$review_release" \
             feedback_terminal no "$LEMURS" pr feature --review >"$TEST_HOME/review-output" 2>&1 &
           review_pid=$!
           wait_for_file "$review_ready" || return 1
@@ -9233,6 +9237,7 @@ assert not pathlib.Path('.lemurs/.lock').exists()
 assert not list(pathlib.Path('.lemurs/.locks/plans').iterdir())
 PYOVERLAP
     done
+    assert_equals "$(cat .lemurs/instructions.md)" "Deferred wording after" || return 1
     : >"$MOCK_LOG"
     output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
@@ -9240,8 +9245,8 @@ PYOVERLAP
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
     git merge-base --is-ancestor "$before" HEAD || return 1
     # Assess the corrected head, then approve a contract revision through the same pipeline.
-    output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_SCOPE=1 feedback_terminal no "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=clarified "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_SCOPE=1 MOCK_PR_REVIEW_INSTRUCTIONS='Immediate wording' TERMINAL_CHECK_MAURICE_RELEASE=1 MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=clarified feedback_terminal yes "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
+    assert_equals "$(cat .lemurs/instructions.md)" 'Immediate wording' || return 1
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
     output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_DEFECT=linked-approval feedback_terminal no "$LEMURS" pr feature --review 2>&1) && { fail "accepted linked correction approval tampering: $output"; return 1; }
     assert_output_contains "$output" 'accepted review evidence changed' || return 1
@@ -9275,7 +9280,7 @@ assert s['pr_review']['inputs']['source']['head'] == s['prs']['colleague']['head
 PYCOLLEAGUE
       output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=colleague "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
       assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
-      output=$(HOME="$TEST_HOME" TERMINAL_PROMPT='Keep changes to .lemurs/instructions.md? [y/N]' MOCK_PR_REVIEW_INSTRUCTIONS=1 MOCK_PR_REVIEW_OUTCOME=none feedback_terminal yes "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
+      output=$(HOME="$TEST_HOME" MOCK_PR_REVIEW_INSTRUCTIONS='Explicitly requested private convention.' MOCK_PR_REVIEW_OUTCOME=none feedback_terminal yes "$LEMURS" pr feature --review 2>&1) || { fail "$output"; return 1; }
       assert_contains .lemurs/instructions.md 'Explicitly requested private convention.' || return 1
     fi
     assert_contains .lemurs/knowledge.md 'Verified: feature.txt records feature behavior.' || return 1
