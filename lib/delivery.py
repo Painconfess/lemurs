@@ -1,5 +1,6 @@
 """Durable schema-5 review and delivery operations; provider execution stays in Bash."""
 from datetime import datetime, timezone
+import difflib
 import fcntl
 import hashlib
 import json
@@ -177,6 +178,110 @@ def load(root, path):
 
 def save(root, path, value):
     atomic(root, path, (canonical(value) + "\n").encode())
+
+
+def execution_evidence(root, plan):
+    paths = []
+    for pattern in ('reviews/*.md', 'runs/*.md', 'history/revisions/*/record.md',
+                    'history/activation.md', 'history/completion.md', 'plan.md'):
+        for path in sorted(plan.glob(pattern)):
+            safe(root, path)
+            if path.parent.name == 'reviews':
+                with path.open() as report:
+                    if not report.readline().startswith(('# Julien ', '# Clover ')):
+                        continue
+            paths.append(path.relative_to(plan).as_posix())
+    return paths
+
+
+def analysis_lines(result, paths):
+    def line(value):
+        return isinstance(value, str) and value.strip() and all(c.isprintable() for c in value)
+    require(isinstance(result, dict) and line(result.get('summary')), 'missing analysis summary')
+    lines = [result['summary']]
+    for field in ('findings', 'proposals'):
+        require(isinstance(result.get(field), list), 'missing ' + field)
+        for item in result[field]:
+            keys = ('finding', 'resolution', 'uncertainty') if field == 'findings' else ('wording', 'gap')
+            require(isinstance(item, dict) and all(line(item.get(k)) for k in keys),
+                    'incomplete analysis ' + field)
+            evidence = item.get('evidence')
+            require(isinstance(evidence, list) and evidence and all(p in paths for p in evidence),
+                    'analysis must cite retained execution evidence')
+            for k in keys:
+                lines.append(k.capitalize() + ': ' + item[k])
+            lines.append('Evidence: ' + ', '.join(evidence))
+    return lines
+
+
+def analysis_publication(root, staged, report, candidate, baseline):
+    value = json.loads(read(root, staged, limit=None))
+    journal_path = root / '.lemurs/.knowledge-publications'
+    journal = read(root, journal_path, limit=None)
+    offset = value['journal_offset']
+    source = str(report.relative_to(root))
+    proposed = value['candidate'].encode()
+    after = run(root, 'git', 'hash-object', '--stdin', input=proposed).decode().strip()
+    record = f"{value['baseline']}\t{after}\t{source}\n".encode()
+    published = record in journal[offset:].splitlines(keepends=True)
+    for pending in journal_path.parent.glob('.knowledge-publication-pending.*'):
+        if read(root, pending) != record:
+            continue
+        current = git(root, 'hash-object', '--', '.lemurs/knowledge.md')
+        require(published or current in (value['baseline'], after), 'interrupted knowledge publication conflicts with current facts')
+        if current == after and not published:
+            atomic(root, journal_path, journal + record)
+            published = True
+        safe(root, pending).unlink()
+    if published:
+        print('published')
+    elif after == value['baseline']:
+        print('unchanged')
+    elif baseline != value['baseline']:
+        print('discarded after concurrent knowledge change')
+    else:
+        atomic(root, candidate, value['candidate'].encode())
+        print('publish')
+
+
+def completion_analysis(root, plan, operation, *args):
+    history = plan / 'history'
+    staged = history / 'completion-analysis.json'
+    report = history / 'completion-analysis.md'
+    if operation == 'evidence':
+        print('Execution evidence under ' + str(plan) + ':')
+        print('\n'.join(execution_evidence(root, plan)))
+        if (plan / 'history/completion.md').exists():
+            print('Inspect checkpoint files with git show TREE:path, using tree ' + completion_source(root, plan)['tree'])
+        return
+    if operation in ('stage', 'publication'):
+        candidate = safe(root, args[1] if operation == 'stage' else args[0])
+        require(candidate.parent == root / '.lemurs' and candidate.name.startswith('.knowledge-candidate.')
+                and candidate.is_file(), 'invalid analysis knowledge candidate')
+    if operation == 'stage':
+        baseline, _, offset = args
+        result = json.load(sys.stdin)
+        lines = analysis_lines(result, execution_evidence(root, plan))
+        previous = Path(baseline).read_bytes()
+        proposed = read(root, candidate, limit=None).decode()
+        changes = [line for line in difflib.unified_diff(previous.decode().splitlines(), proposed.splitlines(), n=0)
+                   if line.startswith(('+', '-'))][2:]
+        baseline = run(root, 'git', 'hash-object', '--stdin', input=previous).decode().strip()
+        save(root, staged, dict(format=FORMAT, lines=lines, proposals=bool(result['proposals']),
+                                baseline=baseline, candidate=proposed, changes=changes, journal_offset=int(offset)))
+    elif operation == 'publication':
+        analysis_publication(root, staged, report, candidate, args[1])
+    elif operation == 'finish':
+        value = json.loads(read(root, staged, limit=None))
+        decision = 'Yes' if value['proposals'] else 'No'
+        lines = value['lines']
+        if args[0].startswith('published'):
+            lines.extend('Knowledge change: ' + change for change in value['changes'])
+        lines.append('Knowledge: ' + args[0] + '. Human decision needed: ' + decision)
+        atomic(root, report, ('\n'.join(lines) + '\n').encode(), immutable=True)
+        safe(root, staged).unlink()
+    else:
+        raise Invalid('unknown analysis operation')
 
 
 def retrospective_audit(name):
@@ -5246,6 +5351,8 @@ def main():
     plan = safe(root, f".lemurs/plans/{name}")
     if command == 'mort-stop':
         mort_stop(root, plan, *args)
+    elif command == 'completion-analysis':
+        completion_analysis(root, plan, *args)
     elif command == 'design-prepare':
         safe(root, plan / 'design/candidate').mkdir(parents=True, exist_ok=True)
     elif command == 'design-fingerprint':
