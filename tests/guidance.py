@@ -2,6 +2,7 @@
 import copy
 import contextlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -189,14 +190,29 @@ Keep the feature readable.
     d.guidance_accept(root, plan, review(), '')
     assert d.feedback_meeting(root, old_child, 'status') == 'ready'
     assert 'preserve compatibility' in d.feedback_meeting_context(root, old_child)
+    def approve_no_changes():
+        directory = Path(d.pr_review(root, plan, 'begin'))
+        entries = json.loads((directory / 'inputs.json').read_text())['feedback']
+        candidate = directory / 'candidate'
+        d.save(root, candidate / 'classification.json', {'actionable': [], 'ignored': [e['id'] for e in entries], 'lessons': []})
+        d.save(root, candidate / 'result.json', {'outcome': 'none', 'approval': 'Reviewed all findings'})
+        (candidate / 'summary.md').write_text('Reviewed all findings')
+        assert d.pr_review(root, plan, 'save') == 'approved'
+        return entries
+
+    assert approve_no_changes() == [entry]
     instructions.write_text('Requires reviewed corrections.\n')
     assert d.guidance_begin(root, plan) == 'review:feature'
     review(outcomes=('approve', 'replan'))
     child = root / '.lemurs/plans' / d.guidance_findings(root, plan)
     assert d.guidance_findings(root, plan) == child.name
-    d.feedback_materialize(root, plan)
+    assert not child.exists()
+    rejected(lambda: d.pr_review(root, plan, 'consume'), 'approval is stale')
+    entries = approve_no_changes()
+    assert entry in entries and any(e['id'].startswith('guidance:') and 'preserve compatibility' in e['body'] for e in entries)
+    child = root / '.lemurs/plans' / d.pr_review(root, plan, 'consume')
     _, state = d.delivery_state(root, plan)
-    assert len(state['rounds']) == 2 and state['rounds'][0]['status'] == 'superseded'
+    assert len(state['rounds']) == 3 and state['rounds'][0]['status'] == 'superseded'
     assert (candidate / 'revision.md').read_bytes() == saved_candidate
     assert 'preserve compatibility' in (child / 'feedback.json').read_text()
     assert 'comment:1' in (child / 'feedback.json').read_text()
