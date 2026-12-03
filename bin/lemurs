@@ -212,6 +212,7 @@ Commands:
   mort         Execute remaining tasks in an active plan.
   pr           Show status, review implementation, correct feedback, or hand off a PR.
   follow       Follow autonomous Mort runs and their reviews.
+  messages     Guide a plan and exchange messages between connected projects.
   cleanup-worktrees  Preview or remove worktrees for verified merged plans.
   list-plans   List plans and optionally filter them by status.
   delete-plan  Permanently delete a plan, safe worktrees, and retained data.

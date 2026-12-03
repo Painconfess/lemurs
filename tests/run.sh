@@ -2043,7 +2043,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "list-plans   List plans and optionally filter them by status." || return 1
   assert_output_not_contains "$root_help" "restart-plan" || return 1
   assert_output_not_contains "$root_help" "validate-plan" || return 1
-  assert_output_not_contains "$root_help" "messages" || return 1
+  assert_output_contains "$root_help" "messages     Guide a plan and exchange messages between connected projects." || return 1
   assert_output_contains "$("$LEMURS" stop --help)" "Usage: lemurs stop PLAN" || return 1
   assert_output_contains "$("$LEMURS" messages --help)" "lemurs messages send PEER PLAN ROLE" || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan, safe worktrees, and retained data." || return 1
