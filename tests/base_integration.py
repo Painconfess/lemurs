@@ -83,6 +83,28 @@ with tempfile.TemporaryDirectory() as temporary:
     d.feedback_materialize(root, parent)
     # Reproduce saved pre-upgrade shape: completed parent, blocked planning and retained proposal.
     state = d.delivery_state(root, parent)[1]
+    # Approved PR corrections can reach planning before any compatibility failure is attached.
+    saved = d.load(root, parent / 'delivery.json')
+    pending = state['rounds'][-1]
+    pending.pop('base_integration')
+    pending['feedback'] = []
+    directory = parent / 'history/pr-review'
+    directory.mkdir(parents=True)
+    (directory / 'result.json').write_text('{}')
+    (directory / 'revision.md').write_text('Reconcile through the controller’s base-integration flow.')
+    pending['pr_review'] = {'action': 'proposed', 'directory': str(directory)}
+    pending['pr_review']['files'] = {str(p): d.digest(p.read_bytes()) for p in directory.iterdir()}
+    state['compatibility'] = dict(saved['compatibility'], status='passed',
+                                  inputs=dict(saved['compatibility']['inputs'], base=pin))
+    d.store_delivery(root, parent, state)
+    assert d.integration_recover(root, child) == 'check'
+    assert d.compatibility_begin(root, child, '3') == 'conflict'
+    d.integration_refresh(root, child, str(failure))
+    assert d.integration_recover(root, child) == 'ready'
+    assert d.integration_recover(root, child) == 'ready'
+    assert len(d.delivery_state(root, child)[1]['rounds']) == 1
+    state = saved
+    d.store_delivery(root, parent, state)
     del state['rounds'][-1]['base_integration']
     legacy = state['rounds'][-1]['feedback'][0]
     legacy.pop('compatibility')
