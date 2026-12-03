@@ -28,7 +28,9 @@ lemurs init
 
 Lemurs keeps plans and reports in a private project directory, `.lemurs/`. If initialization adds its ignore rule to `.gitignore`, review and commit that change so execution can start from a clean checkout.
 
-For a new project, configure the four roles and check the result. Change the first line to `provider=claude` for Claude Code.
+You can [save provider defaults once for future projects](docs/configuration.md#set-defaults-once-for-new-projects). Model names are optional.
+
+For a new project without saved defaults, configure the four roles and check the result. Change the first line to `provider=claude` for Claude Code.
 
 ```bash
 provider=codex

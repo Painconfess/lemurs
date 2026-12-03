@@ -20,6 +20,19 @@ git pull --ff-only
 lemurs --version
 ```
 
+## Set defaults once for new projects
+
+The installer copies the CLI and its resources. It leaves your global configuration alone. A simple starting setup uses whichever provider you already use for all four roles and leaves model selection to that provider. To save that choice for future projects, run this once:
+
+```bash
+provider=codex  # use claude for Claude Code
+for role in maurice mort julien clover; do
+  lemurs config --global set "$role-agent" "$provider"
+done
+```
+
+In each new repository, run `lemurs init`, then `lemurs config` to see the effective settings. Init copies available global values and preserves existing project choices. With no saved model override, all four model settings resolve to `default`. To pin a model for one role, set that role’s model key to a model available in its provider CLI. To restore provider selection in a configured project, for example, run `lemurs config set mort-model default`.
+
 ## Start a repository
 
 ```bash
