@@ -1,0 +1,91 @@
+# Deliver and review a pull request
+
+Run `lemurs pr PLAN` to inspect delivery status. Once the draft is available, review its changes before handing it to colleagues.
+
+Initial delivery requires a GitHub repository where the configured Git/`gh` identity can push branches to the target repository. Additional review sessions increase execution time and provider cost. Logical commits improve review structure; they do not make an oversized feature small.
+
+Plans pin a GitHub repository, target branch, and starting commit:
+
+```bash
+lemurs config set default-base develop
+lemurs config --global set default-base main
+lemurs maurice --new feature --base develop
+lemurs pr feature
+```
+
+Use `--latest` instead of a plan name for the most recently updated supported plan, including drafts, active plans, and completed plans with or without a PR. Timestamp ties use descending plan-name order. A linked correction selects its owning delivery; action prerequisites still apply to that delivery.
+
+```bash
+lemurs pr --latest
+lemurs pr --latest --fix --fast
+lemurs pr --latest --review
+lemurs pr --latest --handoff --fast
+```
+
+Use `--fast` with `--fix` or `--handoff` (for example, `lemurs pr PLAN --fix --fast`) to request fast mode for every agent session in that invocation, including retries and nested corrections. The flag is not saved; omitting it preserves provider defaults. Plain status and `--review` reject it.
+
+Base precedence is explicit `--base`, project `default-base`, global `default-base`, then `master`. Missing branches fail before planning. Status is read-only and works while execution is active.
+
+## Prepare a draft pull request
+
+`lemurs mort PLAN` creates a dedicated execution branch from the pinned start, requires both reviewers, and automatically prepares an author draft. Each nonempty logical group is committed before its planned focused checks run, so HEAD, index, and working tree describe the same snapshot. Commit hooks and checks may not change that snapshot; Clover reviews the history, and publication requires exact final-tree equality. Task history and failed preparations remain available locally. Published history is never amended or force-pushed. Correction drafts use the next unused group ID; deliberately reusing an ID folds corrections into that indivisible group. Distinct contributing titles and all verification commands are preserved. For history-only disagreements, `lemurs pr PLAN --review` can inspect approved unpublished corrections and a pending revision, record acceptance of combined history and accurate correction/handoff outlines, and resume preparation with `--fix`. Julien confirms that no implementation findings remain; Clover still verifies the history. Unexecuted draft tasks remain pending, and ordinary revision abandonment still restores its baseline. Rerunning Mort resumes preparation or reconciles an interrupted push/PR creation. Delivery requires a clean starting tree. Every logical group runs its checks, including groups with no changes or changes that cancel out. Empty groups retain verification evidence but create no commit and add no commit to the prepared history. If preparation creates no commits, delivery finishes with “No changes to publish.” and creates no branch push or PR; reruns retain that outcome. Empty feedback corrections complete and record processed feedback without changing the existing PR head.
+
+`lemurs mort PLAN`, `pr PLAN --fix`, and `pr PLAN --handoff` automatically select a started delivery's recorded local branch, including `--latest` and resumed corrections. The selected branch stays checked out, even if later validation fails. Switching requires a clean index and working tree, including nonignored untracked files; ignored-file collisions also block checkout. Lemurs never stashes, forces checkout, or fetches a missing branch. Same-branch retained-work recovery and all source, approval, commit, and remote PR checks still apply. Plain `pr PLAN` status remains read-only.
+
+PR descriptions contain a one-sentence Goal, a short Solution paragraph, a Validation line naming observed passing checks, and Limitations only when material. Clover supplies this narrative during history review, within 150 words excluding headings and related-PR links. It describes the complete feature under the current approved contract, including after corrections. Lemurs validates and retains the summary for that contract and prepared head, refreshes it on publication, handoff and completed corrections, and preserves related-PR links.
+
+Verification belongs to the plan that contributed it. An approved revision replaces only that plan’s current checks; parent and other correction checks remain, deduplicated within each prepared commit. Preparation diagnostics show ownership and the effective outline. Status remains read-only.
+
+Delivery fetches the recorded target branch’s exact SHA without changing the original plan pin. When that base is outside the feature ancestry, Lemurs verifies an isolated merge before preparing history. Maurice proposes focused compatibility commands and their rationale; Julien approves them before execution, including explicit justification for a no-test decision. These checks have separate retained evidence and do not replace or extend permanent group checks. Corrections and changed base, scope, setup, or guidance require fresh evidence. Publication rechecks the base and requires the prepared candidate to produce the verified merged tree. Compatibility defects go directly through reviewed corrective planning; environment failures stop for intervention, and conflicts outside the approved scope or original pin require a user decision. Failed worktrees, logs, approvals, and unpublished corrections remain available. Resume with the existing `mort`, `pr --fix`, or `pr --handoff` command; plain status never fetches.
+
+Before initial PR publication, `lemurs pr PLAN --repair-verify OWNER:C001` can remove exactly one enclosing Markdown backtick pair from that owner's saved Verify command; commands containing additional backticks are ambiguous and rejected. The terminal previews the old/new command and any unused preparation recovery to close, then requires explicit default-No approval under execution and plan locks. It preserves plan history, failed logs, and other owners' checks; it runs no commands or providers. An interrupted repair resumes with the same command. Run Mort afterward to prepare and verify again. Activated corrections, stale inputs, unrelated recovery, and published delivery are excluded. Write Review Commits Verify fields as raw executable commands without enclosing Markdown formatting.
+
+Correction preparation orders carried rounds chronologically before the current round, keeping each group’s first occurrence. Mort can reorder or combine exactly those selected groups after intermediate check failures or Clover history revisions. Combined groups replay physical commits once in recorded execution order and run all effective checks. Correction regrouping is scoped to those rounds, so later handoff retains the full-delivery outline. Setup and environment blockers stop for repair; code defects return through reviewed corrective planning, carrying unpublished work into the next round. Resume rebuilds stale unpublished preparations while retaining their logs and worktrees. Published history is never rebuilt.
+
+## Respond to review feedback
+
+`lemurs pr PLAN --fix` reads submitted review bodies, inline comments, and ordinary PR comments across all pages. Author review processes the recorded author's feedback; colleague review also processes repository collaborators. Bots and unpublished reviews are excluded. Comment IDs and body hashes make unchanged reruns a no-op while edited feedback starts a new round. Maurice proposes a linked corrective plan, Julien reviews that plan, and Mort implements it with fresh Julien and Clover code approval. Original completed tasks stay immutable. To answer a paused feedback decision, submit clarification on the current PR and rerun `--fix`; a fresh planning round retains the superseded proposal. Changes beyond the current approved scope require an explicitly approved Maurice revision before further correction work. Correction plans reuse Cnnn IDs to associate fixes with original groups, but their titles describe the current fixes: the accurate task title for one task, or a combined summary for multiple tasks. Maurice replaces the provisional heading, Julien rejects misleading titles during planning, and Clover checks each prepared title against its diff. Appended commits use the correction plan’s titles; later handoff retains the parent’s logical grouping. Corrections use new commits on the current PR branch; Lemurs does not reply to comments or resolve threads.
+
+Clear general lessons may update private `.lemurs/instructions.md` or verified facts in `.lemurs/knowledge.md`. Clover validates conventions and readability rules, Julien validates verification guidance, and Mort supplies repository evidence. One-off requests stay on their corrective tasks. Conflicts and consequential scope choices stop for a user decision. Publication retains the source comments and before/after evidence, detects concurrent edits, and runs between sessions. The controller then obtains fresh code approvals against the updated guidance. Checked-in team guidance and installed role instructions are never changed automatically.
+
+Use `lemurs pr PLAN --review` (or `--latest --review`) for an interactive Maurice assessment of the complete current implementation against the latest approved contract. Comments are optional. Before handoff it reviews the author PR; afterward it reviews the colleague PR, including all correction rounds. Maurice opens with findings and evidence, discusses your questions and verdict, and retains the assessment, decisions, unresolved questions, and any proposal. This is separate from a formal retrospective, which still uses completion evidence.
+
+Review uses a detached view of the exact recorded open PR head and preserves your checkout, staging, PR readiness, and published history. Unrelated Maurice meetings may save their plans during review; repository execution and meetings editing the same delivery remain locked out. No-change assessments create no correction round when there are no comments. Agreed nonactionable comments still pass independent Julien classification before being marked processed. Verified durable facts can be published through the isolated knowledge candidate without code changes. Private policy or convention edits require an explicit request and approval of the exact wording alongside the corrections.
+
+Maurice presents the complete correction proposal, including any requested goal, scope, or acceptance revision, and obtains one explicit in-session approval. After meeting cleanup, the CLI offers to run the approved corrections immediately. No, Enter, or EOF leaves them ready for later. Run `lemurs pr PLAN --fix` to consume the approved proposal through independent planning review and the normal implementation, verification, and publication pipeline. Unfinished proposals block correction execution and handoff until approved or explicitly abandoned in `--review`. Changed heads, contracts, governing instructions, or captured comments require renewed review; later additional comments remain pending. Published learning does not renew code approval. The removed `pr --interactive` option is rejected; `--review`, `--fix`, and `--handoff` are mutually exclusive.
+
+Autonomous feedback replanning may edit only `revision.md` and `classification.json`; saved meeting summaries and results remain historical evidence. Later factual corrections belong in the proposal. Preflight rejects protected evidence changes before review. If evidence changes, Lemurs lists the affected paths, including unsealed proposal edits that would block reopening. When retained copies match their recorded hashes, the diagnostic supplies backup, restore, and `lemurs pr PARENT --review` commands. Keep the backup and discuss its corrections in the reopened meeting. Nothing is restored automatically. If any required copy cannot be verified, investigate the retained evidence manually; do not change recorded hashes or restore corrupted copies.
+
+If Mort blocks an activated correction and Julien escalates it, run `lemurs maurice CHILD` to review the retained evidence and approve recovery. An unapproved revision leaves the task blocked. After approval, run `lemurs pr PARENT --fix` to resume the correction on the same PR. Maurice inherits the parent’s pinned target; an explicit conflicting `--base` is rejected. `pr --review` requires recovery of activated corrections before a fresh whole-PR assessment.
+
+Guidance escalation is retained as `awaiting-decision`. Run `lemurs pr PLAN --review` to open Maurice with both reviewers’ findings before any further code review. Maurice records the affected rules and locations, corrective work, exceptions, and unresolved questions. Exceptions apply only to this delivery and instructions revision; shared guidance stays unchanged. A resolved decision is saved without starting execution. Resume with plain `--fix`; `--review` reopens the discussion. Unresolved or failed meetings cannot authorize work. Approved decisions are immutable review evidence, and fresh Julien and Clover reviews determine whether to renew approval or use the existing correction workflow.
+
+## Hand off for colleague review
+
+`lemurs pr PLAN --handoff` approves the current reviewed source snapshot. It rejects unfinished corrections, unexplained changes, and unprocessed feedback (run `--fix` to classify it first). Lemurs folds author corrections into a fresh colleague branch, verifies every intermediate logical commit and exact final-tree equality, and has Clover review the history. It creates a colleague draft, cross-links both PRs, and waits for checks on the exact colleague head. Failed preparation or CI preserves the author draft; rerunning resumes and reconciles operations. Lemurs marks the colleague PR ready so readiness-triggered workflows can start, then requires fresh, nonempty passing checks before closing the author draft **without merging**. It polls every 15 seconds; pending checks have no timeout. If checks remain absent for two continuous minutes, it exits with an error and retains the author draft and prepared delivery. Inspect CI on the PR, then resume with `pr PLAN --handoff`; each invocation gets a fresh two-minute absence window. Later `--fix` rounds add commits to the colleague PR. Final merge belongs to the user or repository automation.
+
+Manually marking the author draft ready or merging it does not invalidate its reviewed code, but Lemurs remains in author-review mode: `--fix` ignores colleague feedback, separately created PRs are untracked, and merging the draft prevents later `--fix` or `--handoff`. Check the PR’s CI yourself when bypassing handoff.
+
+`lemurs follow` includes correction, preparation, and delivery events. Plain `pr PLAN` stays read-only and shows live GitHub checks when a PR exists. Guidance publication can proceed during compatible different-plan Maurice meetings. Source work and publication evidence remain available for a later resume. New unexplained edits are never silently included in a resumed delivery.
+
+## Resume corrections that need an advanced base
+
+Run `lemurs pr PLAN --fix` to resume the correction. Lemurs validates retained structured compatibility findings and the
+reviewed failure report, then replans in the same correction round. The original
+plan pin and completed tasks remain unchanged. Missing or contradictory evidence
+stops recovery without changing source.
+
+When Julien approves integration, the controller merges the exact reviewed base
+into the recorded execution branch. Mort resolves conflicts and repairs incoming
+callers; Julien and Clover review the result before the controller commits it.
+The integration is a dedicated first correction group and a fixed history boundary.
+Its two-parent commit is preserved through preparation, draft corrections and
+colleague handoff. Published history remains append-only.
+
+Interrupted merges retain working files, index stages and expected parents. Resume
+with the same `--fix` command; do not abort, reset or manually commit the merge.
+A changed base before planning approval requires fresh compatibility findings.
+After integration, fresh compatibility commands and approval are required even
+though the updated base is already an ancestor. Further base movement never
+silently changes an in-progress merge's parents. Backend correction execution is
+a separate action from installing this Lemurs update.
