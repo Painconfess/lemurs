@@ -10468,6 +10468,9 @@ assert pathlib.Path('.lemurs/plans', r['plan'], 'feedback-candidate/revision.md'
 del r['base_integration']
 p.write_text(json.dumps(s) + '\n')
 PYSAVED
+  # The draft has no activation snapshot. Review the advanced target against the accepted source.
+  base=$(git commit-tree "$base^{tree}" -p "$base" -m 'Advance target before correction') || return 1
+  git push -q origin "$base:refs/heads/master" || return 1
   output=$(HOME="$TEST_HOME" MOCK_RESOLVE_BASE_API=1 "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Author draft ready:' || return 1
   python3 - "$pin" "$base" <<'PYRESUMED' || return 1

@@ -7997,6 +7997,15 @@ select_reviewer_runtime() {
 
 review_coordination_boundary() {
   case "$1" in
+    base-checks|base-failure)
+      if [ "${INTEGRATION_REFRESH:-0}" = 1 ]; then
+        local mort_plan=$mort_plan TASK_ID=""
+        mort_plan=$(delivery field "$mort_plan" accepted plan) || exit 2
+        local plan_file="$ROOT/.lemurs/plans/$mort_plan/plan.md"
+        coordination_boundary all || exit 2
+        return 0
+      fi
+      ;;
     blocker|revision)
       if [ -n "${HANDOFF_CHANGE:-}" ]; then
         COORDINATION_EVIDENCE=$(coordination recovery-contract "$mort_plan" "$TASK_ID" "$HANDOFF_CHANGE") || exit 2
