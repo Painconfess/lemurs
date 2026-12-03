@@ -172,6 +172,21 @@ follow_capture "$RUN_EVENT_FILE" "$$" 1
         print(f'Timestamp colors, replay, and plain output passed: {locale_name}')
     out, _ = run(body=fixture + '\nrender_run_events 0 <"$RUN_EVENT_FILE"\n')
     assert out == colored * 2
+
+    (root / 'history').mkdir()
+    out, _ = run(False, False, body='''
+plan_dir=${TEST_EVENTS%/*}
+RUN_EVENT_FILE=$TEST_EVENTS
+analysis_event 'The second review found the same unchecked path.'
+analysis_event 'Knowledge: unchanged. Human decision needed: Yes'
+analysis_event 'Wording: Verify both paths.'
+run_event_emit transcript 'provider narration'
+render_run_events 0 <"$RUN_EVENT_FILE"
+render_run_events 0 <"$plan_dir/history/analysis.events"
+''')
+    assert out.splitlines() == ['The second review found the same unchecked path.',
+                                'Knowledge: unchanged. Human decision needed: Yes',
+                                'Wording: Verify both paths.'] * 3
     out, _ = run(False, False, body=fixture + '''
 CLOCK=14:09:36
 run_lifecycle 'Julien session finished: status 0, elapsed 49s'

@@ -470,7 +470,9 @@ Execute remaining tasks in an active plan.
 Schema-5 delivery requires Julien and Clover approval of one snapshot. Start
 with a clean working tree; commits are required. Final acceptance automatically
 prepares, verifies, and publishes a logical draft PR. Rerun the same command to
-resume interrupted preparation, including after implementation is completed.
+resume interrupted preparation and pending Maurice completion analysis.
+Maurice checks repeated review findings at revision and completion. Pending
+guidance proposals can be reviewed with lemurs maurice PLAN --retro.
 Only lemurs: 5 is supported. Ongoing older work needs a new plan; include
 completed work in its pinned starting point and plan only the remaining work.
 
@@ -1004,6 +1006,7 @@ discard_repository_knowledge_candidate() {
 }
 
 retain_repository_knowledge_candidate() {
+  KNOWLEDGE_PUBLICATION_RESULT="discarded candidate"
   knowledge_source=$1
   knowledge_display=${knowledge_source#"$ROOT"/}
   [ "$KNOWLEDGE_WRITABLE" -eq 1 ] || {
@@ -1016,6 +1019,7 @@ retain_repository_knowledge_candidate() {
     return 0
   fi
   if cmp -s "$KNOWLEDGE_BASELINE" "$KNOWLEDGE_CANDIDATE_FILE"; then
+    KNOWLEDGE_PUBLICATION_RESULT=unchanged
     cleanup_repository_knowledge
     return 0
   fi
@@ -1059,6 +1063,7 @@ retain_repository_knowledge_candidate() {
   cat "$knowledge_pending" >>"$ROOT/.lemurs/.knowledge-publications" ||
     die "incomplete knowledge publication; inspect $knowledge_pending"
   rm -f "$knowledge_pending" || die "cannot finish knowledge publication; inspect $knowledge_pending"
+  KNOWLEDGE_PUBLICATION_RESULT="published (+$knowledge_added -$knowledge_removed lines)"
   say "Knowledge updated: +$knowledge_added -$knowledge_removed lines; source: $knowledge_display"
   cleanup_repository_knowledge
 }
@@ -2456,6 +2461,10 @@ finish_interactive_revision_history() {
   interactive_outcome=$1
   [ -n "${MAURICE_HISTORY_DIR:-}" ] || return 0
   write_interactive_revision_record "$MAURICE_HISTORY_DIR" "$interactive_outcome" "$MAURICE_REVISION_SUMMARY"
+  if [ -f "$MAURICE_REVISION_SUMMARY" ]; then
+    local line
+    while IFS= read -r line; do [ -z "$line" ] || analysis_event "$line"; done <"$MAURICE_REVISION_SUMMARY"
+  fi
   rm -f "$MAURICE_REVISION_SUMMARY"
 }
 
@@ -2477,7 +2486,7 @@ write_completion_checkpoint() {
   fi
   completion_tmp="$completion_file.tmp.$$"
   {
-    printf '# Completion checkpoint\n\n'
+    printf '# Completion checkpoint\n\n- Automatic Maurice analysis: enabled\n'
     printf -- '- Plan: `%s`\n' "$completion_plan"
     printf -- '- Completed: `%s`\n' "$(utc_iso)"
     printf -- '- Git HEAD: `%s`\n' "$completion_head"
@@ -4299,6 +4308,13 @@ $retrospective_worktree
 $(delivery completion-drift "$retrospective_plan")
 
 This is a completed-plan retrospective meeting. Inspect the required activation snapshot, retained revisions, Mort reports, reviewer reports, completion checkpoint, relevant commits, and current code before questioning the user. Distinguish the recorded completion checkpoint from later repository drift. Run only focused checks needed to resolve missing, stale, or contradictory evidence. Edit only retrospective.md unless the user explicitly requests private guidance changes. Put those edits only in this isolated candidate: $MAURICE_GUIDANCE_SESSION/candidate.md. Never edit .lemurs/instructions.md. Retain the regular candidate file even when clearing its contents; Lemurs separately confirms the diff and publishes against the unchanged baseline. Never edit plan.md, source files, another plan, or create a follow-up plan. The selected plan's current live execution is the sole verdict boundary; use the repository-wide friction inventory only for operational lessons. Under Lessons, include Repository guidance candidate: none or a copy-ready Markdown candidate supported by current inspection plus repeated evidence or one materially costly incident. Do not apply a candidate without the user's explicit request. Open with a provisional verdict, confidence, and at most three material findings. Discuss only acceptance exceptions, consequential revisions, blockers, and uncertain human decisions. Before finalizing, ask the user explicitly to approve the report. Set retrospective status to completed only after that approval; otherwise leave it draft. Any remaining work belongs in the Next step section as a brief for a separately and explicitly created plan. Use evidence links relative to the eventual retrospectives/ archive (for example ../history/completion.md and ../runs/REPORT.md)."
+  if [ -f "$retrospective_plan_dir/history/completion-analysis.md" ]; then
+    PROMPT="$PROMPT
+
+--- Saved completion analysis ---
+$(cat "$retrospective_plan_dir/history/completion-analysis.md")
+Recheck every proposal against current guidance. Ask the user to accept, edit, or decline each separately. Check this execution’s retained retrospective reports for decisions already made. Record those decisions in the report. Opening this meeting does not authorize instruction publication."
+  fi
   say "Starting the retrospective with Maurice for $retrospective_plan..."
   run_maurice_agent "$retrospective_agent" "$retrospective_model" "$retrospective_effort"
   retrospective_agent_status=$?
@@ -4739,7 +4755,8 @@ capture_reviewer_state() (
 )
 
 run_autonomous_role_agent() {
-  local quota_role=$1
+  local quota_role=$1 audit_session=${COMPLETION_ANALYSIS:-0}
+  if role_is_reviewer "$quota_role"; then audit_session=1; fi
   local review_plan_dir=$2
   shift 2
   local private_agent_status
@@ -4759,7 +4776,7 @@ run_autonomous_role_agent() {
   original_prompt=$PROMPT
   SESSION_FINAL_RESPONSE=""
   REVIEWER_INTEGRITY_DIAGNOSTIC=""
-  if role_is_reviewer "$quota_role"; then
+  if [ "$audit_session" -eq 1 ]; then
     review_output="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
     review_roots=("$ROOT")
     [ -z "${REVIEW_EXTRA_ROOT:-}" ] || review_roots+=("$REVIEW_EXTRA_ROOT")
@@ -4783,7 +4800,7 @@ run_autonomous_role_agent() {
     SESSION_QUOTA_RESET=""
     SESSION_STARTED_AT=""
     if [ "${PLANNING_REVIEW:-0}" -ne 1 ]; then protect_private_instructions || return 1; fi
-    if role_is_reviewer "$quota_role"; then
+    if [ "$audit_session" -eq 1 ]; then
       review_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-reviewer-integrity.XXXXXX") || return 1
       review_snapshot=$(CDPATH= cd -- "$review_snapshot" && pwd -P) || return 1
       if [ -n "$COORDINATION_PLAN" ]; then
@@ -4804,7 +4821,7 @@ run_autonomous_role_agent() {
     fi
     run_autonomous_role_agent_unprotected "$@"
     private_agent_status=$?
-    if role_is_reviewer "$quota_role"; then
+    if [ "$audit_session" -eq 1 ]; then
       if { [ -n "$COORDINATION_PLAN" ] && ! coordination audit "$COORDINATION_PLAN" "$review_snapshot/mailbox.json" 2>>"$review_snapshot/diagnostic"; } ||
          ! capture_reviewer_state "$review_snapshot/after" "$review_plan_dir" "${review_roots[@]}" 2>>"$review_snapshot/diagnostic" ||
          ! diff -ru "$review_snapshot/before" "$review_snapshot/after" >>"$review_snapshot/diagnostic" || \
@@ -4831,6 +4848,10 @@ run_autonomous_role_agent() {
     forget_private_instructions_snapshot
     [ "$private_agent_status" -ne 130 ] && [ "${mort_interrupted:-0}" -eq 0 ] || break
     [ -n "$SESSION_QUOTA_RESET" ] || break
+    if [ "${COMPLETION_ANALYSIS:-0}" -eq 1 ]; then
+      private_agent_status=1
+      break
+    fi
     wait_for_provider_quota "$quota_role" "$1"
     private_agent_status=$?
     [ "$private_agent_status" -eq 0 ] || break
@@ -6134,6 +6155,7 @@ It rejects activated or approved plans. Its returned authoritative pin supersede
   begin_maurice_guidance
   build_base_prompt maurice "$maurice_agent"
   append_coordination_prompt "$maurice_plan" maurice
+  if [ "$meeting_kind" = revision ]; then append_recurrence_prompt "$maurice_plan" || return 1; fi
   PROMPT="$PROMPT
 
 ${maurice_target_context}
@@ -8352,6 +8374,91 @@ For blocker diagnosis return replan or escalate. Read both handoff sections in t
   done
 }
 
+append_recurrence_prompt() {
+  local evidence
+  evidence=$(delivery completion-analysis "$1" evidence) || return 1
+  PROMPT="$PROMPT
+
+Search the individual Julien and Clover findings in this execution. Count each individual review once. Trace material repeats through intervening Mort reports and revision records. Identify the repeated expectation, the earlier correction and its limits, and affected unfinished work. Propose a concrete verification or approach change within approved scope through this revision. Preserve completed tasks. Record the finding and evidence paths in the revision summary. Use the knowledge candidate for verified repository facts. Discuss standing guidance only with a human present. In autonomous mode retain its exact proposed wording and rationale in the summary for completion analysis.
+$evidence"
+}
+
+analysis_event() {
+  run_lifecycle "$1"
+  local events="$plan_dir/history/analysis.events"
+  [ ! -L "$events" ] && { [ ! -e "$events" ] || [ -f "$events" ]; } || return 1
+  printf 'lifecycle\t%s\n' "$1" >>"$events"
+}
+
+prepare_completion_analysis() {
+  local report="$plan_dir/history/completion-analysis.md" baseline offset publication status COMPLETION_ANALYSIS=1
+  if [ ! -f "$plan_dir/history/completion-analysis.json" ]; then
+    [ -n "$mort_maurice_agent" ] || { analysis_reason="Maurice provider is unconfigured"; return 1; }
+    build_base_prompt maurice "$mort_maurice_agent"
+    local evidence
+    evidence=$(delivery completion-analysis "$mort_plan" evidence) || return 1
+    PROMPT="$PROMPT
+
+--- Maurice completion analysis ---
+$evidence
+Read the completed plan and checkpoint, individual reviews, Mort reports and revisions above. Combined summaries refer to the same individual reviews. Check early and later evidence, what resolved the problem, remaining uncertainty, and whether a rerun had one cause or several. Check all earlier guidance proposals against final evidence and current repository instructions and knowledge. Explain an existing rule's application gap. Propose wording only for a specific justified change. Verify durable repository facts in the checkpoint source before updating the knowledge candidate. Edit only that candidate. Return only JSON with summary (lead with finding and consequence), findings (an array of objects with finding, resolution, uncertainty and evidence), and proposals (an array of objects with exact wording, gap and evidence). Evidence arrays contain plan-relative paths listed above. Use single-line text for each field and empty arrays when appropriate."
+    ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-analysis.XXXXXX") || return 1
+    run_lifecycle "Maurice session started: $mort_maurice_agent (model: $mort_maurice_model_display, reasoning effort: $mort_maurice_effort_display)"
+    status=0
+    run_autonomous_role_agent Maurice "$plan_dir" "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort" || status=$?
+    rm -f "$ROLE_OUTPUT_FILE"
+    ROLE_OUTPUT_FILE=""
+    if [ "$status" -ne 0 ]; then
+      analysis_reason=${REVIEWER_INTEGRITY_DIAGNOSTIC:-"Maurice provider exited with status $status"}
+      [ -z "$SESSION_QUOTA_RESET" ] || analysis_reason="Maurice provider usage limit"
+      return "$status"
+    fi
+    if [ -n "$SESSION_PROVIDER_ERROR" ]; then
+      analysis_reason="Maurice provider reported a session failure"
+      return 1
+    fi
+    offset=$(wc -c <"$KNOWLEDGE_JOURNAL_BASELINE") || return 1
+    analysis_reason="invalid or incomplete Maurice analysis"
+    delivery completion-analysis "$mort_plan" stage "$KNOWLEDGE_BASELINE" "$KNOWLEDGE_CANDIDATE_FILE" "$offset" <<<"$SESSION_FINAL_RESPONSE" || return 1
+  fi
+  analysis_reason="knowledge publication or report retention incomplete"
+  begin_repository_knowledge_session maurice
+  baseline=$(git hash-object -- "$KNOWLEDGE_BASELINE") || return 1
+  lock_repository_knowledge || return 1
+  publication=$(delivery completion-analysis "$mort_plan" publication "$KNOWLEDGE_CANDIDATE_FILE" "$baseline") || { release_repository_knowledge_lock; return 1; }
+  release_repository_knowledge_lock
+  if [ "$publication" = publish ]; then
+    retain_repository_knowledge_candidate "$report"
+    publication=$KNOWLEDGE_PUBLICATION_RESULT
+  fi
+  delivery completion-analysis "$mort_plan" finish "$publication"
+}
+
+analyze_completion() {
+  local report="$plan_dir/history/completion-analysis.md" analysis_reason="evidence unavailable" line status=0
+  grep -Fxq -- '- Automatic Maurice analysis: enabled' "$plan_dir/history/completion.md" || return 0
+  local fresh=0
+  if [ ! -f "$report" ]; then
+    fresh=1
+    prepare_completion_analysis || status=$?
+    discard_repository_knowledge_candidate
+    if [ "$status" -ne 0 ]; then
+      analysis_event "Maurice analysis pending: $analysis_reason. Resume with: lemurs mort $mort_plan"
+      [ "$status" -ne 130 ] || return 130
+      return 0
+    fi
+  fi
+  if [ "$fresh" -eq 1 ] || { [ -t 0 ] && [ -t 1 ] && [ ! -e "$report.invited" ]; }; then
+    while IFS= read -r line; do analysis_event "$line"; done <"$report"
+  fi
+  if tail -n 1 "$report" | grep -q 'Human decision needed: Yes$' && [ ! -e "$report.invited" ]; then
+    analysis_event "Review pending proposals with: lemurs maurice $mort_plan --retro"
+    if [ -t 0 ] && [ -t 1 ]; then
+      RETRO_INVITATIONS+=("$mort_plan")
+    fi
+  fi
+}
+
 run_maurice_replan() {
   replan_trigger=$1
   replan_feedback=$2
@@ -8370,6 +8477,7 @@ run_maurice_replan() {
   cp "$replan_candidate" "$replan_backup" || return 1
   build_base_prompt maurice "$mort_maurice_agent"
   append_coordination_prompt "$mort_plan" maurice
+  append_recurrence_prompt "$mort_plan" || return 1
   PROMPT="$PROMPT
 
 --- Review-driven Maurice replan ---
@@ -8473,6 +8581,7 @@ Update every affected unfinished task's Requires, setup instructions and verific
     retain_repository_knowledge_candidate "$replan_candidate"
   fi
   rm -f "$replan_backup"
+  analysis_event "Maurice revision summary: $REPLAN_SUMMARY"
   run_lifecycle "Maurice replan outcome: $REPLAN_RESULT"
 }
 
@@ -8931,7 +9040,8 @@ cmd_mort() {
     cmd_mort_impl "$@"
     return "$?"
   fi
-  local MORT_SPEED=""
+  local MORT_SPEED="" invitation
+  local -a RETRO_INVITATIONS=()
   MORT_RUN_ACTIVE=1
   RUN_OUTCOME=""
   reset_run_totals
@@ -8950,6 +9060,14 @@ cmd_mort() {
   finish_mort_run "$result"
   release_lock
   cleanup_mort
+  for invitation in ${RETRO_INVITATIONS[@]+"${RETRO_INVITATIONS[@]}"}; do
+    if ! (set -C; : >"$ROOT/.lemurs/plans/$invitation/history/completion-analysis.md.invited") 2>/dev/null; then continue; fi
+    if confirm "Open a retrospective with Maurice to review these proposals now?"; then
+      "$SCRIPT_DIR/lemurs" maurice "$invitation" --retro
+    else
+      say "Review pending proposals with: lemurs maurice $invitation --retro"
+    fi
+  done
   return "$result"
 }
 
@@ -9090,6 +9208,13 @@ cmd_mort_impl() {
       mort_reasoning_effort_display="provider configured/default"
       warn "could not resolve the Codex model-default reasoning effort; Codex configuration may apply"
     fi
+  fi
+  if [ "$(plan_status "$plan_file")" = completed ]; then
+    if [ "$mort_mode" = autonomous ] && [ -z "$RUN_EVENT_FILE" ]; then
+      RUN_EVENT_FILE="$ROOT/.lemurs/.run-events.autonomous.$$"
+      : >"$RUN_EVENT_FILE" || return 1
+    fi
+    analyze_completion || return "$?"
   fi
   delivery pr-review "$mort_plan" guard >/dev/null || return 1
   if [ "${DELIVERY_ACTION:-}" = fix ] &&
@@ -9255,6 +9380,7 @@ cmd_mort_impl() {
           fi
           delivery accept "$mort_plan" "$REVIEW_APPROVAL_SET" "$COORDINATION_EVIDENCE" || die "cannot record accepted implementation"
           complete_plan_after_review "$plan_dir" "$mort_plan" "$LAST_REVIEW_REPORT" || die "cannot complete reviewed plan"
+          analyze_completion || return "$?"
           run_lifecycle "Implementation approved; preparing delivery."
           local delivery_result=0
           finish_delivery || delivery_result=$?

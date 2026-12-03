@@ -375,6 +375,33 @@ if [ -n "${MOCK_EXPECT_MEETING_SOURCE:-}" ] && { [[ "$prompt" == *'--- Living pl
   printf 'SOURCE_VIEW=%s\n' "$PWD" >>"$MOCK_LOG"
 fi
 
+if [ "${MOCK_REPEAT_CHECK:-0}" = 1 ] && [[ "$prompt" == *'Search the individual Julien and Clover findings in this execution.'* ]]; then
+  evidence_root=$(sed -n 's/^Execution evidence under \(.*\):$/\1/p' <<<"$prompt")
+  repeat_summary='Check the shared expectation on every unfinished task.'
+  for task in T001 T002; do
+    review=$(grep -l 'Missing cross-task verification' "$evidence_root"/reviews/*-"$task"-review*.md | head -1)
+    run=$(ls "$evidence_root"/runs/*-"$task"*.md | head -1)
+    for path in "$review" "$run"; do
+      [ -f "$path" ] && grep -Fxq "${path#"$evidence_root/"}" <<<"$prompt" || exit 96
+      repeat_summary="$repeat_summary ${path#"$evidence_root/"}"
+    done
+  done
+  MOCK_REPLAN_SUMMARY=$repeat_summary
+  candidate=$(sed -n 's/^Edit this file directly: //p' <<<"$prompt" | head -1)
+  sed '/^### T002 /,$s/^- Verify: /- Verify: Check the shared expectation. /' "$candidate" >"$candidate.tmp"
+  mv "$candidate.tmp" "$candidate"
+fi
+
+if [[ "$prompt" == *'--- Maurice completion analysis ---'* ]]; then
+  mock_pause completion-analysis
+  if [ -n "${MOCK_ANALYSIS_FACT:-}" ]; then
+    candidate=$(sed -n 's/^Writable repository knowledge candidate: //p' <<<"$prompt")
+    printf '%s\n' "$MOCK_ANALYSIS_FACT" >>"$candidate"
+  fi
+  python3 -c 'import json, os; print(json.dumps({"type":"result", "result":os.getenv("MOCK_ANALYSIS", """{"summary":"No repeated finding.","findings":[],"proposals":[]}""")}))'
+  exit "${MOCK_ANALYSIS_EXIT:-0}"
+fi
+
 if [ -n "${MOCK_TDD:-}" ] && [[ "$prompt" != *'--- Living plan ---'* ]]; then
   TDD_PROMPT="$prompt" python3 -B "$MOCK_TDD_PROVIDER" "$@"
   exit $?
@@ -993,6 +1020,7 @@ Maurice narrowed the unfinished recovery task.
 
 The retained blocker evidence required a smaller implementation seam.
 EOF
+      [ -z "${repeat_summary:-}" ] || printf '%s\n' "$repeat_summary" >>"$revision_summary"
     fi
     case "${MOCK_ACTION:-save}" in
       activate)
@@ -4387,7 +4415,7 @@ test_quota_mort_waits() {
     assert_launch_speed fast || return 1
     assert_output_contains "$quota_output" "Mort ($provider) usage limit; waiting until" || return 1
     assert_output_contains "$quota_output" "Mort ($provider) resuming after usage limit" || return 1
-    assert_output_contains "$quota_output" 'sessions: 12;' || return 1
+    assert_output_contains "$quota_output" 'sessions: 13;' || return 1
     assert_equals "$(grep -c 'Mort session finished \[' <<<"$quota_output")" 7 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 7 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=TASK:' "$MOCK_LOG")" 1 || return 1
@@ -4436,7 +4464,7 @@ test_quota_reviews_and_replan() {
       MOCK_COMPACTIONS=1 MOCK_STATE_DIR="$TEST_HOME/review-state-$provider" MOCK_QUOTA_TASK=known,none MOCK_QUOTA_FINAL=fallback,none \
       "$LEMURS" mort "review-quota-$provider" --fast --max-retries 0) || return 1
     assert_launch_speed fast || return 1
-    assert_output_contains "$quota_output" 'sessions: 8;' || return 1
+    assert_output_contains "$quota_output" 'sessions: 9;' || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
     for review in "$TEST_REPO/.lemurs/plans/review-quota-$provider/reviews/"*.md; do
       grep -Eq '^# Julien (task|final) review' "$review" || continue
@@ -4452,7 +4480,7 @@ test_quota_reviews_and_replan() {
       MOCK_QUOTA_REVISION=weekly,none MOCK_QUOTA_RETAIN_REVISION=1 \
       "$LEMURS" mort "replan-quota-$provider" --fast --max-retries 1) || return 1
     assert_launch_speed fast || return 1
-    assert_output_contains "$quota_output" 'sessions: 12;' || return 1
+    assert_output_contains "$quota_output" 'sessions: 13;' || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" 1 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MAURICE:' "$MOCK_LOG")" 2 || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=REVISION:' "$MOCK_LOG")" 2 || return 1
@@ -4527,7 +4555,7 @@ test_quota_failure_boundaries() {
       grep -Fq -- 'Context compactions observed: `2`' "$TEST_REPO/.lemurs/plans/quota-error-$retries/runs/"*.md || return 1
       grep -Fq -- 'Context compactions observed: `1`' "$TEST_REPO/.lemurs/plans/quota-error-$retries/runs/"*.md || return 1
       assert_output_contains "$quota_output" 'Mort attempt 2/2' || return 1
-      assert_output_contains "$quota_output" 'sessions: 8;' || return 1
+      assert_output_contains "$quota_output" 'sessions: 9;' || return 1
     fi
   done
   for scenario in recovered warning; do
@@ -5023,7 +5051,7 @@ test_mort_order_reports_and_completion() {
   assert_output_contains "$mort_output" "Mort attempt 1/6 for task 2/2: T002 - Implement the second objective" || return 1
   assert_output_contains "$(sed -E 's/ \[[0-9]{2}:[0-9]{2}:[0-9]{2}\]//' <<<"$mort_output")" "Mort session finished: status success, elapsed" || return 1
   assert_output_contains "$mort_output" "Run summary: completed in" || return 1
-  assert_output_contains "$mort_output" "sessions: 9; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  assert_output_contains "$mort_output" "sessions: 10; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
   assert_output_not_contains "$mort_output" "context remaining unavailable" || return 1
   grep -Fq -- 'Input tokens: `1234`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous input tokens were not retained exactly" || return 1
   grep -Fq -- 'Cached input tokens: `200`' "$TEST_REPO/.lemurs/plans/ordered/runs/"*.md || fail "autonomous cached tokens were not retained exactly" || return 1
@@ -5119,7 +5147,7 @@ test_lifecycle_telemetry_readability() {
     MOCK_CACHED_INPUT_TOKENS=2000 MOCK_OUTPUT_TOKENS=10000 \
     "$LEMURS" mort telemetry-unavailable) || return 1
   assert_output_contains "$unavailable_output" "input 12 345, cached 2 000, output 10 000" || return 1
-  assert_output_contains "$unavailable_output" "sessions: 9; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
+  assert_output_contains "$unavailable_output" "sessions: 10; input tokens: unavailable; cached input tokens: unavailable; output tokens: unavailable" || return 1
   assert_output_not_contains "$unavailable_output" "context remaining unavailable" || return 1
   grep -Fq -- 'Input tokens: `12345`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports grouped raw input telemetry" || return 1
   grep -Fq -- 'Context remaining: `unavailable`' "$TEST_REPO/.lemurs/plans/telemetry-unavailable/runs/"*.md || fail "reports omitted unavailable context" || return 1
@@ -6043,7 +6071,7 @@ test_mort_autonomous_retries_and_limits() {
   assert_output_contains "$retry_output" "Next: retry Mort for T001 (2/2)" || return 1
   assert_output_contains "$retry_output" "Mort attempt 2/2 for task 1/2: T001" || return 1
   assert_output_contains "$retry_output" "Mort attempt 1/2 for task 2/2: T002" || return 1
-  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 10 || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 11 || return 1
   assert_equals "$(find "$TEST_REPO/.lemurs/plans/retry-flow/runs" -type f -name '*.md' | wc -l | tr -d ' ')" 3 || return 1
 
   write_active_plan retry-one-task "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
@@ -6089,7 +6117,7 @@ test_mort_autonomous_retries_and_limits() {
     --max-retries 1) || return 1
   assert_output_contains "$malformed_output" "Next: retry Mort for T001 (2/2)" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/retry-malformed/plan.md" 'status: completed' || return 1
-  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 7 || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 8 || return 1
 
   write_active_plan retry-provider-failure || return 1
   provider_state="$TEST_HOME/retry-provider-state"
@@ -6099,7 +6127,7 @@ test_mort_autonomous_retries_and_limits() {
     --max-retries 1) || return 1
   grep -Fq -- 'The coding agent exited with status 17.' "$TEST_REPO/.lemurs/plans/retry-provider-failure/runs/"*.md || fail "provider failure report omitted its status" || return 1
   assert_contains "$TEST_REPO/.lemurs/plans/retry-provider-failure/plan.md" 'status: completed' || return 1
-  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 7 || return 1
+  assert_equals "$(grep -c '^ARGS=exec ' "$MOCK_LOG")" 8 || return 1
 
   write_active_plan retry-interrupted || return 1
   : >"$MOCK_LOG"
@@ -8045,6 +8073,118 @@ test_connected_revision_and_completion_history() {
   assert_contains "$escalation_revision/record.md" 'Result: `escalate`' || return 1
   grep -Fq '## Outcome' "$TEST_REPO/.lemurs/plans/julien-escalation-history/reviews/"*.md || return 1
 }
+
+test_recurring_review_findings() (
+  local mode=$1 output dir=.lemurs/plans/repeat
+  new_repo "repeat-$mode"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  export HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/review-sequence"
+  write_active_plan repeat "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" 2 || return 1
+  export MOCK_REVIEW_FEEDBACK='Missing cross-task verification'
+  MOCK_REVIEW_SEQUENCE=revise,approve MOCK_SUMMARY='Corrected the first task only.' "$LEMURS" mort repeat --one-task >/dev/null || return 1
+  if [ "$mode" = interactive ]; then
+    if MOCK_REVIEW=replan MOCK_REPLAN_RESULT=escalate "$LEMURS" mort repeat >/dev/null; then return 1; fi
+    output=$(MOCK_REPEAT_CHECK=1 MOCK_ACTION=save "$LEMURS" maurice repeat) || { fail "$output"; return 1; }
+    assert_contains "$dir/revision.md" 'Check the shared expectation.' || return 1
+  else
+    export MOCK_ANALYSIS='{"summary":"An existing rule covered the repeated finding.","findings":[{"finding":"The rule was applied only to the first task.","resolution":"The revision required checking unfinished tasks.","uncertainty":"The rerun also addressed other feedback.","evidence":["plan.md","history/completion.md"]}],"proposals":[]}'
+    output=$(MOCK_REPEAT_CHECK=1 MOCK_REVIEW_SEQUENCE=approve,approve,replan,approve "$LEMURS" mort repeat) || { fail "$output"; return 1; }
+    assert_output_contains "$output" 'Knowledge: unchanged. Human decision needed: No' || return 1
+    assert_output_not_contains "$output" 'Review pending proposals with:' || return 1
+    assert_contains "$dir/plan.md" '### T002 [done]' || return 1
+    assert_contains "$dir/plan.md" 'Check the shared expectation.' || return 1
+  fi
+  assert_output_contains "$output" 'Check the shared expectation on every unfinished task.' || return 1
+  grep -l 'Check the shared expectation.*reviews/.*T001.*runs/.*T002' "$dir"/history/revisions/*/record.md >/dev/null || return 1
+  assert_contains "$dir/plan.md" '### T001 [done]' || return 1
+  assert_contains "$dir/history/analysis.events" 'Check the shared expectation' || return 1
+)
+
+test_completion_invitation() (
+  local reply=$1 output prompt='Open a retrospective with Maurice to review these proposals now?'
+  new_repo "completion-invitation-${reply:-blank}"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan choices || return 1
+  export HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=save
+  export MOCK_ANALYSIS='{"summary":"Two changes need decisions.","findings":[],"proposals":[{"wording":"Verify both reports.","gap":"Only one report was checked.","evidence":["plan.md"]},{"wording":"Record the check.","gap":"The result was missing.","evidence":["history/completion.md"]}]}'
+  output=$(TERMINAL_CHECK_MAURICE_RELEASE=1 maurice_terminal "$reply" "$LEMURS" mort choices 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(grep -Fc "$prompt" <<<"$output")" 1 || return 1
+  assert_output_contains "$output" 'Wording: Verify both reports.' || return 1
+  assert_output_contains "$output" 'Wording: Record the check.' || return 1
+  if [ "$reply" = yes ]; then
+    assert_contains "$MOCK_LOG" '--- Saved completion analysis ---' || return 1
+    assert_file .lemurs/plans/choices/retrospective.md || return 1
+  else
+    assert_output_contains "$output" 'lemurs maurice choices --retro' || return 1
+    [ ! -e .lemurs/plans/choices/retrospective.md ] || return 1
+  fi
+  [ ! -s .lemurs/instructions.md ] || return 1
+  output=$(maurice_terminal no "$LEMURS" mort choices) || return 1
+  assert_output_not_contains "$output" "$prompt"
+)
+
+test_completion_analysis() (
+  local output history=.lemurs/plans/lessons/history
+  new_repo completion-analysis
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan lessons || return 1
+  export HOME="$TEST_HOME"
+  sed -i.bak '/^maurice_agent=/d' .lemurs/config
+  output=$("$LEMURS" mort lessons) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'analysis pending: Maurice provider is unconfigured. Resume with: lemurs mort lessons' || return 1
+  assert_contains .lemurs/plans/lessons/plan.md 'status: completed' || return 1
+  "$LEMURS" config set maurice-agent codex || return 1
+  output=$(MOCK_ANALYSIS_EXIT=1 "$LEMURS" mort lessons) || return 1
+  assert_output_contains "$output" 'analysis pending: Maurice provider exited with status 1' || return 1
+  local interrupted=0
+  output=$(MOCK_ANALYSIS_EXIT=130 "$LEMURS" mort lessons) || interrupted=$?
+  assert_equals "$interrupted" 130 || return 1
+  assert_output_contains "$output" 'analysis pending: Maurice provider exited with status 130' || return 1
+  export MOCK_ANALYSIS='{"summary":"Two corrections repeated the rule.","findings":[{"finding":"The existing rule covers the failure.","resolution":"Verified both tasks.","uncertainty":"The rerun also fixed a separate issue.","evidence":["plan.md","history/completion.md"]}],"proposals":[{"wording":"Check both tasks.","gap":"The current check covers one task.","evidence":["plan.md"]},{"wording":"Record both results.","gap":"The existing record omits the second result.","evidence":["history/completion.md"]}]}'
+  output=$(MOCK_ANALYSIS_FACT='Verified fact (plan.md).' "$LEMURS" mort lessons) || return 1
+  assert_contains "$history/completion-analysis.md" 'Human decision needed: Yes' || return 1
+  assert_contains "$history/analysis.events" 'Knowledge: published' || return 1
+  assert_output_contains "$output" 'Wording: Record both results.' || return 1
+  assert_output_contains "$output" 'lemurs maurice lessons --retro' || return 1
+  assert_output_not_contains "$output" 'Open a retrospective' || return 1
+  : >"$MOCK_LOG"
+  "$LEMURS" mort lessons >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" '--- Maurice completion analysis ---' || return 1
+  assert_equals "$(grep -c 'Verified fact' .lemurs/knowledge.md)" 1 || return 1
+  # Recover the crash window between replacing knowledge and appending its journal entry.
+  local baseline="$TEST_HOME/facts-before" candidate=.lemurs/.knowledge-candidate.fixture
+  cp .lemurs/knowledge.md "$baseline" || return 1
+  cp "$baseline" "$candidate" || return 1
+  printf '%s\n' 'Second fact (plan.md).' >>"$candidate"
+  local -a controller=(python3 -B "$PROJECT_DIR/lib/delivery.py" "$PWD" completion-analysis lessons)
+  local journal=.lemurs/.knowledge-publications
+  "${controller[@]}" stage "$baseline" "$candidate" "$(wc -c <"$journal")" <<<"$MOCK_ANALYSIS" || return 1
+  rm "$history/completion-analysis.md"
+  printf '%s\t%s\t%s\n' "$(git hash-object "$baseline")" "$(git hash-object "$candidate")" "$history/completion-analysis.md" >.lemurs/.knowledge-publication-pending.fixture
+  cp "$candidate" .lemurs/knowledge.md
+  output=$(MOCK_ANALYSIS_EXIT=1 "$LEMURS" mort lessons) || return 1
+  assert_output_contains "$output" 'Knowledge change: +Second fact' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Maurice completion analysis ---' || return 1
+  [ ! -e .lemurs/.knowledge-publication-pending.fixture ] || return 1
+  assert_equals "$(grep -c "$history/completion-analysis.md" "$journal")" 2 || return 1
+  MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice lessons --retro >/dev/null || return 1
+  assert_contains "$MOCK_LOG" 'Wording: Check both tasks.' || return 1
+  assert_contains "$MOCK_LOG" 'Wording: Record both results.' || return 1
+  # Model the retained layout of a restarted execution with an older live checkpoint.
+  mkdir -p .lemurs/plans/lessons/executions/1 || return 1
+  cp -R "$history" .lemurs/plans/lessons/executions/1/ || return 1
+  rm -f "$history/completion-analysis.md"
+  sed '/^- Automatic Maurice analysis:/d' "$history/completion.md" >"$history/legacy.tmp" && mv "$history/legacy.tmp" "$history/completion.md" || return 1
+  : >"$MOCK_LOG"
+  "$LEMURS" mort lessons >/dev/null || return 1
+  MOCK_RETROSPECTIVE_ACTION=save "$LEMURS" maurice lessons --retro >/dev/null || return 1
+  assert_not_contains "$MOCK_LOG" '--- Saved completion analysis ---' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Maurice completion analysis ---' || return 1
+  assert_file .lemurs/plans/lessons/executions/1/history/completion-analysis.md || return 1
+)
 
 test_completion_commits_drift_and_current_retrospective() {
   new_repo "completion-evidence"
@@ -10832,6 +10972,13 @@ run_test "promoted follow-up lineage requires current retrospective bodies" test
 run_test "Maurice rejects malformed or broken follow-up lineage" test_followup_lineage_rejects_malformed_and_missing_ancestors
 run_test "Maurice follow-up holds family locks without taking the repository lock" test_maurice_followup_family_locks_and_cleanup
 run_test "activation, Maurice, review, escalation, and completion history stays connected" test_connected_revision_and_completion_history
+run_test "Maurice recurring review findings during interactive revision" test_recurring_review_findings interactive
+run_test "Maurice recurring review findings during autonomous replan" test_recurring_review_findings autonomous
+run_test "Maurice completion invitation yes" test_completion_invitation "yes"
+run_test "Maurice completion invitation no" test_completion_invitation "no"
+run_test "Maurice completion invitation blank" test_completion_invitation ""
+run_test "Maurice completion invitation eof" test_completion_invitation "eof"
+run_test "Maurice completion analysis resumes without duplicate publication" test_completion_analysis
 run_test "completion commits, later drift, and current retrospective evidence are explicit" test_completion_commits_drift_and_current_retrospective
 run_test "review loop approves rework and completes only after final review" test_review_loop_approval_rework_and_final_review
 run_test "review loop applies bounded replans after candidate review" test_review_loop_replan_growth_and_candidate_review
