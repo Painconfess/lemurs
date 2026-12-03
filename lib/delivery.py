@@ -4160,7 +4160,7 @@ def pr_review(root, plan, operation, provider_status='0', session=None, session_
         for round in state['rounds']:
             if round['status'] == 'planning':
                 previous = safe(root, f".lemurs/plans/{round['plan']}")
-                context = feedback_meeting_context(root, previous)
+                context = feedback_meeting_context(root, previous, round)
                 for name in ('revision.md', 'summary.md', 'result.txt', 'classification.json'):
                     path = previous / 'feedback-candidate' / name
                     if safe(root, path).exists():
@@ -4624,11 +4624,13 @@ def feedback_meeting_ready(root, plan, action=None, details=None):
     store_delivery(root, parent, state)
 
 
-def feedback_meeting_context(root, plan):
-    parent, state = delivery_state(root, plan)
-    meeting = state['rounds'][-1].get('meeting')
+def feedback_meeting_context(root, plan, round=None):
+    if round is None:
+        _, state = delivery_state(root, plan)
+        round = state['rounds'][-1]
+    meeting = round.get('meeting')
     if not meeting:
-        review = state['rounds'][-1].get('pr_review')
+        review = round.get('pr_review')
         if review:
             return (f"Retained approved proposal and dispositions: {review['directory']}/revision.md and "
                     f"{review['directory']}/classification.json. Read these before planning corrections; preserve the approved intent.\n" +

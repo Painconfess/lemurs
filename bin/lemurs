@@ -7392,7 +7392,7 @@ revalidate_delivery_guidance() {
           mort_follow_replan "$findings" 'Reassess the retained Julien and Clover findings against current instructions; preserve completed tasks and scope.' || return 1
           cmd_mort "$mort_plan" || return "$?"
         else
-          run_lifecycle "Guidance findings retained: .lemurs/plans/$(delivery field "$mort_plan" guidance_revalidation round)/feedback.json; resuming reviewed corrections."
+          run_lifecycle "Guidance findings retained for $(delivery field "$mort_plan" guidance_revalidation round); resuming reviewed corrections."
           mort_plan=$parent
           plan_dir="$ROOT/.lemurs/plans/$parent"
           plan_file="$plan_dir/plan.md"
