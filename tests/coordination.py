@@ -1167,6 +1167,7 @@ def superseded_interrupted():
     candidate = client / "proposal.md"
     propose_handoff(path, candidate, 2)
     settings = dict(MOCK_BLOCKER_REVIEW="replan", MOCK_COORDINATION_CANDIDATE=str(candidate))
+    LOG.write_text("")
     process, output = start_mort(client, "client", "client", retries="1", MOCK_QUOTA_TEST="1",
                                  MOCK_STATE_DIR=str(BASE / "quota"), MOCK_QUOTA_MAURICE="known", **settings)
     try:

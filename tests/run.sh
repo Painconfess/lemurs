@@ -2873,8 +2873,10 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   write_active_plan julien-roots 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort julien-roots >/dev/null || return 1
-  root_launches=$(grep -c -- "--add-dir $TEST_TMP/android state" "$MOCK_LOG")
-  assert_equals "$root_launches" 6 || return 1
+  grep -q '^ARGS=exec ' "$MOCK_LOG" || fail "expected an autonomous provider launch" || return 1
+  if grep '^ARGS=exec ' "$MOCK_LOG" | grep -Fv -- "--add-dir $TEST_TMP/android state" >/dev/null; then
+    fail "an autonomous provider launch omitted the project writable root"; return 1
+  fi
   assert_contains "$MOCK_LOG" '--approve-for-me' || return 1
 
   : >"$MOCK_LOG"
@@ -5181,6 +5183,18 @@ test_mort_repository_learnings_contract_and_reports() {
   assert_contains "$done_report" "Run focused checks from the repository root with bash tests/run.sh." || return 1
   assert_contains "$MOCK_LOG" "End your final response with exactly these five fields." || return 1
   assert_contains "$MOCK_LOG" "LEMURS_LEARNINGS: concise durable repository-specific execution facts" || return 1
+
+  write_active_plan learning-resume || return 1
+  resume_runs="$TEST_REPO/.lemurs/plans/learning-resume/runs"
+  mkdir -p "$resume_runs" || return 1
+  sed -e 's/learning-done/learning-resume/g' \
+      -e 's/^Run focused checks.*$/## Teela port and Merman session smoke check/' \
+      "$done_report" >"$resume_runs/20000101T000000Z-T001.md" || return 1
+  env HOME="$TEST_HOME" MOCK_SUMMARY='## Verification' MOCK_KNOWLEDGE_ACTION=reported \
+    MOCK_LEARNINGS='## Outcome' "$LEMURS" mort learning-resume >/dev/null || return 1
+  assert_contains "$TEST_REPO/.lemurs/plans/learning-resume/plan.md" "status: completed" || return 1
+  assert_equals "$(find "$resume_runs" -name '*-T001.md' | wc -l | tr -d ' ')" 2 || return 1
+  grep -Fxq ' ## Outcome' "$resume_runs/"*.md || fail "reserved learning heading was not escaped" || return 1
 
   write_active_plan learning-retry || return 1
   if env HOME="$TEST_HOME" MOCK_OUTCOME=retry \
