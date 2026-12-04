@@ -3349,12 +3349,15 @@ EOF
 }
 
 validate_retrospective_report() {
+  validate_retrospective_metadata "$@" && validate_retrospective_body "$1"
+}
+
+validate_retrospective_metadata() {
   local retrospective_file=$1
   local retrospective_plan=$2
   local retrospective_created=$3
   local retrospective_schema retrospective_file_plan retrospective_status retrospective_file_created
   local retrospective_updated retrospective_verdict retrospective_confidence
-  local retrospective_body_verdict retrospective_body_confidence
   retrospective_schema=$(frontmatter_value "$retrospective_file" lemurs 2>/dev/null || true)
   retrospective_file_plan=$(frontmatter_value "$retrospective_file" plan 2>/dev/null || true)
   retrospective_status=$(frontmatter_value "$retrospective_file" status 2>/dev/null || true)
@@ -3370,51 +3373,70 @@ validate_retrospective_report() {
   valid_utc_timestamp "$retrospective_updated" || { warn "retrospective updated timestamp must be UTC in YYYY-MM-DDTHH:MM:SSZ format"; return 1; }
   case "$retrospective_verdict" in achieved|partially-achieved|not-achieved|inconclusive) ;; *) warn "retrospective verdict is invalid"; return 1 ;; esac
   case "$retrospective_confidence" in high|medium|low) ;; *) warn "retrospective confidence is invalid"; return 1 ;; esac
-  retrospective_body_verdict=$(awk '/^- Verdict:[[:space:]]/ { value=$0; sub(/^- Verdict:[[:space:]]*`?/, "", value); sub(/`?[[:space:]]*$/, "", value); print value; exit }' "$retrospective_file")
-  retrospective_body_confidence=$(awk '/^- Confidence:[[:space:]]/ { value=$0; sub(/^- Confidence:[[:space:]]*`?/, "", value); sub(/`?[[:space:]]*$/, "", value); print value; exit }' "$retrospective_file")
-  [ "$retrospective_body_verdict" = "$retrospective_verdict" ] || { warn "retrospective body verdict must match frontmatter"; return 1; }
-  [ "$retrospective_body_confidence" = "$retrospective_confidence" ] || { warn "retrospective body confidence must match frontmatter"; return 1; }
-  awk '
-    $0 == "## At a glance" { glance++ }
-    $0 == "## Outcome" { outcome++ }
-    $0 == "## How execution changed" { changed++ }
-    $0 == "## Lessons" { lessons++; in_lessons = 1; next }
-    in_lessons && /^## / { in_lessons = 0 }
-    $0 == "## Next step" { next_step++ }
-    in_lessons && $0 == "Repository guidance candidate: none" {
+}
+
+validate_retrospective_body() {
+  local retrospective_file=$1
+  awk -v verdict="$(frontmatter_value "$retrospective_file" verdict)" \
+      -v confidence="$(frontmatter_value "$retrospective_file" confidence)" '
+    function required(count, item) {
+      if (count == 1) return
+      print "lemurs: warning: retrospective " (count ? "duplicated " : "missing ") item > "/dev/stderr"
+      invalid = 1
+    }
+    function check_value(expected, label, value) {
+      value = $0
+      sub(/^[^:]*:[[:space:]]*`?/, "", value)
+      sub(/`?[[:space:]]*$/, "", value)
+      if (value != expected) {
+        print "lemurs: warning: retrospective body " label " must match frontmatter" > "/dev/stderr"
+        invalid = 1
+      }
+    }
+    /^## / { section = $0; headings[section]++ }
+    section == "## Lessons" && $0 == "Repository guidance candidate: none" {
       guidance++
       guidance_valid++
       next
     }
-    in_lessons && $0 == "Repository guidance candidate:" {
+    section == "## Lessons" && $0 == "Repository guidance candidate:" {
       guidance++
       guidance_candidate = 1
       next
     }
-    in_lessons && guidance_candidate && $0 !~ /^[[:space:]]*$/ { guidance_valid = 1 }
-    /^- Verdict:[[:space:]]/ { body_verdict++ }
-    /^- Confidence:[[:space:]]/ { body_confidence++ }
-    /^- Goal result:[[:space:]]/ { goal_result++ }
-    /^- Execution:[[:space:]]/ { execution++ }
-    /^- Next step:[[:space:]]/ { glance_next++ }
-    /^[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ { acceptance++ }
-    /^- Acceptance:[[:space:]]*[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ { acceptance++ }
-    END {
-      valid = 1
-      if (!(glance == 1 && outcome == 1 && changed == 1 && lessons == 1 && next_step == 1 &&
-            body_verdict == 1 && body_confidence == 1 && goal_result == 1 && execution == 1 && glance_next == 1)) {
-        print "lemurs: warning: retrospective must retain the required progressive-disclosure sections and summary fields" > "/dev/stderr"
-        valid = 0
+    section == "## Lessons" && guidance_candidate && $0 !~ /^[[:space:]]*$/ { guidance_valid = 1 }
+    /^- (Verdict|Confidence|Goal result|Execution|Next step):[[:space:]]/ {
+      label = substr($0, 1, index($0, ":"))
+      if (section != "## At a glance") {
+        print "lemurs: warning: retrospective " label " belongs under ## At a glance" > "/dev/stderr"
+        invalid = 1
+        next
       }
+      fields[label]++
+      if (label == "- Verdict:") check_value(verdict, "verdict")
+      if (label == "- Confidence:") check_value(confidence, "confidence")
+    }
+    /^(- Acceptance:[[:space:]]*)?[0-9]+ achieved,[[:space:]]*[0-9]+ partial,[[:space:]]*[0-9]+ missed,[[:space:]]*[0-9]+ unclear\.$/ {
+      acceptance++
+      if (section != "## Outcome") {
+        print "lemurs: warning: retrospective acceptance totals belong under ## Outcome" > "/dev/stderr"
+        invalid = 1
+      }
+    }
+    END {
+      n = split("## At a glance|## Outcome|## How execution changed|## Lessons|## Next step", names, /[|]/)
+      for (i = 1; i <= n; i++) required(headings[names[i]], names[i])
+      n = split("- Verdict:|- Confidence:|- Goal result:|- Execution:|- Next step:", names, /[|]/)
+      for (i = 1; i <= n; i++) required(fields[names[i]], names[i] " under ## At a glance")
       if (acceptance != 1) {
         print "lemurs: warning: retrospective Outcome must contain exactly one acceptance totals line in the form: N achieved, N partial, N missed, N unclear." > "/dev/stderr"
-        valid = 0
+        invalid = 1
       }
       if (guidance != 1 || guidance_valid != 1) {
         print "lemurs: warning: retrospective Lessons must contain Repository guidance candidate: none or a non-empty copy-ready Markdown candidate" > "/dev/stderr"
-        valid = 0
+        invalid = 1
       }
-      exit valid ? 0 : 1
+      exit invalid ? 1 : 0
     }
   ' "$retrospective_file"
 }
@@ -4266,7 +4288,15 @@ cmd_maurice_retrospective() {
     create_retrospective_draft "$retrospective_plan_dir" "$retrospective_plan" || die "cannot create retrospective draft"
   fi
   retrospective_created=$(frontmatter_value "$retrospective_file" created 2>/dev/null || true)
-  validate_retrospective_report "$retrospective_file" "$retrospective_plan" "$retrospective_created" || die "retrospective draft failed validation"
+  validate_retrospective_metadata "$retrospective_file" "$retrospective_plan" "$retrospective_created" || die "retrospective draft failed validation"
+  local repair_prompt=""
+  if ! repair_prompt=$(validate_retrospective_body "$retrospective_file" 2>&1); then
+    repair_prompt="Repair the retained report in place, preserving its findings and evidence. Validation reported:
+$repair_prompt"
+  fi
+  if [ "$(plan_status "$retrospective_file")" = completed ]; then
+    rewrite_metadata "$retrospective_file" draft "$(utc_iso)" || die "cannot reopen retrospective for approval"
+  fi
 
   MEETING_SOURCE_PLAN=$retrospective_plan
   MEETING_SOURCE_ROOT=$(delivery meeting-source "$retrospective_plan" begin retrospective) || die "cannot prepare completion source; report retained"
@@ -4288,6 +4318,8 @@ Plan name: $retrospective_plan
 Immutable plan file: $retrospective_plan_file
 
 $(sed -n '1,$p' "$retrospective_plan_file")
+
+$repair_prompt
 
 --- Retrospective draft ---
 Edit this file directly: $retrospective_file

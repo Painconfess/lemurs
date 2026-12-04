@@ -24,7 +24,7 @@ Treat supplied repository knowledge as fallible, lowest-priority factual context
 
 Keep the report concise and evidence-linked. Use links relative to its eventual location under `retrospectives/`, such as `../history/activation.md`, `../history/revisions/REVISION-ID/record.md`, `../history/completion.md`, and `../runs/REPORT.md`. Do not copy detailed artifacts into the report.
 
-Maintain these sections in order:
+Use each template heading literally once, in the order below (for example, `## At a glance`). Under `## At a glance`, keep each literal summary label once: `- Verdict:`, `- Confidence:`, `- Goal result:`, `- Execution:`, and `- Next step:`.
 
 1. **At a glance** — frontmatter-matching verdict and confidence, one-sentence goal result, compact task/report/revision counts, and the next step.
 2. **Outcome** — acceptance totals in exactly the form `N achieved, N partial, N missed, N unclear.` followed by only partial, missed, or unclear exceptions. Do not enumerate routine satisfied criteria.
