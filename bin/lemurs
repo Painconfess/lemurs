@@ -8954,13 +8954,20 @@ report_allows_automatic_commit_resume() {
   ' "$resume_report"
 }
 
-follow_owner_active() {
+follow_owner_matches() {
   expected_owner=$1
   current_owner=""
   if [ -f "$ROOT/.lemurs/.lock/pid" ]; then
     IFS= read -r current_owner <"$ROOT/.lemurs/.lock/pid" || current_owner=""
   fi
   [ "$current_owner" = "$expected_owner" ]
+}
+
+follow_stale_notice() {
+  [ "$follow_stale_owner" != "$1" ] || return 0
+  follow_stale_owner=$1
+  terminal_text "$STDERR_COLOR" 33 "$PROGRAM_NAME: Run process PID $1 is no longer active; waiting for the next run..." >&2
+  printf '\n' >&2
 }
 
 follow_pause() {
@@ -8987,7 +8994,7 @@ follow_capture() {
   tail -n +1 -f "$capture_file" >"$follow_fifo" &
   FOLLOW_TAIL_PID=$!
 
-  while follow_owner_active "$capture_owner"; do
+  while follow_owner_matches "$capture_owner" && kill -0 "$capture_owner" 2>/dev/null; do
     if ! kill -0 "$FOLLOW_TAIL_PID" 2>/dev/null; then
       break
     fi
@@ -9015,11 +9022,16 @@ follow_capture() {
     tail -c "+$((followed_bytes + 1))" "$follow_rendered_snapshot"
   fi
   rm -f "$follow_fifo" "$follow_seen" "$follow_snapshot" "$follow_rendered_snapshot"
-  terminal_text "$STDERR_COLOR" 33 "$PROGRAM_NAME: autonomous run finished; waiting for the next run..." >&2
-  printf '\n' >&2
+  if follow_owner_matches "$capture_owner" && ! kill -0 "$capture_owner" 2>/dev/null; then
+    follow_stale_notice "$capture_owner"
+  else
+    terminal_text "$STDERR_COLOR" 33 "$PROGRAM_NAME: autonomous run finished; waiting for the next run..." >&2
+    printf '\n' >&2
+  fi
 }
 
 cmd_follow() {
+  local follow_stale_owner=""
   follow_verbose=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -9036,16 +9048,18 @@ cmd_follow() {
     if [ -f "$ROOT/.lemurs/.lock/pid" ]; then
       IFS= read -r follow_owner <"$ROOT/.lemurs/.lock/pid" || follow_owner=""
     fi
-    case "$follow_owner" in
-      ""|*[!0-9]*) ;;
-      *)
-        follow_file="$ROOT/.lemurs/.run-events.autonomous.$follow_owner"
-        if [ -f "$follow_file" ] && follow_owner_active "$follow_owner"; then
+    [ "$follow_owner" = "$follow_stale_owner" ] || follow_stale_owner=""
+    if [[ "$follow_owner" =~ ^[1-9][0-9]*$ ]] && [ "$follow_owner" -le 2147483647 ] 2>/dev/null; then
+      follow_file="$ROOT/.lemurs/.run-events.autonomous.$follow_owner"
+      if [ -f "$follow_file" ] && follow_owner_matches "$follow_owner"; then
+        if kill -0 "$follow_owner" 2>/dev/null; then
+          follow_stale_owner=""
           follow_capture "$follow_file" "$follow_owner" "$follow_verbose"
           continue
         fi
-        ;;
-    esac
+        follow_stale_notice "$follow_owner"
+      fi
+    fi
     follow_pause
   done
 }

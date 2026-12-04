@@ -145,7 +145,7 @@ FOLLOW_TEMP_DIR=$(mktemp -d)
 tail() {
   if [ "$1" = -n ]; then head -n 3 "$4"; else command tail "$@"; fi
 }
-follow_owner_active() { kill -0 "$FOLLOW_TAIL_PID" 2>/dev/null; }
+follow_owner_matches() { return 0; }
 follow_capture "$RUN_EVENT_FILE" "$$" 1
 '''
     out, _ = run(body=replay)

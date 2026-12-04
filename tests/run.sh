@@ -6572,6 +6572,57 @@ EOF
   assert_equals "$followed_invocations" 2 || return 1
 }
 
+test_follow_dead_owner() {
+  new_repo "follow-dead-owner"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  owner="" follower="" late_follower=""
+  local first="$TEST_HOME/first" late="$TEST_HOME/late" events notice
+  dead_owner_cleanup() {
+    for pid in "$owner" "$follower" "$late_follower"; do
+      if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+      fi
+    done
+  }
+  trap dead_owner_cleanup EXIT
+  mkdir .lemurs/.lock || return 1
+  sleep 120 &
+  owner=$!
+  events=".lemurs/.run-events.autonomous.$owner"
+  printf '%s\n' "$owner" >.lemurs/.lock/pid
+  printf 'transcript\tattached-event\n' >"$events"
+  HOME="$TEST_HOME" "$LEMURS" follow --verbose >"$first.out" 2>"$first.err" &
+  follower=$!
+  wait_for_contains "$first.out" attached-event || return 1
+  printf 'transcript\tfinal-event\n' >>"$events"
+  cp "$events" "$TEST_HOME/expected-events" || return 1
+  notice="Run process PID $owner is no longer active; waiting for the next run..."
+  kill "$owner" || return 1
+  wait "$owner" 2>/dev/null || true
+  owner=""
+  wait_for_contains "$first.err" "$notice" || return 1
+  HOME="$TEST_HOME" "$LEMURS" follow --verbose >"$late.out" 2>"$late.err" &
+  late_follower=$!
+  wait_for_contains "$late.err" "$notice" || return 1
+  sleep 0.4
+  assert_equals "$(cat .lemurs/.lock/pid)" "${events##*.}" || return 1
+  cmp "$events" "$TEST_HOME/expected-events" || return 1
+
+  sleep 120 &
+  owner=$!
+  printf 'transcript\tnext-run-event\n' >".lemurs/.run-events.autonomous.$owner"
+  printf '%s\n' "$owner" >.lemurs/.lock/pid
+  wait_for_contains "$first.out" next-run-event || return 1
+  wait_for_contains "$late.out" next-run-event || return 1
+  assert_equals "$(grep -Fc final-event "$first.out")" 1 || return 1
+  assert_equals "$(grep -Fc "$notice" "$first.err")" 1 || return 1
+  assert_equals "$(grep -Fc "$notice" "$late.err")" 1 || return 1
+  assert_not_contains "$late.out" attached-event || return 1
+  assert_not_contains "$late.out" final-event || return 1
+}
+
 test_follow_concise_suppresses_transcript() {
   new_repo "concise-follow"
   cd "$TEST_REPO" || return 1
@@ -10965,6 +11016,7 @@ run_test "interactive Mort result files preserve text and fresh attempts" test_i
 run_test "interactive Mort result failures stop and retain diagnostics" test_interactive_result_failures
 run_test "removed execution options are unknown and standalone follow validates arguments" test_removed_execution_options_and_follow_validation
 run_test "Mort follow streams sequential autonomous runs continuously" test_mort_follow_streams_continuously
+run_test "Follow recovers from a dead owner" test_follow_dead_owner
 run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup
 run_test "completed tasks are immutable during revision" test_revision_preserves_completed_tasks
