@@ -975,6 +975,16 @@ $(if [ "${MOCK_RETROSPECTIVE_GUIDANCE:-none}" = none ]; then
 ${MOCK_RETROSPECTIVE_NEXT_STEP:-No action.}
 EOF
         ;;
+      omit-goal)
+        sed -e 's/^- Goal result: /- /' -e 's/^status: draft/status: completed/' "$retrospective_file" >"$retrospective_file.tmp"
+        mv -f "$retrospective_file.tmp" "$retrospective_file"
+        ;;
+      repair-goal)
+        [[ "$prompt" == *"missing - Goal result: under ## At a glance"* ]] || exit 1
+        sed -e 's/^- Assessment in progress\./- Goal result: Assessment in progress./' \
+          -e 's/^status: draft/status: completed/' "$retrospective_file" >"$retrospective_file.tmp"
+        mv -f "$retrospective_file.tmp" "$retrospective_file"
+        ;;
       malformed)
         sed 's/^verdict: .*/verdict: maybe/' "$retrospective_file" >"$retrospective_file.tmp"
         mv -f "$retrospective_file.tmp" "$retrospective_file"
@@ -7434,10 +7444,31 @@ test_retrospective_drafts_verdicts_and_archives() {
   writable_archive_count=$(find "$TEST_REPO/.lemurs/plans/audited-plan/retrospectives" -type f -perm -200 | wc -l | tr -d ' ')
   assert_equals "$writable_archive_count" 0 || return 1
 
+  local output action
+  for action in omit-goal save; do
+    if output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION="$action" "$LEMURS" maurice audited-plan --retro 2>&1); then
+      fail "invalid retrospective accepted after $action"
+      return 1
+    fi
+    assert_output_contains "$output" "Starting the retrospective with Maurice" || return 1
+    assert_output_contains "$output" "missing - Goal result: under ## At a glance" || return 1
+    assert_contains "$draft" "- Assessment in progress." || return 1
+  done
+  assert_contains "$draft" "status: draft" || return 1
+  output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=repair-goal "$LEMURS" maurice audited-plan --retro 2>&1) || return 1
+  assert_output_contains "$output" "Retrospective archived:" || return 1
+  [ ! -e "$draft" ] || return 1
+
   env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=malformed "$LEMURS" maurice audited-plan --retro >/dev/null 2>&1 && {
     fail "malformed retrospective was accepted"
     return 1
   }
+  if output=$(env HOME="$TEST_HOME" MOCK_RETROSPECTIVE_ACTION=complete "$LEMURS" maurice audited-plan --retro 2>&1); then
+    fail "invalid metadata allowed a new meeting"
+    return 1
+  fi
+  assert_output_contains "$output" "retrospective verdict is invalid" || return 1
+  [[ "$output" != *"Starting the retrospective with Maurice"* ]] || return 1
   assert_file "$draft" || return 1
 }
 
