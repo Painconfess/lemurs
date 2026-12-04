@@ -1177,7 +1177,8 @@ def superseded_recovery(rereview=False):
     try:
         until(lambda: "Prerequisite wait" in output.read_text(), process)
         supersede(source, client, 2)
-        until(ready.exists, process)
+        until(lambda: ready.exists() or process.poll() is not None)
+        assert ready.exists(), output.read_text()
         version = 3 if rereview else 2
         if rereview:
             supersede(source, client, version)
