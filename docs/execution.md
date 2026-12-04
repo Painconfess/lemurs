@@ -176,6 +176,8 @@ lemurs follow --verbose
 lemurs mort email-registration
 ```
 
+If the runner exits while its lock remains, an attached follower prints any remaining events, reports the inactive PID once, and waits for the next run. A follower started after the runner exits skips the abandoned stream. Followers leave the lock and event file in place.
+
 ## Interactive Mort results
 
 Interactive Maurice and Mort deliver complete instructions through private temporary files, keeping large prompts out of arguments and the environment. Claude uses `--append-system-prompt-file`, preserving its default system instructions. Codex requires **CLI 0.134.0 or later** for [file-based profiles](https://learn.chatgpt.com/docs/config-file/config-advanced#profiles). Lemurs writes only `developer_instructions` in a unique profile under the existing `CODEX_HOME` (or `~/.codex`), preserving configuration and credentials. Before launching Codex, `debug prompt-input` must show the complete instructions in a developer message; unavailable inspection or conflicting project configuration stops the session with a diagnostic. Temporary files are removed after success, provider failure, and handled interruption.
