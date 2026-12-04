@@ -2841,6 +2841,7 @@ help_messages() {
 Usage: lemurs messages guide PLAN TEXT | --body-file PATH
        lemurs messages send PEER PLAN ROLE --from-plan PLAN --subject TEXT --body-file PATH [--evidence PATH ...]
        lemurs messages inbox PLAN [maurice|mort|julien|clover|all] [--summary]
+       lemurs messages authorize-reuse REVIEWED-MESSAGE-ID TARGET-PLAN
        lemurs messages show MESSAGE-ID
        lemurs messages reply MESSAGE-ID --body-file PATH [--correction --evidence PATH]
 
@@ -2857,8 +2858,8 @@ EOF
 cmd_messages() {
   require_initialized
   case "${1:-}" in
-    guide|send|inbox|show|reply) coordination "$@" ;;
-    *) die "usage: lemurs messages guide|send|inbox|show|reply (see --help)" ;;
+    guide|send|inbox|show|reply|authorize-reuse) coordination "$@" ;;
+    *) die "usage: lemurs messages guide|send|inbox|show|reply|authorize-reuse (see --help)" ;;
   esac
 }
 

@@ -386,7 +386,7 @@ def message(root, path):
     for key in ("from_plan", "to_plan"):
         require(match(PLAN_NAME, item[key]), f"invalid message plan: {path}")
     require(item["from_role"] in ROLES + ("user",) and item["to_role"] in ROLES, f"invalid message role: {path}")
-    require(item["kind"] in ("message", "guidance", "correction", "spec", "reviewed"), f"invalid message kind: {path}")
+    require(item["kind"] in ("message", "guidance", "correction", "spec", "reviewed", "reuse"), f"invalid message kind: {path}")
     for key in ("reply_to", "supersedes"):
         require(item[key] == "none" or match(MESSAGE_ID, item[key]), f"invalid message reference: {path}")
     require(match(r"[A-Za-z0-9-]+", item["session"]) and "\n" not in item["subject"], f"invalid session or subject: {path}")
@@ -405,6 +405,9 @@ def message(root, path):
                 and all(item["from_" + key] == item["to_" + key] for key in ("checkout", "plan", "created"))
                 and match(r"[0-9]+-[a-f0-9]{64}-[a-f0-9]{32}", item["session"])
                 and item["reply_to"] == "none" and not item["evidence"], f"invalid local guidance: {path}")
+    if item["kind"] == "reuse":
+        require(item["from_role"] in ("maurice", "user") and match(MESSAGE_ID, item["reply_to"]),
+                f"invalid reviewed handoff authorization: {path}")
     if item["kind"] == "correction":
         require(item["evidence"] and item["supersedes"] != "none" and item["reply_to"] == item["supersedes"], "corrections require evidence and an exact superseded handoff")
     else:
@@ -489,7 +492,6 @@ def collect(root, name):
     target = plan(root, name)
     retained = safe(root, f".lemurs/plans/{name}/messages")
     with mailbox(root):
-        retained.mkdir(parents=True, exist_ok=True)
         if safe(root, f".lemurs/plans/{name}/history/activation.md").exists():
             for path, item in local_guidance(root, name):
                 atomic(root, retained / path.name, encoded(item), True)
@@ -501,12 +503,13 @@ def collect(root, name):
                 for path, item in outbox(other):
                     if (item["to_checkout"], item["to_plan"]) != (own, name):
                         continue
-                    require(item["to_created"] == target["metadata"]["created"], f"stale recipient plan identity: {path}")
+                    if item["to_created"] != target["metadata"]["created"]:
+                        continue
                     atomic(root, retained / path.name, encoded(item), True)
             except (Invalid, OSError, ValueError) as error:
                 print(f"lemurs: message source {alias}: {error}", file=sys.stderr)
         result = []
-        for path in sorted(retained.iterdir()):
+        for path in sorted(retained.iterdir()) if retained.exists() else ():
             item = message(root, path)
             recipient = local_address(root) if item["kind"] == "guidance" else own
             require(item["to_checkout"] == recipient and item["to_plan"] == name and item["to_created"] == target["metadata"]["created"], f"mismatched retained recipient: {path}")
@@ -611,6 +614,38 @@ def supported(root, name):
     require(result.returncode == 0 and any(line in (f"{name} [active]", f"{name} [completed]") for line in result.stdout.splitlines()), f"source plan is missing, unapproved, or invalid: {root}/{name}")
 
 
+def valid_publication(root, other, source, definition, path, item):
+    source_name = source["metadata"]["name"]
+    proof = item["proof"]
+    ref, level = proof["ref"], item["kind"]
+    require(set(proof) == {"ref", "definition", "execution", "snapshot", "snapshot_hash", "task", "review", "review_hash"}, f"invalid readiness proof: {path}")
+    if proof["execution"] != execution(other, source_name):
+        return False
+    recipient = re.fullmatch(ADDRESS, definition["Recipient"])
+    require((item["to_checkout"], item["to_plan"], item["to_role"]) == recipient.groups()[1:],
+            f"invalid declared recipient: {path}")
+    require(item["from_created"] == source["metadata"]["created"] and item["to_created"] == plan(root, recipient[3])["metadata"]["created"], f"stale handoff plan identity: {path}")
+    require(proof["definition"] == digest(canonical(definition).encode()) and item["body"] == handoff_body(ref, definition), f"invalid handoff context: {path}")
+    snapshot_path = safe(other, proof["snapshot"])
+    history = other / f".lemurs/plans/{source_name}/history"
+    require(snapshot_path == history / "activation.md" or (snapshot_path.name == "applied.md" and snapshot_path.parent.parent == history / "revisions"), f"specification is not an approved live snapshot: {path}")
+    require(digest(read(other, proof["snapshot"])) == proof["snapshot_hash"], f"invalid approved specification evidence: {path}")
+    source_snapshot = plan(other, source_name, safe(other, proof["snapshot"]))
+    require(source_snapshot["metadata"]["status"] == "active" and source_snapshot["handoffs"].get(ref) == definition, f"unapproved specification: {path}")
+    if level == "reviewed":
+        producer = source["tasks"].get(proof["task"], {})
+        require(ref in producer.get("produces", []), f"invalid producer for {ref}")
+        if producer.get("state") != "done":
+            return False
+        review_path = safe(other, proof["review"])
+        require(review_path.parent == other / f".lemurs/plans/{source_name}/reviews", f"review is not from the live execution: {path}")
+        review_text = read(other, review_path).decode()
+        require(digest(review_text.encode()) == proof["review_hash"] and outcome(review_text) == "approve" and f"- Plan: `{source_name}`" in review_text and f"- Target: `{proof['task']}`" in review_text, f"invalid Julien readiness evidence: {path}")
+        from delivery import validate_set_report
+        validate_set_report(other, review_text, proof["task"])
+    return True
+
+
 def source_contract(root, name, requirement, *, include_sections=False, recover=False):
     address = re.fullmatch(REQUIREMENT, requirement)
     require(address, f"invalid requirement: {requirement}")
@@ -622,11 +657,12 @@ def source_contract(root, name, requirement, *, include_sections=False, recover=
     require(ref in source["handoffs"], f"missing handoff {alias}/{source_name}/{ref}")
     definition = source["handoffs"][ref]
     recipient = re.fullmatch(ADDRESS, definition["Recipient"])
-    require(recipient[2] == identity(root) and recipient[3] == name and peer(other, recipient[1], recipient[2]) == root, f"handoff {ref} declares a different recipient")
+    mismatch = f"handoff {ref} declares a different recipient {recipient[3]}; requesting plan {name}"
+    require(recipient[2] == identity(root) and peer(other, recipient[1], recipient[2]) == root, mismatch)
     current = latest_handoff(source, ref)
     if current != ref:
         replacement = requirement.replace(f"/{ref} ", f"/{current} ")
-        if recover and source["handoffs"][current]["Recipient"] == definition["Recipient"]:
+        if recover and recipient[3] == name and source["handoffs"][current]["Recipient"] == definition["Recipient"]:
             if level == "reviewed":
                 require(any(current in task["produces"] for task in source["tasks"].values()),
                         f"missing producer for {replacement}")
@@ -638,9 +674,57 @@ def source_contract(root, name, requirement, *, include_sections=False, recover=
     records = list(outbox(other))
     corrections = records + list(outbox(root))
     related_ids = {path.stem for path, item in records if item["from_plan"] == source_name and item["proof"].get("ref") == ref}
-    participants = {(identity(root), name), (checkout, source_name)}
+    participants = {(identity(root), recipient[3]), (checkout, source_name)}
     require(not any(item["kind"] == "correction" and item["supersedes"] in related_ids and {(item["from_checkout"], item["from_plan"]), (item["to_checkout"], item["to_plan"])} == participants for _, item in corrections), f"material correction supersedes handoff {requirement}; resolve prerequisites and contract with Maurice")
-    return other, source, definition
+    reuse = None
+    if recipient[3] != name:
+        require(level == "reviewed", mismatch)
+        created = plan(root, name)["metadata"]["created"]
+        grants = {item["reply_to"]: path for path, item in records
+                  if item["kind"] == "reuse" and item["from_plan"] == source_name
+                  and item["from_created"] == source["metadata"]["created"]
+                  and (item["to_checkout"], item["to_plan"], item["to_created"], item["to_role"])
+                  == (recipient[2], name, created, recipient[4])}
+        hint = ""
+        for path, item in records:
+            if path.stem not in related_ids or item["kind"] != level:
+                continue
+            if valid_publication(root, other, source, definition, path, item):
+                if path.stem in grants:
+                    reuse = (grants[path.stem], path)
+                    break
+                hint = f"; in producer checkout {other} run: lemurs messages authorize-reuse {path.stem} {name}"
+        require(reuse, mismatch + hint)
+    return other, source, definition, reuse
+
+
+def authorize_reuse(root, identifier, target):
+    require(match(MESSAGE_ID, identifier), "expected an exact reviewed message ID")
+    path = safe(root, f".lemurs/messages/outbox/{identifier}.md")
+    review = message(root, path)
+    name = review["from_plan"]
+    require(review["kind"] == "reviewed" and review["from_checkout"] == identity(root),
+            "authorization requires the producer's reviewed publication")
+    role = os.environ.get("LEMURS_MESSAGE_ROLE", "user")
+    if any(os.environ.get("LEMURS_MESSAGE_" + key) for key in ("PLAN", "ROLE", "SESSION")):
+        require(role == "maurice" and os.environ.get("LEMURS_MESSAGE_PLAN") == name,
+                "only the producer plan's Maurice session can authorize reuse")
+    other = peer(root, alias_for(root, review["to_checkout"]))
+    ref = review["proof"]["ref"]
+    requirement = f"{alias_for(other, identity(root))}/{identity(root)}/{name}/{ref} reviewed"
+    _, source, definition, _ = source_contract(other, review["to_plan"], requirement)
+    require(valid_publication(other, root, source, definition, path, review), "reviewed publication is no longer current")
+    require(target != review["to_plan"], "reviewed publication already addresses this plan")
+    record = new_record(root, name, role, other, target, review["to_role"], f"Authorized reuse of {ref}",
+                        f"Inspect the original reviewed evidence with lemurs messages show {identifier}",
+                        [], "reuse", reply_to=identifier)
+    require(record["from_created"] == review["from_created"], "stale producer plan identity")
+    with mailbox(root):
+        for existing, item in outbox(root):
+            if item["kind"] == "reuse" and item["reply_to"] == identifier and all(
+                    item[key] == record[key] for key in ("to_plan", "to_created", "to_checkout", "to_role", "from_plan", "from_created")):
+                return existing.stem
+        return publish_record(root, record)
 
 
 def recovery_contract(root, name, task, recorded, candidate_path=None):
@@ -707,13 +791,16 @@ def prerequisite_context(root, name, path, *, digest_only=False):
         if task["state"] != "done":
             requirements.extend(task["requires"])
     for requirement in dict.fromkeys(requirements):
-        _, source, definition = source_contract(root, name, requirement, include_sections=not digest_only)
-        source_hashes[requirement] = source["sha256"]
+        other, source, definition, reuse = source_contract(root, name, requirement, include_sections=not digest_only)
+        source_hashes[requirement] = [source["sha256"], [p.stem for p in reuse] if reuse else []]
         if digest_only:
             continue
         ref = re.fullmatch(REQUIREMENT, requirement)[4]
         sources[requirement] = {"definition": definition, "path": source["path"],
                                 "producers": [task["section"] for task in source["tasks"].values() if ref in task["produces"]]}
+        if reuse:
+            sources[requirement].update(authorization=str(reuse[0]), reviewed_evidence=str(reuse[1]),
+                                        reviewed_summary=render(message(other, reuse[1]), summary=True))
     # collect verifies each immutable filename against the complete record digest.
     messages = [path.stem for path, _ in collect(root, name)]
     fingerprint = digest(canonical([peers, candidate["sha256"], source_hashes, messages]).encode())
@@ -752,13 +839,12 @@ def source_execution(root, name):
 
 
 def ready(root, name, requirement, trail=(), retain=True, recover=False):
-    other, source, definition = source_contract(root, name, requirement, recover=recover)
+    other, source, definition, reuse = source_contract(root, name, requirement, recover=recover)
     alias, checkout, source_name, ref, level = re.fullmatch(REQUIREMENT, requirement).groups()
     key = (checkout, source_name, ref, level)
     if key in trail:
         chain = " -> ".join(f"{item[0]}/{item[1]}/{item[2]} {item[3]}" for item in trail + (key,))
         raise Invalid(f"dependency cycle: {chain}; revise the dependency/task order with Maurice")
-    records = list(outbox(other))
     dependencies, pending = [], []
     if level == "reviewed":
         for task_id, task in source["tasks"].items():
@@ -784,38 +870,22 @@ def ready(root, name, requirement, trail=(), retain=True, recover=False):
                 break
     if pending:
         raise Pending(f"{requirement}: " + "; ".join(pending))
-    candidates = [(path, item) for path, item in records if item["from_plan"] == source_name and item["kind"] == level and item["proof"].get("ref") == ref and item["to_checkout"] == identity(root) and item["to_plan"] == name]
+    if reuse:
+        candidates = [(reuse[1], message(other, reuse[1]))]
+    else:
+        candidates = [(path, item) for path, item in outbox(other) if item["from_plan"] == source_name
+                      and item["kind"] == level and item["proof"].get("ref") == ref
+                      and item["to_checkout"] == identity(root) and item["to_plan"] == name]
     for path, item in reversed(candidates):
-        proof = item["proof"]
-        require(set(proof) == {"ref", "definition", "execution", "snapshot", "snapshot_hash", "task", "review", "review_hash"}, f"invalid readiness proof: {path}")
-        if proof["execution"] != execution(other, source_name):
+        if not valid_publication(root, other, source, definition, path, item):
             continue
-        require(item["from_created"] == source["metadata"]["created"] and item["to_created"] == plan(root, name)["metadata"]["created"], f"stale handoff plan identity: {path}")
-        require(proof["definition"] == digest(canonical(definition).encode()) and item["body"] == handoff_body(ref, definition), f"invalid handoff context: {path}")
-        snapshot_path = safe(other, proof["snapshot"])
-        history = other / f".lemurs/plans/{source_name}/history"
-        require(snapshot_path == history / "activation.md" or (snapshot_path.name == "applied.md" and snapshot_path.parent.parent == history / "revisions"), f"specification is not an approved live snapshot: {path}")
-        require(digest(read(other, proof["snapshot"])) == proof["snapshot_hash"], f"invalid approved specification evidence: {path}")
-        source_snapshot = plan(other, source_name, safe(other, proof["snapshot"]))
-        require(source_snapshot["metadata"]["status"] == "active" and source_snapshot["handoffs"].get(ref) == definition, f"unapproved specification: {path}")
-        if level == "reviewed":
-            if proof["execution"] != execution(other, source_name):
-                continue
-            producer = source["tasks"].get(proof["task"], {})
-            require(ref in producer.get("produces", []), f"invalid producer for {ref}")
-            if producer.get("state") != "done":
-                continue
-            review_path = safe(other, proof["review"])
-            require(review_path.parent == other / f".lemurs/plans/{source_name}/reviews", f"review is not from the live execution: {path}")
-            review_text = read(other, review_path).decode()
-            require(digest(review_text.encode()) == proof["review_hash"] and outcome(review_text) == "approve" and f"- Plan: `{source_name}`" in review_text and f"- Target: `{proof['task']}`" in review_text, f"invalid Julien readiness evidence: {path}")
-            from delivery import validate_set_report
-            validate_set_report(other, review_text, proof["task"])
         if retain:
+            addressed = reuse[0] if reuse else path
             with mailbox(root):
-                atomic(root, f".lemurs/plans/{name}/messages/{path.name}", encoded(item), True)
+                atomic(root, f".lemurs/plans/{name}/messages/{addressed.name}", read(other, addressed), True)
         snapshot = approved(other, source_name, source)
-        return [requirement, path.stem, digest(read(other, snapshot["path"])), dependencies]
+        evidence = [requirement, path.stem, digest(read(other, snapshot["path"])), dependencies]
+        return evidence + [reuse[0].stem] if reuse else evidence
     raise Pending(f"waiting for {requirement}; launch or resume that project explicitly (a restart invalidates prior implementation readiness)")
 
 
@@ -869,7 +939,10 @@ def audit(root, name, before_file):
             item = message(root, path)
             own = local_address(root) if item["kind"] == "guidance" else identity(root)
             if path.startswith(".lemurs/messages/outbox/"):
-                require(item["from_checkout"] == own and item["kind"] in ("message", "correction", "guidance"), "only immutable ordinary messages and evidence-backed corrections may be added during a role session")
+                require(item["from_checkout"] == own and item["kind"] in ("message", "correction", "guidance", "reuse"), "unauthorized mailbox publication")
+                if item["kind"] == "reuse":
+                    require(item["from_plan"] == name and item["from_role"] == os.environ.get("LEMURS_MESSAGE_ROLE") == "maurice",
+                            "reuse requires the producer plan's Maurice session")
                 source = plan(root, item["from_plan"])
                 require(source["metadata"]["created"] == item["from_created"], "invalid sender plan identity")
                 if item["kind"] == "guidance":
@@ -942,6 +1015,9 @@ def main():
         if options.body_file:
             body = sys.stdin.read() if options.body_file == "-" else Path(options.body_file).read_text(encoding="utf-8")
         guide(root, options.plan, body)
+    elif action == "authorize-reuse":
+        require(len(rest) == 2, "usage: lemurs messages authorize-reuse REVIEWED-MESSAGE-ID TARGET-PLAN")
+        print(authorize_reuse(root, *rest))
     elif action in ("send", "reply"):
         options = argparse.ArgumentParser()
         if action == "send":
