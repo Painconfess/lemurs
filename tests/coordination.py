@@ -1086,7 +1086,58 @@ def handoffs():
     assert "T002 [pending]" in planfile(client, "client").read_text()
     run(source, "mort", "api")
     run(client, "mort", "client")
-    assert len(records(source, "reviewed")) == 2
+    publications = records(source, "reviewed")
+    assert len(publications) == 2
+    latest = next(path.stem for path, _ in publications if path != reviewed_path)
+    reuse_handoff(source, client, latest)
+
+
+def reuse_handoff(source, client, identifier):
+    target = "followup-2"
+    active(source, "parent")
+    run(client, "maurice", "--new", target, status=1, env={"MOCK_ACTION": "activate", "MOCK_PREREQUISITE_REVIEW": "revise"})
+    active(client, "third")
+    requirement = f"backend/{checkout(source)}/api/api@1 reviewed"
+    target_path = planfile(client, target)
+    candidate = task_field(target_path.read_text().replace("status: draft", "status: active"), "T001", "Requires", requirement)
+    question = run(client, "messages", "send", "backend", "parent", "maurice", "--from-plan", target,
+                   "--subject", "Reuse the reviewed contract?", "--body-file", "backend-setup.md").strip()
+    run(source, "messages", "reply", question, "--body-file", "backend-setup.md")
+    command = ["messages", "authorize-reuse", identifier, target]
+    assert " ".join(command) in revision(client, target, candidate, status=1)
+    assert "status: draft" in target_path.read_text() and not (target_path.parent / "history/activation.md").exists()
+    assert "producer plan's Maurice" in run(source, *command, status=1, env={
+        "LEMURS_MESSAGE_PLAN": "parent", "LEMURS_MESSAGE_ROLE": "maurice"})
+    grant = run(source, *command, env={"LEMURS_MESSAGE_PLAN": "api", "LEMURS_MESSAGE_ROLE": "maurice"}).strip()
+    assert run(source, *command).strip() == grant and len(records(source, "reuse")) == 1
+    LOG.write_text("")
+    revision(client, target, candidate)
+    assert grant in LOG.read_text() and identifier in LOG.read_text()
+    third = planfile(client, "third")
+    assert "requesting plan third" in revision(client, "third", task_field(third.read_text(), "T001", "Requires", requirement), status=1)
+    # Exercise readiness before and after the target identity changes.
+    cli = [sys.executable, "-B", str(Path(BINARY).parent.parent / "lib/coordination.py"), str(client), "check", target, "T001"]
+    def readiness():
+        return subprocess.run(cli, env=dict(ENV, LEMURS_COORD_BIN=BINARY), capture_output=True, text=True)
+    ready = readiness()
+    assert ready.returncode == 0 and identifier in ready.stdout and grant in ready.stdout, ready
+    original = target_path.read_text()
+    target_path.write_text(re.sub(r"(?m)^created: .+$", "created: 2001-01-01T00:00:00Z", original))
+    assert "different recipient" in readiness().stderr
+    target_path.write_text(original)
+    run(client, "messages", "reply", identifier, "--correction", "--body-file", "backend-setup.md", "--evidence", "backend-setup.md")
+    assert "material correction supersedes" in readiness().stderr
+    assert "material correction supersedes" in run(source, *command, status=1)
+    retained_execution(source, "api")
+    supersede(source, client, 2)
+    assert "superseded handoff" in readiness().stderr
+
+    # An empty inbox read during another plan's retrospective must leave its tree intact.
+    empty = planfile(client, "third").parent / "messages"
+    if empty.exists():
+        empty.rmdir()
+    run(client, "messages", "inbox", "third")
+    assert not empty.exists()
 
 
 def supersede(source, client, version, producer="T001"):
@@ -1126,7 +1177,8 @@ def superseded_recovery(rereview=False):
     try:
         until(lambda: "Prerequisite wait" in output.read_text(), process)
         supersede(source, client, 2)
-        until(ready.exists, process)
+        until(lambda: ready.exists() or process.poll() is not None)
+        assert ready.exists(), output.read_text()
         version = 3 if rereview else 2
         if rereview:
             supersede(source, client, version)

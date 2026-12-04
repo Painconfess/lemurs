@@ -2736,7 +2736,7 @@ publish_plan_handoffs() {
 }
 
 coordination_boundary() {
-  local boundary_task=$1 boundary_output boundary_status boundary_previous="" boundary_state=""
+  local boundary_task=$1 boundary_output boundary_status boundary_previous="" boundary_state="" boundary_rechecked=0
   COORDINATION_EVIDENCE=""
   HANDOFF_CHANGE=""
   while :; do
@@ -2761,12 +2761,18 @@ coordination_boundary() {
       update_task_state "$plan_file" "$boundary_task" pending || die "cannot retain pending task"
     fi
     if [ "$boundary_status" -ne 2 ]; then
+      # A poll can see the new source plan before its applied snapshot is published.
+      if [ -n "$boundary_previous" ] && [ "$boundary_rechecked" -eq 0 ]; then
+        boundary_rechecked=1
+        continue
+      fi
       run_lifecycle "$boundary_output"
       warn "prerequisites are not ready; task work is retained, no retry consumed; resolve the source or use an approved Maurice revision"
       release_lock
       cleanup_mort
       return 2
     fi
+    boundary_rechecked=0
     if [ "$boundary_output" != "$boundary_previous" ]; then
       run_lifecycle "Prerequisite wait (no retry consumed): $boundary_output"
       boundary_previous=$boundary_output
@@ -2841,6 +2847,7 @@ help_messages() {
 Usage: lemurs messages guide PLAN TEXT | --body-file PATH
        lemurs messages send PEER PLAN ROLE --from-plan PLAN --subject TEXT --body-file PATH [--evidence PATH ...]
        lemurs messages inbox PLAN [maurice|mort|julien|clover|all] [--summary]
+       lemurs messages authorize-reuse REVIEWED-MESSAGE-ID TARGET-PLAN
        lemurs messages show MESSAGE-ID
        lemurs messages reply MESSAGE-ID --body-file PATH [--correction --evidence PATH]
 
@@ -2857,8 +2864,8 @@ EOF
 cmd_messages() {
   require_initialized
   case "${1:-}" in
-    guide|send|inbox|show|reply) coordination "$@" ;;
-    *) die "usage: lemurs messages guide|send|inbox|show|reply (see --help)" ;;
+    guide|send|inbox|show|reply|authorize-reuse) coordination "$@" ;;
+    *) die "usage: lemurs messages guide|send|inbox|show|reply|authorize-reuse (see --help)" ;;
   esac
 }
 
