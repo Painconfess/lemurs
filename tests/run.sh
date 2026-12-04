@@ -2873,8 +2873,10 @@ test_mort_writable_roots_configuration_and_launch_paths() {
   write_active_plan julien-roots 2026-07-17T14:00:00Z
   : >"$MOCK_LOG"
   env HOME="$TEST_HOME" MOCK_OUTCOME=done "$LEMURS" mort julien-roots >/dev/null || return 1
-  root_launches=$(grep -c -- "--add-dir $TEST_TMP/android state" "$MOCK_LOG")
-  assert_equals "$root_launches" 6 || return 1
+  grep -q '^ARGS=exec ' "$MOCK_LOG" || fail "expected an autonomous provider launch" || return 1
+  if grep '^ARGS=exec ' "$MOCK_LOG" | grep -Fv -- "--add-dir $TEST_TMP/android state" >/dev/null; then
+    fail "an autonomous provider launch omitted the project writable root"; return 1
+  fi
   assert_contains "$MOCK_LOG" '--approve-for-me' || return 1
 
   : >"$MOCK_LOG"
