@@ -6601,6 +6601,13 @@ validate_mort_knowledge_sync() {
   return 1
 }
 
+MORT_REPORT_HEADING='^## (Outcome|Implementation Summary|Verification|Repository Learnings|Retry Details|Blocked Details|Quota waits|Automatic Commit)$'
+
+write_mort_report_section() {
+  printf '## %s\n\n' "$1"
+  printf '%s\n' "$2" | awk -v heading="$MORT_REPORT_HEADING" '$0 ~ heading { $0 = " " $0 } { print }'
+}
+
 validate_mort_report() {
   mort_report=$1
   mort_expected_plan=${2:-}
@@ -6608,48 +6615,48 @@ validate_mort_report() {
     warn "Mort report is missing or unsafe: $mort_report"
     return 1
   }
-  mort_report_values=$(awk '
+  mort_report_values=$(awk -v heading="$MORT_REPORT_HEADING" '
     function nonempty_after(prefix, value) {
       value = substr($0, length(prefix) + 1)
       return value ~ /[^[:space:]]/
     }
-    /^# Mort run T[0-9][0-9][0-9]$/ {
+    !section && /^# Mort run T[0-9][0-9][0-9]$/ {
       titles++
       header_task = $4
     }
-    /^- Plan: `[^`]+`$/ {
+    !section && /^- Plan: `[^`]+`$/ {
       plans++
       value = $0
       sub(/^- Plan: `/, "", value)
       sub(/`$/, "", value)
       plan = value
     }
-    /^- Task: `T[0-9][0-9][0-9]` — [^[:space:]].*$/ {
+    !section && /^- Task: `T[0-9][0-9][0-9]` — [^[:space:]].*$/ {
       tasks++
       value = $0
       sub(/^- Task: `/, "", value)
       sub(/`.*/, "", value)
       task = value
     }
-    /^- Agent: `[^`]+`$/ { agents++ }
-    /^- Mode: `[^`]+`$/ { modes++ }
-    /^- Model: `[^`]+`$/ { models++ }
-    /^- Reasoning effort: `[^`]+`$/ { efforts++ }
-    /^- Started: `[^`]+`$/ { started++ }
-    /^- Finished: `[^`]+`$/ { finished++ }
-    /^- Elapsed seconds: `[^`]+`$/ { elapsed++ }
-    /^- Provider status: `[^`]+`$/ {
+    !section && /^- Agent: `[^`]+`$/ { agents++ }
+    !section && /^- Mode: `[^`]+`$/ { modes++ }
+    !section && /^- Model: `[^`]+`$/ { models++ }
+    !section && /^- Reasoning effort: `[^`]+`$/ { efforts++ }
+    !section && /^- Started: `[^`]+`$/ { started++ }
+    !section && /^- Finished: `[^`]+`$/ { finished++ }
+    !section && /^- Elapsed seconds: `[^`]+`$/ { elapsed++ }
+    !section && /^- Provider status: `[^`]+`$/ {
       provider_statuses++
       value = $0
       sub(/^- Provider status: `/, "", value)
       sub(/`$/, "", value)
       provider_status = value
     }
-    /^- Input tokens: `[^`]+`$/ { input++ }
-    /^- Cached input tokens: `[^`]+`$/ { cached++ }
-    /^- Output tokens: `[^`]+`$/ { output++ }
-    /^- Context remaining: `[^`]+`$/ { context++ }
-    /^## / {
+    !section && /^- Input tokens: `[^`]+`$/ { input++ }
+    !section && /^- Cached input tokens: `[^`]+`$/ { cached++ }
+    !section && /^- Output tokens: `[^`]+`$/ { output++ }
+    !section && /^- Context remaining: `[^`]+`$/ { context++ }
+    $0 ~ heading {
       section = $0
       if ($0 == "## Outcome") outcomes++
       else if ($0 == "## Implementation Summary") summaries++
@@ -6666,6 +6673,7 @@ validate_mort_report() {
     section == "## Implementation Summary" && $0 !~ /^[[:space:]]*$/ { summary_lines++ }
     section == "## Verification" && $0 !~ /^[[:space:]]*$/ { verification_lines++ }
     section == "## Repository Learnings" && $0 !~ /^[[:space:]]*$/ {
+      if (substr($0, 1, 1) == " " && substr($0, 2) ~ heading) $0 = substr($0, 2)
       learning_lines++
       learning_text = learning_text (learning_text == "" ? "" : " ") $0
     }
@@ -6769,11 +6777,14 @@ write_run_report() {
       printf '%s\n' "$REPORT_COMPACTIONS"
     fi
     printf '\n## Outcome\n\n%s\n\n' "$report_outcome"
-    printf '## Implementation Summary\n\n%s\n\n' "$report_summary"
-    printf '## Verification\n\n%s\n\n' "$report_verification"
-    printf '## Repository Learnings\n\n%s\n' "$report_learnings"
+    write_mort_report_section "Implementation Summary" "$report_summary"
+    printf '\n'
+    write_mort_report_section "Verification" "$report_verification"
+    printf '\n'
+    write_mort_report_section "Repository Learnings" "$report_learnings"
     if [ "$report_outcome" != done ]; then
-      printf '\n## %s Details\n\n%s\n' "$(printf '%s' "$report_outcome" | awk '{ print toupper(substr($0,1,1)) substr($0,2) }')" "$report_details"
+      printf '\n'
+      write_mort_report_section "$(printf '%s' "$report_outcome" | awk '{ print toupper(substr($0,1,1)) substr($0,2) }') Details" "$report_details"
     fi
     if [ "$report_started" != 'not run' ] && [ "$report_mode" = autonomous ]; then
       write_quota_wait_history "$REPORT_QUOTA_WAITS"
