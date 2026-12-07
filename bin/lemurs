@@ -8514,7 +8514,7 @@ For blocker diagnosis return replan or escalate. Read both handoff sections in t
 
 append_recurrence_prompt() {
   local evidence
-  evidence=$(delivery completion-analysis "$1" evidence) || return 1
+  evidence=$(delivery completion-analysis "$1" recurrence-evidence) || return 1
   PROMPT="$PROMPT
 
 Search the individual Julien and Clover findings in this execution. Count each individual review once. Trace material repeats through intervening Mort reports and revision records. Identify the repeated expectation, the earlier correction and its limits, and affected unfinished work. Propose a concrete verification or approach change within approved scope through this revision. Preserve completed tasks. Record the finding and evidence paths in the revision summary. Use the knowledge candidate for verified repository facts. Discuss standing guidance only with a human present. In autonomous mode retain its exact proposed wording and rationale in the summary for completion analysis.
