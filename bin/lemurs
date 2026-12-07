@@ -3272,7 +3272,7 @@ run_maurice_agent_unprotected() {
     provider_args+=(--add-dir "$writable_root")
   done
   append_provider_speed "$selected_agent"
-  if [ "$maurice_has_message" -eq 1 ]; then
+  if [ "${maurice_has_message:-0}" -eq 1 ]; then
     local message_output message_status
     PROMPT="$PROMPT
 
