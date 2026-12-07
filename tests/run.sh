@@ -5589,6 +5589,43 @@ maurice_terminal() {
   TERMINAL_PROMPT='[y/N]' python3 "$PROJECT_DIR/tests/feedback-terminal.py" "$@"
 }
 
+test_maurice_one_message_answer() (
+  local output provider name
+  new_repo "maurice-one-message"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new invalid --message 'answer' 2>&1) && return 1
+  for provider in codex claude; do
+    name="answer-$provider"
+    HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
+    HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "$name" >/dev/null || return 1
+    : >"$MOCK_LOG"
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --message 'I choose A' 2>&1) || return 1
+    assert_output_contains "$output" 'Maurice needs more input to continue.' || { fail "$output"; return 1; }
+    assert_file ".lemurs/plans/$name/message-followup" || return 1
+    assert_contains "$MOCK_LOG" "User's one-message answer ---" || return 1
+    assert_contains "$MOCK_LOG" 'I choose A' || return 1
+    : >"$MOCK_LOG"
+    output=$(maurice_terminal yes env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "$name" 2>&1) || return 1
+    assert_output_contains "$output" "Draft saved: $name" || return 1
+    assert_contains "$MOCK_LOG" 'VISIBLE=Read the saved decisions and remaining questions' || return 1
+  done
+  output=$(HOME="$TEST_HOME" "$LEMURS" maurice --latest --message '   ' 2>&1) && return 1
+  assert_output_contains "$output" '--message must not be blank' || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set maurice-agent codex >/dev/null || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new auto-answer >/dev/null || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice auto-answer --message 'Approve the completed plan' 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Mort session started' || { fail "$output"; return 1; }
+  local failure_status=0
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new failed-answer >/dev/null || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_EXIT=17 "$LEMURS" maurice failed-answer --message 'Approve' 2>&1) || failure_status=$?
+  assert_equals "$failure_status" 17 || { fail "$output"; return 1; }
+  assert_output_not_contains "$output" 'Mort session started:' || return 1
+  for args in '--new invalid --message x' 'invalid --message x --retro' 'invalid --message x --follow-up'; do
+    if HOME="$TEST_HOME" "$LEMURS" maurice $args >/dev/null 2>&1; then return 1; fi
+  done
+)
+
 test_maurice_terminal_continuations() (
   local reply kind name output status expected count=0
   new_repo "maurice-terminal"
@@ -10823,6 +10860,7 @@ test_external_worktree_launch_guard() (
 )
 
 run_test "external worktree provider launch guard preserves legacy storage" test_external_worktree_launch_guard
+run_test "Maurice one-message answers hand off drafts and reopen with saved context" test_maurice_one_message_answer
 run_test "Maurice terminal continuations default to No and execute confirmed actions" test_maurice_terminal_continuations
 run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
 run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration

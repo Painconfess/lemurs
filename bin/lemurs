@@ -416,6 +416,7 @@ Usage:
   lemurs maurice --latest [OPTIONS]
   lemurs maurice [PLAN|--latest] --follow-up [OPTIONS]
   lemurs maurice [PLAN|--latest] --retro [OPTIONS]
+  lemurs maurice [PLAN|--latest] --message TEXT
 
 Arguments:
   PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
@@ -425,6 +426,7 @@ Options:
   --latest                      Open the most recently updated eligible plan.
   --follow-up                   Create a related plan from a completed parent.
   --retro                       Review a completed plan and save a retrospective.
+  --message TEXT                Answer one plan meeting without an interactive turn.
   -h, --help                    Show this help page.
 
 Accepted values and defaults:
@@ -441,6 +443,10 @@ Accepted values and defaults:
   or revision approval, or permanently delete a saved draft and its retained
   data. Both default to No (including blank input and EOF). Unfinished revisions
   and failed meetings retain recovery data without a continuation prompt.
+  --message runs one meeting with your answer as Maurice's first input. If the
+  answer settles all decisions, normal validation and activation apply and Mort
+  starts automatically. If questions remain, the draft is retained and you can
+  reopen it immediately or later with lemurs maurice PLAN.
   PLAN   Maurice accepts draft and active plans and unfinished deliveries.
          Stop the current run and wait for exit before revising. Saved
          revisions pause execution and publication until approval or abandonment.
@@ -461,6 +467,8 @@ Examples:
   lemurs maurice email-registration --follow-up
   lemurs maurice email-registration --retro
   lemurs maurice --latest --retro
+  lemurs maurice --latest --message 'I choose option A'
+  lemurs maurice email-registration --message 'Use the existing API'
 EOF
 }
 
@@ -3264,13 +3272,33 @@ run_maurice_agent_unprotected() {
     provider_args+=(--add-dir "$writable_root")
   done
   append_provider_speed "$selected_agent"
+  if [ "${maurice_has_message:-0}" -eq 1 ]; then
+    local message_output message_status
+    PROMPT="$PROMPT
+
+--- User's one-message answer ---
+$maurice_message
+
+Treat the text above as the user's answer in this meeting. Complete one meeting turn, update the living candidate with decisions and any remaining questions, and stop. Do not print a user-facing response; Lemurs will validate the candidate and present a generic handoff if more input is needed."
+    message_output=$(mktemp "$plan_dir/message-session.XXXXXX") || die "cannot create Maurice session diagnostics"
+    reset_run_totals
+    PLANNING_REVIEW=1 run_autonomous_role_agent "Maurice" "$plan_dir" \
+      "$selected_agent" "$message_output" "$selected_model" "$selected_reasoning_effort"
+    message_status=$?
+    if [ "$message_status" -eq 0 ]; then
+      rm -f "$message_output"
+    else
+      warn "Maurice failed; provider diagnostics retained at $message_output"
+    fi
+    return "$message_status"
+  fi
   local -a meeting_args=()
   if [ -n "${MEETING_SOURCE_ROOT:-}" ]; then meeting_args=(--add-dir "$ROOT"); fi
   prepare_interactive_prompt "$selected_agent" "$selected_model" "$selected_reasoning_effort" || return 1
   if [ "$selected_agent" = codex ]; then
-    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE" ${meeting_args[@]+"${meeting_args[@]}"})
+    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
   else
-    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"})
+    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
   fi
   provider_status=$?
   cleanup_interactive_prompt
@@ -5813,6 +5841,8 @@ cmd_maurice() {
   maurice_new=0
   maurice_base=""
   maurice_latest=0
+  maurice_message=""
+  maurice_has_message=0
   maurice_followup=0
   maurice_retrospective=0
   maurice_lineage_kind=none
@@ -5842,6 +5872,13 @@ cmd_maurice() {
         shift 2
         ;;
       --latest) maurice_latest=1; shift ;;
+      --message)
+        [ "$#" -ge 2 ] || die "--message requires an answer"
+        [ -n "$(printf '%s' "$2" | tr -d '[:space:]')" ] || die "--message must not be blank"
+        maurice_message=$2
+        maurice_has_message=1
+        shift 2
+        ;;
       --follow-up) maurice_followup=1; shift ;;
       --retro) maurice_retrospective=1; shift ;;
       --agent|--agent=*) removed_agent_option ;;
@@ -5860,6 +5897,13 @@ cmd_maurice() {
     esac
   done
   [ "$maurice_new" -eq 0 ] || [ "$maurice_latest" -eq 0 ] || die "--new and --latest cannot be combined"
+  SESSION_PROMPT=""
+  if [ "$maurice_has_message" -eq 1 ]; then
+    [ "$maurice_new" -eq 0 ] || die "--message cannot be combined with --new"
+    [ "$maurice_followup" -eq 0 ] || die "--message cannot be combined with --follow-up"
+    [ "$maurice_retrospective" -eq 0 ] || die "--message cannot be combined with --retro"
+    [ "$maurice_latest" -eq 1 ] || [ -n "$maurice_plan" ] || die "--message requires a plan or --latest"
+  fi
   [ "$maurice_followup" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--follow-up cannot be combined with --new"
   [ "$maurice_followup" -eq 0 ] || [ "$maurice_retrospective" -eq 0 ] || die "--follow-up cannot be combined with --retro"
   [ "$maurice_retrospective" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--retro cannot be combined with --new"
@@ -6227,6 +6271,9 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   append_plan_preflight_prompt "$maurice_plan" "$meeting_file"
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1
+  if [ -f "$plan_dir/message-followup" ]; then
+    SESSION_PROMPT="Read the saved decisions and remaining questions in the plan at $meeting_file. Investigate those questions against the plan and available evidence. Ask only what still needs the user's judgment; the user may answer immediately."
+  fi
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
   if ! maurice_current_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") ||
@@ -6348,7 +6395,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     fi
     rewrite_metadata "$meeting_file" draft "$(utc_iso)" || die "cannot update draft timestamp"
     [ "$meeting_kind" != revision ] || finish_interactive_revision_history draft-retained
-    if [ "$meeting_kind" = draft ] && [ "$maurice_delivery_revision" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    if [ "$maurice_has_message" -eq 0 ] && [ ! -f "$plan_dir/message-followup" ] && [ "$meeting_kind" = draft ] && [ "$maurice_delivery_revision" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
       say "Draft saved: $maurice_plan"
       say "Proposed command: lemurs delete-plan $maurice_plan --yes"
       finish_maurice_deletion
@@ -6357,6 +6404,20 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     retain_repository_knowledge_candidate "$meeting_file"
     MEETING_SOURCE_SUCCESS=1
     release_lock
+    if [ "$maurice_has_message" -eq 1 ]; then
+      if [ -L "$plan_dir/message-followup" ]; then die "Maurice follow-up marker is unsafe"; fi
+      [ -f "$plan_dir/message-followup" ] ||
+        python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600); os.close(fd)' "$plan_dir/message-followup" || die "cannot retain Maurice follow-up state"
+      printf 'Maurice needs more input to continue.\n'
+      if [ -t 0 ] && [ -t 1 ]; then
+        if confirm "Open Maurice session for $maurice_plan?"; then
+          cmd_maurice "$maurice_plan"
+          return "$?"
+        fi
+      fi
+      say "Run later: lemurs maurice $maurice_plan"
+      return 0
+    fi
     if [ "$meeting_kind" = revision ] || [ "$maurice_delivery_revision" -eq 1 ]; then
       say "Revision draft saved: $maurice_plan. Activation has not occurred; delivery remains paused."
       say "Reopen with: lemurs maurice $maurice_plan"
@@ -6449,11 +6510,16 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   delivery planning-guidance "$maurice_plan" approve "$MAURICE_GUIDANCE_SESSION" "$MAURICE_GUIDANCE_HASH" >/dev/null || die "cannot retain approved guidance"
   retain_repository_knowledge_candidate "$plan_dir/plan.md"
   publish_plan_handoffs "$maurice_plan" || die "approved plan retained; handoff publication needs correction"
+  rm -f "$plan_dir/message-followup"
   MEETING_SOURCE_SUCCESS=1
   release_lock
   if [ -f "$ROOT/.lemurs/.lock/pid" ] && kill -0 "$(cat "$ROOT/.lemurs/.lock/pid")" 2>/dev/null; then
     say "Plan approved; another execution is active. Run later: lemurs mort $maurice_plan"
     return 0
+  fi
+  if [ "$maurice_has_message" -eq 1 ]; then
+    "$SCRIPT_DIR/lemurs" mort "$maurice_plan"
+    return "$?"
   fi
   if [ -t 0 ] && [ -t 1 ]; then
     say "Proposed command: lemurs mort $maurice_plan"

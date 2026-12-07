@@ -54,6 +54,12 @@ Start a meeting. Replace `main` with the remote branch you want the change to bu
 lemurs maurice --new document-test-command --base main
 ```
 
+For a single answer, use `lemurs maurice PLAN --message "…"` or
+`lemurs maurice --latest --message "…"`. Maurice runs once. A resolved plan
+uses the normal approval checks and starts Mort automatically; if questions
+remain, Lemurs keeps the draft and offers to reopen Maurice, or prints the
+command to continue later.
+
 Try asking “Find the command this project uses to run its tests and add it to the README.” Review Maurice’s proposed scope and verification, then approve the plan when you’re satisfied. At the prompt to start Mort, press Enter to leave execution for later.
 
 When you’re ready, run Mort. It works on a dedicated branch and, after successful review and verification of changes, pushes a branch and opens a draft PR. The second command shows its status.
