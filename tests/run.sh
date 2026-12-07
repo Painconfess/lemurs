@@ -5609,6 +5609,9 @@ test_maurice_one_message_answer() (
     output=$(maurice_terminal yes env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "$name" 2>&1) || return 1
     assert_output_contains "$output" "Draft saved: $name" || return 1
     assert_contains "$MOCK_LOG" 'VISIBLE=Read the saved decisions and remaining questions' || return 1
+    if [ "$provider" = claude ]; then
+      assert_contains "$MOCK_LOG" "--add-dir $TEST_REPO -- Read the saved decisions and remaining questions" || return 1
+    fi
   done
   output=$(HOME="$TEST_HOME" "$LEMURS" maurice --latest --message '   ' 2>&1) && return 1
   assert_output_contains "$output" '--message must not be blank' || return 1

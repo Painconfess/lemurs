@@ -3298,7 +3298,7 @@ Treat the text above as the user's answer in this meeting. Complete one meeting 
   if [ "$selected_agent" = codex ]; then
     (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
   else
-    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
+    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+-- "$SESSION_PROMPT"})
   fi
   provider_status=$?
   cleanup_interactive_prompt
