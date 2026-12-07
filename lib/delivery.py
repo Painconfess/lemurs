@@ -180,7 +180,7 @@ def save(root, path, value):
     atomic(root, path, (canonical(value) + "\n").encode())
 
 
-def execution_evidence(root, plan):
+def execution_evidence(root, plan, *, include_combined):
     paths = []
     for pattern in ('reviews/*.md', 'runs/*.md', 'history/revisions/*/record.md',
                     'history/activation.md', 'history/completion.md', 'plan.md'):
@@ -188,8 +188,10 @@ def execution_evidence(root, plan):
             safe(root, path)
             if path.parent.name == 'reviews':
                 with path.open() as report:
-                    if not report.readline().startswith(('# Julien ', '# Clover ')):
-                        continue
+                    heading = report.readline().rstrip('\n')
+                if not heading.startswith(('# Julien ', '# Clover ')) and not (
+                        include_combined and heading in ('# Lemurs task review', '# Lemurs final review')):
+                    continue
             paths.append(path.relative_to(plan).as_posix())
     return paths
 
@@ -206,8 +208,11 @@ def analysis_lines(result, paths):
             require(isinstance(item, dict) and all(line(item.get(k)) for k in keys),
                     'incomplete analysis ' + field)
             evidence = item.get('evidence')
-            require(isinstance(evidence, list) and evidence and all(p in paths for p in evidence),
-                    'analysis must cite retained execution evidence')
+            label = ('finding' if field == 'findings' else 'proposal') + ' ' + repr(item[keys[0]])
+            require(isinstance(evidence, list), f'{label} requires an evidence list')
+            require(evidence, f'{label} has an empty evidence list')
+            for path in evidence:
+                require(path in paths, f'{label} cites unknown evidence path {path!r}')
             for k in keys:
                 lines.append(k.capitalize() + ': ' + item[k])
             lines.append('Evidence: ' + ', '.join(evidence))
@@ -248,9 +253,9 @@ def completion_analysis(root, plan, operation, *args):
     history = plan / 'history'
     staged = history / 'completion-analysis.json'
     report = history / 'completion-analysis.md'
-    if operation == 'evidence':
+    if operation in ('evidence', 'recurrence-evidence'):
         print('Execution evidence under ' + str(plan) + ':')
-        print('\n'.join(execution_evidence(root, plan)))
+        print('\n'.join(execution_evidence(root, plan, include_combined=operation == 'evidence')))
         if (plan / 'history/completion.md').exists():
             print('Inspect checkpoint files with git show TREE:path, using tree ' + completion_source(root, plan)['tree'])
         return
@@ -261,7 +266,7 @@ def completion_analysis(root, plan, operation, *args):
     if operation == 'stage':
         baseline, _, offset = args
         result = json.load(sys.stdin)
-        lines = analysis_lines(result, execution_evidence(root, plan))
+        lines = analysis_lines(result, execution_evidence(root, plan, include_combined=True))
         previous = Path(baseline).read_bytes()
         proposed = read(root, candidate, limit=None).decode()
         changes = [line for line in difflib.unified_diff(previous.decode().splitlines(), proposed.splitlines(), n=0)

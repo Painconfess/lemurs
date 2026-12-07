@@ -8280,7 +8280,22 @@ test_completion_analysis() (
   output=$(MOCK_ANALYSIS_EXIT=130 "$LEMURS" mort lessons) || interrupted=$?
   assert_equals "$interrupted" 130 || return 1
   assert_output_contains "$output" 'analysis pending: Maurice provider exited with status 130' || return 1
-  export MOCK_ANALYSIS='{"summary":"Two corrections repeated the rule.","findings":[{"finding":"The existing rule covers the failure.","resolution":"Verified both tasks.","uncertainty":"The rerun also fixed a separate issue.","evidence":["plan.md","history/completion.md"]}],"proposals":[{"wording":"Check both tasks.","gap":"The current check covers one task.","evidence":["plan.md"]},{"wording":"Record both results.","gap":"The existing record omits the second result.","evidence":["history/completion.md"]}]}'
+  local -a controller=(python3 -B "$PROJECT_DIR/lib/delivery.py" "$PWD" completion-analysis lessons)
+  local reviews=${history%/history}/reviews
+  mkdir -p "$reviews" || return 1
+  echo '# Julien task review' >"$reviews/individual.md"
+  echo '# Lemurs task review' >"$reviews/task.md"
+  echo '# Lemurs final review' >"$reviews/final.md"
+  echo '# Lemurs task review draft' >"$reviews/draft.md"
+  output=$("${controller[@]}" recurrence-evidence) || return 1
+  assert_output_contains "$output" 'reviews/individual.md' || return 1
+  assert_output_not_contains "$output" 'reviews/task.md' || return 1
+  assert_output_not_contains "$output" 'reviews/final.md' || return 1
+  output=$("${controller[@]}" evidence) || return 1
+  assert_output_contains "$output" 'reviews/task.md' || return 1
+  assert_output_contains "$output" 'reviews/final.md' || return 1
+  assert_output_not_contains "$output" 'reviews/draft.md' || return 1
+  export MOCK_ANALYSIS='{"summary":"Two corrections repeated the rule.","findings":[{"finding":"The existing rule covers the failure.","resolution":"Verified both tasks.","uncertainty":"The rerun also fixed a separate issue.","evidence":["plan.md","reviews/individual.md","reviews/task.md","reviews/final.md","history/completion.md"]}],"proposals":[{"wording":"Check both tasks.","gap":"The current check covers one task.","evidence":["plan.md"]},{"wording":"Record both results.","gap":"The existing record omits the second result.","evidence":["history/completion.md"]}]}'
   output=$(MOCK_ANALYSIS_FACT='Verified fact (plan.md).' "$LEMURS" mort lessons) || return 1
   assert_contains "$history/completion-analysis.md" 'Human decision needed: Yes' || return 1
   assert_contains "$history/analysis.events" 'Knowledge: published' || return 1
@@ -8296,8 +8311,14 @@ test_completion_analysis() (
   cp .lemurs/knowledge.md "$baseline" || return 1
   cp "$baseline" "$candidate" || return 1
   printf '%s\n' 'Second fact (plan.md).' >>"$candidate"
-  local -a controller=(python3 -B "$PROJECT_DIR/lib/delivery.py" "$PWD" completion-analysis lessons)
   local journal=.lemurs/.knowledge-publications
+  local invalid
+  invalid=$(sed 's@reviews/task.md@./reviews/task.md@' <<<"$MOCK_ANALYSIS")
+  output=$("${controller[@]}" stage "$baseline" "$candidate" 0 <<<"$invalid" 2>&1) && return 1
+  assert_output_contains "$output" "finding 'The existing rule covers the failure.' cites unknown evidence path './reviews/task.md'" || return 1
+  invalid=$(sed 's/\["plan.md"\]/[]/' <<<"$MOCK_ANALYSIS")
+  output=$("${controller[@]}" stage "$baseline" "$candidate" 0 <<<"$invalid" 2>&1) && return 1
+  assert_output_contains "$output" "proposal 'Check both tasks.' has an empty evidence list" || return 1
   "${controller[@]}" stage "$baseline" "$candidate" "$(wc -c <"$journal")" <<<"$MOCK_ANALYSIS" || return 1
   rm "$history/completion-analysis.md"
   printf '%s\t%s\t%s\n' "$(git hash-object "$baseline")" "$(git hash-object "$candidate")" "$history/completion-analysis.md" >.lemurs/.knowledge-publication-pending.fixture
