@@ -265,7 +265,11 @@ def completion_analysis(root, plan, operation, *args):
                 and candidate.is_file(), 'invalid analysis knowledge candidate')
     if operation == 'stage':
         baseline, _, offset = args
-        result = json.load(sys.stdin)
+        response = sys.stdin.read()
+        lines = response.strip().split('\n')
+        if lines[0] == '```json' and lines[-1] == '```':
+            response = '\n'.join(lines[1:-1])
+        result = json.loads(response)
         lines = analysis_lines(result, execution_evidence(root, plan, include_combined=True))
         previous = Path(baseline).read_bytes()
         proposed = read(root, candidate, limit=None).decode()
