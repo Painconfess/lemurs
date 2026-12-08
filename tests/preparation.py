@@ -391,6 +391,26 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(root, 'rev-parse', f'refs/lemurs/delivery/{plan.name}/{child.name}') == third
     assert d.delivery_state(root, child)[1]['accepted']['head'] == compact_head
     assert d.git(root, 'rev-list', '--count', first + '..HEAD') == '1'
+    # A pushed correction may be visible through Git before the PR catches up.
+    checkpoint = d.delivery_state(root, child)[1]
+    checkpoint['remote'] = str(remote)
+    d.git(root, 'push', 'origin', compact_head + ':refs/heads/execution')
+    added = d.git(root, 'commit-tree', compact_head + '^{tree}', '-p', compact_head, '-m', 'Follow-up')
+    for accepted in (compact_head, added):
+        resumed = copy.deepcopy(checkpoint)
+        resumed['accepted']['head'] = accepted
+        observations = iter((first, compact_head))
+        d.gh_json = lambda *args: {'state': 'OPEN', 'headRefOid': next(observations)}
+        d.recover_correction_base(root, plan, child, resumed, 'draft')
+        assert resumed['publication_base'] == {'role': 'draft', 'head': compact_head, 'source_head': third}
+        assert resumed['prs']['draft']['headRefOid'] == compact_head
+        assert (resumed['preparation'] is None) == (accepted == added)
+        assert d.git(root, 'rev-parse', f'refs/lemurs/delivery/{plan.name}/{child.name}') == third
+    d.git(root, 'push', 'origin', added + ':refs/heads/execution')
+    rejected(lambda: d.recover_correction_base(root, plan, child, checkpoint, 'draft'), 'unexpected remote')
+    d.git(remote, 'update-ref', 'refs/heads/execution', compact_head, added)
+    d.store_delivery(root, plan, checkpoint)
+    d.gh_json = lambda *args: {'state': 'OPEN', 'baseRefName': 'master'}
     # An empty correction retains the published head and consumes its feedback.
     value = d.delivery_state(root, child)[1]
     value['preparation'] = None

@@ -3617,6 +3617,58 @@ def require_unpublished_preparation(root, state):
             'published or pending publication history requires recovery before preparation can change')
 
 
+def confirm_correction_pr(root, state, role, head):
+    number = state['prs'][role]['number']
+    for delay in (0, 1, 2, 4):
+        if delay:
+            time.sleep(delay)
+        pr = gh_json(root, state, 'pr', 'view', str(number), '--json', 'headRefOid,state')
+        if pr['state'] != 'OPEN':
+            break
+        if pr['headRefOid'] == head:
+            return
+    raise Invalid(f"PR #{number} is {pr['state']} at {pr['headRefOid']}; expected OPEN at {head}")
+
+
+def recover_correction_base(root, parent, plan, state, role):
+    ref = f'refs/lemurs/delivery/{parent.name}/{plan.name}'
+    retained = subprocess.run(['git', 'rev-parse', '--verify', ref], cwd=root, capture_output=True)
+    if retained.returncode or not state.get('remote'):
+        return
+    raw = retained.stdout.decode().strip()
+    require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'origin changed since planning')
+    branch = state['branches'][role]
+    remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+    baseline = state['prs'][role]['headRefOid']
+    if remote and remote[0] == baseline:
+        return
+    pending = state.get('pending') or {}
+    if (remote and pending.get('operation') == 'push' and pending['branch'] == branch
+            and pending['head'] == remote[0] == state['accepted']['head']):
+        confirm_correction_pr(root, state, role, remote[0])
+        state['prs'][role]['headRefOid'] = remote[0]
+        state['pending'] = None
+        store_delivery(root, parent, state)
+        return
+    for prep in reversed(state.get('preparations', []) + [state.get('preparation') or {}]):
+        review = prep.get('review') or {}
+        if (remote and prep.get('role') == role and prep.get('complete') and prep['base'] == baseline
+                and prep['head'] == remote[0] == review.get('head') and prep['source_head'] == raw):
+            head = prep['head']
+            require(digest(read(root, review['path'])) == review['hash'], 'history approval was modified')
+            git(root, 'merge-base', '--is-ancestor', baseline, head)
+            git(root, 'merge-base', '--is-ancestor', head, state['accepted']['head'])
+            confirm_correction_pr(root, state, role, head)
+            state['prs'][role]['headRefOid'] = head
+            state['publication_base'] = {'role': role, 'head': head, 'source_head': raw}
+            if prep is state.get('preparation') and state['accepted']['head'] != head:
+                state.setdefault('preparations', []).append(prep)
+                state['preparation'] = None
+            store_delivery(root, parent, state)
+            return
+    raise Invalid('unexpected remote correction head; retained history preserved')
+
+
 def prepare_history(root, plan, role):
     parent, state = delivery_open(root, plan)
     if (state.get('pending') or {}).get('operation') == 'correction-compact':
@@ -3624,6 +3676,8 @@ def prepare_history(root, plan, role):
         parent, state = delivery_state(root, plan)
     assert_accepted(root, state)
     incremental = parent != plan and bool(tdd_tasks(root, plan / 'plan.md'))
+    if incremental:
+        recover_correction_base(root, parent, plan, state, role)
     base = state['prs'][role]['headRefOid'] if incremental else state['start']
     publication_base = state.get('publication_base')
     if publication_base and publication_base['role'] == role:
@@ -3775,19 +3829,22 @@ def preparation_review(root, plan, report):
     store_delivery(root, parent, state)
 
 
-def push_head(root, parent, state, branch, head):
+def push_head(root, parent, state, branch, head, *, correction_base=None):
     delivery_open(root, parent)
     require(git(root, 'remote', 'get-url', 'origin') == state['remote'], 'origin changed since planning')
     state['pending'] = {'operation': 'push', 'branch': branch, 'head': head}
     store_delivery(root, parent, state)
     progress(f'Publishing branch: {branch}')
     remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
+    if correction_base is not None:
+        require(remote and remote[0] in (correction_base, head), 'unexpected remote correction head; retained history preserved')
     if not remote or remote[0] != head:
         git(root, 'push', 'origin', f'{head}:refs/heads/{branch}')
     remote = run(root, 'git', 'ls-remote', '--heads', 'origin', f'refs/heads/{branch}').decode().split()
     require(remote and remote[0] == head, 'remote branch did not retain intended head')
-    state['pending'] = None
-    store_delivery(root, parent, state)
+    if correction_base is None:
+        state['pending'] = None
+        store_delivery(root, parent, state)
 
 
 def publish_pr(root, plan, role):
@@ -4835,10 +4892,24 @@ def compact_correction(root, plan, role):
     require(git(root, 'branch', '--show-current') == branch and not git(root, 'status', '--porcelain'), 'correction source branch changed')
     current = git(root, 'rev-parse', 'HEAD')
     require(current in (raw, head), 'unexplained correction commits appeared')
+    baseline = state.get('publication_base') or {}
+    if baseline.get('role') == role and current == raw and prep['base'] != baseline['head']:
+        git(root, 'merge-base', '--is-ancestor', baseline['head'], raw)
+        def reviewed_series(tip):
+            span = prep['base'] + '..' + tip
+            require(not git(root, 'rev-list', '--merges', span), 'recovered correction requires linear history')
+            return run(root, 'git', 'log', '--reverse', '--format=%T%x00%B%x00', span)
+        require(reviewed_series(raw) == reviewed_series(head), 'recovered correction differs from approved history')
+        return
     if current == raw:
         assert_accepted(root, state)
         # Keep physical reviewed commits available for later replay and retained evidence.
         ref = f'refs/lemurs/delivery/{parent.name}/{plan.name}'
+        baseline = state.get('publication_base') or {}
+        if baseline.get('role') == role and baseline['source_head'] != raw:
+            git(root, 'merge-base', '--is-ancestor', baseline['head'], raw)
+            git(root, 'merge-base', '--is-ancestor', baseline['head'], head)
+            ref += '-' + raw
         existing = subprocess.run(['git', 'rev-parse', '--verify', ref], cwd=root, capture_output=True)
         if existing.returncode == 0:
             require(existing.stdout.decode().strip() == raw, 'retained correction history changed')
@@ -4876,9 +4947,9 @@ def finish_correction(root, plan):
             remote = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'state')
             if remote['state'] == 'CLOSED':
                 gh(root, state, 'pr', 'reopen', str(state['prs'][role]['number']))
-        push_head(root, parent, state, state['branches'][role], head)
-        pr = gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,state')
-        require(pr['state'] == 'OPEN' and pr['headRefOid'] == head, 'correction push does not match the open PR')
+        push_head(root, parent, state, state['branches'][role], head, correction_base=state['prs'][role]['headRefOid'])
+        confirm_correction_pr(root, state, role, head)
+        state.pop('publication_base', None)
         state['prs'][role]['headRefOid'] = head
         describe_pr(root, parent, state)
         gh(root, state, 'pr', 'edit', str(state['prs'][role]['number']),
