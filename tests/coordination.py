@@ -311,26 +311,45 @@ def activation():
     assert planfile(client, "client").read_bytes() == original
     # The correct unfinished deployment producer can activate.
     text = task_field(original.decode(), "T001", "Requires", f"backend/{checkout(source)}/api/deployment@1 reviewed")
-    revision(client, "client", text)
-    assert not records(source, "reviewed")
-    approved = planfile(client, "client").read_bytes()
-    ready, release = BASE / "prerequisites.ready", BASE / "prerequisites.release"
-    process = subprocess.Popen([BINARY, "maurice", "client"], cwd=str(client), env=dict(ENV,
-        MOCK_ACTION="approve_existing", MOCK_WAIT_ROLE="prerequisites", MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release)),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        until(ready.exists, process)
-        notice = source / "new-constraint.md"
-        notice.write_text("Rebuild only after the deployed health endpoint is verified.")
-        run(source, "messages", "send", "client", "client", "maurice", "--from-plan", "api", "--subject", "Scheduling constraint", "--body-file", str(notice))
-        output = finish(process, release, 1)
-        assert "changed during prerequisite review" in output
-        assert planfile(client, "client").read_bytes() == approved
-    finally:
-        release.touch()
-        if process.poll() is None:
-            process.terminate()
-            process.communicate(timeout=10)
+    candidate.write_text(text)
+    backend = planfile(source, "api")
+    for change in ("unrelated", "producer status", "verification", "message"):
+        ready, release = BASE / (change + ".ready"), BASE / (change + ".release")
+        process = subprocess.Popen([BINARY, "maurice", "client"], cwd=str(client), env=dict(ENV,
+            MOCK_COORDINATION_CANDIDATE=str(candidate), MOCK_WAIT_ROLE="prerequisites",
+            MOCK_READY_FILE=str(ready), MOCK_RELEASE_FILE=str(release)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            until(ready.exists, process)
+            before = backend.read_text()
+            if change == "message":
+                notice = source / "new-constraint.md"
+                notice.write_text("Rebuild only after the deployed health endpoint is verified.")
+                run(source, "messages", "send", "client", "client", "maurice", "--from-plan", "api", "--subject", "Scheduling constraint", "--body-file", str(notice))
+            else:
+                if change == "unrelated":
+                    after = before.replace("### T001 [pending]", "### T001 [done]")
+                    after = re.sub(r"^updated: .*$", "updated: 2099-12-31T23:59:59Z", after, flags=re.M)
+                elif change == "producer status":
+                    after = before.replace("### T002 [pending]", "### T002 [review]")
+                else:
+                    heading = before.index("### T002 ")
+                    after = before[:heading] + before[heading:].replace("- Verify: ", "- Verify: Check deployment health first. ", 1)
+                assert after != before
+                backend.write_text(after)
+            if change in ("unrelated", "producer status"):
+                finish(process, release, 0)
+                approved = planfile(client, "client").read_bytes()
+                assert b"status: active" in approved and b"/deployment@1 reviewed" in approved
+                assert not records(source, "reviewed")
+            else:
+                assert "changed during prerequisite review" in finish(process, release, 1)
+                assert planfile(client, "client").read_bytes() == approved
+        finally:
+            release.touch()
+            if process.poll() is None:
+                process.terminate()
+                process.communicate(timeout=10)
     candidate.write_bytes(approved)
     run(client, "maurice", "client", status=1, env={"MOCK_COORDINATION_CANDIDATE": str(candidate), "MOCK_PREREQUISITE_EXIT": "17"})
     assert planfile(client, "client").read_bytes() == approved

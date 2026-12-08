@@ -785,25 +785,29 @@ def prerequisite_context(root, name, path, *, digest_only=False):
         other = peer(root, recipient[1], recipient[2])
         plan(other, recipient[3])
     sources = {}
-    source_hashes = {}
+    source_contracts = {}
     requirements = selected_requirements(candidate, "all")
     for task in candidate["tasks"].values():
         if task["state"] != "done":
             requirements.extend(task["requires"])
     for requirement in dict.fromkeys(requirements):
-        other, source, definition, reuse = source_contract(root, name, requirement, include_sections=not digest_only)
-        source_hashes[requirement] = [source["sha256"], [p.stem for p in reuse] if reuse else []]
+        other, source, definition, reuse = source_contract(root, name, requirement, include_sections=True)
+        ref = re.fullmatch(REQUIREMENT, requirement)[4]
+        producers = {key: task["section"] for key, task in source["tasks"].items() if ref in task["produces"]}
+        # A parsed task heading starts with "### Tnnn [state] ". Keep its ID, title and full body.
+        source_contracts[requirement] = [source["metadata"]["created"], definition,
+                                         {key: section.partition("] ")[2] for key, section in producers.items()},
+                                         [p.stem for p in reuse] if reuse else []]
         if digest_only:
             continue
-        ref = re.fullmatch(REQUIREMENT, requirement)[4]
         sources[requirement] = {"definition": definition, "path": source["path"],
-                                "producers": [task["section"] for task in source["tasks"].values() if ref in task["produces"]]}
+                                "producers": list(producers.values())}
         if reuse:
             sources[requirement].update(authorization=str(reuse[0]), reviewed_evidence=str(reuse[1]),
                                         reviewed_summary=render(message(other, reuse[1]), summary=True))
     # collect verifies each immutable filename against the complete record digest.
     messages = [path.stem for path, _ in collect(root, name)]
-    fingerprint = digest(canonical([peers, candidate["sha256"], source_hashes, messages]).encode())
+    fingerprint = digest(canonical([peers, candidate["sha256"], source_contracts, messages]).encode())
     return fingerprint if digest_only else canonical({"connections": peers, "sources": sources}) + "\n" + fingerprint
 
 
