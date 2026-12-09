@@ -2610,6 +2610,18 @@ def delivery_status(root, plan):
     print(f"Next: {record['next_action']['text']}")
 
 
+def message_record(plan, interface, outcome, reason, next_command, candidate):
+    """maurice --message --json: one outcome object (docs/planning.md)."""
+    questions = []
+    if outcome == 'questions_remain' and candidate:
+        section = re.search(r'^## Open Questions[ \t]*\n(.*?)(?=^## |\Z)', Path(candidate).read_text(errors='replace'), re.M | re.S)
+        # Top-level list items only; nested bullets are details of the question above.
+        questions = re.findall(r'^(?:[-*+]|\d+[.)])[ \t]+(.+?)[ \t]*$', section.group(1), re.M) if section else []
+        reason = reason or (None if questions else 'Maurice needs more input')
+    return {'interface': int(interface), 'plan': plan.name, 'outcome': outcome, 'questions': questions,
+            'reason': reason or None, 'next_command': next_command or None}
+
+
 def plans_json(root, interface, rows):
     """list-plans --json: rows are NAME<TAB>STATUS lines in prose order."""
     plans = []
@@ -5952,6 +5964,8 @@ def main():
         activate_delivery(root, plan, *args)
     elif command == "status":
         delivery_status(root, plan)
+    elif command == "message-json":
+        print(json.dumps(message_record(plan, *args), ensure_ascii=False))
     elif command == "status-json":
         print(json.dumps(status_record(root, plan, *args), ensure_ascii=False))
     elif command == "start":

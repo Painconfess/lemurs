@@ -2078,7 +2078,7 @@ version = re.search(r"^LEMURS_VERSION=\"(.*)\"$", text, re.M).group(1)
 data = json.load(sys.stdin)
 assert list(data) == ["version", "interface", "capabilities"], data
 assert data["version"] == version and data["interface"] == 1, data
-assert isinstance(data["capabilities"], list) and "exit-codes" in data["capabilities"], data
+assert isinstance(data["capabilities"], list) and {"exit-codes", "message-json"} <= set(data["capabilities"]), data
 ' "$LEMURS" || return 1
   done
   if "$LEMURS" --version --bogus >/dev/null 2>&1; then return 1; fi
@@ -2213,7 +2213,8 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "Exit codes (docs/execution.md#exit-codes):" || return 1
   assert_output_contains "$mort_help" "3    Escalated: the next step needs a human decision." || return 1
   assert_output_contains "$mort_help" "64   Invalid usage." || return 1
-  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "Maurice exits with Mort's exit code" || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "started Mort passes its exit code through" || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "--no-start                    With --message, never start Mort after approval." || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" pr --help)" "--fix and --handoff exit like lemurs mort: 0 done, 2 coordination failure," || return 1
   assert_output_contains "$follow_help" "lemurs follow [--verbose]" || return 1
   assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
@@ -5663,7 +5664,9 @@ test_maurice_one_message_answer() (
     HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
     HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "$name" >/dev/null || return 1
     : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --message 'I choose A' 2>&1) || return 1
+    local question_status=0
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest --message 'I choose A' 2>&1) || question_status=$?
+    assert_equals "$question_status" 3 || { fail "$output"; return 1; }
     assert_output_contains "$output" 'Maurice needs more input to continue.' || { fail "$output"; return 1; }
     assert_file ".lemurs/plans/$name/message-followup" || return 1
     assert_contains "$MOCK_LOG" "User's one-message answer ---" || return 1
@@ -5685,7 +5688,8 @@ test_maurice_one_message_answer() (
   local failure_status=0
   HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new failed-answer >/dev/null || return 1
   output=$(HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_EXIT=17 "$LEMURS" maurice failed-answer --message 'Approve' 2>&1) || failure_status=$?
-  assert_equals "$failure_status" 17 || { fail "$output"; return 1; }
+  # A failed Maurice provider is transient under the exit-code contract.
+  assert_equals "$failure_status" 4 || { fail "$output"; return 1; }
   assert_output_not_contains "$output" 'Mort session started:' || return 1
   for args in '--new invalid --message x' 'invalid --message x --retro' 'invalid --message x --follow-up'; do
     if HOME="$TEST_HOME" "$LEMURS" maurice $args >/dev/null 2>&1; then return 1; fi
@@ -11262,8 +11266,95 @@ test_external_worktree_launch_guard() (
   git worktree list --porcelain | grep -Fqx "worktree $legacy" || return 1
 )
 
+# maurice --message --no-start --json answers an escalation without a terminal (docs/planning.md).
+test_maurice_message_json() (
+  local status sleeper runs
+  run_message() {
+    status=0
+    HOME="$TEST_HOME" "$@" </dev/null >"$TEST_HOME/out" 2>"$TEST_HOME/err" || status=$?
+  }
+  json_field() {
+    python3 -c '
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) == 1, lines
+data = json.loads(lines[0])
+assert list(data) == ["interface", "plan", "outcome", "questions", "reason", "next_command"], data
+assert data["interface"] == 1, data
+print(json.dumps(data[sys.argv[2]]))
+' "$TEST_HOME/out" "$1"
+  }
+  run_started() { grep -c '"run_started"' ".lemurs/plans/$1/events.jsonl"; }
+  new_repo "maurice-message-json"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  # Escalate, answer with --no-start --json, then resume with a separate Mort run.
+  write_active_plan esc || return 1
+  run_message env MOCK_REVIEW=escalate MOCK_USER_DECISION='choose the API shape' "$LEMURS" mort esc
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_run_ended esc 3 escalated || return 1
+  assert_status_json esc 'choose the API shape' || return 1
+  assert_contains .lemurs/plans/esc/plan.md 'T001 [blocked]' || return 1
+  runs=$(run_started esc)
+  run_message env MOCK_ACTION=unblock "$LEMURS" maurice esc --message 'Use shape A' --no-start --json
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"approved"' || return 1
+  assert_equals "$(json_field plan)" '"esc"' || return 1
+  assert_equals "$(json_field questions)" '[]' || return 1
+  assert_equals "$(json_field reason)" 'null' || return 1
+  assert_equals "$(json_field next_command)" '"lemurs mort esc"' || return 1
+  assert_contains "$TEST_HOME/err" 'Run: lemurs mort esc' || return 1
+  assert_contains .lemurs/plans/esc/plan.md 'T001 [pending]' || return 1
+  assert_equals "$(run_started esc)" "$runs" || { fail 'maurice --no-start started Mort'; return 1; }
+  run_message "$LEMURS" mort esc
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_run_ended esc 0 completed || return 1
+  assert_contains .lemurs/plans/esc/plan.md 'T001 [done]' || return 1
+
+  # Questions remain: exit 3 with the candidate's Open Questions.
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new open </dev/null >/dev/null 2>&1 || return 1
+  run_message env MOCK_ACTION=save "$LEMURS" maurice open --message 'Not sure yet' --no-start --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"questions_remain"' || return 1
+  assert_equals "$(json_field questions)" '["Resolve product and architectural questions before activation."]' || return 1
+  assert_equals "$(json_field next_command)" 'null' || return 1
+
+  # Rejected: Lemurs refuses the candidate, exit 5 with the cause.
+  run_message env MOCK_ACTION=mutate_created "$LEMURS" maurice open --message 'Approve' --no-start --json
+  assert_equals "$status" 5 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"rejected"' || return 1
+  assert_equals "$(json_field reason)" '"candidate changed its created metadata"' || return 1
+  # A deletion request never reads stdin under --message; the plan is kept.
+  run_message env MOCK_ACTION=request_delete "$LEMURS" maurice open --message 'Delete it' --no-start --json
+  assert_equals "$status" 5 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field reason)" '"deletion needs an interactive Maurice meeting"' || return 1
+  assert_contains .lemurs/plans/open/plan.md 'status: draft' || return 1
+
+  # Approved while another execution holds the repository lock: Mort is not started, exit 4.
+  sleep 60 &
+  sleeper=$!
+  mkdir .lemurs/.lock && printf '%s\n' "$sleeper" >.lemurs/.lock/pid || { kill "$sleeper"; return 1; }
+  run_message env MOCK_ACTION=activate "$LEMURS" maurice open --message 'Approve'
+  kill "$sleeper"; wait "$sleeper" 2>/dev/null
+  rm -r .lemurs/.lock || return 1
+  assert_equals "$status" 4 || { fail "$(cat "$TEST_HOME/out" "$TEST_HOME/err")"; return 1; }
+  assert_contains "$TEST_HOME/out" 'Plan approved; another execution is active.' || return 1
+  [ ! -e .lemurs/plans/open/events.jsonl ] || ! grep -q run_started .lemurs/plans/open/events.jsonl ||
+    { fail 'Mort started while locked'; return 1; }
+
+  # Usage: --no-start and --json need --message; --json needs --no-start.
+  for args in 'open --no-start' 'open --json' 'open --message x --json' 'open --json --no-start'; do
+    run_message "$LEMURS" maurice $args
+    assert_equals "$status" 64 || { fail "maurice $args: $(cat "$TEST_HOME/err")"; return 1; }
+    [ ! -s "$TEST_HOME/out" ] || { fail "maurice $args wrote stdout"; return 1; }
+  done
+)
+
 run_test "external worktree provider launch guard preserves legacy storage" test_external_worktree_launch_guard
+
 run_test "Maurice one-message answers hand off drafts and reopen with saved context" test_maurice_one_message_answer
+run_test "Maurice one-message JSON answers escalations without starting Mort" test_maurice_message_json
 run_test "Maurice terminal continuations default to No and execute confirmed actions" test_maurice_terminal_continuations
 run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
 run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration
