@@ -2038,6 +2038,25 @@ test_remote_runner_discovery_and_results() {
   assert_contains "$REMOTE_MOCK_LOG" "GH=run view 777 --repo painconfess/lemurs --log-failed" || return 1
 }
 
+test_version_json() {
+  assert_equals "$("$LEMURS" --version)" "lemurs $(sed -n 's/^LEMURS_VERSION="\(.*\)"$/\1/p' "$LEMURS")" || return 1
+  assert_equals "$("$LEMURS" -V)" "$("$LEMURS" --version)" || return 1
+  for version_flag in --version -V; do
+    "$LEMURS" "$version_flag" --json | python3 -c '
+import json, re, sys
+text = open(sys.argv[1]).read()
+version = re.search(r"^LEMURS_VERSION=\"(.*)\"$", text, re.M).group(1)
+data = json.load(sys.stdin)
+assert list(data) == ["version", "interface", "capabilities"], data
+assert data["version"] == version and data["interface"] == 1, data
+assert isinstance(data["capabilities"], list), data
+' "$LEMURS" || return 1
+  done
+  if "$LEMURS" --version --bogus >/dev/null 2>&1; then return 1; fi
+  if "$LEMURS" --version --json extra >/dev/null 2>&1; then return 1; fi
+  assert_output_contains "$("$LEMURS" --version --bogus 2>&1)" "unknown --version option: --bogus" || return 1
+}
+
 test_command_specific_help() {
   help_dir="$TEST_TMP/help outside git"
   help_home="$TEST_TMP/help-home"
@@ -2064,7 +2083,7 @@ test_command_specific_help() {
   assert_output_contains "$("$LEMURS" messages --help)" "lemurs messages send PEER PLAN ROLE" || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan, safe worktrees, and retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
-  assert_output_contains "$root_help" "-V, --version" || return 1
+  assert_output_contains "$root_help" "-V, --version  Show the Lemurs version; add --json for interface and capabilities." || return 1
   assert_output_contains "$root_help" "lemurs COMMAND --help" || return 1
   assert_output_not_contains "$root_help" "--mort-model" || return 1
   assert_output_not_contains "$root_help" "Configuration keys" || return 1
@@ -11035,6 +11054,7 @@ run_test "installation and upgrades in paths with spaces" test_install_and_upgra
 run_test "remote test runner rejects unsafe snapshots and publishes only with explicit consent" test_remote_runner_preflight_and_publication
 run_test "remote test runner selects the exact dispatch and propagates its result" test_remote_runner_discovery_and_results
 run_test "root and command-specific help is detailed, safe, and repository-independent" test_command_specific_help
+run_test "version reports plain text or interface JSON" test_version_json
 run_test "initialization and configuration precedence" test_init_and_config_precedence
 run_test "repository knowledge synchronizes reported facts and retains correction evidence" test_repository_knowledge_synchronization
 run_test "repository knowledge initializes safely and appears lazily in existing projects" test_repository_knowledge_initialization_and_lazy_creation
