@@ -2078,7 +2078,7 @@ version = re.search(r"^LEMURS_VERSION=\"(.*)\"$", text, re.M).group(1)
 data = json.load(sys.stdin)
 assert list(data) == ["version", "interface", "capabilities"], data
 assert data["version"] == version and data["interface"] == 1, data
-assert isinstance(data["capabilities"], list) and {"exit-codes", "message-json"} <= set(data["capabilities"]), data
+assert isinstance(data["capabilities"], list) and {"exit-codes", "message-json", "request-sources"} <= set(data["capabilities"]), data
 ' "$LEMURS" || return 1
   done
   if "$LEMURS" --version --bogus >/dev/null 2>&1; then return 1; fi
@@ -2110,6 +2110,7 @@ test_command_specific_help() {
   assert_output_contains "$root_help" "messages     Guide a plan and exchange messages between connected projects." || return 1
   assert_output_contains "$("$LEMURS" stop --help)" "Usage: lemurs stop PLAN" || return 1
   assert_output_contains "$("$LEMURS" messages --help)" "lemurs messages send PEER PLAN ROLE" || return 1
+  assert_output_contains "$("$LEMURS" messages --help)" "[--source URL ...] [--source-label TEXT] [--json]" || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan, safe worktrees, and retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
   assert_output_contains "$root_help" "-V, --version  Show the Lemurs version; add --json for interface and capabilities." || return 1
@@ -11478,6 +11479,7 @@ run_test "coordination blocker ownership validation and recovery races" test_coo
 run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "local guidance recovery and reviewed changes" test_coordination local_guidance_recovery
 run_test "unplanned requests queue, adopt and dismiss" test_coordination unplanned_requests
+run_test "unplanned requests record sources and list as JSON" test_coordination request_sources
 run_test "local guidance in standalone execution" test_coordination local_guidance
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
