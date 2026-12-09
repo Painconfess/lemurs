@@ -407,6 +407,12 @@ if [ -n "${MOCK_TDD:-}" ] && [[ "$prompt" != *'--- Living plan ---'* ]]; then
   exit $?
 fi
 
+if [ -n "${MOCK_ADOPT_REQUEST:-}" ] && [[ "$prompt" == *'--- Unplanned requests ---'* ]]; then
+  controller=$(printf '%s\n' "$prompt" | sed -n 's/^Controller project root: //p' | tail -1)
+  adopt_plan=$(printf '%s\n' "$prompt" | sed -n 's/^Plan name: //p' | tail -1)
+  (cd "$controller" && "$MOCK_ADOPT_BIN" messages adopt "$MOCK_ADOPT_REQUEST" "$adopt_plan") || exit 96
+fi
+
 if [ -n "${MOCK_MESSAGE_BIN:-}" ] && [[ "$prompt" == *"${MOCK_MESSAGE_CHECKPOINT:-never}"* ]]; then
   controller=$(printf '%s\n' "$prompt" | sed -n 's/^Repository root: //p' | tail -1)
   (cd "${controller:-$PWD}" && "$MOCK_MESSAGE_BIN" messages send "$MOCK_MESSAGE_PEER" "$MOCK_MESSAGE_PLAN" "$MOCK_MESSAGE_ROLE" \
@@ -11011,6 +11017,7 @@ run_test "coordination waiting survives blocker recovery and stops after escalat
 run_test "coordination blocker ownership validation and recovery races" test_coordination blocker_ownership
 run_test "coordination connection aliases and argument validation" test_coordination connections
 run_test "local guidance recovery and reviewed changes" test_coordination local_guidance_recovery
+run_test "unplanned requests queue, adopt and dismiss" test_coordination unplanned_requests
 run_test "local guidance in standalone execution" test_coordination local_guidance
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs

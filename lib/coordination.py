@@ -487,6 +487,62 @@ def guide(root, name, body):
         print(publish_record(root, record), "queued")
 
 
+REQUESTS = ".lemurs/messages/requests"
+
+
+def encoded_request(record):
+    return ("---\nlemurs_request: 1\nrecord: " + canonical(record) + f"\n---\n\n# {record['subject']}\n\n{record['body']}\n").encode("utf-8")
+
+
+def unplanned(root, identifier):
+    require(match(MESSAGE_ID, identifier), "request ID must be an exact 64-character SHA256")
+    path = safe(root, f"{REQUESTS}/{identifier}.md")
+    data = read(root, path)
+    header = data.split(b"\n", 4)
+    require(len(header) == 5 and header[:2] == [b"---", b"lemurs_request: 1"] and header[2].startswith(b"record: ") and header[3] == b"---", f"invalid request record: {path}")
+    item = json.loads(header[2][8:])
+    require(isinstance(item, dict) and set(item) == {"subject", "body", "sent"}
+            and all(isinstance(value, str) and value.strip() for value in item.values()) and "\n" not in item["subject"], f"invalid request fields: {path}")
+    datetime.strptime(item["sent"], "%Y-%m-%dT%H:%M:%SZ")
+    require(digest(canonical(item).encode()) == identifier and encoded_request(item) == data, f"modified or invalid immutable request: {path}")
+    closure = safe(root, f"{REQUESTS}/{identifier}.closed")
+    item["closed"] = json.loads(read(root, closure)) if closure.exists() else None
+    return item
+
+
+def request(root, body, subject=None):
+    require(not os.environ.get("LEMURS_MESSAGE_ROLE"), "request requires a human sender")
+    require(body.strip(), "request body is empty")
+    subject = subject or next(line.strip() for line in body.splitlines() if line.strip())[:200]
+    require("\n" not in subject and subject.strip(), "request subject must be a single nonempty line")
+    record = {"subject": subject, "body": body, "sent": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    identifier = digest(canonical(record).encode())
+    with mailbox(root):
+        atomic(root, f"{REQUESTS}/{identifier}.md", encoded_request(record), True)
+    print(identifier, "queued")
+
+
+def close_request(root, identifier, closure):
+    with mailbox(root):
+        require(unplanned(root, identifier)["closed"] is None, f"request already closed: {identifier}")
+        closure["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        atomic(root, f"{REQUESTS}/{identifier}.closed", canonical(closure).encode(), True)
+    print(identifier, closure["state"])
+
+
+def requests(root, include_closed=False):
+    directory = safe(root, REQUESTS)
+    items = [(path.stem, unplanned(root, path.stem)) for path in directory.glob("*.md")] if directory.exists() else []
+    items.sort(key=lambda entry: (entry[1]["sent"], entry[0]))
+    return [(identifier, item) for identifier, item in items if include_closed or item["closed"] is None]
+
+
+def closure_label(closed):
+    if closed is None:
+        return "open"
+    return f"adopted {closed['plan']}" if closed["state"] == "adopted" else f"dismissed: {closed['reason']}"
+
+
 def collect(root, name):
     own = identity(root) if safe(root, ".lemurs/project.json").exists() else None
     target = plan(root, name)
@@ -1081,8 +1137,42 @@ def main():
             guidance_history(root, name, [path.stem for path, item in items if item["kind"] == "guidance"])
     elif action == "show":
         require(len(rest) == 1, "usage: lemurs messages show MESSAGE-ID")
+        if match(MESSAGE_ID, rest[0]) and safe(root, f"{REQUESTS}/{rest[0]}.md").exists():
+            item = unplanned(root, rest[0])
+            print(f"# {item['subject']}\n\nKind: unplanned request\nSent: {item['sent']}\nState: {closure_label(item['closed'])}\n\n{item['body']}")
+            return
         _, item = find_message(root, rest[0])
         print(render(item))
+    elif action == "request":
+        options = argparse.ArgumentParser(prog="lemurs messages request")
+        source = options.add_mutually_exclusive_group(required=True)
+        source.add_argument("text", nargs="?")
+        source.add_argument("--body-file")
+        options.add_argument("--subject")
+        options = options.parse_args(rest)
+        body = options.text
+        if options.body_file:
+            body = sys.stdin.read(LIMIT) if options.body_file == "-" else Path(options.body_file).read_text(encoding="utf-8")
+        request(root, body, options.subject)
+    elif action == "requests":
+        require(rest in ([], ["--all"], ["--count"]), "usage: lemurs messages requests [--all]")
+        items = requests(root, rest == ["--all"])
+        if rest == ["--count"]:
+            print(len(items))
+            return
+        for identifier, item in items:
+            state = f"  [{closure_label(item['closed'])}]" if rest else ""
+            print(f"{identifier}  {item['sent']}  {item['subject']}{state}")
+    elif action == "adopt":
+        require(len(rest) == 2, "usage: lemurs messages adopt REQUEST-ID PLAN")
+        close_request(root, rest[0], {"state": "adopted", "plan": rest[1], "plan_created": plan(root, rest[1])["metadata"]["created"]})
+    elif action == "dismiss":
+        options = argparse.ArgumentParser(prog="lemurs messages dismiss")
+        options.add_argument("request")
+        options.add_argument("--reason", required=True)
+        options = options.parse_args(rest)
+        require(options.reason.strip() and "\n" not in options.reason, "dismiss requires a single-line reason")
+        close_request(root, options.request, {"state": "dismissed", "reason": options.reason.strip()})
     elif action == "publish":
         publish_handoffs(root, rest[0], rest[1] if len(rest) > 1 else None, rest[2] if len(rest) > 2 else None)
     elif action == "prerequisites":
