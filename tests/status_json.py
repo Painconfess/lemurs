@@ -48,6 +48,7 @@ def main():
     assert text.count("\n") == 1 and text.endswith("\n"), "stdout must be exactly one JSON line"
     record = json.loads(text)
     check(record, schema, schema)
+    assert list(record) == schema["required"], ("record keys drifted from schema", list(record))
     prose = open(sys.argv[3]).read() if len(sys.argv) > 3 and sys.argv[3] else ""
     if prose:
         lines = dict(line.split(": ", 1) for line in prose.splitlines()

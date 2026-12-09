@@ -36,6 +36,8 @@ Base precedence is explicit `--base`, project `default-base`, global `default-ba
 - `run` reports the plan lock's PID and whether it is alive, the latest `run_started` time, and the last event. `locks.holder` is derived, because locks record only a PID: a live lock that holds a planning session is `maurice-meeting`; otherwise the `run_started` command with the same PID gives `mort`, `pr-fix`, or `pr-handoff`; anything else is `other`.
 - `tdd` is the complete retained reviewed-TDD state; prose shows a one-line summary.
 
+New fields may be added without changing `interface`; ignore fields you do not know. Removing or changing a field increases `interface`.
+
 Prose status also prints the full retained base-compatibility escalation report after confirming the base is current, which fetches the target branch; JSON reports only `compatibility.escalation` and never fetches.
 
 ## Prepare a draft pull request

@@ -4,7 +4,6 @@
   "title": "lemurs pr PLAN --json",
   "description": "One delivery status record. Prose `lemurs pr PLAN` renders the same record. `$defs/listing` describes `lemurs list-plans --json`.",
   "type": "object",
-  "additionalProperties": false,
   "required": ["interface", "plan", "active_plan", "status", "stage", "task", "blocker", "next_action", "pr", "run", "locks",
                "open_requests", "target", "compatibility", "guidance", "failure", "pr_review", "preparation_only",
                "recorded_blocker", "pending", "tdd"],
@@ -17,7 +16,6 @@
     "task": {
       "type": ["object", "null"],
       "description": "First pending, review or blocked task of active_plan; null when none or for a preparation-only correction.",
-      "additionalProperties": false,
       "required": ["id", "title", "state", "index", "total", "attempt", "max_attempts"],
       "properties": {
         "id": {"type": "string"},
@@ -32,7 +30,6 @@
     "blocker": {
       "type": ["object", "null"],
       "description": "escalation: the latest escalation event (its decision is the text printed after `User action required:`), for the blocked task, or a goal-level escalation of the latest run that did not complete. blocked: a blocked task without an escalation event. environment / delivery: the recorded delivery blocker (environment when recorded for the integrity/environment phase). pending-operation: an interrupted or in-progress delivery operation.",
-      "additionalProperties": false,
       "required": ["kind", "task", "decision"],
       "properties": {
         "kind": {"enum": ["escalation", "blocked", "environment", "delivery", "pending-operation"]},
@@ -42,7 +39,6 @@
     },
     "next_action": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["token", "text"],
       "properties": {
         "token": {"enum": ["planning", "implementation", "draft-preparation", "author-review", "colleague-preparation",
@@ -54,7 +50,6 @@
     "pr": {
       "type": ["object", "null"],
       "description": "The colleague PR once created, else the author draft; null before publication.",
-      "additionalProperties": false,
       "required": ["role", "url", "number", "draft", "checks", "checks_detail"],
       "properties": {
         "role": {"enum": ["draft", "colleague"]},
@@ -68,7 +63,6 @@
     "run": {
       "type": ["object", "null"],
       "description": "Null when the plan has no event log and no plan lock.",
-      "additionalProperties": false,
       "required": ["pid", "alive", "started_at", "last_event_at", "last_event_seq"],
       "properties": {
         "pid": {"type": ["integer", "null"], "description": "PID recorded in the plan lock (possibly stale); null without a lock."},
@@ -80,7 +74,6 @@
     },
     "locks": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["holder", "pid"],
       "properties": {
         "holder": {"enum": ["none", "mort", "pr-fix", "pr-handoff", "maurice-meeting", "other"],
@@ -91,13 +84,11 @@
     "open_requests": {"type": ["integer", "null"], "description": "Open unplanned requests in this checkout; null when they cannot be read."},
     "target": {
       "type": ["object", "null"],
-      "additionalProperties": false,
       "required": ["repository", "base", "start"],
       "properties": {"repository": {"type": "string"}, "base": {"type": "string"}, "start": {"type": "string"}}
     },
     "compatibility": {
       "type": ["object", "null"],
-      "additionalProperties": false,
       "required": ["status", "base", "escalation"],
       "properties": {
         "status": {"type": "string"},
@@ -107,7 +98,6 @@
     },
     "guidance": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["instructions_changed", "revalidation"],
       "properties": {
         "instructions_changed": {"type": "boolean"},
@@ -116,7 +106,6 @@
     },
     "failure": {
       "type": ["object", "null"],
-      "additionalProperties": false,
       "required": ["phase", "command", "exit_status", "evidence", "recovery"],
       "properties": {
         "phase": {"type": "string"},
@@ -128,7 +117,6 @@
     },
     "pr_review": {
       "type": ["object", "null"],
-      "additionalProperties": false,
       "required": ["status", "directory"],
       "properties": {"status": {"type": "string"}, "directory": {"type": "string"}}
     },
@@ -143,7 +131,6 @@
     "listing": {
       "title": "lemurs list-plans --json",
       "type": "object",
-      "additionalProperties": false,
       "required": ["interface", "plans"],
       "properties": {
         "interface": {"type": "integer"},
@@ -152,7 +139,6 @@
           "description": "The plans and order of the prose listing with the same filters.",
           "items": {
             "type": "object",
-            "additionalProperties": false,
             "required": ["plan", "status", "updated_at", "stage"],
             "properties": {
               "plan": {"type": "string"},
