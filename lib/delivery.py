@@ -2610,8 +2610,11 @@ def delivery_status(root, plan):
     print(f"Next: {record['next_action']['text']}")
 
 
-def message_record(plan, interface, outcome, reason, next_command, candidate):
+def message_record(plan, interface, outcome, reason, next_command, candidate, adopted=''):
     """maurice --message --json: one outcome object (docs/planning.md)."""
+    claims = plan / 'request-claims.json'
+    requests = [{'id': item, 'state': 'adopted'} for item in adopted.split()]
+    requests += [{'id': item, 'state': 'claimed'} for item in (json.loads(claims.read_text()) if claims.is_file() else [])]
     questions = []
     if outcome == 'questions_remain' and candidate:
         section = re.search(r'^## Open Questions[ \t]*\n(.*?)(?=^## |\Z)', Path(candidate).read_text(errors='replace'), re.M | re.S)
@@ -2619,7 +2622,7 @@ def message_record(plan, interface, outcome, reason, next_command, candidate):
         questions = re.findall(r'^(?:[-*+]|\d+[.)])[ \t]+(.+?)[ \t]*$', section.group(1), re.M) if section else []
         reason = reason or (None if questions else 'Maurice needs more input')
     return {'interface': int(interface), 'plan': plan.name, 'outcome': outcome, 'questions': questions,
-            'reason': reason or None, 'next_command': next_command or None}
+            'reason': reason or None, 'next_command': next_command or None, 'requests': requests}
 
 
 def plans_json(root, interface, rows):
