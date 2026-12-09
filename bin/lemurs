@@ -7,7 +7,7 @@ set -u
 LEMURS_VERSION="3.2.1"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
-LEMURS_CAPABILITIES=()
+LEMURS_CAPABILITIES=(events)
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -34,6 +34,8 @@ STOP_PLAN=""
 STOP_CHECKPOINT=0
 MORT_OUTPUT_FILE=""
 RUN_EVENT_FILE=""
+RUN_EVENT_PLAN=""
+PLAN_EVENT_ESCALATION=""
 MORT_TASK_OUTPUT_FILE=""
 MORT_RESULT_FILE=""
 MORT_RESULT_SNAPSHOT=""
@@ -565,12 +567,16 @@ Follow autonomous Mort runs and their Julien and Maurice sessions.
 
 Usage:
   lemurs follow [--verbose]
+  lemurs follow PLAN --json [--since SEQ]
 
 Arguments:
-  None.
+  PLAN       With --json, the plan whose delivery event log is printed.
 
 Options:
   --verbose  Include provider narration and readable tool progress.
+  --json     Print PLAN's durable events as JSON lines and exit immediately.
+  --since SEQ
+             With --json, print only events whose seq is greater than SEQ.
   -h, --help Show this help page.
 
 Accepted values and defaults:
@@ -578,11 +584,12 @@ Accepted values and defaults:
   role outcomes, telemetry, report paths, and run summaries only. With
   --verbose, it also renders decoded provider narration and readable tool
   progress. JSON events, hidden reasoning, and thinking content are never
-  displayed.
+  displayed. SEQ defaults to 0. A plan without an event log prints nothing.
 
 Examples:
   lemurs follow
   lemurs follow --verbose
+  lemurs follow my-plan --json --since 42
 
 The follower replays the active autonomous run from its first event, follows
 Mort, Julien, and any bounded Maurice replanning live, then waits for later runs until Ctrl-C. Status
@@ -1229,6 +1236,31 @@ run_event_emit() {
   ' >>"$RUN_EVENT_FILE"
 }
 
+# Durable per-delivery event log for pollers; failures never change the run.
+plan_event() {
+  [ -n "$RUN_EVENT_PLAN" ] || return 0
+  python3 -B "$(lemurs_lib_dir)/events.py" "$ROOT" append "${mort_plan:-$RUN_EVENT_PLAN}" "$@" ||
+    warn "could not append a $1 event to the plan event log"
+  return 0
+}
+
+plan_escalation() {
+  local key="${TASK_ID:-goal}|$1"
+  [ "$key" != "$PLAN_EVENT_ESCALATION" ] || return 0
+  PLAN_EVENT_ESCALATION=$key
+  plan_event escalation task="${TASK_ID:-goal}" decision="$1"
+}
+
+lowercase() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+first_line_excerpt() {
+  local line=${1%%$'\n'*}
+  line=${line#"${line%%[![:space:]]*}"}
+  printf '%s' "${line:0:300}"
+}
+
 run_lifecycle() {
   local text="$*"
   case "$text" in
@@ -1273,6 +1305,18 @@ finish_mort_run() {
   elif [ "$result" -ne 0 ]; then outcome=${RUN_OUTCOME:-failed}
   else outcome=${RUN_OUTCOME:-stopped}; fi
   [ "$result" -eq 0 ] || [ "$outcome" != completed ] || outcome=failed
+  if [ -n "$RUN_EVENT_PLAN" ]; then
+    local mort_plan=$RUN_EVENT_PLAN draft_pr="" retro_needed=false
+    if [ "$outcome" = completed ]; then
+      draft_pr=$(delivery field "$RUN_EVENT_PLAN" prs draft url 2>/dev/null) || draft_pr=""
+      [ "$draft_pr" != null ] || draft_pr=""
+      [ -z "${RETRO_INVITATIONS[*]:-}" ] || retro_needed=true
+      plan_event completed ${draft_pr:+"draft_pr=$draft_pr"} retro_needed:="$retro_needed"
+    fi
+    plan_event run_ended status:="$result" outcome="$outcome"
+    RUN_EVENT_PLAN=""
+    unset LEMURS_RUN_ID
+  fi
   run_summary "$outcome"
   exec 9>&-
 }
@@ -1958,6 +2002,11 @@ session_finished() {
     *) session_line="$session_line, context remaining $(session_lifecycle_value SESSION_CONTEXT_REMAINING)" ;;
   esac
   run_lifecycle "$session_line"
+  plan_event session_finished role="$(lowercase "$session_role")" status="$SESSION_STATUS" \
+    elapsed_seconds:="$(session_value_or_unavailable SESSION_ELAPSED_SECONDS)" \
+    input_tokens:="$(session_value_or_unavailable SESSION_INPUT_TOKENS)" \
+    cached_input_tokens:="$(session_value_or_unavailable SESSION_CACHED_INPUT_TOKENS)" \
+    output_tokens:="$(session_value_or_unavailable SESSION_OUTPUT_TOKENS)"
 }
 
 set_report_session_from_current() {
@@ -2768,6 +2817,7 @@ coordination_boundary() {
       COORDINATION_EVIDENCE=$boundary_output
       if [ -n "$boundary_previous" ]; then
         run_lifecycle "Prerequisites ready; resuming $mort_plan/$boundary_task"
+        plan_event resumed task="$boundary_task" reason="prerequisites ready"
         if [ "$boundary_state" = review ]; then
           update_task_state "$plan_file" "$boundary_task" review || die "cannot resume retained review"
         fi
@@ -2797,6 +2847,7 @@ coordination_boundary() {
     boundary_rechecked=0
     if [ "$boundary_output" != "$boundary_previous" ]; then
       run_lifecycle "Prerequisite wait (no retry consumed): $boundary_output"
+      plan_event waiting task="$boundary_task" reason="$boundary_output"
       boundary_previous=$boundary_output
     fi
     sleep 5 &
@@ -3594,6 +3645,12 @@ capture_autonomous_planning_worktree_state() {
   } >"$planning_output"
 }
 
+# The controller appends plan event logs during audited sessions.
+plan_event_log_file() {
+  local relative=${1#"$ROOT/.lemurs/plans/"}
+  [ "$relative" != "$1" ] && [ "${relative%%/*}/events.jsonl" = "$relative" ] && [ -f "$1" ] && [ ! -L "$1" ]
+}
+
 capture_plan_control_state() {
   control_output=$1
   control_draft=$2
@@ -3620,6 +3677,7 @@ capture_plan_control_state() {
       if [ -n "$COORDINATION_PLAN" ]; then
         case "$control_file" in "$ROOT/.lemurs/plans/$COORDINATION_PLAN/messages/"*) continue ;; esac
       fi
+      ! plan_event_log_file "$control_file" || continue
       printf '%s ' "$(private_instructions_mode "$control_file")" || return 1
       if [ -L "$control_file" ]; then
         printf '%s -> %s\n' "$control_file" "$(readlink "$control_file")" || return 1
@@ -3647,6 +3705,7 @@ capture_autonomous_creation_control_state() {
       case "$control_file" in
         "$ROOT/.lemurs/.instructions-publications"|"$ROOT/.lemurs/.instructions-publication-pending."*|"$ROOT/.lemurs/knowledge.md"|"$ROOT/.lemurs/.knowledge-publications"|"$ROOT/.lemurs/.knowledge-publication-pending."*|"$ROOT/.lemurs/.knowledge-candidate."*|"$ROOT/.lemurs/.knowledge.lock/"*|"$ROOT/.lemurs/knowledge.md.replacement."*|"$ROOT/.lemurs/.lock/"*|"$ROOT/.lemurs/.locks/"*|"$ROOT/.lemurs/.run-events."*) continue ;;
       esac
+      ! plan_event_log_file "$control_file" || continue
       control_mode=$(private_instructions_mode "$control_file" 2>/dev/null || printf '%s' unknown)
       printf '%s ' "$control_mode"
       cksum "$control_file"
@@ -7124,6 +7183,9 @@ write_review_report() {
   chmod 444 "$review_tmp" 2>/dev/null || true
   mv -f "$review_tmp" "$review_file" || die "cannot retain reviewer report"
   LAST_REVIEW_REPORT=$review_file
+  plan_event review_verdict role="$(lowercase "${REVIEWER_NAME:-${LAST_REVIEWER_NAME:-Julien}}")" kind="$review_kind" \
+    task="$review_target" result="$review_outcome" feedback="$(first_line_excerpt "$review_feedback")" \
+    report="${review_file#"$ROOT"/}"
   if [ "$review_outcome" = approve ] && [ "$review_target" != goal ] &&
      [ "$(task_state "$review_plan_dir/plan.md" "$review_target")" = done ]; then
     publish_plan_handoffs "$review_plan" "$review_target" "$review_file" || die "review retained; handoff publication needs correction"
@@ -7275,6 +7337,7 @@ LEMURS_DETAILS: concise classification rationale or exact required user decision
     if [ "$result" = escalate ] || [ "$planner_status" -eq 130 ]; then
       delivery blocker "$mort_plan" "$details (planner evidence: $planner_report)" || return 1
       run_lifecycle "Feedback requires a user decision: $details (evidence: $captures)"
+      plan_escalation "$details"
       [ "$planner_status" -ne 130 ] || return 130
       return 1
     fi
@@ -7467,6 +7530,7 @@ $context"
     return 2
   elif [ "$result" != resolved ] || [ "${DELIVERY_ACTION:-}" != fix ]; then
     run_lifecycle "Guidance requires a user decision: lemurs pr $parent --review"
+    plan_escalation "Guidance requires a user decision: lemurs pr $parent --review"
     return 1
   fi
   delivery guidance-decision "$mort_plan" approve >/dev/null || return 1
@@ -7551,6 +7615,7 @@ revalidate_delivery_guidance() {
       escalate)
         delivery guidance-begin "$mort_plan" >/dev/null || return 1
         run_lifecycle "Guidance requires a user decision: lemurs pr $parent --review"
+        plan_escalation "Guidance requires a user decision: lemurs pr $parent --review"
         return 1 ;;
       retry) run_lifecycle "Guidance review interrupted or incomplete; retained approvals will be reused." ;;
       *)
@@ -7748,6 +7813,7 @@ Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationa
     return 1
   done
   run_lifecycle "Base compatibility retry budget exhausted; retained evidence requires a user decision."
+  plan_escalation "Base compatibility retry budget exhausted; review the retained evidence: ${LAST_REVIEW_REPORT:-}"
   return 1
 }
 
@@ -8415,6 +8481,8 @@ For blocker diagnosis return replan or escalate. Read both handoff sections in t
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-reviewer-review.XXXXXX") || die "cannot create ${REVIEWER_NAME} output capture"
   run_lifecycle "${REVIEWER_NAME} $review_kind review $review_attempt/$review_attempt_total: $review_target"
   run_lifecycle "${REVIEWER_NAME} session started: $reviewer_agent (model: $reviewer_model_display, reasoning effort: $reviewer_effort_display)"
+  plan_event session_started role="$REVIEWER_ID" agent="$reviewer_agent" model="$reviewer_model_display" \
+    effort="$reviewer_effort_display" task="$review_target" kind="$review_kind"
   [ "$tdd_review_tracked" -eq 0 ] || tdd_session begin
   run_autonomous_role_agent "$REVIEWER_NAME" "$plan_dir" "$reviewer_agent" "$ROLE_OUTPUT_FILE" "$reviewer_model" "$reviewer_launch_effort"
   review_status=$?
@@ -8530,7 +8598,10 @@ For blocker diagnosis return replan or escalate. Read both handoff sections in t
   REVIEW_COORDINATION_EVIDENCE=${COORDINATION_EVIDENCE:-}
   run_lifecycle "${REVIEWER_NAME} review outcome: $REVIEW_RESULT"
   run_lifecycle "${REVIEWER_NAME} feedback: $REVIEW_FEEDBACK"
-  [ "$REVIEW_RESULT" != escalate ] || run_lifecycle "User action required: $REVIEW_USER_DECISION"
+  if [ "$REVIEW_RESULT" = escalate ]; then
+    run_lifecycle "User action required: $REVIEW_USER_DECISION"
+    plan_escalation "$REVIEW_USER_DECISION"
+  fi
   return 0
   done
 }
@@ -8565,6 +8636,8 @@ $evidence
 Read the completed plan and checkpoint, individual reviews, Mort reports and revisions above. Combined summaries refer to the same individual reviews. Check early and later evidence, what resolved the problem, remaining uncertainty, and whether a rerun had one cause or several. Check all earlier guidance proposals against final evidence and current repository instructions and knowledge. Explain an existing rule's application gap. Propose wording only for a specific justified change. Verify durable repository facts in the checkpoint source before updating the knowledge candidate. Edit only that candidate. Return only JSON with summary (lead with finding and consequence), findings (an array of objects with finding, resolution, uncertainty and evidence), and proposals (an array of objects with exact wording, gap and evidence). Evidence arrays contain plan-relative paths listed above. Use single-line text for each field and empty arrays when appropriate."
     ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-analysis.XXXXXX") || return 1
     run_lifecycle "Maurice session started: $mort_maurice_agent (model: $mort_maurice_model_display, reasoning effort: $mort_maurice_effort_display)"
+    plan_event session_started role=maurice agent="$mort_maurice_agent" model="$mort_maurice_model_display" \
+      effort="$mort_maurice_effort_display" task=goal kind=completion-analysis
     status=0
     run_autonomous_role_agent Maurice "$plan_dir" "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort" || status=$?
     rm -f "$ROLE_OUTPUT_FILE"
@@ -8673,6 +8746,8 @@ Update every affected unfinished task's Requires, setup instructions and verific
   ROLE_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/lemurs-maurice-replan.XXXXXX") || die "cannot create Maurice output capture"
   run_lifecycle "Maurice replan started: ${replan_task:-goal}"
   run_lifecycle "Maurice session started: $mort_maurice_agent (model: $mort_maurice_model_display, reasoning effort: $mort_maurice_effort_display)"
+  plan_event session_started role=maurice agent="$mort_maurice_agent" model="$mort_maurice_model_display" \
+    effort="$mort_maurice_effort_display" task="${replan_task:-goal}" kind=replan
   run_autonomous_role_agent Maurice "" "$mort_maurice_agent" "$ROLE_OUTPUT_FILE" "$mort_maurice_model" "$mort_maurice_launch_effort"
   replan_status=$?
   REPLAN_RESULT=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_REPLAN:' 2>/dev/null || true)
@@ -8873,6 +8948,7 @@ review_retry_exhausted() {
   write_review_report "$plan_dir" "$mort_plan" "$exhausted_kind" "${TASK_ID:-goal}" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$exhausted_source"
   [ -z "${TASK_ID:-}" ] || update_task_state "$plan_file" "$TASK_ID" blocked || die "cannot block exhausted review task"
   run_lifecycle "Review retry limit exhausted: ${TASK_ID:-goal}"
+  plan_escalation "$REVIEW_USER_DECISION"
   run_lifecycle "Review: $LAST_REVIEW_REPORT"
 }
 
@@ -8921,7 +8997,10 @@ mort_follow_replan() {
     mort_run_replan_cycle "$replan_follow_source" "$replan_follow_feedback"
     replan_cycle_status=$?
     run_lifecycle "Review: $LAST_REVIEW_REPORT"
-    [ "$REVIEW_RESULT" != escalate ] || run_lifecycle "User action required: $REVIEW_USER_DECISION"
+    if [ "$REVIEW_RESULT" = escalate ]; then
+      run_lifecycle "User action required: $REVIEW_USER_DECISION"
+      plan_escalation "$REVIEW_USER_DECISION"
+    fi
     case "$replan_cycle_status" in
       0) return 0 ;;
       1|3) return "$replan_cycle_status" ;;
@@ -9065,6 +9144,7 @@ automatic_commit_task() {
   fi
   AUTOMATIC_COMMIT_RESULT=created
   run_lifecycle "Automatic commit: created $AUTOMATIC_COMMIT_HASH - $AUTOMATIC_COMMIT_TITLE"
+  plan_event commit task="$commit_task" sha="$AUTOMATIC_COMMIT_HASH" subject="$AUTOMATIC_COMMIT_TITLE"
 }
 
 report_allows_automatic_commit_resume() {
@@ -9159,15 +9239,35 @@ follow_capture() {
 }
 
 cmd_follow() {
-  local follow_stale_owner=""
+  local follow_stale_owner="" follow_plan="" follow_json=0 follow_since=""
   follow_verbose=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --verbose) follow_verbose=1; shift ;;
+      --json) follow_json=1; shift ;;
+      --since)
+        [ "$#" -ge 2 ] || die "--since requires a value"
+        follow_since=$2
+        shift 2
+        ;;
       --*) die "unknown follow option: $1" ;;
-      *) die "lemurs follow does not accept a plan or execution arguments" ;;
+      *)
+        [ -z "$follow_plan" ] || die "only one plan may be followed"
+        follow_plan=$1
+        shift
+        ;;
     esac
   done
+  if [ "$follow_json" -eq 1 ] || [ -n "$follow_plan" ] || [ -n "$follow_since" ]; then
+    [ "$follow_json" -eq 1 ] ||
+      die "lemurs follow does not accept a plan or execution arguments; poll a plan's events with: lemurs follow PLAN --json"
+    [ -n "$follow_plan" ] || die "lemurs follow --json requires a plan: lemurs follow PLAN --json [--since SEQ]"
+    [ "$follow_verbose" -eq 0 ] || die "--verbose cannot be combined with --json"
+    validate_plan_name "$follow_plan"
+    [ -f "$ROOT/.lemurs/plans/$follow_plan/plan.md" ] || die "plan not found: $follow_plan"
+    python3 -B "$(lemurs_lib_dir)/events.py" "$ROOT" read "$follow_plan" "${follow_since:-0}" || exit 1
+    return 0
+  fi
   FOLLOW_TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-follow.XXXXXX") || die "cannot create Mort follower directory"
   terminal_text "$STDERR_COLOR" 33 "$PROGRAM_NAME: waiting for autonomous runs" >&2
   printf ' in %s...\n' "$ROOT" >&2
@@ -9222,6 +9322,8 @@ cmd_mort() {
   reset_run_totals
   RUN_STARTED_EPOCH=$(date +%s)
   RUN_STARTED_AT=$(date -u -r "$RUN_STARTED_EPOCH" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u '+%Y-%m-%dT%H:%M:%SZ')
+  export LEMURS_RUN_ID="$RUN_STARTED_AT-$$"
+  RUN_EVENT_ARGS="$*"
   exec 9>&1
   cmd_mort_impl "$@"
   local result=$? checkout_status
@@ -9352,6 +9454,11 @@ cmd_mort_impl() {
   [ -f "$plan_file" ] || die "plan not found: $mort_plan"
   acquire_lock "$ROOT/.lemurs/.lock"
   acquire_plan_lock "$mort_plan"
+  if [ -z "$RUN_EVENT_PLAN" ]; then
+    RUN_EVENT_PLAN=$mort_plan
+    plan_event run_started pid:="$$" command="$command_name${DELIVERY_ACTION:+ --$DELIVERY_ACTION}" \
+      args="${RUN_EVENT_ARGS:-}" mode="$mort_mode"
+  fi
   if [ "$command_name" = mort ] && [ -z "$STOP_PLAN" ]; then
     STOP_PLAN=$mort_plan
     delivery mort-stop "$mort_plan" start "$$" || return 1
@@ -9486,6 +9593,7 @@ cmd_mort_impl() {
       REPORT_SESSION_OUTPUT_TOKENS="not run"
       REPORT_SESSION_CONTEXT_REMAINING="not run"
       write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it." "None reported"
+      plan_escalation "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it."
       release_lock
       warn "$TASK_ID is blocked; later tasks will not be skipped"
       say "Mort outcome: blocked"
@@ -9607,6 +9715,7 @@ cmd_mort_impl() {
       REPORT_SESSION_OUTPUT_TOKENS="not run"
       REPORT_SESSION_CONTEXT_REMAINING="not run"
       write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" blocked "No coding-agent session was started." "Not run." "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it." "None reported"
+      plan_escalation "The first unfinished task is already blocked. Run 'lemurs maurice $mort_plan' to recover it."
       warn "$TASK_ID is blocked; later tasks will not be skipped"
       say "Mort outcome: blocked"
       say "Report: $LAST_REPORT"
@@ -9667,6 +9776,7 @@ cmd_mort_impl() {
         REVIEW_EVIDENCE="$REVIEW_EVIDENCE Repeated identical revise feedback after one correction attempt."
         REVIEW_USER_DECISION="Resolve the repeated review requirement before resuming Mort."
         run_lifecycle "Repeated identical Julien revise feedback; escalating instead of retrying Mort."
+        plan_escalation "$REVIEW_USER_DECISION"
       fi
       reset_automatic_commit_result 1
       case "$REVIEW_RESULT" in
@@ -9753,14 +9863,25 @@ cmd_mort_impl() {
       cleanup_mort
       return 1
     fi
-    if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
-      warn "the Git worktree is dirty before $TASK_ID; a later automatic commit may include retained changes"
-    fi
-    reset_automatic_commit_result 1
-
     task_position "$plan_file" "$TASK_ID" || die "cannot determine task position"
     mort_attempt=$((mort_retry_count + 1))
     mort_attempt_total=$((mort_max_retries + 1))
+    mort_dirty_status=$(git -C "$ROOT" status --porcelain 2>/dev/null)
+    if [ -n "$mort_dirty_status" ] && [ -n "$mort_previous_report" ]; then
+      # A previous report for this same task means the dirt is its own retained attempt.
+      local -a retained_files=()
+      local retained_line
+      while IFS= read -r retained_line; do retained_files+=("files[]=${retained_line:3}"); done <<<"$mort_dirty_status"
+      if [ "$mort_retry_count" -gt 0 ]; then
+        run_lifecycle "Retained work from attempt $mort_retry_count: ${#retained_files[@]} file(s)"
+      else
+        run_lifecycle "Retained work from an earlier attempt: ${#retained_files[@]} file(s)"
+      fi
+      plan_event retained_work task="$TASK_ID" attempt:="$mort_attempt" "${retained_files[@]}"
+    elif [ -n "$mort_dirty_status" ]; then
+      warn "the Git worktree is dirty before $TASK_ID; a later automatic commit may include retained changes"
+    fi
+    reset_automatic_commit_result 1
     if [ "$mort_mode" = interactive ]; then
       MORT_RESULT_FILE=$(mktemp "$plan_dir/.mort-result.XXXXXX") || die "cannot create Mort result file"
       MORT_RESULT_SNAPSHOT=$(mktemp "${TMPDIR:-/tmp}/lemurs-mort-result.XXXXXX") || die "cannot create Mort result snapshot"
@@ -9772,7 +9893,11 @@ cmd_mort_impl() {
     if [ "$mort_mode" = autonomous ]; then
       run_lifecycle "Mort attempt $mort_attempt/$mort_attempt_total for task $TASK_ORDINAL/$TASK_TOTAL: $TASK_ID - $TASK_TITLE"
       run_lifecycle "Mort session started: $mort_agent (model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display)"
+      plan_event attempt_started task="$TASK_ID" attempt:="$mort_attempt" max_attempts:="$mort_attempt_total"
+      plan_event session_started role=mort agent="$mort_agent" model="$mort_model_display" \
+        effort="$mort_reasoning_effort_display" task="$TASK_ID"
     else
+      plan_event attempt_started task="$TASK_ID" attempt:="$mort_attempt" max_attempts:="$mort_attempt_total"
       say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID...${MORT_SPEED:+ (requested speed: $MORT_SPEED)}"
     fi
     mort_interrupted=0
@@ -9907,6 +10032,10 @@ Execution stopped with the task pending; no automatic retry or review was starte
     fi
     write_run_report "$plan_dir/runs" "$mort_plan" "$TASK_ID" "$TASK_TITLE" "$mort_agent" "$mort_mode" "$mort_model_display" "$mort_reasoning_effort_display" "$result_outcome" "$MORT_PARSED_SUMMARY" "$MORT_PARSED_VERIFICATION" "$result_details" "$MORT_PARSED_LEARNINGS"
     validate_mort_report "$LAST_REPORT" "$mort_plan" || die "new Mort report failed validation"
+    if [ "$result_outcome" != done ]; then
+      plan_event failure task="$TASK_ID" attempt:="$mort_attempt" outcome="$result_outcome" \
+        cause="$(first_line_excerpt "$result_details")" report="${LAST_REPORT#"$ROOT"/}"
+    fi
     mort_recovery_prior=$mort_previous_report
     mort_previous_report=$LAST_REPORT
     if [ "$mort_knowledge_valid" -eq 1 ]; then

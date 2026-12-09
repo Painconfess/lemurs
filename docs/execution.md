@@ -178,6 +178,45 @@ lemurs mort email-registration
 
 If the runner exits while its lock remains, an attached follower prints any remaining events, reports the inactive PID once, and waits for the next run. A follower started after the runner exits skips the abandoned stream. Followers leave the lock and event file in place.
 
+## Plan event log
+
+Every Mort run (including `pr --fix` and `--handoff`) appends JSON lines to
+`.lemurs/plans/PLAN/events.jsonl`. Correction and feedback plans write to their
+delivery parent's log; `plan` names the plan that produced the event. The log is
+never pruned and is removed only with the plan.
+
+```json
+{"seq":7,"at":"2026-07-17T09:00:00Z","run":"2026-07-17T08:59:12Z-4242","plan":"registration","type":"commit","data":{"task":"T001","sha":"…","subject":"…"}}
+```
+
+| Type | Data |
+|---|---|
+| `run_started` | `pid`, `command`, `args`, `mode` |
+| `run_ended` | `status` (exit status), `outcome` |
+| `attempt_started` | `task`, `attempt`, `max_attempts` |
+| `session_started` | `role`, `agent`, `model`, `effort`, `task`, `kind` (reviews and Maurice only) |
+| `session_finished` | `role`, `status`, `elapsed_seconds`, `input_tokens`, `cached_input_tokens`, `output_tokens` |
+| `review_verdict` | `role` (`lemurs` for a combined gate), `kind`, `task`, `result`, `feedback` (first line, 300 characters), `report` |
+| `failure` | `task`, `attempt`, `outcome` (`retry` or `blocked`), `cause`, `report` |
+| `retained_work` | `task`, `attempt`, `files` |
+| `commit` | `task`, `sha`, `subject` |
+| `waiting` / `resumed` | `task`, `reason` |
+| `escalation` | `task`, `decision` |
+| `completed` | `draft_pr` (when published), `retro_needed` |
+
+Token counts and elapsed seconds are numbers, or `"unavailable"`. Poll without
+blocking:
+
+```bash
+lemurs follow registration --json --since 41
+```
+
+This prints every event with a greater `seq` and exits 0; a missing log prints
+nothing. `seq` increases by one per appended event in each log. Writers hold an
+exclusive lock and append each line with one write. Readers skip a torn or
+unparseable line, and the next writer starts a fresh line and continues after the
+highest valid `seq`. A failed append only warns; it never changes the run.
+
 ## Interactive Mort results
 
 Interactive Maurice and Mort deliver complete instructions through private temporary files, keeping large prompts out of arguments and the environment. Claude uses `--append-system-prompt-file`, preserving its default system instructions. Codex requires **CLI 0.134.0 or later** for [file-based profiles](https://learn.chatgpt.com/docs/config-file/config-advanced#profiles). Lemurs writes only `developer_instructions` in a unique profile under the existing `CODEX_HOME` (or `~/.codex`), preserving configuration and credentials. Before launching Codex, `debug prompt-input` must show the complete instructions in a developer message; unavailable inspection or conflicting project configuration stops the session with a diagnostic. Temporary files are removed after success, provider failure, and handled interruption.

@@ -2112,7 +2112,7 @@ test_command_specific_help() {
         ;;
       follow)
         help_purpose="Follow autonomous Mort runs and their Julien and Maurice sessions."
-        help_usage="lemurs follow [--verbose]"
+        help_usage="lemurs follow PLAN --json [--since SEQ]"
         ;;
       list-plans)
         help_purpose="List plans and optionally filter them by status."
@@ -2181,6 +2181,7 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "executes every remaining task in order" || return 1
   assert_output_contains "$mort_help" "with a clean working tree; commits are required." || return 1
   assert_output_contains "$mort_help" "failure or an invalid result stops with work retained" || return 1
+  assert_output_contains "$follow_help" "lemurs follow [--verbose]" || return 1
   assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
   assert_output_contains "$follow_help" "JSON events, hidden reasoning, and thinking content are never" || return 1
   assert_output_contains "$follow_help" "messages are written to stderr" || return 1
@@ -6522,6 +6523,88 @@ test_removed_execution_options_and_follow_validation() {
     return 1
   fi
   assert_output_contains "$follow_invalid_output" "lemurs follow does not accept a plan or execution arguments" || return 1
+}
+
+test_plan_event_log() {
+  new_repo plan-event-log
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  printf '%s\n' ready >tracked.txt
+  git add tracked.txt && git commit -qm 'Seed tracked file' && git push -q origin master || return 1
+  write_active_plan events || return 1
+  local output log=.lemurs/plans/events/events.jsonl
+  output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/state" MOCK_OUTCOME_SEQUENCE_T001=retry,done,done \
+    MOCK_REVIEW_SEQUENCE=revise,approve MOCK_REVIEW_FEEDBACK='Use "quoted" labels.' \
+    MOCK_IMPLEMENT_FILE="$TEST_REPO/tracked.txt" MOCK_IMPLEMENT_CONTENT=changed \
+    "$LEMURS" mort events 2>&1) || { fail "$output"; return 1; }
+  assert_output_not_contains "$output" 'worktree is dirty before' || return 1
+  assert_output_contains "$output" 'Retained work from attempt 1: 1 file(s)' || return 1
+  python3 - "$log" <<'PYEVENTS' || return 1
+import json, sys
+events = [json.loads(line) for line in open(sys.argv[1])]
+assert [e['seq'] for e in events] == list(range(1, len(events) + 1)), events
+assert all(e['plan'] == 'events' and e['run'] == events[0]['run'] and e['run'] for e in events)
+types = [e['type'] for e in events]
+for kind in ('run_started', 'attempt_started', 'session_started', 'session_finished', 'failure',
+             'retained_work', 'review_verdict', 'commit', 'completed', 'run_ended'):
+    assert kind in types, (kind, types)
+assert types[0] == 'run_started' and types[-1] == 'run_ended', types
+by = lambda kind: [e['data'] for e in events if e['type'] == kind]
+assert by('run_ended')[-1] == {'status': 0, 'outcome': 'completed'}, by('run_ended')
+assert [d['attempt'] for d in by('attempt_started')] == [1, 2, 3], by('attempt_started')
+assert by('retained_work')[0]['files'] == ['tracked.txt'] and by('retained_work')[0]['task'] == 'T001', by('retained_work')
+assert by('failure')[0]['outcome'] == 'retry' and by('failure')[0]['report'].startswith('.lemurs/plans/events/runs/')
+revise = [d for d in by('review_verdict') if d['result'] == 'revise']
+assert revise and revise[0]['feedback'] == 'Use "quoted" labels.' and revise[0]['task'] == 'T001', by('review_verdict')
+assert by('commit')[0]['task'] == 'T001' and len(by('commit')[0]['sha']) == 40, by('commit')
+assert {'role', 'agent', 'model', 'effort', 'task'} <= set(by('session_started')[0]), by('session_started')
+assert isinstance(by('session_finished')[0]['input_tokens'], (int, str)), by('session_finished')
+PYEVENTS
+  local total
+  total=$(wc -l <"$log" | tr -d ' ')
+  output=$(HOME="$TEST_HOME" "$LEMURS" follow events --json --since 3) || return 1
+  assert_equals "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" "$((total - 3))" || return 1
+  assert_equals "$(printf '%s\n' "$output" | head -n 1)" "$(sed -n 4p "$log")" || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" follow events --json)" "$(cat "$log")" || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" follow events --json --since "$total")" "" || return 1
+}
+
+test_plan_event_log_crash_safety() {
+  new_repo plan-event-crash
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan crash || return 1
+  local log=.lemurs/plans/crash/events.jsonl events="$PROJECT_DIR/lib/events.py" output
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" follow crash --json)" "" || return 1
+  python3 -B "$events" "$TEST_REPO" append crash first || return 1
+  python3 -B "$events" "$TEST_REPO" append crash second 'text=a "b"
+c' 'files[]=x' n:=7 || return 1
+  printf '{"seq":3,"at":"torn' >>"$log"
+  output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json) || return 1
+  assert_equals "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" 2 || return 1
+  LEMURS_RUN_ID=r1 python3 -B "$events" "$TEST_REPO" append crash third || return 1
+  python3 - "$log" <<'PYCRASH' || return 1
+import json, sys
+lines = open(sys.argv[1]).read().split('\n')
+assert lines[2] == '{"seq":3,"at":"torn' and lines[-1] == '', lines
+third = json.loads(lines[3])
+assert third['seq'] == 3 and third['type'] == 'third' and third['run'] == 'r1', third
+assert json.loads(lines[1])['data'] == {'text': 'a "b"\nc', 'files': ['x'], 'n': 7}
+PYCRASH
+  output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --since 2) || return 1
+  assert_equals "$(printf '%s\n' "$output" | python3 -c 'import json,sys; print([json.loads(l)["seq"] for l in sys.stdin])')" '[3]' || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" follow --json 2>&1); then fail 'follow --json without a plan'; return 1; fi
+  assert_output_contains "$output" 'lemurs follow --json requires a plan' || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash 2>&1); then fail 'follow PLAN without --json'; return 1; fi
+  assert_output_contains "$output" 'lemurs follow PLAN --json' || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" follow missing --json 2>&1); then fail 'unknown plan'; return 1; fi
+  assert_output_contains "$output" 'plan not found: missing' || return 1
+  for invalid in -1 x 01; do
+    if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --since "$invalid" 2>&1); then fail "since $invalid"; return 1; fi
+  done
+  if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --since 2>&1); then fail 'since without value'; return 1; fi
+  assert_output_contains "$output" '--since requires a value' || return 1
+  if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --verbose 2>&1); then fail 'json with verbose'; return 1; fi
 }
 
 test_mort_follow_streams_continuously() {
@@ -11140,6 +11223,8 @@ run_test "interactive Mort result files preserve text and fresh attempts" test_i
 run_test "interactive Mort result failures stop and retain diagnostics" test_interactive_result_failures
 run_test "removed execution options are unknown and standalone follow validates arguments" test_removed_execution_options_and_follow_validation
 run_test "Mort follow streams sequential autonomous runs continuously" test_mort_follow_streams_continuously
+run_test "plan event log records a reviewed retry run and polls with follow --json" test_plan_event_log
+run_test "plan event log skips torn lines and validates follow --json arguments" test_plan_event_log_crash_safety
 run_test "Follow recovers from a dead owner" test_follow_dead_owner
 run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup
