@@ -4175,7 +4175,9 @@ def validate_pr_summary(values):
     require(len(values) == 4 and all(value.strip() and '\n' not in value for value in values),
             'PR summary requires four nonempty single-line fields')
     require(all(value.strip().lower() != 'none' for value in values[:3]), 'PR summary requires goal, solution and validation')
-    require(sum(len(value.split()) for value in values if value != 'none') <= 150, 'PR summary exceeds 150 words')
+    counts = [0 if value == 'none' else len(value.split()) for value in values]
+    require(sum(counts) <= 150, f'PR summary exceeds 150 words: {sum(counts)} ('
+            + ', '.join(f'{field.lower()} {count}' for field, count in zip(PR_FIELDS, counts)) + ')')
     return dict(zip(PR_FIELDS, values))
 
 
