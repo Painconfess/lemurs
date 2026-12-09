@@ -7,7 +7,7 @@ set -u
 LEMURS_VERSION="3.2.1"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
-LEMURS_CAPABILITIES=(events status-json)
+LEMURS_CAPABILITIES=(events status-json exit-codes)
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -36,6 +36,11 @@ MORT_OUTPUT_FILE=""
 RUN_EVENT_FILE=""
 RUN_EVENT_PLAN=""
 PLAN_EVENT_ESCALATION=""
+RUN_OUTCOME=""
+# Exit-code contract (docs/execution.md#exit-codes); set by mort, pr --fix and pr --handoff.
+CONTRACT_COMMAND=0
+FAILURE_CLASS=""
+MORT_PROVIDER_LAUNCHED=0
 MORT_TASK_OUTPUT_FILE=""
 MORT_RESULT_FILE=""
 MORT_RESULT_SNAPSHOT=""
@@ -176,7 +181,7 @@ format_lifecycle() {
     case "$value" in
       done|success|completed|approve|approved|ready|created|passed) style=32 ;;
       retry|revise|replan|proposed|waiting|pending|usage_limit|not) style=33 ;;
-      blocked|failed|failure|error|escalate|escalated|cancelled) style=31 ;;
+      blocked|failed|failed-*|coordination-failed|failure|error|escalate|escalated|cancelled) style=31 ;;
     esac
     terminal_text "$STDOUT_COLOR" "$style" "$value"
     printf '%s\n' "${text#"$value"}"
@@ -201,7 +206,13 @@ warn() {
 die() {
   terminal_text "$STDERR_COLOR" 31 "$PROGRAM_NAME:" >&2
   printf ' %s\n' "$*" >&2
-  exit 1
+  RUN_OUTCOME=""  # A failure after an escalation is still a failure.
+  exit "${DIE_STATUS:-1}"
+}
+
+# Invalid usage: bad or missing arguments, options or combinations.
+die_usage() {
+  DIE_STATUS=64 die "$@"
 }
 
 usage() {
@@ -451,7 +462,9 @@ Accepted values and defaults:
   --message runs one meeting with your answer as Maurice's first input. If the
   answer settles all decisions, normal validation and activation apply and Mort
   starts automatically. If questions remain, the draft is retained and you can
-  reopen it immediately or later with lemurs maurice PLAN.
+  reopen it immediately or later with lemurs maurice PLAN. When --message starts
+  Mort, Maurice exits with Mort's exit code (see lemurs mort --help); invalid
+  usage exits 64.
   PLAN   Maurice accepts draft and active plans and unfinished deliveries.
          Stop the current run and wait for exit before revising. Saved
          revisions pause execution and publication until approval or abandonment.
@@ -558,6 +571,15 @@ Examples:
   lemurs mort email-registration --max-retries 5
   lemurs mort --latest --fast
   lemurs config set mort-reasoning-effort high
+
+Exit codes (docs/execution.md#exit-codes):
+  0    Finished, or a clean stop (--one-task step, lemurs stop checkpoint).
+  2    Coordination or prerequisite contract failure.
+  3    Escalated: the next step needs a human decision.
+  4    Failed, transient: the same command may succeed later.
+  5    Failed, permanent: needs a fix before retrying.
+  64   Invalid usage.
+  130  Cancelled.
 EOF
 }
 
@@ -1248,6 +1270,7 @@ plan_event() {
 
 plan_escalation() {
   local key="${TASK_ID:-goal}|$1"
+  RUN_OUTCOME=escalated
   [ "$key" != "$PLAN_EVENT_ESCALATION" ] || return 0
   PLAN_EVENT_ESCALATION=$key
   plan_event escalation task="${TASK_ID:-goal}" decision="$1"
@@ -1299,14 +1322,49 @@ stop_delivery() {
   fi
 }
 
+# The single mapping point of the exit-code contract: in a contract command an
+# unclassified failure (die, return 1) becomes escalated 3, transient 4 or permanent 5.
+contract_status() {
+  CONTRACT_STATUS=$1
+  [ "$CONTRACT_COMMAND" -eq 1 ] || return 0
+  case "$1" in
+    0|2|3|4|5|64|130) ;;
+    *)
+      if [ "$RUN_OUTCOME" = escalated ]; then CONTRACT_STATUS=3
+      elif [ "$FAILURE_CLASS" = transient ]; then CONTRACT_STATUS=4
+      else CONTRACT_STATUS=5; fi ;;
+  esac
+}
+
+# Provider failures are transient unless the provider rejected credentials or the prompt size.
+classify_provider_failure() {
+  FAILURE_CLASS=transient
+  [ -z "${SESSION_CONTEXT_LIMIT:-}" ] || FAILURE_CLASS=permanent
+  # ponytail: substring match on the decoded provider error; use structured error kinds if providers expose them.
+  case "$(lowercase "${SESSION_PROVIDER_ERROR:-}")" in
+    *auth*|*credential*|*permission*|*forbidden*|*"api key"*|*401*|*403*|*login*) FAILURE_CLASS=permanent ;;
+  esac
+}
+
+# A lock held by a live process clears by itself; anything else needs a fix.
+die_locked() {
+  ! kill -0 "$(cat "$1/pid" 2>/dev/null)" 2>/dev/null || FAILURE_CLASS=transient
+  die "$2"
+}
+
 finish_mort_run() {
   local result=$1 outcome
   [ "${MORT_RUN_ACTIVE:-0}" -eq 1 ] || return 0
   MORT_RUN_ACTIVE=0
-  if [ "$result" -eq 130 ]; then outcome=cancelled
-  elif [ "$result" -ne 0 ]; then outcome=${RUN_OUTCOME:-failed}
-  else outcome=${RUN_OUTCOME:-stopped}; fi
-  [ "$result" -eq 0 ] || [ "$outcome" != completed ] || outcome=failed
+  case "$result" in
+    0) outcome=stopped; [ "$RUN_OUTCOME" != completed ] || outcome=completed ;;
+    2) outcome=coordination-failed ;;
+    3) outcome=escalated ;;
+    4) outcome=failed-transient ;;
+    64) outcome=usage ;;
+    130) outcome=cancelled ;;
+    *) outcome=failed-permanent ;;
+  esac
   if [ -n "$RUN_EVENT_PLAN" ]; then
     local mort_plan=$RUN_EVENT_PLAN draft_pr="" retro_needed=false
     if [ "$outcome" = completed ]; then
@@ -1340,13 +1398,13 @@ signal_exit() {
   exit 130
 }
 
-trap 'exit_status=$?; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock; finish_stop_record "$exit_status"' EXIT
+trap 'exit_status=$?; contract_status "$exit_status"; exit_status=$CONTRACT_STATUS; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock; finish_stop_record "$exit_status"; exit "$exit_status"' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
   requested_lock=$1
   if ! try_acquire_lock "$requested_lock"; then
-    die "state is locked by another Lemurs process: $requested_lock"
+    die_locked "$requested_lock" "state is locked by another Lemurs process: $requested_lock"
   fi
 }
 
@@ -1420,7 +1478,7 @@ acquire_plan_lock() {
   lock_repository_knowledge || die "cannot lock guidance for plan acquisition"
   if ! try_acquire_lock "$plan_lock_dir"; then
     release_repository_knowledge_lock
-    die "plan '$requested_plan' is locked by another Lemurs process: $plan_lock_dir"
+    die_locked "$plan_lock_dir" "plan '$requested_plan' is locked by another Lemurs process: $plan_lock_dir"
   fi
   if [ "${MAURICE_PLANNING:-0}" -eq 1 ]; then
     if ! delivery planning-session "$requested_plan" start "$$" "$MAURICE_PLANNING_TOKEN"; then
@@ -1467,7 +1525,7 @@ global_config_path() {
 normalize_key() {
   case "$1" in
     agent)
-      die "configuration key 'agent' was removed; configure mort-agent, maurice-agent, julien-agent, and clover-agent separately"
+      die_usage "configuration key 'agent' was removed; configure mort-agent, maurice-agent, julien-agent, and clover-agent separately"
       ;;
     mort_agent|mort-agent) printf '%s\n' mort_agent ;;
     maurice_agent|maurice-agent) printf '%s\n' maurice_agent ;;
@@ -1475,7 +1533,7 @@ normalize_key() {
     clover_agent|clover-agent) printf '%s\n' clover_agent ;;
     worktree_setup|worktree-setup) printf '%s\n' worktree_setup ;;
     default_base|default-base) printf '%s\n' default_base ;;
-    mort_mode|mort-mode) die "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
+    mort_mode|mort-mode) die_usage "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
     writable_roots|writable-roots|mort_writable_roots|mort-writable-roots) printf '%s\n' writable_roots ;;
@@ -1485,7 +1543,7 @@ normalize_key() {
     clover_model|clover-model) printf '%s\n' clover_model ;;
     julien_reasoning_effort|julien-reasoning-effort) printf '%s\n' julien_reasoning_effort ;;
     clover_reasoning_effort|clover-reasoning-effort) printf '%s\n' clover_reasoning_effort ;;
-    *) die "unknown configuration key: $1" ;;
+    *) die_usage "unknown configuration key: $1" ;;
   esac
 }
 
@@ -1642,11 +1700,11 @@ require_role_agent() {
 }
 
 removed_agent_option() {
-  die "--agent was removed; configure mort-agent, maurice-agent, julien-agent, and clover-agent separately"
+  die_usage "--agent was removed; configure mort-agent, maurice-agent, julien-agent, and clover-agent separately"
 }
 
 validate_plan_name() {
-  valid_plan_name "$1" || die "unsafe plan name '$1'; use ASCII letters (A-Z, a-z), digits, and interior hyphens"
+  valid_plan_name "$1" || die_usage "unsafe plan name '$1'; use ASCII letters (A-Z, a-z), digits, and interior hyphens"
 }
 
 valid_plan_name() {
@@ -2260,10 +2318,10 @@ cmd_validate_plan() (
     case "$1" in
       --help|-h) help_validate_plan; return ;;
       --revision|--feedback)
-        [ "$selected" = plan.md ] || die "candidate selectors cannot be combined or repeated"
+        [ "$selected" = plan.md ] || die_usage "candidate selectors cannot be combined or repeated"
         if [ "$1" = --feedback ]; then selected=feedback-candidate/revision.md; else selected=revision.md; fi ;;
-      --*) die "unknown validate-plan option: $1" ;;
-      *) [ -z "$name" ] || die "only one plan may be selected"; name=$1 ;;
+      --*) die_usage "unknown validate-plan option: $1" ;;
+      *) [ -z "$name" ] || die_usage "only one plan may be selected"; name=$1 ;;
     esac
     shift
   done
@@ -2900,7 +2958,7 @@ review_planning_guidance() (
   compatibility_status=$(delivery planning-guidance "$mort_plan" check) || exit 1
   case "$compatibility_status" in
     current) exit 0 ;;
-    rejected) warn "Guidance compatibility requires plan changes. Reopen lemurs maurice $mort_plan for findings and renewed approval."; exit 1 ;;
+    rejected) warn "Guidance compatibility requires plan changes. Reopen lemurs maurice $mort_plan for findings and renewed approval."; exit 3 ;;
   esac
   local TASK_ID="" TASK_TITLE="" review_attempt=1 review_attempt_total=1
   local mort_commit=0
@@ -2913,6 +2971,11 @@ review_planning_guidance() (
   delivery planning-guidance "$mort_plan" record "$LAST_REVIEW_REPORT" "$compatibility_key" >/dev/null || exit 1
   if [ "$REVIEW_RESULT" != approve ]; then
     warn "Guidance compatibility stopped before implementation. Reopen lemurs maurice $mort_plan for required changes and renewed approval. Findings: $LAST_REVIEW_REPORT"
+    # This subshell exits with the contract code itself; its classification cannot reach the parent.
+    [ "$REVIEW_RESULT" = retry ] || exit 3
+    [ "$review_status" -eq 0 ] && [ -z "${SESSION_PROVIDER_ERROR:-}" ] && exit 1
+    classify_provider_failure
+    [ "$FAILURE_CLASS" = transient ] && exit 4
     exit 1
   fi
 )
@@ -2948,7 +3011,7 @@ cmd_messages() {
   require_initialized
   case "${1:-}" in
     guide|send|inbox|show|reply|authorize-reuse|request|requests|adopt|dismiss) coordination "$@" ;;
-    *) die "usage: lemurs messages guide|send|inbox|show|reply|authorize-reuse|request|requests|adopt|dismiss (see --help)" ;;
+    *) die_usage "usage: lemurs messages guide|send|inbox|show|reply|authorize-reuse|request|requests|adopt|dismiss (see --help)" ;;
   esac
 }
 
@@ -5202,6 +5265,7 @@ run_mort_agent() {
   local selected_reasoning_effort=$5
   local interactive_command provider_status
   local PROMPT=$PROMPT
+  MORT_PROVIDER_LAUNCHED=0
   if [ "$selected_agent" = codex ]; then
     if ! command -v codex >/dev/null 2>&1; then
       printf '%s\n' "Codex CLI is not installed." | tee "$output_file"
@@ -5260,6 +5324,7 @@ run_mort_agent() {
       esac
       exec "$@" --append-system-prompt-file "$LEMURS_INTERACTIVE_PROMPT_FILE" "$LEMURS_INTERACTIVE_SESSION_PROMPT"
     '
+    MORT_PROVIDER_LAUNCHED=1
     case "$(uname -s 2>/dev/null)" in
       Darwin|FreeBSD)
         env \
@@ -5381,7 +5446,7 @@ latest_plan() {
 
 choose_plan_interactively() {
   command_kind=$1
-  [ -t 0 ] || die "non-interactive terminals require an explicit plan or --latest"
+  [ -t 0 ] || die_usage "non-interactive terminals require an explicit plan or --latest"
   found=0
   case "$command_kind" in
     maurice) say "Plans and deliveries:" ;;
@@ -5482,15 +5547,15 @@ cmd_delete_plan() {
       --latest) delete_latest=1; shift ;;
       --yes|-y) delete_yes=1; shift ;;
       --force) delete_force=1; shift ;;
-      --*) die "unknown delete-plan option: $1" ;;
+      --*) die_usage "unknown delete-plan option: $1" ;;
       *)
-        [ -z "$delete_plan" ] || die "only one plan may be selected"
+        [ -z "$delete_plan" ] || die_usage "only one plan may be selected"
         delete_plan=$1
         shift
         ;;
     esac
   done
-  [ -z "$delete_plan" ] || [ "$delete_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  [ -z "$delete_plan" ] || [ "$delete_latest" -eq 0 ] || die_usage "a plan and --latest cannot be combined"
   if [ "$delete_latest" -eq 1 ]; then
     delete_plan=$(latest_plan delete-plan) || return 1
   elif [ -z "$delete_plan" ]; then
@@ -5525,26 +5590,26 @@ cmd_list_plans() {
       --all) list_all=1; shift ;;
       --json) list_json=1; shift ;;
       --connected)
-        [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$list_peer" ] || die "--connected requires one peer"
+        [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$list_peer" ] || die_usage "--connected requires one peer"
         list_peer=$2; shift 2 ;;
       --status)
-        [ "$#" -ge 2 ] || die "--status requires a value"
+        [ "$#" -ge 2 ] || die_usage "--status requires a value"
         case "$2" in
           draft|active|completed) ;;
-          *) die "invalid plan status '$2'; expected draft, active, or completed" ;;
+          *) die_usage "invalid plan status '$2'; expected draft, active, or completed" ;;
         esac
         list_filtering=1
         list_statuses="$list_statuses|$2|"
         shift 2
         ;;
-      --*) die "unknown list-plans option: $1" ;;
-      *) die "list-plans does not accept positional arguments: $1" ;;
+      --*) die_usage "unknown list-plans option: $1" ;;
+      *) die_usage "list-plans does not accept positional arguments: $1" ;;
     esac
   done
 
   if [ -n "$list_peer" ]; then
-    [ "$list_json" -eq 0 ] || die "connected listings do not support --json"
-    [ "$list_filtering" -eq 0 ] || die "connected listings do not support status filters"
+    [ "$list_json" -eq 0 ] || die_usage "connected listings do not support --json"
+    [ "$list_filtering" -eq 0 ] || die_usage "connected listings do not support status filters"
     if [ "$list_all" -eq 1 ]; then
       coordination plans "$list_peer" --all
     else
@@ -5652,8 +5717,8 @@ GitHub verifies a completed plan's delivery PR has merged. Ignored files are los
 plans, approvals, patches, branches, reports, and execution history remain.
 Execution and other planning sessions must be idle; finish legacy migration first."; return ;;
       --yes) cleanup_yes=1 ;;
-      --*) die "unknown cleanup-worktrees option: $1" ;;
-      *) [ "$cleanup_selected" -eq 0 ] || die "only one plan may be selected"
+      --*) die_usage "unknown cleanup-worktrees option: $1" ;;
+      *) [ "$cleanup_selected" -eq 0 ] || die_usage "only one plan may be selected"
          validate_plan_name "$1"; cleanup_plan=$1; cleanup_selected=1 ;;
     esac
     shift
@@ -5684,8 +5749,8 @@ cmd_init() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --agent|--agent=*) removed_agent_option ;;
-      --mort-mode|--mort-mode=*) die "--mort-mode was removed; use lemurs mort PLAN --interactive" ;;
-      *) die "unknown init option: $1" ;;
+      --mort-mode|--mort-mode=*) die_usage "--mort-mode was removed; use lemurs mort PLAN --interactive" ;;
+      *) die_usage "unknown init option: $1" ;;
     esac
   done
   require_git_root
@@ -5787,9 +5852,9 @@ cmd_config() {
   fi
   config_action=${1:-show}
   if [ "$config_action" = show ]; then
-    [ "$#" -eq 0 ] || die "unexpected config arguments"
+    [ "$#" -eq 0 ] || die_usage "unexpected config arguments"
     if [ "$config_global" -eq 1 ]; then
-      die "use 'config --global get KEY' to read global-only configuration"
+      die_usage "use 'config --global get KEY' to read global-only configuration"
     fi
     if git_root=$(git rev-parse --show-toplevel 2>/dev/null); then
       ROOT=$(CDPATH= cd -- "$git_root" 2>/dev/null && pwd -P)
@@ -5854,15 +5919,15 @@ cmd_config() {
   fi
   case "$config_action" in
     connect|connections|disconnect)
-      [ "$config_global" -eq 0 ] || die "connections are project-local"
+      [ "$config_global" -eq 0 ] || die_usage "connections are project-local"
       require_initialized
       coordination "$@"
       ;;
     get)
-      [ "$#" -eq 2 ] || die "usage: lemurs config [--global] get KEY"
+      [ "$#" -eq 2 ] || die_usage "usage: lemurs config [--global] get KEY"
       config_key=$(normalize_key "$2") || exit $?
       if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ]; }; then
-        die "$config_key is project-only"
+        die_usage "$config_key is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
@@ -5877,12 +5942,12 @@ cmd_config() {
       fi
       ;;
     set)
-      [ "$#" -eq 3 ] || die "usage: lemurs config [--global] set KEY VALUE"
+      [ "$#" -eq 3 ] || die_usage "usage: lemurs config [--global] set KEY VALUE"
       config_key=$(normalize_key "$2") || exit $?
       config_value=$3
       validate_setting "$config_key" "$config_value"
       if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ]; }; then
-        die "$config_key is project-only"
+        die_usage "$config_key is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
@@ -5900,7 +5965,7 @@ cmd_config() {
       release_lock
       say "$config_key=$config_value"
       ;;
-    *) die "unknown config action: $config_action" ;;
+    *) die_usage "unknown config action: $config_action" ;;
   esac
 }
 
@@ -5980,21 +6045,21 @@ cmd_maurice() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --base)
-        [ "$#" -ge 2 ] || die "--base requires a branch"
+        [ "$#" -ge 2 ] || die_usage "--base requires a branch"
         validate_setting default_base "$2"
         maurice_base=$2
         shift 2
         ;;
       --new)
-        [ "$#" -ge 2 ] || die "--new requires a plan name"
+        [ "$#" -ge 2 ] || die_usage "--new requires a plan name"
         maurice_new=1
         maurice_plan=$2
         shift 2
         ;;
       --latest) maurice_latest=1; shift ;;
       --message)
-        [ "$#" -ge 2 ] || die "--message requires an answer"
-        [ -n "$(printf '%s' "$2" | tr -d '[:space:]')" ] || die "--message must not be blank"
+        [ "$#" -ge 2 ] || die_usage "--message requires an answer"
+        [ -n "$(printf '%s' "$2" | tr -d '[:space:]')" ] || die_usage "--message must not be blank"
         maurice_message=$2
         maurice_has_message=1
         shift 2
@@ -6003,31 +6068,31 @@ cmd_maurice() {
       --retro) maurice_retrospective=1; shift ;;
       --agent|--agent=*) removed_agent_option ;;
       --model|--model=*)
-        die "--model was removed; use 'lemurs config set maurice-model MODEL'"
+        die_usage "--model was removed; use 'lemurs config set maurice-model MODEL'"
         ;;
       --reasoning-effort|--reasoning-effort=*)
-        die "--reasoning-effort was removed; use 'lemurs config set maurice-reasoning-effort EFFORT'"
+        die_usage "--reasoning-effort was removed; use 'lemurs config set maurice-reasoning-effort EFFORT'"
         ;;
-      --*) die "unknown Maurice option: $1" ;;
+      --*) die_usage "unknown Maurice option: $1" ;;
       *)
-        [ -z "$maurice_plan" ] || die "only one plan may be selected"
+        [ -z "$maurice_plan" ] || die_usage "only one plan may be selected"
         maurice_plan=$1
         shift
         ;;
     esac
   done
-  [ "$maurice_new" -eq 0 ] || [ "$maurice_latest" -eq 0 ] || die "--new and --latest cannot be combined"
+  [ "$maurice_new" -eq 0 ] || [ "$maurice_latest" -eq 0 ] || die_usage "--new and --latest cannot be combined"
   SESSION_PROMPT=""
   if [ "$maurice_has_message" -eq 1 ]; then
-    [ "$maurice_new" -eq 0 ] || die "--message cannot be combined with --new"
-    [ "$maurice_followup" -eq 0 ] || die "--message cannot be combined with --follow-up"
-    [ "$maurice_retrospective" -eq 0 ] || die "--message cannot be combined with --retro"
-    [ "$maurice_latest" -eq 1 ] || [ -n "$maurice_plan" ] || die "--message requires a plan or --latest"
+    [ "$maurice_new" -eq 0 ] || die_usage "--message cannot be combined with --new"
+    [ "$maurice_followup" -eq 0 ] || die_usage "--message cannot be combined with --follow-up"
+    [ "$maurice_retrospective" -eq 0 ] || die_usage "--message cannot be combined with --retro"
+    [ "$maurice_latest" -eq 1 ] || [ -n "$maurice_plan" ] || die_usage "--message requires a plan or --latest"
   fi
-  [ "$maurice_followup" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--follow-up cannot be combined with --new"
-  [ "$maurice_followup" -eq 0 ] || [ "$maurice_retrospective" -eq 0 ] || die "--follow-up cannot be combined with --retro"
-  [ "$maurice_retrospective" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die "--retro cannot be combined with --new"
-  [ -z "$maurice_plan" ] || [ "$maurice_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  [ "$maurice_followup" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die_usage "--follow-up cannot be combined with --new"
+  [ "$maurice_followup" -eq 0 ] || [ "$maurice_retrospective" -eq 0 ] || die_usage "--follow-up cannot be combined with --retro"
+  [ "$maurice_retrospective" -eq 0 ] || [ "$maurice_new" -eq 0 ] || die_usage "--retro cannot be combined with --new"
+  [ -z "$maurice_plan" ] || [ "$maurice_latest" -eq 0 ] || die_usage "a plan and --latest cannot be combined"
   if [ "$maurice_latest" -eq 1 ]; then
     if [ "$maurice_retrospective" -eq 1 ]; then
       maurice_plan=$(latest_plan maurice-retrospective) || return 1
@@ -7270,6 +7335,7 @@ LEMURS_DETAILS: concise rationale or blocker"
       parent=$(delivery parent "$mort_plan") || return 1
       delivery blocker "$mort_plan" "$REVIEW_FEEDBACK (evidence: $captures); review combined history with lemurs pr $parent --review" || return 1
       run_lifecycle "History decision required: lemurs pr $parent --review (evidence: $captures)"
+      run_summary escalated
       return 1
     fi
     if [ "$grouping_status" -eq 0 ] && [ "$grouping_result" = escalate ]; then
@@ -7492,6 +7558,7 @@ finish_delivery_publication() {
           [ -n "$absent_since" ] || absent_since=$now
           if [ "$((now - absent_since))" -ge 120 ]; then
             warn "No CI checks reported for 120 seconds: $published. Author draft and prepared delivery retained. Inspect CI on the PR, then resume with: pr $mort_plan --handoff"
+            FAILURE_CLASS=transient
             return 1
           fi ;;
         pending) absent_since="" ;;
@@ -7785,6 +7852,7 @@ Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationa
         outcome=cancelled
       elif [ "$result" -ne 0 ]; then
         outcome=failed
+        classify_provider_failure
         details="Compatibility planning provider failed (exit status $result). ${details}"
       elif { [ "$outcome" != proposed ] && [ "$outcome" != escalate ]; } || [ -z "$details" ]; then
         outcome=failed
@@ -7944,6 +8012,9 @@ and closes the author draft only after reported checks pass, without merging.
 Polls every 15 seconds; pending checks have no timeout. If checks stay absent
 for two minutes, inspect CI on the PR and resume with pr PLAN --handoff.
 The author draft and prepared delivery are retained. Final merge remains manual.
+--fix and --handoff exit like lemurs mort: 0 done, 2 coordination failure,
+3 escalated, 4 transient failure, 5 permanent failure, 64 invalid usage,
+130 cancelled (docs/execution.md#exit-codes).
 EOF
 }
 
@@ -8070,29 +8141,30 @@ cmd_pr() {
       --fast) pr_speed_args=(--fast) ;;
       --json) pr_json=1 ;;
       --latest)
-        [ "$pr_latest" -eq 0 ] || die "duplicate --latest"
+        [ "$pr_latest" -eq 0 ] || die_usage "duplicate --latest"
         pr_latest=1 ;;
       --repair-verify)
-        [ -z "$DELIVERY_ACTION" ] || die "choose one pr action"
-        [ "$#" -ge 2 ] || die "--repair-verify requires OWNER:C001"
+        [ -z "$DELIVERY_ACTION" ] || die_usage "choose one pr action"
+        [ "$#" -ge 2 ] || die_usage "--repair-verify requires OWNER:C001"
         DELIVERY_ACTION=repair-verify
         pr_repair=$2; shift ;;
       --review|--fix|--handoff)
-        [ -z "$DELIVERY_ACTION" ] || die "choose one pr action"
+        [ -z "$DELIVERY_ACTION" ] || die_usage "choose one pr action"
         DELIVERY_ACTION=${1#--} ;;
-      -*) die "unknown pr option: $1" ;;
-      *) [ -z "$pr_plan" ] || die "choose one plan"; pr_plan=$1 ;;
+      -*) die_usage "unknown pr option: $1" ;;
+      *) [ -z "$pr_plan" ] || die_usage "choose one plan"; pr_plan=$1 ;;
     esac
     shift
   done
+  case "$DELIVERY_ACTION" in fix|handoff) CONTRACT_COMMAND=1 ;; esac
   if [ "${#pr_speed_args[@]}" -gt 0 ] && [ "$DELIVERY_ACTION" != fix ] && [ "$DELIVERY_ACTION" != handoff ]; then
-    die "--fast requires --fix or --handoff"
+    die_usage "--fast requires --fix or --handoff"
   fi
-  [ "$pr_json" -eq 0 ] || [ -z "$DELIVERY_ACTION" ] || die "--json reports status only; it cannot be combined with --$DELIVERY_ACTION"
+  [ "$pr_json" -eq 0 ] || [ -z "$DELIVERY_ACTION" ] || die_usage "--json reports status only; it cannot be combined with --$DELIVERY_ACTION"
   if [ "$pr_latest" -eq 1 ]; then
-    [ -z "$pr_plan" ] || die "choose a plan or --latest, not both"
+    [ -z "$pr_plan" ] || die_usage "choose a plan or --latest, not both"
   else
-    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]"
+    [ -n "$pr_plan" ] || die_usage "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]"
   fi
   if [ "$DELIVERY_ACTION" = review ] || [ "$DELIVERY_ACTION" = repair-verify ]; then
     [ -t 0 ] && [ -t 1 ] || die "--$DELIVERY_ACTION requires a terminal"
@@ -9295,13 +9367,13 @@ cmd_follow() {
       --verbose) follow_verbose=1; shift ;;
       --json) follow_json=1; shift ;;
       --since)
-        [ "$#" -ge 2 ] || die "--since requires a value"
+        [ "$#" -ge 2 ] || die_usage "--since requires a value"
         follow_since=$2
         shift 2
         ;;
-      --*) die "unknown follow option: $1" ;;
+      --*) die_usage "unknown follow option: $1" ;;
       *)
-        [ -z "$follow_plan" ] || die "only one plan may be followed"
+        [ -z "$follow_plan" ] || die_usage "only one plan may be followed"
         follow_plan=$1
         shift
         ;;
@@ -9309,9 +9381,10 @@ cmd_follow() {
   done
   if [ "$follow_json" -eq 1 ] || [ -n "$follow_plan" ] || [ -n "$follow_since" ]; then
     [ "$follow_json" -eq 1 ] ||
-      die "lemurs follow does not accept a plan or execution arguments; poll a plan's events with: lemurs follow PLAN --json"
-    [ -n "$follow_plan" ] || die "lemurs follow --json requires a plan: lemurs follow PLAN --json [--since SEQ]"
-    [ "$follow_verbose" -eq 0 ] || die "--verbose cannot be combined with --json"
+      die_usage "lemurs follow does not accept a plan or execution arguments; poll a plan's events with: lemurs follow PLAN --json"
+    [ -n "$follow_plan" ] || die_usage "lemurs follow --json requires a plan: lemurs follow PLAN --json [--since SEQ]"
+    [ "$follow_verbose" -eq 0 ] || die_usage "--verbose cannot be combined with --json"
+    [[ "${follow_since:-0}" =~ ^(0|[1-9][0-9]*)$ ]] || die_usage "invalid --since value: $follow_since"
     validate_plan_name "$follow_plan"
     [ -f "$ROOT/.lemurs/plans/$follow_plan/plan.md" ] || die "plan not found: $follow_plan"
     python3 -B "$(lemurs_lib_dir)/events.py" "$ROOT" read "$follow_plan" "${follow_since:-0}" || exit 1
@@ -9366,6 +9439,7 @@ cmd_mort() {
   fi
   local MORT_SPEED="" invitation
   local -a RETRO_INVITATIONS=()
+  CONTRACT_COMMAND=1
   MORT_RUN_ACTIVE=1
   RUN_OUTCOME=""
   reset_run_totals
@@ -9383,6 +9457,8 @@ cmd_mort() {
       result=1
     fi
   fi
+  contract_status "$result"
+  result=$CONTRACT_STATUS
   finish_mort_run "$result"
   release_lock
   cleanup_mort
@@ -9417,27 +9493,27 @@ cmd_mort_impl() {
       --one-task) mort_one_task=1; shift ;;
       --agent|--agent=*) removed_agent_option ;;
       --model|--model=*)
-        die "--model was removed; use 'lemurs config set mort-model MODEL'"
+        die_usage "--model was removed; use 'lemurs config set mort-model MODEL'"
         ;;
       --reasoning-effort|--reasoning-effort=*)
-        die "--reasoning-effort was removed; use 'lemurs config set mort-reasoning-effort EFFORT'"
+        die_usage "--reasoning-effort was removed; use 'lemurs config set mort-reasoning-effort EFFORT'"
         ;;
       --max-retries)
-        [ "$#" -ge 2 ] || die "--max-retries requires a value"
+        [ "$#" -ge 2 ] || die_usage "--max-retries requires a value"
         validate_nonnegative_integer --max-retries "$2"
         mort_max_retries=$2
         shift 2
         ;;
       --interactive) mort_mode=interactive; shift ;;
-      --*) die "unknown Mort option: $1" ;;
+      --*) die_usage "unknown Mort option: $1" ;;
       *)
-        [ -z "$mort_plan" ] || die "only one plan may be selected"
+        [ -z "$mort_plan" ] || die_usage "only one plan may be selected"
         mort_plan=$1
         shift
         ;;
     esac
   done
-  [ -z "$mort_plan" ] || [ "$mort_latest" -eq 0 ] || die "a plan and --latest cannot be combined"
+  [ -z "$mort_plan" ] || [ "$mort_latest" -eq 0 ] || die_usage "a plan and --latest cannot be combined"
   if [ "$mort_latest" -eq 1 ]; then
     mort_plan=$(latest_plan mort) || return 1
   elif [ -z "$mort_plan" ]; then
@@ -10119,6 +10195,8 @@ Execution stopped with the task pending; no automatic retry or review was starte
       release_lock
       cleanup_mort
       [ "$agent_status" -ne 130 ] || return 130
+      # A launched provider that failed may succeed later; launch preparation failures need a fix.
+      [ "$agent_status" -eq 0 ] || [ "$MORT_PROVIDER_LAUNCHED" -eq 0 ] || FAILURE_CLASS=transient
       return 1
     fi
     if [ "$result_outcome" = blocked ] && [ "$mort_mode" = autonomous ]; then
@@ -10138,6 +10216,8 @@ Execution stopped with the task pending; no automatic retry or review was starte
       run_lifecycle "Mort retry limit exhausted for $TASK_ID at attempt $mort_retry_count/$((mort_max_retries + 1))."
     fi
     if [ "$result_outcome" != done ]; then
+      # An interactive blocked task waits for a Maurice recovery decision.
+      [ "$result_outcome" != blocked ] || run_summary escalated
       release_lock
       cleanup_mort
       return 1
@@ -10150,7 +10230,7 @@ validate_nonnegative_integer() {
   integer_option=$1
   integer_value=$2
   case "$integer_value" in
-    ""|*[!0-9]*) die "$integer_option requires a non-negative integer" ;;
+    ""|*[!0-9]*) die_usage "$integer_option requires a non-negative integer" ;;
   esac
 }
 
@@ -10373,7 +10453,7 @@ main() {
       case "$#:${2:-}" in
         1:) say "lemurs $LEMURS_VERSION" ;;
         2:--json) print_version_json ;;
-        *) die "unknown --version option: $2" ;;
+        *) die_usage "unknown --version option: $2" ;;
       esac ;;
     --help|-h|help|"") usage ;;
     cleanup-worktrees) shift; cmd_cleanup_worktrees "$@" ;;
@@ -10384,7 +10464,7 @@ main() {
     maurice) shift; cmd_maurice "$@" ;;
     mort) shift; cmd_mort "$@" ;;
     stop)
-      [ "$#" -eq 2 ] || die "usage: lemurs stop PLAN"
+      [ "$#" -eq 2 ] || die_usage "usage: lemurs stop PLAN"
       validate_plan_name "$2"
       require_initialized
       exec python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" mort-stop "$2" wait ;;
@@ -10392,7 +10472,7 @@ main() {
     follow) shift; require_initialized; cmd_follow "$@" ;;
     list-plans) shift; cmd_list_plans "$@" ;;
     delete-plan) shift; cmd_delete_plan "$@" ;;
-    *) die "unknown command: $command_name" ;;
+    *) die_usage "unknown command: $command_name" ;;
   esac
 }
 

@@ -32,6 +32,16 @@ class Pending(Invalid):
     pass
 
 
+class Usage(Invalid):
+    """Invalid command-line usage; exits 64."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(64, f"{self.prog}: error: {message}\n")
+
+
 NAME = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 PLAN_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 IDENTITY = r"[0-9a-f]{32}"
@@ -48,6 +58,11 @@ LIMIT = 4 * 1024 * 1024
 def require(condition, message):
     if not condition:
         raise Invalid(message)
+
+
+def usage(condition, message):
+    if not condition:
+        raise Usage(message)
 
 
 def match(pattern, value):
@@ -1030,7 +1045,7 @@ def main():
     elif action == "revision-safety":
         revision_safety(root, rest[0], rest[1], len(rest) > 2 and rest[2] == "autonomous")
     elif action == "connect":
-        options = argparse.ArgumentParser(
+        options = Parser(
             prog="lemurs config connect",
             usage="%(prog)s PATH --as PEER [--self-as LOCAL-ALIAS]",
             allow_abbrev=False,
@@ -1041,7 +1056,7 @@ def main():
         options = options.parse_args(rest)
         connect(root, options.alias, options.path, options.own_alias)
     elif action == "connections":
-        require(not rest, "connections accepts no arguments")
+        usage(not rest, "connections accepts no arguments")
         items = connections(root)
         own = identity(root) if safe(root, ".lemurs/project.json").exists() else None
         require(own is not None or not items, "missing checkout identity; reconnect explicitly")
@@ -1054,18 +1069,18 @@ def main():
                 state = str(error)
             print(f"{alias} {item['id']} {item['path']} [{state}]")
     elif action == "disconnect":
-        require(len(rest) == 1 and match(NAME, rest[0]), "usage: lemurs config disconnect PEER")
+        usage(len(rest) == 1 and match(NAME, rest[0]), "usage: lemurs config disconnect PEER")
         with mailbox(root):
             require(rest[0] in connections(root), f"unknown connection: {rest[0]}")
             safe(root, f".lemurs/connections/{rest[0]}.json").unlink()
         print(f"Disconnected {rest[0]}; reciprocal delivery is disabled")
     elif action == "plans":
-        require(len(rest) == 1 or (len(rest) == 2 and rest[1] == "--all"), "usage: lemurs list-plans --connected PEER [--all]")
+        usage(len(rest) == 1 or (len(rest) == 2 and rest[1] == "--all"), "usage: lemurs list-plans --connected PEER [--all]")
         other = peer(root, rest[0])
         result = subprocess.run(["bash", os.environ["LEMURS_COORD_BIN"], "list-plans", *rest[1:]], cwd=str(other))
         raise SystemExit(result.returncode)
     elif action == "guide":
-        options = argparse.ArgumentParser(prog="lemurs messages guide")
+        options = Parser(prog="lemurs messages guide")
         options.add_argument("plan")
         source = options.add_mutually_exclusive_group(required=True)
         source.add_argument("text", nargs="?")
@@ -1076,10 +1091,10 @@ def main():
             body = sys.stdin.read() if options.body_file == "-" else Path(options.body_file).read_text(encoding="utf-8")
         guide(root, options.plan, body)
     elif action == "authorize-reuse":
-        require(len(rest) == 2, "usage: lemurs messages authorize-reuse REVIEWED-MESSAGE-ID TARGET-PLAN")
+        usage(len(rest) == 2, "usage: lemurs messages authorize-reuse REVIEWED-MESSAGE-ID TARGET-PLAN")
         print(authorize_reuse(root, *rest))
     elif action in ("send", "reply"):
-        options = argparse.ArgumentParser()
+        options = Parser()
         if action == "send":
             options.add_argument("peer")
             options.add_argument("plan")
@@ -1124,9 +1139,9 @@ def main():
         summary = action == "context" or "--summary" in rest
         if action == "inbox" and summary:
             rest.remove("--summary")
-        require(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|clover|all] [--summary]")
+        usage(1 <= len(rest) <= 2, "usage: lemurs messages inbox PLAN [maurice|mort|julien|clover|all] [--summary]")
         name, role = rest[0], rest[1] if len(rest) > 1 else "all"
-        require(role in ROLES, "invalid recipient role")
+        usage(role in ROLES, "invalid recipient role")
         items = collect(root, name)
         for path, item in items:
             attention = role == "all" or item["to_role"] in (role, "all")
@@ -1136,7 +1151,7 @@ def main():
         if action == "context":
             guidance_history(root, name, [path.stem for path, item in items if item["kind"] == "guidance"])
     elif action == "show":
-        require(len(rest) == 1, "usage: lemurs messages show MESSAGE-ID")
+        usage(len(rest) == 1, "usage: lemurs messages show MESSAGE-ID")
         if match(MESSAGE_ID, rest[0]) and safe(root, f"{REQUESTS}/{rest[0]}.md").exists():
             item = unplanned(root, rest[0])
             print(f"# {item['subject']}\n\nKind: unplanned request\nSent: {item['sent']}\nState: {closure_label(item['closed'])}\n\n{item['body']}")
@@ -1144,7 +1159,7 @@ def main():
         _, item = find_message(root, rest[0])
         print(render(item))
     elif action == "request":
-        options = argparse.ArgumentParser(prog="lemurs messages request")
+        options = Parser(prog="lemurs messages request")
         source = options.add_mutually_exclusive_group(required=True)
         source.add_argument("text", nargs="?")
         source.add_argument("--body-file")
@@ -1155,7 +1170,7 @@ def main():
             body = sys.stdin.read(LIMIT) if options.body_file == "-" else Path(options.body_file).read_text(encoding="utf-8")
         request(root, body, options.subject)
     elif action == "requests":
-        require(rest in ([], ["--all"], ["--count"]), "usage: lemurs messages requests [--all]")
+        usage(rest in ([], ["--all"], ["--count"]), "usage: lemurs messages requests [--all]")
         items = requests(root, rest == ["--all"])
         if rest == ["--count"]:
             print(len(items))
@@ -1164,10 +1179,10 @@ def main():
             state = f"  [{closure_label(item['closed'])}]" if rest else ""
             print(f"{identifier}  {item['sent']}  {item['subject']}{state}")
     elif action == "adopt":
-        require(len(rest) == 2, "usage: lemurs messages adopt REQUEST-ID PLAN")
+        usage(len(rest) == 2, "usage: lemurs messages adopt REQUEST-ID PLAN")
         close_request(root, rest[0], {"state": "adopted", "plan": rest[1], "plan_created": plan(root, rest[1])["metadata"]["created"]})
     elif action == "dismiss":
-        options = argparse.ArgumentParser(prog="lemurs messages dismiss")
+        options = Parser(prog="lemurs messages dismiss")
         options.add_argument("request")
         options.add_argument("--reason", required=True)
         options = options.parse_args(rest)
@@ -1201,4 +1216,4 @@ if __name__ == "__main__":
         sys.exit(3)
     except (Invalid, OSError, ValueError, KeyError, TypeError, IndexError) as error:
         print(f"lemurs: coordination: {error}", file=sys.stderr)
-        sys.exit(2 if isinstance(error, Pending) else 1)
+        sys.exit(64 if isinstance(error, Usage) else 2 if isinstance(error, Pending) else 1)

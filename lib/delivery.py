@@ -2444,11 +2444,12 @@ def status_blocker(state, plan, task, tasks, log):
         if preferred:
             return {'kind': 'escalation', 'task': task['id'], 'decision': preferred[-1]['data'].get('decision')}
         return {'kind': 'blocked', 'task': task['id'], 'decision': state.get('blocker') or 'task blocked'}
-    # A goal-level escalation stays current until the next run starts or the run completes.
+    # A goal-level escalation is current while the latest run ended escalated, or has not ended yet.
     latest = max((e['seq'] for e in log if e.get('type') == 'run_started'), default=0)
     current = [e for e in log if e['seq'] > latest]
+    ended = next((e for e in reversed(current) if e.get('type') == 'run_ended'), None)
     unfinished = {task_id for task_id, task_state, _ in tasks if task_state != 'blocked'}
-    if not any(e.get('type') == 'completed' for e in current):
+    if ended is None or (ended.get('data') or {}).get('outcome') == 'escalated':
         found = [e for e in current if e.get('type') == 'escalation' and isinstance(e.get('data'), dict) and
                  e['data'].get('task') not in unfinished]
         if found:

@@ -78,7 +78,7 @@ for provider in ("codex", "claude"):
                         process.stdin.write("blocked\n")
                         process.stdin.flush()
                     process.stdin.close()
-                    assert process.wait(timeout=30) == (130 if failure == 130 else 1), output.read_text()
+                    assert process.wait(timeout=30) == {0: 3, 7: 4, 130: 130}[failure], output.read_text()
                 except AssertionError as error:
                     raise AssertionError((provider, role, failure, output.read_text(), log.read_text()[-2000:])) from error
                 finally:
@@ -136,7 +136,7 @@ for role in ("maurice", "mort"):
         if role == "maurice":
             args = ["maurice", "--new", f"prep-maurice-{index}"]
         log.write_text("")
-        output = run(*args, settings=settings, status=1, input="")
+        output = run(*args, settings=settings, status=1 if role == "maurice" else 5, input="")
         assert diagnostic in output, (args, settings, output)
         assert "VISIBLE=" not in log.read_text()
         cleaned()
@@ -149,7 +149,7 @@ for role in ("maurice", "mort"):
         if role == "maurice":
             args = ["maurice", "--new", "prep-project-override"]
         log.write_text("")
-        output = run(*args, status=1, input="")
+        output = run(*args, status=1 if role == "maurice" else 5, input="")
         assert "project configuration overrides" in output, (role, args, output)
         assert "VISIBLE=" not in log.read_text()
         cleaned()
@@ -170,7 +170,7 @@ for role in ("maurice", "mort"):
     run("config", "set", role + "-agent", "claude")
     args = ["maurice", "--new", "claude-prep"] if role == "maurice" else ["mort", "large-context", "--interactive"]
     log.write_text("")
-    assert "cannot create private Claude" in run(*args, settings={"PATH": str(fail_bin) + os.pathsep + env["PATH"]}, status=1, input="")
+    assert "cannot create private Claude" in run(*args, settings={"PATH": str(fail_bin) + os.pathsep + env["PATH"]}, status=1 if role == "maurice" else 5, input="")
     assert "VISIBLE=" not in log.read_text()
     cleaned()
 
