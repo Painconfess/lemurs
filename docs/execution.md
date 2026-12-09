@@ -200,6 +200,18 @@ lemurs messages inbox registration
 
 Use `--body-file -` to read stdin. The command prints the immutable message ID and `queued` once saved. The current command can finish before the agent checks its inbox. Follow the run or read its retained reports for the ID and disposition. In-scope changes to unfinished work go through reviewed replanning. Scope changes require an interactive Maurice decision. Final code approval closes intake for that execution.
 
+## Queue an unplanned request
+
+Write down a feature request or bug report for this checkout before any plan exists. Requests have no plan or base pin.
+
+```bash
+lemurs messages request "Login fails on Safari after the session expires."
+lemurs messages request --subject 'Export to CSV' --body-file idea.md
+lemurs messages requests
+```
+
+The subject defaults to the first body line. In a later meeting, Maurice is told how many requests are open and lists them when you ask. Choosing one runs `lemurs messages adopt REQUEST-ID PLAN`, which claims it for that plan and removes it from the open list. `lemurs messages dismiss REQUEST-ID --reason TEXT` closes one without a plan. Adoption and dismissal are final; `requests --all` shows closed requests. Only you can create requests; agent sessions cannot.
+
 ## Retained executions and worktrees
 
 Existing execution archives, reports, retrospective records, follow-up lineage,

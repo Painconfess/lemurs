@@ -1478,5 +1478,37 @@ def compatibility():
     assert "T001 [blocked]" in planfile(source, "api").read_text()
 
 
+
+def unplanned_requests():
+    root = repo("requests")
+    identifier, status = run(root, "messages", "request", "Login fails on Safari\n\nSteps: sign in, wait for expiry.").split()
+    assert status == "queued"
+    assert "Login fails on Safari" in run(root, "messages", "requests")
+    assert "human sender" in run(root, "messages", "request", "agent idea", status=1, env={"LEMURS_MESSAGE_ROLE": "mort"})
+    assert "Steps: sign in" in run(root, "messages", "show", identifier)
+    second = run(root, "messages", "request", "--subject", "Export CSV", "--body-file", "-", input="Need CSV export.").split()[0]
+    # Maurice sees only the count, then adopts on the user's request inside the meeting.
+    LOG.write_text("")
+    run(root, "maurice", "--new", "work", env={"MOCK_ACTION": "save", "MOCK_ADOPT_BIN": BINARY, "MOCK_ADOPT_REQUEST": identifier})
+    assert "Open unplanned requests: 2" in LOG.read_text() and "Need CSV export" not in LOG.read_text()
+    listing = run(root, "messages", "requests")
+    assert identifier not in listing and second in listing
+    assert "adopted work" in run(root, "messages", "requests", "--all")
+    assert "already closed" in run(root, "messages", "adopt", identifier, "work", status=1)
+    run(root, "messages", "dismiss", second, status=2)
+    run(root, "messages", "dismiss", second, "--reason", "Duplicate of work")
+    assert "dismissed: Duplicate of work" in run(root, "messages", "show", second)
+    assert run(root, "messages", "requests") == ""
+    LOG.write_text("")
+    run(root, "maurice", "--new", "next", env={"MOCK_ACTION": "save"})
+    assert "--- Unplanned requests ---" not in LOG.read_text()
+    third = run(root, "messages", "request", "Third idea").split()[0]
+    run(root, "messages", "adopt", third, "missing", status=1)
+    stored = root / ".lemurs/messages/requests" / (third + ".md")
+    stored.chmod(0o644)
+    stored.write_bytes(stored.read_bytes() + b"altered")
+    assert "modified or invalid" in run(root, "messages", "requests", status=1)
+
+
 globals()[CASE]()
 print(f"coordination {CASE}: passed")
