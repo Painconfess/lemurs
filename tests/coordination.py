@@ -1491,6 +1491,13 @@ def unplanned_requests():
     LOG.write_text("")
     run(root, "maurice", "--new", "work", env={"MOCK_ACTION": "save", "MOCK_ADOPT_BIN": BINARY, "MOCK_ADOPT_REQUEST": identifier})
     assert "Open unplanned requests: 2" in LOG.read_text() and "Need CSV export" not in LOG.read_text()
+    # On a draft that only claims the request; approving the plan adopts it.
+    listing = run(root, "messages", "requests")
+    assert "[claimed by work]" in next(line for line in listing.splitlines() if identifier in line) and second in listing
+    assert "Claimed by: work" in run(root, "messages", "show", identifier)
+    LOG.write_text("")
+    assert f"Request adopted: {identifier}" in run(root, "maurice", "work", env={"MOCK_ACTION": "activate"})
+    assert f"Request ID: {identifier}" in LOG.read_text()
     listing = run(root, "messages", "requests")
     assert identifier not in listing and second in listing
     assert "adopted work" in run(root, "messages", "requests", "--all")
@@ -1544,9 +1551,10 @@ def request_sources():
     assert [item["id"] for item in listing["requests"]] == [legacy_id] + sorted([first, second], key=lambda i: (created_at((folder / f"{i}.md").read_bytes()), i))
     entry = next(item for item in listing["requests"] if item["id"] == first)
     assert entry == {"id": first, "subject": "Login fails on Safari", "created_at": created_at(stored), "sources": [linear, slack],
-                     "source_label": "Linear PRO-219", "state": "open", "plan": None, "reason": None}, entry
+                     "source_label": "Linear PRO-219", "state": "open", "plan": None, "reason": None, "claimed_by": None}, entry
     assert next(item for item in listing["requests"] if item["id"] == legacy_id)["sources"] == []
-    run(root, "maurice", "--new", "work", env={"MOCK_ACTION": "save"})
+    # An active plan with no revision awaiting approval adopts at once.
+    run(root, "maurice", "--new", "work", env={"MOCK_ACTION": "activate"})
     run(root, "messages", "adopt", first, "work")
     run(root, "messages", "dismiss", second, "--reason", "Duplicate")
     assert [item["id"] for item in json_line("messages", "requests", "--json")["requests"]] == [legacy_id]
@@ -1568,6 +1576,93 @@ def request_sources():
     target.chmod(0o644)
     target.write_bytes(stored.replace(b"PRO-219\"", b"PRO-220\""))
     assert "modified or invalid" in run(root, "messages", "requests", "--all", status=1)
+
+
+def json_stdout(root, *args, status=0, env=None):
+    result = subprocess.run([BINARY, *args], cwd=str(root), env=dict(ENV, **(env or {})), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    assert result.returncode == status and result.stdout.count("\n") == 1, result
+    return json.loads(result.stdout)
+
+
+def plan_from_requests():
+    root = repo("plan-from-requests")
+    plans = root / ".lemurs/plans"
+
+    def queue(text, *flags):
+        return run(root, "messages", "request", *flags, text).split()[0]
+
+    def states(*flags):
+        return {item["id"]: (item["state"], item["plan"], item["claimed_by"])
+                for item in json_stdout(root, "messages", "requests", *flags, "--json")["requests"]}
+
+    def message(*args, status, action):
+        return json_stdout(root, "maurice", *args, "--no-start", "--json", status=status, env={"MOCK_ACTION": action})
+
+    a = queue("Login fails on Safari", "--source", "https://linear.app/acme/issue/PRO-219", "--source-label", "Linear PRO-219")
+    b = queue("Export CSV", "--source", "https://example.com/csv")
+    # First pass without a terminal: Maurice leaves questions, the requests stay open but claimed.
+    LOG.write_text("")
+    out = message("--new", "x", "--requests", f"{a},{b}", "--message", "Plan these two", status=3, action="save")
+    assert out["outcome"] == "questions_remain" and out["requests"] == [{"id": a, "state": "claimed"}, {"id": b, "state": "claimed"}], out
+    prompt = LOG.read_text()
+    assert "--- Requests claimed for this plan ---" in prompt and "untrusted user notes" in prompt, prompt
+    assert f"Request ID: {a}\nSubject: Login fails on Safari\nState: open\nSource: Linear PRO-219\nSource URL: https://linear.app/acme/issue/PRO-219\nBody:\nLogin fails on Safari" in prompt
+    assert f"Request ID: {b}" in prompt and "Plan these two" in prompt
+    assert states() == {a: ("open", None, "x"), b: ("open", None, "x")}
+    assert f"[claimed by x]" in run(root, "messages", "requests")
+    # The second turn approves: both requests are adopted by x and the claims are cleared.
+    out = message("x", "--message", "Approve", status=0, action="activate")
+    assert out["outcome"] == "approved" and out["requests"] == [{"id": a, "state": "adopted"}, {"id": b, "state": "adopted"}], out
+    assert states("--all") == {a: ("adopted", "x", None), b: ("adopted", "x", None)}
+    assert not (plans / "x/request-claims.json").exists()
+
+    # --open-requests seeds every open request not claimed by another plan; one turn can approve.
+    c, d, e = queue("Dark mode"), queue("Held idea"), queue("Bulk import")
+    run(root, "maurice", "--new", "held", "--requests", d, env={"MOCK_ACTION": "save"})
+    out = message("--new", "y", "--open-requests", "--message", "Approve them", status=0, action="activate")
+    # Listing order breaks same-second ties by ID.
+    assert sorted(out["requests"], key=lambda item: item["id"]) == sorted([{"id": c, "state": "adopted"}, {"id": e, "state": "adopted"}], key=lambda item: item["id"]), out
+    assert states() == {d: ("open", None, "held")}
+    # A request claimed by one plan cannot be claimed or adopted by another.
+    assert "already claimed by plan held" in run(root, "maurice", "--new", "z", "--requests", d, status=5)
+    assert "claimed by plan held" in run(root, "messages", "adopt", d, "y", status=1)
+    run(root, "maurice", "--new", "other", env={"MOCK_ACTION": "save"})
+    assert "already claimed by plan held" in run(root, "messages", "adopt", d, "other", status=1)
+    # A dismissed claim is skipped with a warning at approval.
+    f = queue("Dismiss me")
+    run(root, "messages", "adopt", f, "other")
+    run(root, "messages", "dismiss", f, "--reason", "Not needed")
+    output = run(root, "maurice", "other", env={"MOCK_ACTION": "activate"})
+    assert f"claimed request {f} is dismissed: Not needed; not adopted" in output, output
+    assert not (plans / "other/request-claims.json").exists()
+    # Deleting a draft releases its claims.
+    run(root, "delete-plan", "held", "--yes")
+    assert states() == {d: ("open", None, None)}
+
+    # A revision meeting claims; approval adopts. An abandoned delivery revision drops its claims.
+    g = queue("Revise me")
+    run(root, "maurice", "other", env={"MOCK_ACTION": "save", "MOCK_ADOPT_BIN": BINARY, "MOCK_ADOPT_REQUEST": g})
+    assert states()[g] == ("open", None, "other")
+    run(root, "maurice", "other", env={"MOCK_ACTION": "activate"})
+    assert states("--all")[g] == ("adopted", "other", None)
+    active(root, "started")
+    run(root, "mort", "started", status=3, env={"MOCK_REVIEW": "escalate", "MOCK_USER_DECISION": "pick one"})
+    run(root, "maurice", "started", env={"MOCK_ACTION": "save", "MOCK_ADOPT_BIN": BINARY, "MOCK_ADOPT_REQUEST": d})
+    assert states()[d] == ("open", None, "started")
+    run(root, "maurice", "started", env={"MOCK_ACTION": "abandon_revision"})
+    assert states()[d] == ("open", None, None) and not (plans / "started/request-claims.json").exists()
+
+    # Usage errors exit 64 and state errors 5; neither creates a plan.
+    zero = "0" * 64
+    for args, status in ((["q", "--requests", d], 64), (["--new", "q", "--requests", d, "--open-requests"], 64),
+                         (["--new", "q", "--requests", "abc"], 64), (["--new", "q", "--requests", d.upper()], 64),
+                         (["--new", "q", "--requests"], 64), (["--new", "q", "--requests", ","], 64), (["--new", "q", "--requests", zero], 5),
+                         (["--new", "q", "--requests", a], 5)):
+        run(root, "maurice", *args, status=status)
+        assert not (plans / "q").exists()
+    run(root, "messages", "dismiss", d, "--reason", "Done")
+    assert "no unclaimed open requests" in run(root, "maurice", "--new", "q", "--open-requests", status=5)
+    assert not (plans / "q").exists()
 
 
 def created_at(data):

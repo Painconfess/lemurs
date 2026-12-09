@@ -535,6 +535,7 @@ def provenance_error(sources, label):
 def unplanned(root, identifier):
     require(match(MESSAGE_ID, identifier), "request ID must be an exact 64-character SHA256")
     path = safe(root, f"{REQUESTS}/{identifier}.md")
+    require(path.is_file(), f"unknown request: {identifier}")
     data = read(root, path)
     header = data.split(b"\n", 4)
     require(len(header) == 5 and header[0] == b"---" and header[1] in (b"lemurs_request: 1", b"lemurs_request: 2")
@@ -577,12 +578,90 @@ def provenance_lines(item):
     return lines + [f"Source URL: {url}" for url in item.get("sources", [])]
 
 
+def close_locked(root, identifier, closure):
+    require(unplanned(root, identifier)["closed"] is None, f"request already closed: {identifier}")
+    closure["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    atomic(root, f"{REQUESTS}/{identifier}.closed", canonical(closure).encode(), True)
+
+
 def close_request(root, identifier, closure):
     with mailbox(root):
-        require(unplanned(root, identifier)["closed"] is None, f"request already closed: {identifier}")
-        closure["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        atomic(root, f"{REQUESTS}/{identifier}.closed", canonical(closure).encode(), True)
+        if closure["state"] == "adopted":
+            owner = claimants(root).get(identifier, closure["plan"])
+            require(owner == closure["plan"], f"request is claimed by plan {owner}: {identifier}")
+        close_locked(root, identifier, closure)
     print(identifier, closure["state"])
+
+
+# A plan claims requests while its approval is pending; approval adopts them (docs/planning.md).
+CLAIMS = "request-claims.json"
+
+
+def claims(root, name):
+    path = safe(root, f".lemurs/plans/{name}/{CLAIMS}")
+    if not path.exists():
+        return []
+    value = json.loads(read(root, path))
+    require(isinstance(value, list) and all(match(MESSAGE_ID, item) for item in value), f"invalid request claims: {path}")
+    return value
+
+
+def claimants(root):
+    """Map each claimed request ID to the existing plan claiming it."""
+    directory = safe(root, ".lemurs/plans")
+    owners = {}
+    for path in sorted(directory.glob(f"*/{CLAIMS}")) if directory.is_dir() else []:
+        if (path.parent / "plan.md").is_file():
+            for identifier in claims(root, path.parent.name):
+                owners.setdefault(identifier, path.parent.name)
+    return owners
+
+
+def approval_pending(root, name):
+    return plan(root, name)["metadata"]["status"] == "draft" or safe(root, f".lemurs/plans/{name}/revision.md").exists()
+
+
+def claimable(root, name, identifiers):
+    """Refuse closed, unknown or elsewhere-claimed requests."""
+    owners = claimants(root)
+    for identifier in identifiers:
+        require(unplanned(root, identifier)["closed"] is None, f"request already closed: {identifier}")
+        owner = owners.get(identifier, name)
+        require(owner == name, f"request already claimed by plan {owner}: {identifier}")
+
+
+def claim(root, name, identifiers):
+    plan(root, name)
+    with mailbox(root):
+        claimable(root, name, identifiers)
+        merged = list(dict.fromkeys(claims(root, name) + list(identifiers)))
+        atomic(root, f".lemurs/plans/{name}/{CLAIMS}", canonical(merged).encode())
+    for identifier in identifiers:
+        print(identifier, "claimed", name)
+
+
+def adopt_claims(root, name):
+    """On approval: adopt every still-open claim, print adopted IDs, and clear the claims."""
+    created = plan(root, name)["metadata"]["created"]
+    with mailbox(root):
+        for identifier in claims(root, name):
+            try:
+                closed = unplanned(root, identifier)["closed"]
+            except Invalid as error:
+                closed = {"state": "unreadable", "reason": str(error)}
+            if closed is None:
+                close_locked(root, identifier, {"state": "adopted", "plan": name, "plan_created": created})
+                print(identifier)
+            else:
+                print(f"lemurs: warning: claimed request {identifier} is {closure_label(closed)}; not adopted", file=sys.stderr)
+        safe(root, f".lemurs/plans/{name}/{CLAIMS}").unlink(missing_ok=True)
+
+
+def claimed_context(root, name):
+    for identifier in claims(root, name):
+        item = unplanned(root, identifier)
+        lines = [f"Request ID: {identifier}", f"Subject: {item['subject']}", f"State: {closure_label(item['closed'])}", *provenance_lines(item)]
+        print("\n".join(lines) + f"\nBody:\n{item['body'].rstrip()}\n")
 
 
 def requests(root, include_closed=False):
@@ -595,7 +674,7 @@ def requests(root, include_closed=False):
 def closure_label(closed):
     if closed is None:
         return "open"
-    return f"adopted {closed['plan']}" if closed["state"] == "adopted" else f"dismissed: {closed['reason']}"
+    return f"adopted {closed['plan']}" if closed["state"] == "adopted" else f"{closed['state']}: {closed['reason']}"
 
 
 def collect(root, name):
@@ -1195,6 +1274,8 @@ def main():
         if match(MESSAGE_ID, rest[0]) and safe(root, f"{REQUESTS}/{rest[0]}.md").exists():
             item = unplanned(root, rest[0])
             header = ["Kind: unplanned request", f"Sent: {item['sent']}", f"State: {closure_label(item['closed'])}", *provenance_lines(item)]
+            owner = claimants(root).get(rest[0]) if item["closed"] is None else None
+            header += [f"Claimed by: {owner} (adopted when that plan is approved)"] if owner else []
             print(f"# {item['subject']}\n\n" + "\n".join(header) + f"\n\n{item['body']}")
             return
         _, item = find_message(root, rest[0])
@@ -1224,20 +1305,38 @@ def main():
         if rest == ["--count"]:
             print(len(items))
             return
+        owners = claimants(root)
+        claimed = {identifier: owners.get(identifier) if item["closed"] is None else None for identifier, item in items}
         if "--json" in rest:
             listing = [{"id": identifier, "subject": item["subject"], "created_at": item["sent"], "sources": item.get("sources", []),
                         "source_label": item.get("source_label"), "state": item["closed"]["state"] if item["closed"] else "open",
-                        "plan": (item["closed"] or {}).get("plan"), "reason": (item["closed"] or {}).get("reason")} for identifier, item in items]
+                        "plan": (item["closed"] or {}).get("plan"), "reason": (item["closed"] or {}).get("reason"),
+                        "claimed_by": claimed[identifier]} for identifier, item in items]
             print(json.dumps({"interface": int(os.environ["LEMURS_INTERFACE"]), "requests": listing}, ensure_ascii=False))
             return
         for identifier, item in items:
             state = f"  [{closure_label(item['closed'])}]" if "--all" in rest else ""
+            state += f"  [claimed by {claimed[identifier]}]" if claimed[identifier] else ""
             print(f"{identifier}  {item['sent']}  {item['subject']}{state}")
             for line in provenance_lines(item):
                 print("    " + line)
     elif action == "adopt":
         usage(len(rest) == 2, "usage: lemurs messages adopt REQUEST-ID PLAN")
-        close_request(root, rest[0], {"state": "adopted", "plan": rest[1], "plan_created": plan(root, rest[1])["metadata"]["created"]})
+        if approval_pending(root, rest[1]):
+            claim(root, rest[1], [rest[0]])
+        else:
+            close_request(root, rest[0], {"state": "adopted", "plan": rest[1], "plan_created": plan(root, rest[1])["metadata"]["created"]})
+    elif action == "claim-check":
+        claimable(root, rest[0], rest[1:])
+    elif action == "claim":
+        claim(root, rest[0], rest[1:])
+    elif action == "adopt-claims":
+        adopt_claims(root, rest[0])
+    elif action == "claimed":
+        claimed_context(root, rest[0])
+    elif action == "open-requests":
+        owners = claimants(root)
+        print(" ".join(identifier for identifier, _ in requests(root) if owners.get(identifier, rest[0]) == rest[0]))
     elif action == "dismiss":
         options = Parser(prog="lemurs messages dismiss")
         options.add_argument("request")

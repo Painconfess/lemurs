@@ -291,7 +291,9 @@ lemurs messages request --source https://linear.app/acme/issue/PRO-219 \
 lemurs messages requests
 ```
 
-The subject defaults to the first body line. In a later meeting, Maurice is told how many requests are open and lists them when you ask. Choosing one runs `lemurs messages adopt REQUEST-ID PLAN`, which claims it for that plan and removes it from the open list. `lemurs messages dismiss REQUEST-ID --reason TEXT` closes one without a plan. Adoption and dismissal are final; `requests --all` shows closed requests. Requests come from outside agent sessions: you, or a tool acting for you such as an orchestrator. Agent sessions cannot create them.
+The subject defaults to the first body line. In a later meeting, Maurice is told how many requests are open and lists them when you ask. Choosing one runs `lemurs messages adopt REQUEST-ID PLAN`. To start a plan from requests directly, use `lemurs maurice --new PLAN --requests ID[,ID...]` or `--open-requests` (see [planning](planning.md#plan-from-requests)).
+
+A request is adopted only when its plan is approved. While a plan is a draft, or has a revision awaiting approval, `adopt` only claims the request for it: the request stays `open`, the listing marks it `[claimed by PLAN]`, and `messages show` adds a `Claimed by:` line. Approving the plan or revision adopts every claimed request still open and clears the claims; one dismissed meanwhile is skipped with a warning. A retained draft keeps its claims; deleting the plan or abandoning the revision releases them. On an active plan with no revision awaiting approval, or a completed plan, `adopt` adopts at once. A request claimed by one plan cannot be claimed or adopted by another. Claims are stored in `.lemurs/plans/PLAN/request-claims.json`. `lemurs messages dismiss REQUEST-ID --reason TEXT` closes one without a plan. Adoption and dismissal are final; `requests --all` shows closed requests. Requests come from outside agent sessions: you, or a tool acting for you such as an orchestrator. Agent sessions cannot create them.
 
 `--source URL` records where a request came from and may be repeated (up to 20). URLs must be `http` or `https` with a host, contain no spaces or control characters, and be at most 2048 characters. `--source-label TEXT` names the source in one line of at most 200 characters, such as `Linear PRO-219` or `Slack #mobile`, and requires at least one `--source`. Invalid provenance exits 64 and writes nothing. `requests` and `messages show REQUEST-ID` print the label as `Source:` and each URL as `Source URL:`, so Maurice can cite them.
 
@@ -299,10 +301,10 @@ With `--json`, stdout is exactly one JSON line:
 
 ```json
 {"interface":1,"id":"<sha256>","subject":"Login fails on Safari after the session expires.","state":"open"}
-{"interface":1,"requests":[{"id":"<sha256>","subject":"...","created_at":"2026-12-09T10:00:00Z","sources":["https://linear.app/acme/issue/PRO-219"],"source_label":"Linear PRO-219","state":"adopted","plan":"safari-login","reason":null}]}
+{"interface":1,"requests":[{"id":"<sha256>","subject":"...","created_at":"2026-12-09T10:00:00Z","sources":["https://linear.app/acme/issue/PRO-219"],"source_label":"Linear PRO-219","state":"adopted","plan":"safari-login","reason":null,"claimed_by":null}]}
 ```
 
-The first comes from `request --json`, the second from `requests [--all] --json`, which lists the same requests in the same order as the prose listing. `state` is `open`, `adopted` or `dismissed`; `plan` is set for adopted requests and `reason` for dismissed ones. Requests without provenance have `"sources":[]` and `"source_label":null`.
+The first comes from `request --json`, the second from `requests [--all] --json`, which lists the same requests in the same order as the prose listing. `state` is `open`, `adopted` or `dismissed`; `plan` is set for adopted requests and `reason` for dismissed ones. `claimed_by` names the plan an open request is claimed by, otherwise `null`. Requests without provenance have `"sources":[]` and `"source_label":null`.
 
 Each request is an immutable file `.lemurs/messages/requests/<id>.md` whose ID is the SHA256 of its canonical JSON record. A request without provenance keeps the original `lemurs_request: 1` record with exactly `subject`, `body` and `sent`, so older Lemurs versions still read it. A request with provenance is written as `lemurs_request: 2` and adds `sources` and, when given, `source_label`. Records with other fields, or that differ from their ID, are rejected as invalid or modified.
 

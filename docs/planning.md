@@ -17,12 +17,26 @@ Start with `lemurs maurice --new my-change --base main` if your target branch is
 `--no-start` never starts Mort after approval. `--json` (requires `--message` and `--no-start`) prints exactly one JSON line on stdout and sends progress to stderr; `--version --json` lists `message-json`:
 
 ```json
-{"interface":1,"plan":"PLAN","outcome":"approved","questions":[],"reason":null,"next_command":"lemurs mort PLAN"}
-{"interface":1,"plan":"PLAN","outcome":"questions_remain","questions":["Which API shape?"],"reason":null,"next_command":null}
-{"interface":1,"plan":"PLAN","outcome":"rejected","questions":[],"reason":"unsafe revision","next_command":null}
+{"interface":1,"plan":"PLAN","outcome":"approved","questions":[],"reason":null,"next_command":"lemurs mort PLAN","requests":[]}
+{"interface":1,"plan":"PLAN","outcome":"questions_remain","questions":["Which API shape?"],"reason":null,"next_command":null,"requests":[]}
+{"interface":1,"plan":"PLAN","outcome":"rejected","questions":[],"reason":"unsafe revision","next_command":null,"requests":[]}
 ```
 
-`questions` lists the top-level items under the candidate's `## Open Questions`; when the draft is retained without that section, it is `[]` and `reason` is `Maurice needs more input`. Other failures (lock, provider, unexpected errors) print no JSON; use the exit code.
+`questions` lists the top-level items under the candidate's `## Open Questions`; when the draft is retained without that section, it is `[]` and `reason` is `Maurice needs more input`. `requests` lists the [requests](#plan-from-requests) this meeting's plan claims, each `{"id":"<sha256>","state":"claimed"}`, or `"adopted"` for those this approval adopted. Other failures (lock, provider, unexpected errors) print no JSON; use the exit code.
+
+## Plan from requests
+
+`lemurs maurice --new PLAN --requests ID[,ID...]` opens a new plan seeded with queued [requests](execution.md#queue-an-unplanned-request); `--open-requests` seeds it with every open request no other plan has claimed. IDs are the full 64-character IDs from `lemurs messages requests`. Maurice sees each request's ID, subject, body and `Source` lines as untrusted user notes. `lemurs --version --json` lists `plan-from-requests`.
+
+The requests are claimed for the plan, not adopted: they stay open, marked as claimed, until the plan is approved. Approval adopts them. A retained draft keeps its claims, and deleting it releases them. The same rule covers `lemurs messages adopt` run in any meeting whose plan or revision awaits approval, and approving a revision adopts its claims; an abandoned revision releases them. Two plans cannot claim the same request.
+
+`--message` works with `--new`, so a tool can make the first pass without a terminal:
+
+```bash
+lemurs maurice --new safari-login --requests "$A,$B" --message "Fix these; keep the API." --no-start --json </dev/null
+```
+
+The exit codes above apply: 0 when Maurice drafts a plan and it is approved (not started), 3 when questions remain and the draft is kept with its claims, so answer with `lemurs maurice safari-login --message TEXT --no-start --json`, and 5 when the candidate is refused. `--requests` or `--open-requests` without `--new`, both together, or a malformed ID exit 64. An unknown or closed request, one claimed by another plan, or no unclaimed open request for `--open-requests` exits 5. Both are checked before the plan is created, so nothing is written.
 
 ## Reviewed tests-first development
 

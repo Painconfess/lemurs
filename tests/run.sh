@@ -2078,7 +2078,7 @@ version = re.search(r"^LEMURS_VERSION=\"(.*)\"$", text, re.M).group(1)
 data = json.load(sys.stdin)
 assert list(data) == ["version", "interface", "capabilities"], data
 assert data["version"] == version and data["interface"] == 1, data
-assert isinstance(data["capabilities"], list) and {"exit-codes", "message-json", "request-sources"} <= set(data["capabilities"]), data
+assert isinstance(data["capabilities"], list) and {"exit-codes", "message-json", "request-sources", "plan-from-requests"} <= set(data["capabilities"]), data
 ' "$LEMURS" || return 1
   done
   if "$LEMURS" --version --bogus >/dev/null 2>&1; then return 1; fi
@@ -2111,6 +2111,7 @@ test_command_specific_help() {
   assert_output_contains "$("$LEMURS" stop --help)" "Usage: lemurs stop PLAN" || return 1
   assert_output_contains "$("$LEMURS" messages --help)" "lemurs messages send PEER PLAN ROLE" || return 1
   assert_output_contains "$("$LEMURS" messages --help)" "[--source URL ...] [--source-label TEXT] [--json]" || return 1
+  assert_output_contains "$("$LEMURS" messages --help)" "when the plan is approved. adopt on any other plan adopts it at once." || return 1
   assert_output_contains "$root_help" "delete-plan  Permanently delete a plan, safe worktrees, and retained data." || return 1
   assert_output_contains "$root_help" "-h, --help" || return 1
   assert_output_contains "$root_help" "-V, --version  Show the Lemurs version; add --json for interface and capabilities." || return 1
@@ -2216,6 +2217,8 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "64   Invalid usage." || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "started Mort passes its exit code through" || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "--no-start                    With --message, never start Mort after approval." || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "--requests ID[,ID...]         With --new, seed the plan with these open requests." || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "claimed request stays open until the plan is approved, then it is adopted;" || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" pr --help)" "--fix and --handoff exit like lemurs mort: 0 done, 2 coordination failure," || return 1
   assert_output_contains "$follow_help" "lemurs follow [--verbose]" || return 1
   assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
@@ -5659,7 +5662,11 @@ test_maurice_one_message_answer() (
   new_repo "maurice-one-message"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
-  output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new invalid --message 'answer' 2>&1) && return 1
+  # --new accepts a one-message first turn; open questions retain the new draft.
+  local new_status=0
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new first-answer --message 'answer' </dev/null 2>&1) || new_status=$?
+  assert_equals "$new_status" 3 || { fail "$output"; return 1; }
+  assert_contains .lemurs/plans/first-answer/plan.md 'status: draft' || return 1
   for provider in codex claude; do
     name="answer-$provider"
     HOME="$TEST_HOME" "$LEMURS" config set maurice-agent "$provider" >/dev/null || return 1
@@ -5692,7 +5699,7 @@ test_maurice_one_message_answer() (
   # A failed Maurice provider is transient under the exit-code contract.
   assert_equals "$failure_status" 4 || { fail "$output"; return 1; }
   assert_output_not_contains "$output" 'Mort session started:' || return 1
-  for args in '--new invalid --message x' 'invalid --message x --retro' 'invalid --message x --follow-up'; do
+  for args in 'invalid --message x --retro' 'invalid --message x --follow-up'; do
     if HOME="$TEST_HOME" "$LEMURS" maurice $args >/dev/null 2>&1; then return 1; fi
   done
 )
@@ -11280,7 +11287,8 @@ import json, sys
 lines = open(sys.argv[1]).read().splitlines()
 assert len(lines) == 1, lines
 data = json.loads(lines[0])
-assert list(data) == ["interface", "plan", "outcome", "questions", "reason", "next_command"], data
+assert list(data) == ["interface", "plan", "outcome", "questions", "reason", "next_command", "requests"], data
+assert data["requests"] == [], data
 assert data["interface"] == 1, data
 print(json.dumps(data[sys.argv[2]]))
 ' "$TEST_HOME/out" "$1"
@@ -11480,6 +11488,7 @@ run_test "coordination connection aliases and argument validation" test_coordina
 run_test "local guidance recovery and reviewed changes" test_coordination local_guidance_recovery
 run_test "unplanned requests queue, adopt and dismiss" test_coordination unplanned_requests
 run_test "unplanned requests record sources and list as JSON" test_coordination request_sources
+run_test "plan from requests claims them and adopts them on approval" test_coordination plan_from_requests
 run_test "local guidance in standalone execution" test_coordination local_guidance
 run_test "coordination messaging identities concurrent meetings and durable role routing" test_coordination messaging
 run_test "coordination handoffs retain backend pitfalls and gate chained execution" test_coordination handoffs
