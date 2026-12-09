@@ -9489,7 +9489,8 @@ test_pr_summary_retry() (
   oversized=$(python3 -c 'print("word " * 151)')
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_STATE_DIR="$TEST_HOME/summary-sequence" \
     MOCK_PR_GOAL_SEQUENCE=",$oversized,Complete feature goal." "$LEMURS" mort feature --max-retries 2 2>&1) || { fail "$output"; return 1; }
-  assert_output_contains "$output" 'PR summary exceeds 150 words' || return 1
+  assert_output_contains "$output" 'PR summary exceeds 150 words: 1' || return 1
+  assert_contains "$MOCK_LOG" 'History review needs four valid PR summary fields totaling at most 150 words. PR summary exceeds 150 words: 1' || return 1
   assert_not_contains "$MOCK_LOG" '--- Logical commit grouping adjustment ---' || return 1
   python3 - "$TEST_HOME/mock-github.json" <<'PYSUMMARY' || return 1
 import json, pathlib

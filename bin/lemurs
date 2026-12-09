@@ -8756,9 +8756,10 @@ For blocker diagnosis return replan or escalate. Read both handoff sections in t
     PR_SOLUTION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_SOLUTION:' 2>/dev/null || true)
     PR_VALIDATION=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_VALIDATION:' 2>/dev/null || true)
     PR_LIMITATIONS=$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_PR_LIMITATIONS:' 2>/dev/null || true)
-    if ! delivery pr-summary-check "$mort_plan" "$PR_GOAL" "$PR_SOLUTION" "$PR_VALIDATION" "$PR_LIMITATIONS"; then
+    if ! summary_error=$(delivery pr-summary-check "$mort_plan" "$PR_GOAL" "$PR_SOLUTION" "$PR_VALIDATION" "$PR_LIMITATIONS" 2>&1 >/dev/null); then
+      printf '%s\n' "$summary_error" >&2
       REVIEW_RESULT=retry
-      REVIEW_FEEDBACK="History review needs four valid PR summary fields totaling at most 150 words."
+      REVIEW_FEEDBACK="History review needs four valid PR summary fields totaling at most 150 words. ${summary_error#*delivery: }"
     fi
   fi
   rm -f "$ROLE_OUTPUT_FILE"
