@@ -1745,6 +1745,21 @@ activate_plan() {
   env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_PLAN_TASKS="$activate_tasks" "$LEMURS" maurice --new "$activate_name" >/dev/null
 }
 
+# Validates pr --json against the schema, checks it writes nothing, and cross-checks
+# prose status when the plan has one. An optional second argument is the expected
+# escalation decision (the text after "User action required:").
+assert_status_json() {
+  local status_plan=$1 status_decision=${2:-} status_before status_prose="$TEST_HOME/status-prose"
+  status_before=$(find .lemurs -type f -exec cksum {} + | sort)
+  HOME="$TEST_HOME" "$LEMURS" pr "$status_plan" --json >"$TEST_HOME/status.json" 2>"$TEST_HOME/status.err" ||
+    { fail "pr --json failed: $(cat "$TEST_HOME/status.err")"; return 1; }
+  assert_equals "$(find .lemurs -type f -exec cksum {} + | sort)" "$status_before" || { fail 'pr --json wrote state'; return 1; }
+  HOME="$TEST_HOME" "$LEMURS" pr "$status_plan" >"$status_prose" 2>/dev/null || : >"$status_prose"
+  python3 -B "$PROJECT_DIR/tests/status_json.py" "$PROJECT_DIR/docs/schemas/status.schema.json" \
+    "$TEST_HOME/status.json" "$status_prose" "$status_decision" >/dev/null ||
+    { cat "$TEST_HOME/status.json" "$status_prose" >&2; fail "pr --json disagrees with schema or prose: $status_plan"; return 1; }
+}
+
 complete_plan() {
   complete_name=$1
   complete_tasks=${2:-1}
@@ -2120,7 +2135,7 @@ test_command_specific_help() {
         ;;
       list-plans)
         help_purpose="List plans and optionally filter them by status."
-        help_usage="lemurs list-plans [--all] [--status STATUS]..."
+        help_usage="lemurs list-plans [--all] [--status STATUS]... [--json]"
         ;;
       delete-plan)
         help_purpose="Permanently delete a plan and its retained data."
@@ -2640,11 +2655,12 @@ test_pr_fast_validation() (
     [ ! -s "$MOCK_LOG" ] || { fail 'invalid PR fast launched agents'; return 1; }
   done
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --help) || return 1
-  assert_output_contains "$output" '[--fast]' || return 1
+  assert_output_contains "$output" '[--fast] [--json]' || return 1
+  assert_output_contains "$output" 'docs/schemas/status.schema.json' || return 1
   assert_output_contains "$output" 'every agent session' || return 1
   assert_output_contains "$output" 'It is not saved' || return 1
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --fix --fast 2>&1) && return 1
-  assert_output_contains "$output" 'usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast]'
+  assert_output_contains "$output" 'usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]'
 )
 
 test_pr_fast_delivery() (
@@ -5463,6 +5479,7 @@ PYCHECK
   assert_not_contains "$MOCK_LOG" "--- Selected task ---" || return 1
   output=$(HOME="$TEST_HOME" "$LEMURS" pr commit-empty 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Stage: no-changes' || return 1
+  assert_status_json commit-empty || return 1
   python3 - <<'PYEMPTY' || return 1
 import json, pathlib, subprocess
 s = json.loads(pathlib.Path('.lemurs/plans/commit-empty/delivery.json').read_text())
@@ -5921,7 +5938,7 @@ tied-bravo [completed]' || return 1
   no_match_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status completed) || return 1
   assert_equals "$no_match_output" "No plans match the selected status filters." || return 1
   help_output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --help) || return 1
-  assert_output_contains "$help_output" "lemurs list-plans [--all] [--status STATUS]..." || return 1
+  assert_output_contains "$help_output" "lemurs list-plans [--all] [--status STATUS]... [--json]" || return 1
   assert_output_contains "$help_output" "draft, active, completed" || return 1
   new_repo list-only-unsupported
   cd "$TEST_REPO" || return 1
@@ -6609,6 +6626,91 @@ PYCRASH
   if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --since 2>&1); then fail 'since without value'; return 1; fi
   assert_output_contains "$output" '--since requires a value' || return 1
   if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --verbose 2>&1); then fail 'json with verbose'; return 1; fi
+}
+
+test_structured_status() {
+  new_repo structured-status
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local output schema="$PROJECT_DIR/docs/schemas/status.schema.json" checker="$PROJECT_DIR/tests/status_json.py" filters
+  # A draft without a delivery record reports planning; prose status still fails.
+  env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new drafted >/dev/null || return 1
+  rm -f .lemurs/plans/drafted/delivery.json
+  if HOME="$TEST_HOME" "$LEMURS" pr drafted >/dev/null 2>&1; then fail 'prose status accepted a plan without delivery'; return 1; fi
+  assert_status_json drafted || return 1
+  python3 - "$TEST_HOME/status.json" <<'PYDRAFT' || return 1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['interface'] == 1 and s['plan'] == 'drafted' and s['status'] == 'draft' and s['stage'] == 'planning', s
+assert s['next_action'] == {'token': 'planning', 'text': 'approve the plan with Maurice'} and s['run'] is None, s
+assert s['locks'] == {'holder': 'none', 'pid': None} and s['pr'] is None and s['open_requests'] == 0, s
+PYDRAFT
+  activate_plan implemented || return 1
+  assert_status_json implemented || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr implemented 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Reviewed TDD: none' || return 1
+  python3 - "$TEST_HOME/status.json" <<'PYIMPL' || return 1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['stage'] == 'implementation' and s['next_action']['token'] == 'implementation' and s['status'] == 'active', s
+assert s['task']['id'] == 'T001' and s['task']['index'] == 1 and s['task']['attempt'] is None and s['blocker'] is None, s
+PYIMPL
+  for action in --fix --handoff --review '--repair-verify implemented:C001'; do
+    if output=$(HOME="$TEST_HOME" "$LEMURS" pr implemented --json $action 2>&1); then fail "--json accepted $action"; return 1; fi
+    assert_output_contains "$output" "--json reports status only; it cannot be combined with ${action%% *}" || return 1
+  done
+  # A Julien escalation blocks the task; blocker.decision is the "User action required:" text.
+  write_active_plan escalated || return 1
+  if output=$(env HOME="$TEST_HOME" MOCK_REVIEW=escalate MOCK_USER_DECISION='choose compatibility behavior' \
+    "$LEMURS" mort escalated 2>&1); then fail 'escalated task review succeeded'; return 1; fi
+  assert_output_contains "$output" 'User action required: choose compatibility behavior' || return 1
+  assert_status_json escalated 'choose compatibility behavior' || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr escalated 2>&1) || { fail "$output"; return 1; }
+  [[ "$output" =~ $'\n'Reviewed\ TDD:\ [0-9]+\ tasks?\ \([^{}]*$'\n' ]] || { fail "$output"; return 1; }
+  python3 - "$TEST_HOME/status.json" <<'PYBLOCKED' || return 1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['task']['state'] == 'blocked' and s['blocker']['task'] == 'T001', s
+assert s['task']['attempt'] == 1 and s['task']['max_attempts'] >= 1, s
+assert s['run']['started_at'] and s['run']['alive'] is False and s['run']['last_event_seq'] > 1, s
+assert s['tdd']['tasks']['T001']['kind'], s['tdd']
+PYBLOCKED
+  # A rerun of the already blocked task keeps the original decision.
+  HOME="$TEST_HOME" "$LEMURS" mort escalated >/dev/null 2>&1 && { fail 'blocked task resumed'; return 1; }
+  assert_status_json escalated 'choose compatibility behavior' || return 1
+  write_active_plan final-escalation || return 1
+  if output=$(env HOME="$TEST_HOME" MOCK_FINAL_REVIEW=escalate MOCK_FINAL_USER_DECISION='decide release acceptance' \
+    "$LEMURS" mort final-escalation 2>&1); then fail 'final review escalation completed'; return 1; fi
+  assert_output_contains "$output" 'User action required: decide release acceptance' || return 1
+  assert_status_json final-escalation 'decide release acceptance' || return 1
+  python3 -B - "$PROJECT_DIR/lib" <<'PYTDD' || return 1
+import sys
+sys.path.insert(0, sys.argv[1])
+from delivery import tdd_summary
+assert tdd_summary({'tasks': {}, 'budgets': {}}) == 'none'
+state = {'tasks': {'T001': {'kind': 'tests'}, 'T002': {'kind': 'implementation'}, 'T003': {'kind': 'correction'}},
+         'budgets': {'T002': 3, 'T001': 1, 'goal': 0}, 'limits': {'T002': 5}, 'inflight': {'owner': 'T002', 'role': 'mort'}}
+assert tdd_summary(state) == '3 tasks (1 test, 1 implementation, 1 correction); retries used T001 1, T002 3/5; in flight: T002 mort', tdd_summary(state)
+PYTDD
+  # list-plans --json lists the prose plans in the same order with the same filters.
+  for filters in '' '--status active' '--status draft --status completed' '--all'; do
+    output=$(HOME="$TEST_HOME" "$LEMURS" list-plans $filters) || return 1
+    HOME="$TEST_HOME" "$LEMURS" list-plans $filters --json >"$TEST_HOME/plans.json" || return 1
+    python3 -B "$checker" "$schema" --listing "$TEST_HOME/plans.json" || return 1
+    python3 - "$TEST_HOME/plans.json" "$output" <<'PYLIST' || return 1
+import json, sys
+data = json.load(open(sys.argv[1]))
+rows = [f"{p['plan']} [{p['status']}]" for p in data['plans']]
+expected = [] if sys.argv[2].startswith('No ') else sys.argv[2].splitlines()
+assert rows == expected, (rows, expected)
+stages = {p['plan']: p['stage'] for p in data['plans']}
+assert stages.get('drafted', 'planning') == 'planning' and stages.get('implemented', 'implementation') == 'implementation', stages
+assert all(p['updated_at'] for p in data['plans']), data
+PYLIST
+  done
+  output=$(HOME="$TEST_HOME" "$LEMURS" list-plans --status completed --json) || return 1
+  assert_equals "$output" '{"interface": 1, "plans": []}' || return 1
+  if HOME="$TEST_HOME" "$LEMURS" list-plans --connected peer --json >/dev/null 2>&1; then fail 'connected --json accepted'; return 1; fi
 }
 
 test_plan_event_log_integrity() {
@@ -9959,6 +10061,7 @@ test_delivery_revision_escalation() (
     output=$(HOME="$TEST_HOME" "$LEMURS" pr feature-fix-001 2>&1) || return 1
     assert_output_contains "$output" "$MOCK_BASE_DECISION" || return 1
     assert_output_contains "$output" 'Recovery: lemurs maurice feature' || return 1
+    assert_status_json feature-fix-001 || return 1
   fi
   [ -n "$report" ] || { cat "$TEST_HOME/mort.log"; fail "missing correction base review"; return 1; }
   for target in feature feature-fix-001 feature-fix-002 --latest; do
@@ -10029,6 +10132,7 @@ test_feedback_delivery() (
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --latest 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Stage: author-review' || return 1
   [ ! -s "$MOCK_LOG" ] || { fail 'status launched a provider'; return 1; }
+  assert_status_json --latest || return 1
   cp .lemurs/plans/feature/plan.md "$TEST_HOME/original-plan"
   local round published_head
   export MOCK_PR_SOLUTION="The complete feature includes reviewed feedback corrections."
@@ -10054,6 +10158,14 @@ PYCOMMENT
       env HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_KNOWLEDGE_ACTION=replace MOCK_KNOWLEDGE_CONTENT=published-during-correction \
         "$LEMURS" maurice --new saved-during-correction >"$TEST_HOME/concurrent-approval" 2>&1 || return 1
       assert_contains "$TEST_HOME/concurrent-approval" 'Run later: lemurs mort saved-during-correction' || return 1
+      assert_status_json feature || return 1
+      python3 - "$TEST_HOME/status.json" <<'PYLIVE' || return 1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['stage'] == 'corrections' and s['next_action']['token'] == 'corrections-fix', s
+assert s['run']['alive'] and s['locks'] == {'holder': 'pr-fix', 'pid': s['run']['pid']}, s
+assert s['pr']['role'] == 'draft' and s['pr']['draft'] and s['pr']['number'] == 1, s
+PYLIVE
       : >"$correction_release"
       wait "$correction_pid" || { cat "$TEST_HOME/correction-output"; return 1; }
       correction_pid=""
@@ -10113,6 +10225,13 @@ PYCHECK
     fail 'failed CI completed handoff'; return 1
   fi
   assert_output_contains "$output" 'CI failed:' || return 1
+  assert_status_json feature || return 1
+  python3 - "$TEST_HOME/status.json" <<'PYFAILED' || return 1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['stage'] == 'colleague-preparation' and s['pr']['role'] == 'colleague' and s['pr']['checks'] == 'failing', s
+assert s['run']['alive'] is False and s['locks'] == {'holder': 'none', 'pid': None}, s
+PYFAILED
   python3 - "$TEST_HOME/mock-github.json" <<'PYCI' || return 1
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); s=json.loads(p.read_text())
@@ -10128,6 +10247,12 @@ PYCI
   cmp .lemurs/config "$TEST_HOME/config-before" || return 1
   assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
   assert_output_contains "$output" 'Colleague PR ready:' || return 1
+  assert_status_json feature || return 1
+  python3 - "$TEST_HOME/status.json" <<'PYREADY' || return 1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['stage'] == 'colleague-review' and s['pr']['checks'] == 'passing' and not s['pr']['draft'], s
+PYREADY
   python3 - "$TEST_HOME/mock-github.json" <<'PYHANDOFF' || return 1
 import json, pathlib, subprocess, sys
 p=pathlib.Path(sys.argv[1]); gh=json.loads(p.read_text())
@@ -10204,6 +10329,7 @@ PYCOMMENT
   output=$(HOME="$TEST_HOME" "$LEMURS" pr feature 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" '.lemurs/instructions.md changed; revalidation required' || return 1
   assert_equals "$(cksum .lemurs/plans/feature/delivery.json)" "$before" || return 1
+  assert_status_json feature || return 1
   [ ! -s "$MOCK_LOG" ] || return 1
   output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Guidance approval renewed' || return 1
@@ -10416,6 +10542,7 @@ test_automatic_checkout() (
   output=$(HOME="$TEST_HOME" "$LEMURS" pr plan-one 2>&1) || { fail "$output"; return 1; }
   assert_equals "$(git branch --show-current)" "$branch_two" || return 1
   [ ! -s "$MOCK_LOG" ] || return 1
+  assert_status_json plan-one || return 1
   for lock in .lemurs/.lock .lemurs/.locks/plans/plan-one; do
     mkdir -p "$lock"
     echo "$$" >"$lock/pid"
@@ -10538,6 +10665,7 @@ test_worktree_setup_recovery() (
   assert_output_contains "$output" 'Failed phase: setup' || return 1
   assert_output_contains "$output" 'Recovery: lemurs mort feature' || return 1
   assert_output_contains "$output" 'fresh worktrees' || return 1
+  assert_status_json feature || return 1
   cp .lemurs/plans/feature/plan.md "$TEST_HOME/completed-plan"
   cp .lemurs/plans/feature/tdd.json "$TEST_HOME/tdd-before"
   output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --latest 2>&1) || { fail "$output"; return 1; }
@@ -10829,11 +10957,13 @@ PYRESULT
   if [ "$scenario" = escalate ]; then
     output=$(HOME="$TEST_HOME" "$LEMURS" pr feature 2>&1) || return 1
     assert_output_contains "$output" "$MOCK_BASE_DETAILS" || return 1
+    assert_status_json feature || return 1
     unset MOCK_BASE_PLANNING
     output=$(HOME="$TEST_HOME" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
     assert_output_contains "$output" 'Author draft ready:' || return 1
     output=$(HOME="$TEST_HOME" "$LEMURS" pr feature 2>&1) || return 1
     [[ "$output" != *'Retained Maurice base compatibility escalation'* ]] || return 1
+    assert_status_json feature || return 1
   fi
 )
 
@@ -11255,6 +11385,7 @@ run_test "Mort follow streams sequential autonomous runs continuously" test_mort
 run_test "plan event log records a reviewed retry run and polls with follow --json" test_plan_event_log
 run_test "plan event log skips torn lines and validates follow --json arguments" test_plan_event_log_crash_safety
 run_test "plan event log is append-only across audited sessions" test_plan_event_log_integrity
+run_test "structured status: pr --json and list-plans --json agree with prose and the schema" test_structured_status
 run_test "Follow recovers from a dead owner" test_follow_dead_owner
 run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup

@@ -20,7 +20,7 @@ git pull --ff-only
 lemurs --version
 ```
 
-Tools that drive Lemurs can run `lemurs --version --json` to get the version, the `interface` number and a list of `capabilities`. The interface number increases only on a breaking change to a JSON shape, an event type or an exit code.
+Tools that drive Lemurs can run `lemurs --version --json` to get the version, the `interface` number and a list of `capabilities`. The interface number increases only on a breaking change to a JSON shape, an event type or an exit code. Capabilities: `events` (the plan event log and `follow PLAN --json`) and `status-json` (`pr PLAN --json` and `list-plans --json`, see [delivery](delivery.md#status-as-json)).
 
 ## Set defaults once for new projects
 

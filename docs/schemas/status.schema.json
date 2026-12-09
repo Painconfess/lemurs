@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Painconfess/lemurs/docs/schemas/status.schema.json",
+  "title": "lemurs pr PLAN --json",
+  "description": "One delivery status record. Prose `lemurs pr PLAN` renders the same record. `$defs/listing` describes `lemurs list-plans --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["interface", "plan", "active_plan", "status", "stage", "task", "blocker", "next_action", "pr", "run", "locks",
+               "open_requests", "target", "compatibility", "guidance", "failure", "pr_review", "preparation_only",
+               "recorded_blocker", "pending", "tdd"],
+  "properties": {
+    "interface": {"type": "integer", "description": "LEMURS_INTERFACE of the CLI that printed the record."},
+    "plan": {"type": "string", "description": "Delivery (parent) plan name."},
+    "active_plan": {"type": "string", "description": "Plan whose tasks are reported: the unfinished correction plan, else the delivery plan."},
+    "status": {"type": ["string", "null"], "description": "plan.md frontmatter status of the delivery plan: draft, active or completed."},
+    "stage": {"$ref": "#/$defs/stage"},
+    "task": {
+      "type": ["object", "null"],
+      "description": "First pending, review or blocked task of active_plan; null when none or for a preparation-only correction.",
+      "additionalProperties": false,
+      "required": ["id", "title", "state", "index", "total", "attempt", "max_attempts"],
+      "properties": {
+        "id": {"type": "string"},
+        "title": {"type": "string"},
+        "state": {"enum": ["pending", "review", "blocked"]},
+        "index": {"type": "integer", "description": "1-based position among the plan's tasks."},
+        "total": {"type": "integer"},
+        "attempt": {"type": ["integer", "null"], "description": "From the latest attempt_started event for this task; null when none."},
+        "max_attempts": {"type": ["integer", "null"]}
+      }
+    },
+    "blocker": {
+      "type": ["object", "null"],
+      "description": "escalation: the latest escalation event (its decision is the text printed after `User action required:`), for the blocked task, or a goal-level escalation of the latest run that did not complete. blocked: a blocked task without an escalation event. environment / delivery: the recorded delivery blocker (environment when recorded for the integrity/environment phase). pending-operation: an interrupted or in-progress delivery operation.",
+      "additionalProperties": false,
+      "required": ["kind", "task", "decision"],
+      "properties": {
+        "kind": {"enum": ["escalation", "blocked", "environment", "delivery", "pending-operation"]},
+        "task": {"type": ["string", "null"], "description": "Task ID, `goal`, or null."},
+        "decision": {"type": ["string", "null"]}
+      }
+    },
+    "next_action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token", "text"],
+      "properties": {
+        "token": {"enum": ["planning", "implementation", "draft-preparation", "author-review", "colleague-preparation",
+                           "colleague-review", "no-changes", "revision-paused", "approved-history-recovery",
+                           "environment-blocker", "base-integration", "pending-planning-decision", "corrections-fix"]},
+        "text": {"type": "string", "description": "Exactly the prose `Next:` line content."}
+      }
+    },
+    "pr": {
+      "type": ["object", "null"],
+      "description": "The colleague PR once created, else the author draft; null before publication.",
+      "additionalProperties": false,
+      "required": ["role", "url", "number", "draft", "checks", "checks_detail"],
+      "properties": {
+        "role": {"enum": ["draft", "colleague"]},
+        "url": {"type": ["string", "null"]},
+        "number": {"type": ["integer", "null"]},
+        "draft": {"type": "boolean", "description": "True for the author draft PR."},
+        "checks": {"enum": ["pending", "passing", "failing", "unknown"], "description": "unknown when no checks are reported, the PR head or state changed, or gh failed."},
+        "checks_detail": {"type": "string", "description": "The prose `Checks:` text."}
+      }
+    },
+    "run": {
+      "type": ["object", "null"],
+      "description": "Null when the plan has no event log and no plan lock.",
+      "additionalProperties": false,
+      "required": ["pid", "alive", "started_at", "last_event_at", "last_event_seq"],
+      "properties": {
+        "pid": {"type": ["integer", "null"], "description": "PID recorded in the plan lock (possibly stale); null without a lock."},
+        "alive": {"type": "boolean"},
+        "started_at": {"type": ["string", "null"], "description": "`at` of the latest run_started event."},
+        "last_event_at": {"type": ["string", "null"]},
+        "last_event_seq": {"type": ["integer", "null"]}
+      }
+    },
+    "locks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["holder", "pid"],
+      "properties": {
+        "holder": {"enum": ["none", "mort", "pr-fix", "pr-handoff", "maurice-meeting", "other"],
+                   "description": "Derived: a live plan lock is a Maurice meeting when it holds its planning session, otherwise the command of the run_started event with the lock's PID, otherwise other."},
+        "pid": {"type": ["integer", "null"], "description": "Live holder PID; null when none."}
+      }
+    },
+    "open_requests": {"type": ["integer", "null"], "description": "Open unplanned requests in this checkout; null when they cannot be read."},
+    "target": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["repository", "base", "start"],
+      "properties": {"repository": {"type": "string"}, "base": {"type": "string"}, "start": {"type": "string"}}
+    },
+    "compatibility": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["status", "base", "escalation"],
+      "properties": {
+        "status": {"type": "string"},
+        "base": {"type": "string"},
+        "escalation": {"type": ["string", "null"], "description": "Retained Maurice escalation details awaiting selection. Prose also prints the full report after checking the base is current."}
+      }
+    },
+    "guidance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["instructions_changed", "revalidation"],
+      "properties": {
+        "instructions_changed": {"type": "boolean"},
+        "revalidation": {"type": ["string", "null"]}
+      }
+    },
+    "failure": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["phase", "command", "exit_status", "evidence", "recovery"],
+      "properties": {
+        "phase": {"type": "string"},
+        "command": {"type": "string"},
+        "exit_status": {"type": ["integer", "string"]},
+        "evidence": {"type": "string"},
+        "recovery": {"type": "string"}
+      }
+    },
+    "pr_review": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["status", "directory"],
+      "properties": {"status": {"type": "string"}, "directory": {"type": "string"}}
+    },
+    "preparation_only": {"type": "boolean"},
+    "recorded_blocker": {"type": ["string", "null"], "description": "Blocker text recorded in the delivery state."},
+    "pending": {"type": ["object", "null"], "description": "Delivery operation in progress or interrupted."},
+    "tdd": {"type": "object", "description": "The complete retained reviewed TDD state (tdd.json)."}
+  },
+  "$defs": {
+    "stage": {"enum": ["planning", "implementation", "draft-preparation", "author-review", "corrections",
+                       "colleague-preparation", "colleague-review", "no-changes"]},
+    "listing": {
+      "title": "lemurs list-plans --json",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["interface", "plans"],
+      "properties": {
+        "interface": {"type": "integer"},
+        "plans": {
+          "type": "array",
+          "description": "The plans and order of the prose listing with the same filters.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["plan", "status", "updated_at", "stage"],
+            "properties": {
+              "plan": {"type": "string"},
+              "status": {"type": ["string", "null"], "description": "draft, active, completed, or unsupported (listed with --all)."},
+              "updated_at": {"type": ["string", "null"], "description": "Frontmatter `updated`, else the last event time, else plan.md modification time (UTC)."},
+              "stage": {"type": ["string", "null"], "description": "delivery.json stage (a correction plan reports its delivery's); planning without one; null for unsupported or unreadable plans."}
+            }
+          }
+        }
+      }
+    }
+  }
+}
