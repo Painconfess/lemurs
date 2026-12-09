@@ -95,9 +95,9 @@ else:
     run('maurice', '--new', 'draft', extra={'MOCK_ACTION': 'save'})
     updated('draft', '2091-01-01T00:00:00Z')
     assert 'Stage: planning' in run('pr', '--latest')
-    output = run('pr', '--fix', '--latest', status=1)
+    output = run('pr', '--fix', '--latest', status=5)
     assert 'Mort requires an approved plan' in output, output
-    output = run('pr', '--latest', '--handoff', status=1)
+    output = run('pr', '--latest', '--handoff', status=5)
     assert 'Mort requires an approved plan' in output, output
     for name, schema in [('legacy-two', 2), ('legacy-three', 3), ('legacy-four', 4), ('unsupported', 999)]:
         path = root / '.lemurs/plans' / name
@@ -106,7 +106,7 @@ else:
         plan.write_text(plan.read_text().replace('lemurs: 5', f'lemurs: {schema}').replace('name: draft', 'name: ' + name))
         updated(name, '2099-01-01T00:00:00Z')
     assert 'Stage: planning' in run('pr', '--latest')
-    for args, error in [
+    for args, error, code in [(*case, 64) for case in [
         ([], 'usage:'),
         (['default', '--latest'], 'choose a plan or --latest'),
         (['--latest', 'default'], 'choose a plan or --latest'),
@@ -118,12 +118,11 @@ else:
         (['--latest', '--handoff', '--interactive'], 'unknown pr option: --interactive'),
         (['--latest', '--fix', '--interactive', '--interactive'], 'unknown pr option: --interactive'),
         (['--latest', '--fix', '--interactive'], 'unknown pr option: --interactive'),
-        (['--latest', '--review'], '--review requires a terminal'),
         (['--latest', '--review', '--fix'], 'choose one pr action'),
         (['--latest', '--review', '--handoff'], 'choose one pr action'),
         (['--latest', '--unknown'], 'unknown pr option'),
-    ]:
-        output = run('pr', *args, status=1)
+    ]] + [(['--latest', '--review'], '--review requires a terminal', 1)]:
+        output = run('pr', *args, status=code)
         assert error in output, (args, output)
     assert '--latest' in run('pr', '--help')
     updated('default', '2098-01-01T00:00:00Z')

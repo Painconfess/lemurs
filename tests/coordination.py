@@ -392,7 +392,7 @@ def live_waiting():
         until(lambda: "Prerequisite wait" in output.read_text(), process)
         assert not LOG.read_text()
         unlocked(source, "api")
-        assert "locked" in run(client, "mort", "client", status=1)
+        assert "locked" in run(client, "mort", "client", status=4)
         follower = subprocess.Popen([BINARY, "follow"], cwd=str(client), env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         polls = poll_count(client)
         until(lambda: poll_count(client) >= polls + 2, process)
@@ -451,7 +451,7 @@ def live_waiting():
         connection.write_text(original_connection.replace(checkout(source), "0" * 32))
         assert "stale identity" in run(client, "mort", "client", status=2, expect_wait=False)
         connection.write_text(original_connection)
-        run(source, "mort", "api", status=1, env={"MOCK_OUTCOME": "blocked"})
+        run(source, "mort", "api", status=3, env={"MOCK_OUTCOME": "blocked"})
         assert "blocked producer work" in run(client, "mort", "client", status=2, expect_wait=False)
         unlocked(client, "client")
     finally:
@@ -513,9 +513,9 @@ def blocker_recovery():
         ("guided", "revise", "blocker-review", "1", "blocked,done", 0),
         ("replanned", "replan", "revision-review", "1", "blocked,done", 0),
         ("publication", "revise", "julien-review", "1", "blocked,done", 0),
-        ("escalated", "escalate", "blocker-review", "1", "blocked", 1),
-        ("exhausted", "revise", "blocker-review", "1", "blocked", 1),
-        ("zero-revise", "revise", "blocker-review", "0", "blocked,done", 1),
+        ("escalated", "escalate", "blocker-review", "1", "blocked", 3),
+        ("exhausted", "revise", "blocker-review", "1", "blocked", 3),
+        ("zero-revise", "revise", "blocker-review", "0", "blocked,done", 3),
     )
     for index, (scenario, review, boundary, budget, outcomes, status) in enumerate(scenarios):
         print(f"  blocker recovery: {scenario}", flush=True)
@@ -582,7 +582,7 @@ def blocker_recovery():
 def blocker_ownership():
     source, client = pair()
     coordinate_client(client, source)
-    run(source, "mort", "api", status=1, env={"MOCK_OUTCOME": "blocked"})
+    run(source, "mort", "api", status=3, env={"MOCK_OUTCOME": "blocked"})
     spec = importlib.util.spec_from_file_location("coordination", Path(BINARY).parent.parent / "lib/coordination.py")
     coordination = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(coordination)
@@ -682,7 +682,7 @@ def blocker_ownership():
         path.parent.rmdir()
     # The same ownership rule applies to transitive blockers.
     revision(source, "api", planfile(source, "api").read_text().replace("T001 [blocked]", "T001 [pending]"))
-    run(database, "mort", "schema", status=1, env={"MOCK_OUTCOME": "blocked"})
+    run(database, "mort", "schema", status=3, env={"MOCK_OUTCOME": "blocked"})
     db_locks = [database / relative for relative in (".lemurs/.lock/pid", ".lemurs/.locks/plans/schema/pid")]
     for path in db_locks:
         path.parent.mkdir(parents=True)
@@ -694,7 +694,7 @@ def blocker_ownership():
     check(coordination.Invalid, "blocked producer work database/schema/T001")
     revision(database, "schema", db_plan.read_text().replace("T001 [blocked]", "T001 [pending]"))
     run(database, "mort", "schema")
-    run(source, "mort", "api", status=1, env={"MOCK_OUTCOME": "blocked"})
+    run(source, "mort", "api", status=3, env={"MOCK_OUTCOME": "blocked"})
     requirement = f"backend/{checkout(source)}/api/api@1 reviewed"
     stale = coordination.source_contract(client, "client", requirement)
     revision(source, "api", planfile(source, "api").read_text().replace("T001 [blocked]", "T001 [pending]"))
@@ -777,7 +777,7 @@ def connections():
                  ("backend", str(target)), ("backend", str(target), "--as", "client"),
                  (str(target), "--as", "backend", "--unknown"),
                  (str(target), "--as", "backend", "--self", "client")):
-        assert usage in run(local, "config", "connect", *args, status=2)
+        assert usage in run(local, "config", "connect", *args, status=64)
     for peer, own in (("Bad", "client"), ("backend", "bad alias"), ("-bad", "client"),
                       ("backend", "bad-"), ("backend", "bad--alias"), ("", "client")):
         assert "--self-as" in run(local, "config", "connect", str(target),
@@ -953,7 +953,7 @@ def local_guidance_recovery():
     active(root, "scope")
     request = "Add an external data source"
     run(root, "messages", "guide", "scope", request)
-    run(root, "mort", "scope", status=1, env=dict(settings, MOCK_FINAL_REVIEW="escalate",
+    run(root, "mort", "scope", status=3, env=dict(settings, MOCK_FINAL_REVIEW="escalate",
         MOCK_FINAL_USER_DECISION=question))
     LOG.write_text("")
     run(root, "maurice", "scope", env={"MOCK_ACTION": "save"})
@@ -1267,7 +1267,7 @@ def superseded_task_review():
     try:
         head = subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"])
         supersede(source, client, 2, producer="T002")
-        output = finish(process, release, 1)
+        output = finish(process, release, 3)
         assert decision in output and "Controller-detected prerequisite blocker" in output
         assert subprocess.check_output(["git", "-C", str(client), "rev-parse", "HEAD"]) == head
         assert "T001 [blocked]" in planfile(client, "client").read_text()
@@ -1380,7 +1380,7 @@ def integrity():
     run(client, "mort", "client", "--one-task", env={"MOCK_MESSAGE_BIN": BINARY, "MOCK_MESSAGE_CHECKPOINT": "--- Julien task review ---", "MOCK_MESSAGE_PEER": "backend", "MOCK_MESSAGE_PLAN": "api", "MOCK_MESSAGE_ROLE": "maurice", "MOCK_MESSAGE_BODY": str(body)})
     assert any(item["from_role"] == "julien" and item["from_plan"] == "client" and item["session"].startswith("julien-") for _, item in records(client))
     retained = next((planfile(client, "client").parent / "messages").glob("*.md"))
-    output = run(client, "mort", "client", status=1, env={"MOCK_JULIEN_FILE": str(retained)})
+    output = run(client, "mort", "client", status=5, env={"MOCK_JULIEN_FILE": str(retained)})
     assert "Protected repository or Lemurs control state changed during Julien review" in output
     assert "T002 [done]" not in planfile(client, "client").read_text()
     # Outbox symlinks cannot redirect a send outside the sender's mailbox.
@@ -1440,7 +1440,7 @@ def compatibility():
         for args in (("mort", "client"), ("maurice", "client"), ("validate-plan", "client"),
                      ("pr", "client"),):
             LOG.write_text("")
-            output = run(client, *args, status=1)
+            output = run(client, *args, status=5 if args[0] == "mort" else 1)
             assert "only lemurs: 5 is supported" in output
             assert not LOG.read_text()
             assert before == {str(p): p.read_bytes() for directory in (source, client)
@@ -1451,7 +1451,7 @@ def compatibility():
     proposed = client / ".lemurs/coordination-candidate.md"
     proposed.write_text(task_field(planfile(client, "uncoordinated").read_text(), "T001", "Requires",
                                   f"backend/{checkout(source)}/api/api@1 spec"))
-    output = run(client, "mort", "uncoordinated", status=1,
+    output = run(client, "mort", "uncoordinated", status=3,
                  env={"MOCK_REVIEW": "replan", "MOCK_COORDINATION_CANDIDATE": str(proposed)})
     assert "Maurice replan outcome: escalate" in output
     assert "Requires" not in planfile(client, "uncoordinated").read_text()
@@ -1473,7 +1473,7 @@ def compatibility():
     assert "backend-setup.md" in LOG.read_text()
     assert any(item["from_role"] == "maurice" for _, item in records(client))
     # A semantically incomplete declared delivery cannot become ready after a failed review.
-    run(source, "mort", "api", "--max-retries", "0", status=1, env={"MOCK_REVIEW": "revise", "MOCK_REVIEW_FEEDBACK": "The client cannot use this handoff: missing verified seed command context."})
+    run(source, "mort", "api", "--max-retries", "0", status=3, env={"MOCK_REVIEW": "revise", "MOCK_REVIEW_FEEDBACK": "The client cannot use this handoff: missing verified seed command context."})
     assert not records(source, "reviewed")
     assert "T001 [blocked]" in planfile(source, "api").read_text()
 

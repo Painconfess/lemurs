@@ -1760,6 +1760,15 @@ assert_status_json() {
     { cat "$TEST_HOME/status.json" "$status_prose" >&2; fail "pr --json disagrees with schema or prose: $status_plan"; return 1; }
 }
 
+# The latest run_ended event of PLAN reports this exit status and outcome.
+assert_run_ended() {
+  python3 - ".lemurs/plans/$1/events.jsonl" "$2" "$3" <<'PYENDED'
+import json, sys
+ended = [json.loads(line)['data'] for line in open(sys.argv[1]) if '"run_ended"' in line]
+assert ended and ended[-1] == {'status': int(sys.argv[2]), 'outcome': sys.argv[3]}, ended
+PYENDED
+}
+
 complete_plan() {
   complete_name=$1
   complete_tasks=${2:-1}
@@ -1865,7 +1874,8 @@ launch_mort() {
   local output status=0
   output=$(env HOME="$TEST_HOME" MOCK_OUTCOME="${MOCK_OUTCOME:-retry}" \
     "$LEMURS" mort "$@" --max-retries 0 2>&1) || status=$?
-  [ "$status" -eq 1 ] || { fail "$output"; return 1; }
+  # A blocked task escalates (3); an exhausted Mort retry budget is a permanent failure (5).
+  [ "$status" -eq "$([ "${MOCK_OUTCOME:-retry}" = blocked ] && echo 3 || echo 5)" ] || { fail "$output"; return 1; }
   printf '%s\n' "$output"
 }
 
@@ -2068,7 +2078,7 @@ version = re.search(r"^LEMURS_VERSION=\"(.*)\"$", text, re.M).group(1)
 data = json.load(sys.stdin)
 assert list(data) == ["version", "interface", "capabilities"], data
 assert data["version"] == version and data["interface"] == 1, data
-assert isinstance(data["capabilities"], list), data
+assert isinstance(data["capabilities"], list) and "exit-codes" in data["capabilities"], data
 ' "$LEMURS" || return 1
   done
   if "$LEMURS" --version --bogus >/dev/null 2>&1; then return 1; fi
@@ -2200,6 +2210,11 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "executes every remaining task in order" || return 1
   assert_output_contains "$mort_help" "with a clean working tree; commits are required." || return 1
   assert_output_contains "$mort_help" "failure or an invalid result stops with work retained" || return 1
+  assert_output_contains "$mort_help" "Exit codes (docs/execution.md#exit-codes):" || return 1
+  assert_output_contains "$mort_help" "3    Escalated: the next step needs a human decision." || return 1
+  assert_output_contains "$mort_help" "64   Invalid usage." || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "Maurice exits with Mort's exit code" || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" pr --help)" "--fix and --handoff exit like lemurs mort: 0 done, 2 coordination failure," || return 1
   assert_output_contains "$follow_help" "lemurs follow [--verbose]" || return 1
   assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
   assert_output_contains "$follow_help" "JSON events, hidden reasoning, and thinking content are never" || return 1
@@ -4612,7 +4627,7 @@ test_quota_failure_boundaries() {
       MOCK_COMPACTIONS=1 MOCK_STATE_DIR="$TEST_HOME/error-$retries-state" MOCK_QUOTA_MORT=known,auth,none \
       "$LEMURS" mort "quota-error-$retries" --max-retries "$retries")
     quota_status=$?
-    assert_equals "$quota_status" "$((1 - retries))" || return 1
+    assert_equals "$quota_status" "$((5 - 5 * retries))" || return 1
     assert_equals "$(grep -c '^QUOTA_SESSION=MORT:' "$MOCK_LOG")" "$((2 + retries))" || return 1
     if [ "$retries" = 1 ]; then
       grep -Fq -- 'Context compactions observed: `2`' "$TEST_REPO/.lemurs/plans/quota-error-$retries/runs/"*.md || return 1
@@ -5783,7 +5798,7 @@ test_maurice_terminal_recovery() (
   status=0
   output=$(HOME="$TEST_HOME" MOCK_ACTION=activate MOCK_EXIT_T001=130 TERMINAL_CHECK_MAURICE_RELEASE=1 \
     maurice_terminal yes "$LEMURS" maurice --new mort-failure 2>&1) || status=$?
-  assert_equals "$status" 1   || { fail "$output"; return 1; }
+  assert_equals "$status" 5   || { fail "$output"; return 1; }
   assert_contains .lemurs/plans/mort-failure/plan.md 'status: active' || return 1
   assert_file .lemurs/plans/mort-failure/history/activation.md || return 1
   [ ! -e .lemurs/.lock ] || return 1
@@ -6416,7 +6431,7 @@ $summary" || return 1
       output=$(send_interactive_confirmations "$confirmations" 0 |
         env HOME="$TEST_HOME" "${flow_args[@]}" "$LEMURS" mort "file-$flow" --interactive --max-retries 3 2>&1) || flow_status=$?
       if [ "$flow" = stale ]; then
-        assert_equals "$flow_status" 1 || return 1
+        assert_equals "$flow_status" 5 || return 1
         assert_contains ".lemurs/plans/file-$flow/plan.md" '### T001 [pending]' || return 1
       else
         assert_equals "$flow_status" 0 || { fail "$output"; return 1; }
@@ -6457,7 +6472,7 @@ test_interactive_result_failures() {
       : >"$MOCK_LOG"
       before_head=$(git rev-parse HEAD)
       args=("MOCK_RESULT_DEFECT=$failure")
-      expected_status=1
+      expected_status=5
       provider_status=0
       case "$failure" in
         invalid) args=(MOCK_OUTCOME=invalid); reason='Invalid LEMURS_OUTCOME' ;;
@@ -6470,7 +6485,7 @@ test_interactive_result_failures() {
         trailing) reason='Unexpected text outside LEMURS_SUMMARY' ;;
         symlink) args+=("MOCK_LINK_TARGET=$TEST_HOME/secret"); reason='Result file is a symlink' ;;
         fifo|directory|unreadable) reason='not a readable regular file' ;;
-        provider) args=(MOCK_EXIT=7 MOCK_OUTCOME=blocked); provider_status=7; reason='exited with status 7' ;;
+        provider) args=(MOCK_EXIT=7 MOCK_OUTCOME=blocked); expected_status=4; provider_status=7; reason='exited with status 7' ;;
         cancel) args=(MOCK_EXIT=130); expected_status=130; provider_status=130; reason='exited with status 130' ;;
         signal) args=(MOCK_CANCEL_PARENT=1); expected_status=130; provider_status=130; reason='was cancelled' ;;
         eof) args=(); reason='Confirmation ended without an answer' ;;
@@ -6627,6 +6642,94 @@ PYCRASH
   assert_output_contains "$output" '--since requires a value' || return 1
   if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --verbose 2>&1); then fail 'json with verbose'; return 1; fi
 }
+
+# Pins the exit-code contract (docs/execution.md#exit-codes) and run_ended.
+test_exit_codes() (
+  local output status sleeper
+  exit_code_repo() { new_repo "exit-codes-$1" && cd "$TEST_REPO" && init_repo; }
+  expect_code() {
+    local code=$1; shift
+    status=0
+    output=$(env HOME="$TEST_HOME" "$@" 2>&1) || status=$?
+    assert_equals "$status" "$code" || { fail "$*: $output"; return 1; }
+  }
+
+  # 0: a --one-task step stops cleanly, then the rest finishes.
+  exit_code_repo finished || return 1
+  write_active_plan steps 2026-07-17T09:00:00Z 2 || return 1
+  expect_code 0 MOCK_OUTCOME=done "$LEMURS" mort steps --one-task || return 1
+  assert_run_ended steps 0 stopped || return 1
+  expect_code 0 MOCK_OUTCOME=done "$LEMURS" mort steps || return 1
+  assert_run_ended steps 0 completed || return 1
+
+  # 3: a reviewer escalation, and a rerun on the already blocked task.
+  exit_code_repo escalated || return 1
+  write_active_plan esc || return 1
+  expect_code 3 MOCK_REVIEW=escalate MOCK_USER_DECISION='choose the API shape' "$LEMURS" mort esc || return 1
+  assert_run_ended esc 3 escalated || return 1
+  assert_output_contains "$output" 'Run summary: escalated' || return 1
+  assert_status_json esc 'choose the API shape' || return 1
+  expect_code 3 "$LEMURS" mort esc || return 1
+  assert_run_ended esc 3 escalated || return 1
+
+  # 4: another live Lemurs process holds the lock; 5: the lock owner is unreadable.
+  sleep 60 &
+  sleeper=$!
+  mkdir .lemurs/.lock && printf '%s\n' "$sleeper" >.lemurs/.lock/pid || return 1
+  expect_code 4 "$LEMURS" mort esc || { kill "$sleeper"; return 1; }
+  assert_output_contains "$output" 'locked by another Lemurs process' || { kill "$sleeper"; return 1; }
+  kill "$sleeper"; wait "$sleeper" 2>/dev/null
+  printf 'not-a-pid\n' >.lemurs/.lock/pid
+  expect_code 5 "$LEMURS" mort esc || return 1
+  rm -r .lemurs/.lock || return 1
+
+  # 5: malformed provider results exhaust the retry budget; unknown plans fail before a run.
+  exit_code_repo permanent || return 1
+  write_active_plan malformed || return 1
+  expect_code 5 MOCK_OUTCOME=invalid "$LEMURS" mort malformed --max-retries 0 || return 1
+  assert_run_ended malformed 5 failed-permanent || return 1
+  expect_code 5 "$LEMURS" mort missing || return 1
+  expect_code 5 "$LEMURS" pr missing --fix || return 1
+
+  # maurice --message passes the code of the Mort run it starts.
+  exit_code_repo message || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new answer >/dev/null || return 1
+  expect_code 3 MOCK_ACTION=activate MOCK_REVIEW=escalate "$LEMURS" maurice answer --message 'Approve the plan' || return 1
+  assert_output_contains "$output" 'Mort session started' || return 1
+  assert_run_ended answer 3 escalated || return 1
+
+  # 64: invalid usage for every command, before any state changes.
+  local before args
+  before=$(find .lemurs -type f -exec cksum {} + | sort)
+  while IFS= read -r args; do
+    eval "set -- $args"
+    expect_code 64 "$LEMURS" "$@" || return 1
+  done <<'USAGE'
+mort --bogus
+mort one two
+mort --max-retries x
+mort answer --latest
+pr
+pr answer --fix --review
+pr answer --json --fix
+pr answer --fast
+maurice --message
+maurice answer --message x --retro
+list-plans --connected peer --json
+list-plans extra
+follow answer --json --since 01
+--version extra
+bogus-command
+stop
+config get
+config connect /tmp
+messages bogus
+messages show
+delete-plan --bogus
+validate-plan --bogus
+USAGE
+  assert_equals "$(find .lemurs -type f -exec cksum {} + | sort)" "$before" || return 1
+)
 
 test_structured_status() {
   new_repo structured-status
@@ -9789,12 +9892,12 @@ PYCI
     expected=0; elapsed=0; logs=0
     case "$scenario" in
       transition) elapsed=30; logs=2 ;;
-      absent) expected=1; elapsed=120; logs=2 ;;
+      absent) expected=4; elapsed=120; logs=2 ;;
       deadline) elapsed=120; logs=2 ;;
       pending) elapsed=150; logs=3 ;;
       final-pending|final-absent) elapsed=15; logs=1 ;;
-      failure-*|final-failure|head|state|author-state) expected=1 ;;
-      reset) expected=1; elapsed=255; logs=5 ;;
+      failure-*|final-failure|head|state|author-state) expected=5 ;;
+      reset) expected=4; elapsed=255; logs=5 ;;
       interrupt) expected=130; logs=1 ;;
     esac
     assert_equals "$status" "$expected" || { fail "$output"; return 1; }
@@ -9825,7 +9928,7 @@ PYASSERT
       # A retry starts a fresh absence window, then recovers without duplicate PRs.
       status=0
       HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/retry.out" 2>&1 || status=$?
-      assert_equals "$status" 1 && assert_equals "$(cat "$QUOTA_CLOCK")" 1800000240 || return 1
+      assert_equals "$status" 4 && assert_equals "$(cat "$QUOTA_CLOCK")" 1800000240 || return 1
       python3 - "$TEST_HOME/mock-github.json" <<'PYRETRY' || return 1
 import json, pathlib, sys
 p=pathlib.Path(sys.argv[1]); s=json.loads(p.read_text())
@@ -10390,7 +10493,10 @@ test_guidance_decision() (
   init_repo && activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   printf '\nNew naming rules\n' >>.lemurs/instructions.md
-  if output=$(HOME="$TEST_HOME" MOCK_FINAL_REVIEW=escalate "$LEMURS" pr feature --fix 2>&1); then fail 'escalation accepted'; return 1; fi
+  local status=0
+  output=$(HOME="$TEST_HOME" MOCK_FINAL_REVIEW=escalate "$LEMURS" pr feature --fix 2>&1) || status=$?
+  assert_equals "$status" 3 || { fail "$output"; return 1; }
+  assert_run_ended feature 3 escalated || return 1
   assert_output_contains "$output" '--review' || { fail "$output"; return 1; }
   # Reproduce deliveries left by older controllers, without requiring user repair.
   python3 - <<'PYOLD' || return 1
@@ -10933,7 +11039,9 @@ test_base_planning_result() (
     cancelled) export MOCK_BASE_STATUS=130 ;;
   esac
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
-  [ "$status" -ne 0 ] || { fail 'planning failure published'; return 1; }
+  local expected=5
+  case "$scenario" in escalate) expected=3 ;; failed) expected=4 ;; cancelled) expected=130 ;; esac
+  assert_equals "$status" "$expected" || { fail "$output"; return 1; }
   case "$scenario" in
     escalate)
       assert_output_contains "$output" "$MOCK_BASE_DETAILS" || return 1
@@ -11386,6 +11494,7 @@ run_test "plan event log records a reviewed retry run and polls with follow --js
 run_test "plan event log skips torn lines and validates follow --json arguments" test_plan_event_log_crash_safety
 run_test "plan event log is append-only across audited sessions" test_plan_event_log_integrity
 run_test "structured status: pr --json and list-plans --json agree with prose and the schema" test_structured_status
+run_test "exit codes: finished, stopped, escalated, transient, permanent and usage" test_exit_codes
 run_test "Follow recovers from a dead owner" test_follow_dead_owner
 run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup

@@ -180,6 +180,38 @@ lemurs mort email-registration
 
 If the runner exits while its lock remains, an attached follower prints any remaining events, reports the inactive PID once, and waits for the next run. A follower started after the runner exits skips the abandoned stream. Followers leave the lock and event file in place.
 
+## Exit codes
+
+`lemurs mort`, `lemurs pr PLAN --fix` and `lemurs pr PLAN --handoff` exit with one
+of these codes, so a caller can decide what to do from the code alone. `lemurs
+maurice PLAN --message` passes through the code of the Mort run it starts.
+`lemurs --version --json` lists `exit-codes` in `capabilities`.
+
+| Code | Outcome | Caller action |
+|---|---|---|
+| 0 | Finished, or a clean stop (`--one-task` step done, `lemurs stop` checkpoint) | continue or done; the caller knows which it asked for |
+| 2 | Coordination or prerequisite contract failure | fix the connected plans, then retry |
+| 3 | Escalated: the next step needs a human decision | notify; see `lemurs pr PLAN --json` `blocker` |
+| 4 | Failed, transient: the same command may succeed later | retry later |
+| 5 | Failed, permanent: needs a fix before retrying | notify |
+| 64 | Invalid usage (every `lemurs` command) | fix the invocation |
+| 130 | Cancelled | none |
+
+Waiting for a prerequisite or a provider usage limit is not an exit; Mort waits
+in-process. Escalations include a reviewer `escalate` verdict, an interactive Mort `blocked` result, an exhausted
+review or blocker-recovery budget that blocks a task, a first unfinished task
+that is already blocked, and feedback, guidance, history or base-compatibility
+decisions. A failure is transient only when Lemurs stops on something outside the
+repository that clears by itself: an interactive Mort or base-compatibility
+planning provider that exited nonzero, a guidance-compatibility review whose
+provider failed, another live Lemurs process holding the lock, or colleague PR
+checks that never reported during handoff. A provider error that mentions
+authentication, credentials or permissions, or a prompt-size rejection, is
+permanent. Everything else is permanent, including a dirty checkout, an invalid or
+malformed provider result, protected-state violations, an unsupported plan
+contract, setup or verification failures, and an exhausted Mort retry budget
+(rerunning needs a larger `--max-retries`). Other commands keep exit 1 for errors.
+
 ## Plan event log
 
 Every Mort run (including `pr --fix` and `--handoff`) appends JSON lines to
@@ -194,7 +226,7 @@ never pruned and is removed only with the plan.
 | Type | Data |
 |---|---|
 | `run_started` | `pid`, `command`, `args`, `mode` |
-| `run_ended` | `status` (exit status), `outcome` |
+| `run_ended` | `status` (exit code), `outcome`: `completed`, `stopped`, `escalated`, `failed-transient`, `failed-permanent`, `cancelled`, `coordination-failed`, or `usage` (see [Exit codes](#exit-codes)) |
 | `attempt_started` | `task`, `attempt`, `max_attempts` |
 | `session_started` | `role`, `agent`, `model`, `effort`, `task`, `kind` (reviews and Maurice only) |
 | `session_finished` | `role`, `status`, `elapsed_seconds`, `input_tokens`, `cached_input_tokens`, `output_tokens` |

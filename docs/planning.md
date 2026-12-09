@@ -2,6 +2,8 @@
 
 Start with `lemurs maurice --new my-change --base main` if your target branch is `main`. Describe the outcome you want and how you’ll know it works.
 
+`lemurs maurice PLAN --message TEXT` answers one meeting without an interactive turn. When it starts Mort, it exits with Mort's [exit code](execution.md#exit-codes); otherwise it exits 0 or 1 as before, and 64 for invalid usage.
+
 ## Reviewed tests-first development
 
 New feature and bug-fix plans use **tests → Julien and Clover → implementation → Julien and Clover**, with a fresh Mort session for each task. Schema 5 requires one `TDD` field per task:

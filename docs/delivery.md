@@ -13,6 +13,8 @@ lemurs maurice --new feature --base develop
 lemurs pr feature
 ```
 
+`pr PLAN --fix` and `pr PLAN --handoff` exit with the [Mort exit codes](execution.md#exit-codes): 0 done, 3 escalated, 4 transient failure, 5 permanent failure.
+
 Use `--latest` instead of a plan name for the most recently updated supported plan, including drafts, active plans, and completed plans with or without a PR. Timestamp ties use descending plan-name order. A linked correction selects its owning delivery; action prerequisites still apply to that delivery.
 
 ```bash
@@ -31,7 +33,7 @@ Base precedence is explicit `--base`, project `default-base`, global `default-ba
 `lemurs pr PLAN --json` (or `--latest --json`) prints the same status as one JSON object on stdout, validated by [`schemas/status.schema.json`](schemas/status.schema.json). Prose status renders the same record, so `stage`, `task`, and the `Next:` text (`next_action.text`, with a stable `next_action.token`) always agree. It is read-only and takes no locks; it cannot be combined with `--review`, `--fix`, `--handoff`, or `--repair-verify`. A plan without a delivery record reports `stage: "planning"` instead of failing.
 
 - `task` adds the task's position and the latest attempt from the [plan event log](execution.md#plan-event-log).
-- `blocker.kind` is `escalation` when the event log records the decision Lemurs printed after `User action required:` (for the blocked task, or a goal-level escalation in the latest run that did not complete). It is `blocked`, `environment`, `delivery`, or `pending-operation` when only the delivery record explains the stop.
+- `blocker.kind` is `escalation` when the event log records the decision Lemurs printed after `User action required:` (for the blocked task, or a goal-level escalation in the latest run when that run is still going or ended `escalated`). It is `blocked`, `environment`, `delivery`, or `pending-operation` when only the delivery record explains the stop.
 - `pr.checks` is `pending`, `passing`, `failing`, or `unknown`; a `gh` failure reports `unknown` and never fails the command.
 - `run` reports the plan lock's PID and whether it is alive, the latest `run_started` time, and the last event. `locks.holder` is derived, because locks record only a PID: a live lock that holds a planning session is `maurice-meeting`; otherwise the `run_started` command with the same PID gives `mort`, `pr-fix`, or `pr-handoff`; anything else is `other`.
 - `tdd` is the complete retained reviewed-TDD state; prose shows a one-line summary.
