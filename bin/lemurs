@@ -5,6 +5,9 @@
 set -u
 
 LEMURS_VERSION="3.2.1"
+# Increase only on a breaking change to a JSON shape, an event type or an exit code.
+LEMURS_INTERFACE=1
+LEMURS_CAPABILITIES=()
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -219,7 +222,7 @@ Commands:
 
 Global options:
   -h, --help     Show this command catalog.
-  -V, --version  Show the Lemurs version.
+  -V, --version  Show the Lemurs version; add --json for interface and capabilities.
 
 Run 'lemurs COMMAND --help' for detailed command help.
 EOF
@@ -10160,6 +10163,15 @@ write_followup_origin_candidate() {
     "$origin_parent" "$origin_generation" none "$origin_created" candidate
 }
 
+print_version_json() {
+  # Capability names are plain identifiers, so quoting needs no escaping.
+  version_capabilities=""
+  for version_capability in ${LEMURS_CAPABILITIES[@]+"${LEMURS_CAPABILITIES[@]}"}; do
+    version_capabilities="$version_capabilities${version_capabilities:+,}\"$version_capability\""
+  done
+  printf '{"version":"%s","interface":%s,"capabilities":[%s]}\n' \
+    "$LEMURS_VERSION" "$LEMURS_INTERFACE" "$version_capabilities"
+}
 
 main() {
   command_name=${1:-}
@@ -10179,7 +10191,12 @@ main() {
       ;;
   esac
   case "$command_name" in
-    --version|-V) say "lemurs $LEMURS_VERSION" ;;
+    --version|-V)
+      case "$#:${2:-}" in
+        1:) say "lemurs $LEMURS_VERSION" ;;
+        2:--json) print_version_json ;;
+        *) die "unknown --version option: $2" ;;
+      esac ;;
     --help|-h|help|"") usage ;;
     cleanup-worktrees) shift; cmd_cleanup_worktrees "$@" ;;
     validate-plan) shift; cmd_validate_plan "$@" ;;

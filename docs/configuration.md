@@ -20,6 +20,8 @@ git pull --ff-only
 lemurs --version
 ```
 
+Tools that drive Lemurs can run `lemurs --version --json` to get the version, the `interface` number and a list of `capabilities`. The interface number increases only on a breaking change to a JSON shape, an event type or an exit code.
+
 ## Set defaults once for new projects
 
 The installer copies the CLI and its resources. It leaves your global configuration alone. A simple starting setup uses whichever provider you already use for all four roles and leaves model selection to that provider. To save that choice for future projects, run this once:
