@@ -2650,6 +2650,7 @@ PYCOMMENT
   assert_delivery_completion "$output" 'Colleague PR ready:' || return 1
   assert_launch_speed fast || return 1
   assert_contains "$MOCK_LOG" '--- Clover compact history review ---' || return 1
+  assert_contains "$MOCK_LOG" 'Regrouping can only combine or reorder whole source groups' || return 1
   cmp .lemurs/config "$TEST_HOME/config-before" || return 1
   python3 - "$TEST_HOME/mock-github.json" <<'PYDONE' || return 1
 import json, pathlib, sys
