@@ -7,7 +7,7 @@ set -u
 LEMURS_VERSION="3.2.1"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
-LEMURS_CAPABILITIES=(events)
+LEMURS_CAPABILITIES=(events status-json)
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -604,7 +604,7 @@ help_list_plans() {
 List plans and optionally filter them by status.
 
 Usage:
-  lemurs list-plans [--all] [--status STATUS]...
+  lemurs list-plans [--all] [--status STATUS]... [--json]
   lemurs list-plans --connected PEER [--all]
 
 Arguments:
@@ -614,6 +614,8 @@ Options:
   --all           Show all supported plans and append unsupported plans.
   --status STATUS Repeat to include one or more plan statuses.
   --connected PEER List plans in an explicitly connected local checkout.
+  --json          Print {interface, plans: [{plan, status, updated_at, stage}]}
+                  for the same plans (docs/schemas/status.schema.json).
   -h, --help      Show this help page.
 
 Accepted values and defaults:
@@ -5517,9 +5519,11 @@ cmd_list_plans() {
   list_peer=""
   list_statuses=""
   list_filtering=0
+  list_json=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --all) list_all=1; shift ;;
+      --json) list_json=1; shift ;;
       --connected)
         [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$list_peer" ] || die "--connected requires one peer"
         list_peer=$2; shift 2 ;;
@@ -5539,6 +5543,7 @@ cmd_list_plans() {
   done
 
   if [ -n "$list_peer" ]; then
+    [ "$list_json" -eq 0 ] || die "connected listings do not support --json"
     [ "$list_filtering" -eq 0 ] || die "connected listings do not support status filters"
     if [ "$list_all" -eq 1 ]; then
       coordination plans "$list_peer" --all
@@ -5596,6 +5601,17 @@ cmd_list_plans() {
   done
   cleanup_plan_validation_markers
 
+  if [ "$list_json" -eq 1 ]; then
+    # Same plans and order as the prose listing; the library adds stage and update time.
+    {
+      [ -z "$list_supported_rows" ] || printf '%s' "$list_supported_rows" |
+        LC_ALL=C sort -t "$list_separator" -k1,1n -k2,2r -k3,3 |
+        awk -F "$list_separator" -v all="$list_all" 'all || NR <= 10 { printf "%s\t%s\n", $3, $4 }'
+      [ -z "$list_unsupported_rows" ] || printf '%s' "$list_unsupported_rows" | sed '/^$/d' | LC_ALL=C sort |
+        awk '{ printf "%s\tunsupported\n", $0 }'
+    } | delivery plans-json "$LEMURS_INTERFACE"
+    return
+  fi
   if [ "$list_count" -eq 0 ]; then
     say "No plans found."
     return
@@ -7894,10 +7910,13 @@ prepare_and_review_delivery() {
 
 help_pr() {
   cat <<'EOF'
-Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast]
+Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]
 
 Read-only delivery status: stage, active task, pinned target, PR, checks,
 blocker, and next action. Plain status does not acquire locks or launch agents.
+--json prints the same status as one JSON object (docs/schemas/status.schema.json),
+including the run, lock holder, and retained TDD state. Plans without a delivery
+record report stage planning. It cannot be combined with a PR action.
 --latest selects the most recently updated supported v3 plan (any status).
 Linked corrections use their owning delivery's PR.
 --fix and --handoff automatically select the recorded delivery branch and leave
@@ -8044,11 +8063,12 @@ cmd_pr_repair_verify() {
 cmd_pr() {
   printf 'Preparing PR…\n' >&2
   require_initialized
-  local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_REVIEW=0 pr_repair=""
+  local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_REVIEW=0 pr_repair="" pr_json=0
   local -a pr_speed_args=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --fast) pr_speed_args=(--fast) ;;
+      --json) pr_json=1 ;;
       --latest)
         [ "$pr_latest" -eq 0 ] || die "duplicate --latest"
         pr_latest=1 ;;
@@ -8068,20 +8088,26 @@ cmd_pr() {
   if [ "${#pr_speed_args[@]}" -gt 0 ] && [ "$DELIVERY_ACTION" != fix ] && [ "$DELIVERY_ACTION" != handoff ]; then
     die "--fast requires --fix or --handoff"
   fi
+  [ "$pr_json" -eq 0 ] || [ -z "$DELIVERY_ACTION" ] || die "--json reports status only; it cannot be combined with --$DELIVERY_ACTION"
   if [ "$pr_latest" -eq 1 ]; then
     [ -z "$pr_plan" ] || die "choose a plan or --latest, not both"
   else
-    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast]"
+    [ -n "$pr_plan" ] || die "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]"
   fi
   if [ "$DELIVERY_ACTION" = review ] || [ "$DELIVERY_ACTION" = repair-verify ]; then
     [ -t 0 ] && [ -t 1 ] || die "--$DELIVERY_ACTION requires a terminal"
   fi
   if [ "$pr_latest" -eq 1 ]; then
     pr_plan=$(latest_plan pr) || return 1
-    pr_plan=$(delivery parent "$pr_plan") || return 1
+    [ "$pr_json" -eq 1 ] || pr_plan=$(delivery parent "$pr_plan") || return 1
   fi
   validate_plan_name "$pr_plan"
   require_current_plan_contract "$pr_plan"
+  if [ "$pr_json" -eq 1 ]; then
+    # Plans without a delivery record report the planning stage instead of failing.
+    delivery status-json "$pr_plan" "$LEMURS_INTERFACE"
+    return
+  fi
   pr_plan=$(delivery parent "$pr_plan") || return 1
   case "$DELIVERY_ACTION" in
     "") delivery status "$pr_plan" ;;

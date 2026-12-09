@@ -16,7 +16,8 @@ import time
 import uuid
 from urllib.parse import quote
 
-from coordination import local_guidance, mailbox, LIMIT, Invalid, atomic, canonical, read, require, safe
+from coordination import local_guidance, mailbox, requests, LIMIT, Invalid, atomic, canonical, read, require, safe
+import events as plan_events
 
 FORMAT = 1
 REVIEWERS = ["julien", "clover"]
@@ -2355,37 +2356,172 @@ def mort_recovery(root, plan):
                 state['stage'] in ('draft-preparation', 'colleague-preparation', 'corrections'))
 
 
-def delivery_status(root, plan):
+STATUS_ACTIONS = {'planning': 'approve the plan with Maurice', 'implementation': 'run mort', 'draft-preparation': 'rerun mort',
+                  'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
+                  'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge',
+                  'no-changes': 'No changes to publish.'}
+ALREADY_BLOCKED = 'The first unfinished task is already blocked.'
+LOCK_HOLDERS = {'mort': 'mort', 'pr --fix': 'pr-fix', 'pr --handoff': 'pr-handoff'}
+
+
+def tdd_summary(retained):
+    tasks, budgets = retained.get('tasks', {}), retained.get('budgets', {})
+    if not tasks and not budgets:
+        return 'none'
+    kinds = [record.get('kind') for record in tasks.values()]
+    counts = ', '.join(f'{kinds.count(kind)} {label}' for kind, label in
+                       (('tests', 'test'), ('implementation', 'implementation'), ('correction', 'correction'), ('exception', 'exception'))
+                       if kind in kinds)
+    text = f"{len(tasks)} task{'' if len(tasks) == 1 else 's'}" + (f' ({counts})' if counts else '')
+    limits = retained.get('limits', {})
+    used = [f"{owner} {count}" + (f"/{limits[owner]}" if owner in limits else '')
+            for owner, count in sorted(budgets.items()) if count]
+    if used:
+        text += '; retries used ' + ', '.join(used)
+    if retained.get('inflight'):
+        text += f"; in flight: {retained['inflight'].get('owner')} {retained['inflight'].get('role')}"
+    return text
+
+
+def status_events(root, name):
+    path = plan_events.log_path(root, name)
+    return [value for _, value in plan_events.events(path.read_bytes())] if path.exists() else []
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        pass  # Alive, owned by another user.
+    return True
+
+
+def status_lock(root, names):
+    """The first existing plan lock among names: (directory, pid)."""
+    for name in dict.fromkeys(names):
+        directory = safe(root, f'.lemurs/.locks/plans/{name}')
+        pid_file = directory / 'pid'
+        if pid_file.is_file() and not pid_file.is_symlink():
+            text = pid_file.read_text(errors='replace').strip()
+            if text.isdigit() and int(text) > 0:
+                return directory, int(text)
+    return None, None
+
+
+def status_run_and_locks(root, names, log):
+    directory, pid = status_lock(root, names)
+    alive = bool(pid) and pid_alive(pid)
+    started = next((e for e in reversed(log) if e.get('type') == 'run_started'), None)
+    run = None
+    if log or pid:
+        run = {'pid': pid, 'alive': alive, 'started_at': started.get('at') if started else None,
+               'last_event_at': log[-1].get('at') if log else None, 'last_event_seq': log[-1]['seq'] if log else None}
+    holder = 'none'
+    if alive:
+        session = directory / 'planning-session.json'
+        owned = next((e for e in reversed(log) if e.get('type') == 'run_started' and
+                      (e.get('data') or {}).get('pid') == pid), None)
+        try:
+            planning = session.is_file() and json.loads(session.read_text()).get('pid') == pid
+        except (OSError, ValueError, AttributeError):
+            planning = False
+        if planning:
+            holder = 'maurice-meeting'
+        elif owned:
+            holder = LOCK_HOLDERS.get(owned['data'].get('command'), 'other')
+        else:
+            holder = 'other'
+    return run, {'holder': holder, 'pid': pid if alive else None}
+
+
+def status_blocker(state, plan, task, tasks, log):
+    escalations = [e for e in log if e.get('type') == 'escalation' and isinstance(e.get('data'), dict)]
+    if task and task['state'] == 'blocked':
+        owned = [e for e in escalations if e.get('plan') == plan.name and e['data'].get('task') == task['id']]
+        preferred = [e for e in owned if not str(e['data'].get('decision', '')).startswith(ALREADY_BLOCKED)] or owned
+        if preferred:
+            return {'kind': 'escalation', 'task': task['id'], 'decision': preferred[-1]['data'].get('decision')}
+        return {'kind': 'blocked', 'task': task['id'], 'decision': state.get('blocker') or 'task blocked'}
+    # A goal-level escalation stays current until the next run starts or the run completes.
+    latest = max((e['seq'] for e in log if e.get('type') == 'run_started'), default=0)
+    current = [e for e in log if e['seq'] > latest]
+    unfinished = {task_id for task_id, task_state, _ in tasks if task_state != 'blocked'}
+    if not any(e.get('type') == 'completed' for e in current):
+        found = [e for e in current if e.get('type') == 'escalation' and isinstance(e.get('data'), dict) and
+                 e['data'].get('task') not in unfinished]
+        if found:
+            return {'kind': 'escalation', 'task': found[-1]['data'].get('task'), 'decision': found[-1]['data'].get('decision')}
+    if state.get('blocker'):
+        return {'kind': 'environment' if state.get('blocker_phase') == 'environment' else 'delivery',
+                'task': None, 'decision': state['blocker']}
+    if state.get('pending'):
+        return {'kind': 'pending-operation', 'task': None, 'decision': f"interrupted {state['pending'].get('operation')} operation"}
+    return None
+
+
+def checks_class(detail, failed):
+    if failed:
+        return 'failing' if detail.startswith('CI failed:') else 'unknown'
+    return {'pending': 'pending', 'passed': 'passing'}.get(detail, 'unknown')
+
+
+def frontmatter_field(text, key):
+    found = re.search(r'\A---\n(?:(?!---\n).*\n)*?' + key + r':[ \t]*(\S+)[ \t]*\n', text)
+    return found[1] if found else None
+
+
+def status_record(root, plan, interface=None):
+    """One read-only status record; prose status and pr --json both render it."""
+    require((plan / 'plan.md').is_file(), f'plan not found: {plan.name}')
+    record = {'interface': int(interface) if interface else None, 'plan': plan.name, 'active_plan': plan.name}
+    if not safe(root, plan / 'delivery-link.json').exists() and not safe(root, plan / 'delivery.json').exists():
+        text = read(root, plan / 'plan.md').decode()
+        tasks = re.findall(r'^### (T\d{3}) \[(pending|review|done|blocked)\] (.+)$', text, re.M)
+        log = status_events(root, plan.name)
+        run, locks = status_run_and_locks(root, [plan.name], log)
+        record.update(status=frontmatter_field(text, 'status'), stage='planning', task=None, target=None, pr=None,
+                      compatibility=None, guidance={'instructions_changed': False, 'revalidation': None},
+                      tdd=tdd_state(root, plan), recorded_blocker=None, pending=None, blocker=None, failure=None,
+                      pr_review=None, preparation_only=False,
+                      next_action={'token': 'planning', 'text': STATUS_ACTIONS['planning']}, run=run, locks=locks)
+        return status_fields(root, record)
     parent, state = delivery_state(root, plan)
+    plan = parent
     if state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
         child = safe(root, f".lemurs/plans/{state['rounds'][-1]['plan']}")
         if (child / 'plan.md').exists():
             plan = child
     text = read(root, plan / 'plan.md').decode()
-    active = re.search(r'^### (T\d{3}) \[(pending|review|blocked)\] (.+)$', text, re.M)
-    if state['rounds'] and state['rounds'][-1].get('preparation_only'):
-        active = None
-        print('Correction: preparation only; unused draft tasks retained')
+    tasks = re.findall(r'^### (T\d{3}) \[(pending|review|done|blocked)\] (.+)$', text, re.M)
+    preparation_only = bool(state['rounds'] and state['rounds'][-1].get('preparation_only'))
+    active = None if preparation_only else next((i for i, t in enumerate(tasks) if t[1] in ('pending', 'review', 'blocked')), None)
+    log = status_events(root, parent.name)
+    task = None
+    if active is not None:
+        task_id, task_state, title = tasks[active]
+        attempt = next((e['data'] for e in reversed(log) if e.get('type') == 'attempt_started' and e.get('plan') == plan.name and
+                        isinstance(e.get('data'), dict) and e['data'].get('task') == task_id), {})
+        task = {'id': task_id, 'title': title, 'state': task_state, 'index': active + 1, 'total': len(tasks),
+                'attempt': attempt.get('attempt'), 'max_attempts': attempt.get('max_attempts')}
     role = 'colleague' if 'colleague' in state['prs'] else 'draft'
-    print(f"Stage: {state['stage']}\nTask: {active[1] + ' ' + active[3] if active else 'none'}")
-    print(f"Target: {state['repository']} {state['base']} at {state['start']}")
-    print(f"PR: {state['prs'].get(role, {}).get('url', 'not created')}")
-    checks = 'not verified'
+    pr = None
     if role in state['prs']:
+        failed = False
         try:
-            checks = check_ci(root, state, role)
-        except (Invalid, OSError, ValueError, KeyError) as error:
-            checks = str(error)
-    print(f'Checks: {checks}')
+            detail = check_ci(root, state, role)
+        except (Invalid, OSError, ValueError, KeyError, TypeError) as error:
+            detail, failed = str(error), True
+        value = state['prs'][role]
+        pr = {'role': role, 'url': value.get('url'), 'number': value.get('number'), 'draft': role == 'draft',
+              'checks': checks_class(detail, failed), 'checks_detail': detail}
+    compatibility = None
     if state.get('compatibility'):
-        record = state['compatibility']
-        print(f"Base compatibility: {record['status']} at {record['inputs']['base']}")
-        print(compatibility_escalation_context(root, parent, state), end='')
-    if state.get('accepted') and digest(read(root, '.lemurs/instructions.md')) != state['accepted']['guidance']['instructions.md']:
-        print('Guidance: .lemurs/instructions.md changed; revalidation required on the next delivery action')
-    retained = tdd_state(root, plan)
-    print('Reviewed TDD: ' + canonical(retained))
-    print(f"Blocker: {state.get('blocker') or state.get('pending') or ('task blocked' if active and active[2] == 'blocked' else 'none recorded')}")
+        value = state['compatibility']
+        result = value.get('planning_result') or {}
+        compatibility = {'status': value['status'], 'base': value['inputs']['base'],
+                         'escalation': result.get('details') if result.get('outcome') == 'escalate' and value['status'] == 'selection' else None}
     failure = (state.get('compatibility') or {}).get('failure') or (state.get('preparation') or {}).get('failure')
     setup_record = safe(root, plan / 'worktree-setup.json')
     if not failure and setup_record.exists():
@@ -2393,38 +2529,116 @@ def delivery_status(root, plan):
         if setup_result.get('error'):
             failure = setup_result
     if failure:
-        print(f"Failed phase: {failure.get('phase', 'verification')}\nCommand: {failure['command']}\nExit status: {failure['exit_status']}\nEvidence: {failure['evidence']}")
-        if failure.get('phase') == 'setup':
-            print('Repair worktree_setup for fresh worktrees; repairing only a retained directory does not fix retries.')
-        print(f'Recovery: lemurs mort {plan.name}')
-    actions = {'planning': 'approve the plan with Maurice', 'implementation': 'run mort', 'draft-preparation': 'rerun mort',
-               'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
-               'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge',
-               'no-changes': 'No changes to publish.'}
-    if (state.get('guidance_revalidation') or {}).get('status') == 'awaiting-decision':
-        print(f'Guidance: awaiting-decision; lemurs pr {parent.name} --review')
-    if state.get('pr_review'):
-        review = state['pr_review']
-        print(f"PR review: {review['status']}; evidence: {review['directory']}")
+        failure = {'phase': failure.get('phase', 'verification'), 'command': failure['command'],
+                   'exit_status': failure['exit_status'], 'evidence': failure['evidence'], 'recovery': f'lemurs mort {plan.name}'}
+    run, locks = status_run_and_locks(root, [parent.name, plan.name], log)
+    record.update(
+        active_plan=plan.name, status=frontmatter_field(read(root, parent / 'plan.md').decode(), 'status'), stage=state['stage'], task=task,
+        target={'repository': state['repository'], 'base': state['base'], 'start': state['start']}, pr=pr, compatibility=compatibility,
+        guidance={'instructions_changed': bool(state.get('accepted')) and
+                  digest(read(root, '.lemurs/instructions.md')) != state['accepted']['guidance']['instructions.md'],
+                  'revalidation': (state.get('guidance_revalidation') or {}).get('status')},
+        tdd=tdd_state(root, plan), recorded_blocker=state.get('blocker') or None, pending=state.get('pending') or None,
+        blocker=status_blocker(state, plan, task, tasks, log), failure=failure,
+        pr_review={'status': state['pr_review']['status'], 'directory': state['pr_review']['directory']} if state.get('pr_review') else None,
+        preparation_only=preparation_only, next_action=status_next(root, parent, state), run=run, locks=locks)
+    return status_fields(root, record)
+
+
+STATUS_FIELDS = ('interface', 'plan', 'active_plan', 'status', 'stage', 'task', 'blocker', 'next_action', 'pr', 'run', 'locks',
+                 'open_requests', 'target', 'compatibility', 'guidance', 'failure', 'pr_review', 'preparation_only',
+                 'recorded_blocker', 'pending', 'tdd')
+
+
+def status_fields(root, record):
+    try:
+        record['open_requests'] = len(requests(root))
+    except (Invalid, OSError, ValueError, KeyError):
+        record['open_requests'] = None
+    return {key: record[key] for key in STATUS_FIELDS}
+
+
+def status_next(root, parent, state):
     if safe(root, parent / 'revision-session.json').exists():
         if (state.get('pr_review') or {}).get('action') == 'history' and state['pr_review']['status'] == 'approved':
-            print(f'Next: approved history recovery; lemurs pr {parent.name} --fix')
-        else:
-            print(f'Next: revision paused; lemurs maurice {parent.name}')
-        return
+            return {'token': 'approved-history-recovery', 'text': f'approved history recovery; lemurs pr {parent.name} --fix'}
+        return {'token': 'revision-paused', 'text': f'revision paused; lemurs maurice {parent.name}'}
     if state['stage'] == 'corrections':
         round = state['rounds'][-1]
         if state.get('blocker_phase') == 'environment':
-            print('Next: repair the recorded integrity/environment blocker, then resume --fix')
-        elif round.get('base_integration') or (round.get('internal') and state.get('compatibility') and
+            return {'token': 'environment-blocker', 'text': 'repair the recorded integrity/environment blocker, then resume --fix'}
+        if round.get('base_integration') or (round.get('internal') and state.get('compatibility') and
                 any(e['body'].startswith('# Julien base-failure review\n') for e in round['feedback'])):
-            print(f'Next: resumable base integration; lemurs pr {parent.name} --fix')
-        elif round['status'] == 'planning' and state.get('blocker'):
-            print(f'Next: pending planning decision; lemurs pr {parent.name} --review')
-        else:
-            print(f'Next: lemurs pr {parent.name} --fix')
-        return
-    print(f"Next: {actions[state['stage']]}")
+            return {'token': 'base-integration', 'text': f'resumable base integration; lemurs pr {parent.name} --fix'}
+        if round['status'] == 'planning' and state.get('blocker'):
+            return {'token': 'pending-planning-decision', 'text': f'pending planning decision; lemurs pr {parent.name} --review'}
+        return {'token': 'corrections-fix', 'text': f'lemurs pr {parent.name} --fix'}
+    return {'token': state['stage'], 'text': STATUS_ACTIONS[state['stage']]}
+
+
+def delivery_status(root, plan):
+    record = status_record(root, plan)
+    task = record['task']
+    if record['preparation_only']:
+        print('Correction: preparation only; unused draft tasks retained')
+    print(f"Stage: {record['stage']}\nTask: {task['id'] + ' ' + task['title'] if task else 'none'}")
+    target = record['target']
+    print(f"Target: {target['repository']} {target['base']} at {target['start']}")
+    pr = record['pr']
+    print(f"PR: {pr['url'] if pr and pr['url'] is not None else 'not created'}")
+    print(f"Checks: {pr['checks_detail'] if pr else 'not verified'}")
+    if record['compatibility']:
+        print(f"Base compatibility: {record['compatibility']['status']} at {record['compatibility']['base']}")
+        # The retained escalation report needs a fresh base (a fetch), so only prose shows it.
+        parent, state = delivery_state(root, safe(root, f".lemurs/plans/{record['plan']}"))
+        print(compatibility_escalation_context(root, parent, state), end='')
+    if record['guidance']['instructions_changed']:
+        print('Guidance: .lemurs/instructions.md changed; revalidation required on the next delivery action')
+    print('Reviewed TDD: ' + tdd_summary(record['tdd']))
+    print(f"Blocker: {record['recorded_blocker'] or record['pending'] or ('task blocked' if task and task['state'] == 'blocked' else 'none recorded')}")
+    failure = record['failure']
+    if failure:
+        print(f"Failed phase: {failure['phase']}\nCommand: {failure['command']}\nExit status: {failure['exit_status']}\nEvidence: {failure['evidence']}")
+        if failure['phase'] == 'setup':
+            print('Repair worktree_setup for fresh worktrees; repairing only a retained directory does not fix retries.')
+        print(f"Recovery: {failure['recovery']}")
+    if record['guidance']['revalidation'] == 'awaiting-decision':
+        print(f"Guidance: awaiting-decision; lemurs pr {record['plan']} --review")
+    if record['pr_review']:
+        print(f"PR review: {record['pr_review']['status']}; evidence: {record['pr_review']['directory']}")
+    print(f"Next: {record['next_action']['text']}")
+
+
+def plans_json(root, interface, rows):
+    """list-plans --json: rows are NAME<TAB>STATUS lines in prose order."""
+    plans = []
+    for line in rows.splitlines():
+        name, _, status = line.partition('\t')
+        if not name:
+            continue
+        require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name), 'invalid plan name')
+        directory = safe(root, f'.lemurs/plans/{name}')
+        stage = None
+        try:
+            source = directory
+            link = safe(root, directory / 'delivery-link.json')
+            if link.exists():
+                source = safe(root, f".lemurs/plans/{json.loads(link.read_text())['parent']}")
+            path = safe(root, source / 'delivery.json')
+            stage = json.loads(path.read_text())['stage'] if path.exists() else ('planning' if status != 'unsupported' else None)
+        except (Invalid, OSError, ValueError, KeyError, TypeError):
+            stage = None
+        text = (directory / 'plan.md').read_text(errors='replace')
+        updated = frontmatter_field(text, 'updated')
+        if not updated:
+            try:
+                log = status_events(root, name)
+            except (Invalid, OSError, ValueError):
+                log = []
+            updated = log[-1].get('at') if log else datetime.fromtimestamp(
+                (directory / 'plan.md').stat().st_mtime, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        plans.append({'plan': name, 'status': status, 'updated_at': updated, 'stage': stage})
+    return {'interface': int(interface), 'plans': plans}
 
 
 def gh(root, state, *args):
@@ -5489,6 +5703,9 @@ def mort_stop(root, plan, action, *args):
 
 def main():
     root = Path(sys.argv[1]).resolve()
+    if sys.argv[2:3] == ['plans-json']:
+        print(json.dumps(plans_json(root, sys.argv[3], sys.stdin.read()), ensure_ascii=False))
+        return
     command, name, *args = sys.argv[2:]
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid plan name")
     plan = safe(root, f".lemurs/plans/{name}")
@@ -5734,6 +5951,8 @@ def main():
         activate_delivery(root, plan, *args)
     elif command == "status":
         delivery_status(root, plan)
+    elif command == "status-json":
+        print(json.dumps(status_record(root, plan, *args), ensure_ascii=False))
     elif command == "start":
         start_delivery(root, plan)
     elif command == "select-branch":

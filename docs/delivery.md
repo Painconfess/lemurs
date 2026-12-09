@@ -26,6 +26,20 @@ Use `--fast` with `--fix` or `--handoff` (for example, `lemurs pr PLAN --fix --f
 
 Base precedence is explicit `--base`, project `default-base`, global `default-base`, then `master`. Missing branches fail before planning. Status is read-only and works while execution is active.
 
+### Status as JSON
+
+`lemurs pr PLAN --json` (or `--latest --json`) prints the same status as one JSON object on stdout, validated by [`schemas/status.schema.json`](schemas/status.schema.json). Prose status renders the same record, so `stage`, `task`, and the `Next:` text (`next_action.text`, with a stable `next_action.token`) always agree. It is read-only and takes no locks; it cannot be combined with `--review`, `--fix`, `--handoff`, or `--repair-verify`. A plan without a delivery record reports `stage: "planning"` instead of failing.
+
+- `task` adds the task's position and the latest attempt from the [plan event log](execution.md#plan-event-log).
+- `blocker.kind` is `escalation` when the event log records the decision Lemurs printed after `User action required:` (for the blocked task, or a goal-level escalation in the latest run that did not complete). It is `blocked`, `environment`, `delivery`, or `pending-operation` when only the delivery record explains the stop.
+- `pr.checks` is `pending`, `passing`, `failing`, or `unknown`; a `gh` failure reports `unknown` and never fails the command.
+- `run` reports the plan lock's PID and whether it is alive, the latest `run_started` time, and the last event. `locks.holder` is derived, because locks record only a PID: a live lock that holds a planning session is `maurice-meeting`; otherwise the `run_started` command with the same PID gives `mort`, `pr-fix`, or `pr-handoff`; anything else is `other`.
+- `tdd` is the complete retained reviewed-TDD state; prose shows a one-line summary.
+
+New fields may be added without changing `interface`; ignore fields you do not know. Removing or changing a field increases `interface`.
+
+Prose status also prints the full retained base-compatibility escalation report after confirming the base is current, which fetches the target branch; JSON reports only `compatibility.escalation` and never fetches.
+
 ## Prepare a draft pull request
 
 `lemurs mort PLAN` creates a dedicated execution branch from the pinned start, requires both reviewers, and automatically prepares an author draft. Each nonempty logical group is committed before its planned focused checks run, so HEAD, index, and working tree describe the same snapshot. Commit hooks and checks may not change that snapshot; Clover reviews the history, and publication requires exact final-tree equality. Task history and failed preparations remain available locally. Published history is never amended or force-pushed. Correction drafts use the next unused group ID; deliberately reusing an ID folds corrections into that indivisible group. Distinct contributing titles and all verification commands are preserved. For history-only disagreements, `lemurs pr PLAN --review` can inspect approved unpublished corrections and a pending revision, record acceptance of combined history and accurate correction/handoff outlines, and resume preparation with `--fix`. Julien confirms that no implementation findings remain; Clover still verifies the history. Unexecuted draft tasks remain pending, and ordinary revision abandonment still restores its baseline. Rerunning Mort resumes preparation or reconciles an interrupted push/PR creation. Delivery requires a clean starting tree. Every logical group runs its checks, including groups with no changes or changes that cancel out. Empty groups retain verification evidence but create no commit and add no commit to the prepared history. If preparation creates no commits, delivery finishes with “No changes to publish.” and creates no branch push or PR; reruns retain that outcome. Empty feedback corrections complete and record processed feedback without changing the existing PR head.
