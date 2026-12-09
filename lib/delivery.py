@@ -986,6 +986,11 @@ def report_fields(root, report):
     return fields
 
 
+def guidance_disposed(identifier, feedback):
+    """Reviewers may abbreviate a guidance ID to a prefix of at least 8 hex digits."""
+    return any(identifier.startswith(token) for token in re.findall(r'[0-9a-f]{8,}', feedback))
+
+
 def approval_record(root, plan, reviewer, report, expected, evidence):
     value = load(root, plan / "approval.json")
     require(reviewer in value["required"] == REVIEWERS, "unexpected reviewer set")
@@ -1003,7 +1008,7 @@ def approval_record(root, plan, reviewer, report, expected, evidence):
                     fields[2].startswith('Reviewed red verification: '), 'meaningful red verification is required')
     if value["kind"] == "final" and fields[0] == "approve":
         for identifier in value.get("guidance", []):
-            require(identifier in fields[1], f"final review feedback needs a disposition for local guidance {identifier}")
+            require(guidance_disposed(identifier, fields[1]), f"final review feedback needs a disposition for local guidance {identifier}")
     value["reports"][reviewer] = {"path": str(report), "hash": digest(text.encode()), "outcome": fields[0]}
     save(root, plan / "approval.json", value)
 

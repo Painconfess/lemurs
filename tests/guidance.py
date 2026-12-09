@@ -25,6 +25,14 @@ def rejected(call, text):
     raise AssertionError('expected rejection: ' + text)
 
 
+# Final reviewers may abbreviate guidance IDs, but only to an 8+ digit prefix of the exact ID.
+guidance_id = '1dc0065cec2d299e6a62f61211e5519ddc840292690f6bf1e716ef87880462f7'
+assert d.guidance_disposed(guidance_id, f'{guidance_id} incorporated')
+assert d.guidance_disposed(guidance_id, 'local guidance 1dc0065c…, 9c30887b… incorporated')
+assert not d.guidance_disposed(guidance_id, 'local guidance 1dc0065… incorporated')
+assert not d.guidance_disposed(guidance_id, 'local guidance 9c30887b… incorporated')
+assert not d.guidance_disposed(guidance_id, 'local guidance 1dc0065d… incorporated')
+
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary).resolve()
     subprocess.run(['git', 'init', '-q', '-b', 'master', str(root)], check=True)
