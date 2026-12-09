@@ -2,7 +2,27 @@
 
 Start with `lemurs maurice --new my-change --base main` if your target branch is `main`. Describe the outcome you want and how you’ll know it works.
 
-`lemurs maurice PLAN --message TEXT` answers one meeting without an interactive turn. When it starts Mort, it exits with Mort's [exit code](execution.md#exit-codes); otherwise it exits 0 or 1 as before, and 64 for invalid usage.
+`lemurs maurice PLAN --message TEXT` answers one meeting without an interactive turn, including the decision behind an escalated task: when Maurice settles it and the revision is approved, the blocked task returns to pending and the next `lemurs mort PLAN` resumes it. It never waits on standard input that is not a terminal; prompts answer No. It follows the [exit-code contract](execution.md#exit-codes):
+
+| Result | Exit |
+| --- | --- |
+| Approved with `--no-start` (prints `Run: lemurs mort PLAN`) | 0 |
+| Approved, Mort started | Mort's exit code |
+| Approved, another execution is active (Mort not started) | 4 |
+| Questions remain (draft retained) | 3 |
+| Candidate refused (validation, unsafe revision, invalid status, deletion request) or revision abandoned | 5 |
+| Lock held by a live process / provider failure | 4 |
+| Invalid usage | 64 |
+
+`--no-start` never starts Mort after approval. `--json` (requires `--message` and `--no-start`) prints exactly one JSON line on stdout and sends progress to stderr; `--version --json` lists `message-json`:
+
+```json
+{"interface":1,"plan":"PLAN","outcome":"approved","questions":[],"reason":null,"next_command":"lemurs mort PLAN"}
+{"interface":1,"plan":"PLAN","outcome":"questions_remain","questions":["Which API shape?"],"reason":null,"next_command":null}
+{"interface":1,"plan":"PLAN","outcome":"rejected","questions":[],"reason":"unsafe revision","next_command":null}
+```
+
+`questions` lists the top-level items under the candidate's `## Open Questions`; when the draft is retained without that section, it is `[]` and `reason` is `Maurice needs more input`. Other failures (lock, provider, unexpected errors) print no JSON; use the exit code.
 
 ## Reviewed tests-first development
 

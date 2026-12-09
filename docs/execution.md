@@ -184,7 +184,11 @@ If the runner exits while its lock remains, an attached follower prints any rema
 
 `lemurs mort`, `lemurs pr PLAN --fix` and `lemurs pr PLAN --handoff` exit with one
 of these codes, so a caller can decide what to do from the code alone. `lemurs
-maurice PLAN --message` passes through the code of the Mort run it starts.
+maurice PLAN --message` follows it too: it passes through the code of the Mort run
+it starts, exits 0 for an approval with `--no-start`, 3 when questions remain, 4
+when another execution is active and Mort was not started, and 5 when Lemurs
+refuses the candidate (see [planning](planning.md)). Interactive `maurice` keeps
+exit 1 for errors.
 `lemurs --version --json` lists `exit-codes` in `capabilities`.
 
 | Code | Outcome | Caller action |
