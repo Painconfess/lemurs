@@ -1510,5 +1510,69 @@ def unplanned_requests():
     assert "modified or invalid" in run(root, "messages", "requests", status=1)
 
 
+def request_sources():
+    root = repo("request-sources")
+    folder = root / ".lemurs/messages/requests"
+
+    def json_line(*args):
+        result = subprocess.run([BINARY, *args], cwd=str(root), env=ENV, capture_output=True, text=True)
+        assert result.returncode == 0 and result.stdout.endswith("\n") and result.stdout.count("\n") == 1, result
+        return json.loads(result.stdout)
+
+    linear, slack = "https://linear.app/acme/issue/PRO-219", "http://acme.slack.com/archives/C1/p2"
+    created = json_line("messages", "request", "--source", linear, "--source", slack, "--source-label", "Linear PRO-219",
+                        "--json", "Login fails on Safari")
+    first = created["id"]
+    assert created == {"interface": 1, "id": first, "subject": "Login fails on Safari", "state": "open"}, created
+    stored = (folder / f"{first}.md").read_bytes()
+    assert stored.startswith(b"---\nlemurs_request: 2\nrecord: ") and hashlib.sha256(stored.split(b"\n")[2][8:]).hexdigest() == first
+    assert json.loads(stored.split(b"\n")[2][8:]) == {"subject": "Login fails on Safari", "body": "Login fails on Safari",
+                                                       "sent": created_at(stored), "sources": [linear, slack], "source_label": "Linear PRO-219"}
+    shown = run(root, "messages", "show", first)
+    assert f"Source: Linear PRO-219\nSource URL: {linear}\nSource URL: {slack}\n" in shown, shown
+    assert f"    Source URL: {slack}" in run(root, "messages", "requests")
+    # Without provenance the record stays byte-compatible with older installs.
+    second = run(root, "messages", "request", "Export CSV").split()[0]
+    plain = (folder / f"{second}.md").read_bytes()
+    record = '{"body":"Export CSV","sent":"%s","subject":"Export CSV"}' % created_at(plain)
+    assert plain == f"---\nlemurs_request: 1\nrecord: {record}\n---\n\n# Export CSV\n\nExport CSV\n".encode()
+    # A record written before provenance existed is still listed.
+    legacy = '{"body":"Old idea","sent":"2020-01-01T00:00:00Z","subject":"Old idea"}'
+    legacy_id = hashlib.sha256(legacy.encode()).hexdigest()
+    (folder / f"{legacy_id}.md").write_text(f"---\nlemurs_request: 1\nrecord: {legacy}\n---\n\n# Old idea\n\nOld idea\n")
+    listing = json_line("messages", "requests", "--json")
+    assert [item["id"] for item in listing["requests"]] == [legacy_id] + sorted([first, second], key=lambda i: (created_at((folder / f"{i}.md").read_bytes()), i))
+    entry = next(item for item in listing["requests"] if item["id"] == first)
+    assert entry == {"id": first, "subject": "Login fails on Safari", "created_at": created_at(stored), "sources": [linear, slack],
+                     "source_label": "Linear PRO-219", "state": "open", "plan": None, "reason": None}, entry
+    assert next(item for item in listing["requests"] if item["id"] == legacy_id)["sources"] == []
+    run(root, "maurice", "--new", "work", env={"MOCK_ACTION": "save"})
+    run(root, "messages", "adopt", first, "work")
+    run(root, "messages", "dismiss", second, "--reason", "Duplicate")
+    assert [item["id"] for item in json_line("messages", "requests", "--json")["requests"]] == [legacy_id]
+    states = {item["id"]: (item["state"], item["plan"], item["reason"]) for item in json_line("messages", "requests", "--all", "--json")["requests"]}
+    assert states == {first: ("adopted", "work", None), second: ("dismissed", None, "Duplicate"), legacy_id: ("open", None, None)}, states
+    # Invalid provenance is a usage error and writes nothing.
+    before = sorted(path.name for path in folder.iterdir())
+    for flags in (["--source", "ftp://example.com/x"], ["--source", "https:///nohost"], ["--source", "https://example.com/a b"],
+                  ["--source", "javascript:alert(1)"], ["--source", "https://example.com/" + "a" * 2100],
+                  ["--source", linear, "--source-label", "two\nlines"], ["--source", linear, "--source-label", "x" * 201],
+                  ["--source-label", "Label only"]):
+        run(root, "messages", "request", *flags, "Rejected idea", status=64)
+    assert sorted(path.name for path in folder.iterdir()) == before
+    assert "human sender" in run(root, "messages", "request", "--source", linear, "agent idea", status=1, env={"LEMURS_MESSAGE_ROLE": "mort"})
+    assert sorted(path.name for path in folder.iterdir()) == before
+    run(root, "messages", "requests", "--count", "--json", status=64)
+    # Changing a stored source breaks the immutable record.
+    target = folder / f"{first}.md"
+    target.chmod(0o644)
+    target.write_bytes(stored.replace(b"PRO-219\"", b"PRO-220\""))
+    assert "modified or invalid" in run(root, "messages", "requests", "--all", status=1)
+
+
+def created_at(data):
+    return json.loads(data.split(b"\n")[2][8:])["sent"]
+
+
 globals()[CASE]()
 print(f"coordination {CASE}: passed")

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 
@@ -505,8 +506,30 @@ def guide(root, name, body):
 REQUESTS = ".lemurs/messages/requests"
 
 
+BASE_REQUEST = {"subject", "body", "sent"}
+
+
 def encoded_request(record):
-    return ("---\nlemurs_request: 1\nrecord: " + canonical(record) + f"\n---\n\n# {record['subject']}\n\n{record['body']}\n").encode("utf-8")
+    version = 2 if "sources" in record else 1
+    return (f"---\nlemurs_request: {version}\nrecord: " + canonical(record) + f"\n---\n\n# {record['subject']}\n\n{record['body']}\n").encode("utf-8")
+
+
+def provenance_error(sources, label):
+    """Return why request provenance is unsafe to store or show, or None."""
+    if not 1 <= len(sources) <= 20:
+        return "a request takes 1 to 20 --source URLs when provenance is given"
+    for url in sources:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            valid = (len(url) <= 2048 and url.isascii() and url.isprintable() and " " not in url
+                     and parts.scheme in ("http", "https") and parts.hostname)
+        except ValueError:
+            valid = False
+        if not valid:
+            return f"invalid source URL (http or https with a host, no spaces or control characters, at most 2048 characters): {url!r}"
+    if label is not None and not (label.strip() == label and label and len(label) <= 200 and label.isprintable()):
+        return "source label must be a single nonempty line of at most 200 characters"
+    return None
 
 
 def unplanned(root, identifier):
@@ -514,10 +537,15 @@ def unplanned(root, identifier):
     path = safe(root, f"{REQUESTS}/{identifier}.md")
     data = read(root, path)
     header = data.split(b"\n", 4)
-    require(len(header) == 5 and header[:2] == [b"---", b"lemurs_request: 1"] and header[2].startswith(b"record: ") and header[3] == b"---", f"invalid request record: {path}")
+    require(len(header) == 5 and header[0] == b"---" and header[1] in (b"lemurs_request: 1", b"lemurs_request: 2")
+            and header[2].startswith(b"record: ") and header[3] == b"---", f"invalid request record: {path}")
     item = json.loads(header[2][8:])
-    require(isinstance(item, dict) and set(item) == {"subject", "body", "sent"}
-            and all(isinstance(value, str) and value.strip() for value in item.values()) and "\n" not in item["subject"], f"invalid request fields: {path}")
+    require(isinstance(item, dict) and BASE_REQUEST <= set(item) and (set(item) == BASE_REQUEST or {"sources"} <= set(item) <= BASE_REQUEST | {"sources", "source_label"})
+            and all(isinstance(item[key], str) and item[key].strip() for key in BASE_REQUEST) and "\n" not in item["subject"], f"invalid request fields: {path}")
+    if "sources" in item:
+        sources, label = item["sources"], item.get("source_label")
+        require(isinstance(sources, list) and all(isinstance(url, str) for url in sources) and ("source_label" not in item or isinstance(label, str))
+                and provenance_error(sources, label) is None, f"invalid request provenance: {path}")
     datetime.strptime(item["sent"], "%Y-%m-%dT%H:%M:%SZ")
     require(digest(canonical(item).encode()) == identifier and encoded_request(item) == data, f"modified or invalid immutable request: {path}")
     closure = safe(root, f"{REQUESTS}/{identifier}.closed")
@@ -525,16 +553,28 @@ def unplanned(root, identifier):
     return item
 
 
-def request(root, body, subject=None):
+def request(root, body, subject=None, sources=(), label=None):
     require(not os.environ.get("LEMURS_MESSAGE_ROLE"), "request requires a human sender")
+    sources = list(sources)
+    if sources or label is not None:
+        usage(provenance_error(sources, label) is None, provenance_error(sources, label))
     require(body.strip(), "request body is empty")
     subject = subject or next(line.strip() for line in body.splitlines() if line.strip())[:200]
     require("\n" not in subject and subject.strip(), "request subject must be a single nonempty line")
     record = {"subject": subject, "body": body, "sent": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if sources:
+        record["sources"] = sources
+    if label is not None:
+        record["source_label"] = label
     identifier = digest(canonical(record).encode())
     with mailbox(root):
         atomic(root, f"{REQUESTS}/{identifier}.md", encoded_request(record), True)
-    print(identifier, "queued")
+    return identifier, subject
+
+
+def provenance_lines(item):
+    lines = [f"Source: {item['source_label']}"] if "source_label" in item else []
+    return lines + [f"Source URL: {url}" for url in item.get("sources", [])]
 
 
 def close_request(root, identifier, closure):
@@ -1154,7 +1194,8 @@ def main():
         usage(len(rest) == 1, "usage: lemurs messages show MESSAGE-ID")
         if match(MESSAGE_ID, rest[0]) and safe(root, f"{REQUESTS}/{rest[0]}.md").exists():
             item = unplanned(root, rest[0])
-            print(f"# {item['subject']}\n\nKind: unplanned request\nSent: {item['sent']}\nState: {closure_label(item['closed'])}\n\n{item['body']}")
+            header = ["Kind: unplanned request", f"Sent: {item['sent']}", f"State: {closure_label(item['closed'])}", *provenance_lines(item)]
+            print(f"# {item['subject']}\n\n" + "\n".join(header) + f"\n\n{item['body']}")
             return
         _, item = find_message(root, rest[0])
         print(render(item))
@@ -1164,20 +1205,36 @@ def main():
         source.add_argument("text", nargs="?")
         source.add_argument("--body-file")
         options.add_argument("--subject")
+        options.add_argument("--source", action="append", default=[])
+        options.add_argument("--source-label")
+        options.add_argument("--json", action="store_true")
         options = options.parse_args(rest)
         body = options.text
         if options.body_file:
             body = sys.stdin.read(LIMIT) if options.body_file == "-" else Path(options.body_file).read_text(encoding="utf-8")
-        request(root, body, options.subject)
+        label = options.source_label.strip() if options.source_label is not None else None
+        identifier, subject = request(root, body, options.subject, options.source, label)
+        if options.json:
+            print(json.dumps({"interface": int(os.environ["LEMURS_INTERFACE"]), "id": identifier, "subject": subject, "state": "open"}, ensure_ascii=False))
+        else:
+            print(identifier, "queued")
     elif action == "requests":
-        usage(rest in ([], ["--all"], ["--count"]), "usage: lemurs messages requests [--all]")
-        items = requests(root, rest == ["--all"])
+        usage(rest == ["--count"] or (len(set(rest)) == len(rest) and set(rest) <= {"--all", "--json"}), "usage: lemurs messages requests [--all] [--json]")
+        items = requests(root, "--all" in rest)
         if rest == ["--count"]:
             print(len(items))
             return
+        if "--json" in rest:
+            listing = [{"id": identifier, "subject": item["subject"], "created_at": item["sent"], "sources": item.get("sources", []),
+                        "source_label": item.get("source_label"), "state": item["closed"]["state"] if item["closed"] else "open",
+                        "plan": (item["closed"] or {}).get("plan"), "reason": (item["closed"] or {}).get("reason")} for identifier, item in items]
+            print(json.dumps({"interface": int(os.environ["LEMURS_INTERFACE"]), "requests": listing}, ensure_ascii=False))
+            return
         for identifier, item in items:
-            state = f"  [{closure_label(item['closed'])}]" if rest else ""
+            state = f"  [{closure_label(item['closed'])}]" if "--all" in rest else ""
             print(f"{identifier}  {item['sent']}  {item['subject']}{state}")
+            for line in provenance_lines(item):
+                print("    " + line)
     elif action == "adopt":
         usage(len(rest) == 2, "usage: lemurs messages adopt REQUEST-ID PLAN")
         close_request(root, rest[0], {"state": "adopted", "plan": rest[1], "plan_created": plan(root, rest[1])["metadata"]["created"]})
