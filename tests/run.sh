@@ -1317,6 +1317,10 @@ if [ -n "${MOCK_MORT_FILE:-}" ]; then
   chmod 644 "$MOCK_MORT_FILE" 2>/dev/null || true
   printf '%s\n' mort-mutation >>"$MOCK_MORT_FILE"
 fi
+if [ -n "${MOCK_MORT_TRUNCATE:-}" ]; then : >"$MOCK_MORT_TRUNCATE"; fi
+if [ -n "${MOCK_MORT_EDIT:-}" ]; then
+  sed -i.bak '1s/"seq":1,/"seq":7,/' "$MOCK_MORT_EDIT" && rm -f "$MOCK_MORT_EDIT.bak"
+fi
 if [ -n "${MOCK_FINISH_PROGRESS:-}" ]; then
   if [ "$structured_output" = 1 ]; then
     if [ "$provider" = claude ]; then
@@ -6607,6 +6611,31 @@ PYCRASH
   if output=$(HOME="$TEST_HOME" "$LEMURS" follow crash --json --verbose 2>&1); then fail 'json with verbose'; return 1; fi
 }
 
+test_plan_event_log_integrity() {
+  new_repo plan-event-integrity
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local plan output
+  write_active_plan appended || return 1
+  output=$(HOME="$TEST_HOME" MOCK_MORT_FILE="$TEST_REPO/.lemurs/plans/appended/events.jsonl" \
+    "$LEMURS" mort appended --one-task 2>&1) || { fail "$output"; return 1; }
+  assert_contains .lemurs/plans/appended/events.jsonl mort-mutation || return 1
+  assert_contains .lemurs/plans/appended/events.jsonl '"type":"run_ended"' || return 1
+  for plan in truncated edited; do
+    git switch -q master || return 1
+    write_active_plan "$plan" || return 1
+    if [ "$plan" = truncated ]; then
+      set -- MOCK_MORT_TRUNCATE="$TEST_REPO/.lemurs/plans/$plan/events.jsonl"
+    else
+      set -- MOCK_MORT_EDIT="$TEST_REPO/.lemurs/plans/$plan/events.jsonl"
+    fi
+    if output=$(env HOME="$TEST_HOME" "$@" "$LEMURS" mort "$plan" --one-task 2>&1); then
+      fail "Mort accepted a $plan event log"; return 1
+    fi
+    assert_output_contains "$output" 'Mort changed protected Lemurs control state' || return 1
+  done
+}
+
 test_mort_follow_streams_continuously() {
   new_repo "continuous-follow"
   cd "$TEST_REPO" || return 1
@@ -11225,6 +11254,7 @@ run_test "removed execution options are unknown and standalone follow validates 
 run_test "Mort follow streams sequential autonomous runs continuously" test_mort_follow_streams_continuously
 run_test "plan event log records a reviewed retry run and polls with follow --json" test_plan_event_log
 run_test "plan event log skips torn lines and validates follow --json arguments" test_plan_event_log_crash_safety
+run_test "plan event log is append-only across audited sessions" test_plan_event_log_integrity
 run_test "Follow recovers from a dead owner" test_follow_dead_owner
 run_test "Follow concise suppresses provider transcript" test_follow_concise_suppresses_transcript
 run_test "Ctrl-C stops Mort follow and its tail child" test_mort_follow_ctrl_c_cleanup

@@ -216,6 +216,8 @@ nothing. `seq` increases by one per appended event in each log. Writers hold an
 exclusive lock and append each line with one write. Readers skip a torn or
 unparseable line, and the next writer starts a fresh line and continues after the
 highest valid `seq`. A failed append only warns; it never changes the run.
+Session integrity audits allow the log only to grow: a truncated, rewritten,
+replaced or deleted log stops the run like any other protected-file change.
 
 ## Interactive Mort results
 
