@@ -1495,7 +1495,7 @@ def unplanned_requests():
     assert identifier not in listing and second in listing
     assert "adopted work" in run(root, "messages", "requests", "--all")
     assert "already closed" in run(root, "messages", "adopt", identifier, "work", status=1)
-    run(root, "messages", "dismiss", second, status=2)
+    run(root, "messages", "dismiss", second, status=64)
     run(root, "messages", "dismiss", second, "--reason", "Duplicate of work")
     assert "dismissed: Duplicate of work" in run(root, "messages", "show", second)
     assert run(root, "messages", "requests") == ""
