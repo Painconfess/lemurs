@@ -404,6 +404,11 @@ Both cleanup and `delete-plan` preserve locked, foreign, unregistered, symlinked
 submodule, unexpectedly changed, or unverifiable worktrees, and commits without
 surviving Git refs. Other execution and planning sessions must be idle. There is no automatic cleanup or broad Git pruning.
 
+Repositories last run with Lemurs 3.0 keep worktrees inside `.lemurs/.delivery-worktrees`.
+Lemurs refuses provider launches, meetings and cleanup there until
+`lemurs migrate-worktrees` (preview) and `lemurs migrate-worktrees --yes` move them,
+unchanged, to external storage; execution and planning must be idle.
+
 `delete-plan` (including Maurice's deletion prompt) shows associated worktrees and
 space during deletion preflight. `--force` explicitly abandons an unmerged plan and its
 local recovery history without checking GitHub. PRs and local branches remain unchanged. `--yes`

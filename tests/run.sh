@@ -2828,7 +2828,7 @@ test_removed_runtime_settings() (
       done
     done
   done
-  for command in retro restart-plan migrate-worktrees; do
+  for command in retro restart-plan; do
     if output=$(HOME="$TEST_HOME" "$LEMURS" "$command" 2>&1); then return 1; fi
     assert_output_contains "$output" 'unknown command:' || return 1
   done
@@ -11354,8 +11354,9 @@ test_external_worktree_launch_guard() (
   if output=$(HOME="$TEST_HOME" "$LEMURS" maurice --new blocked 2>&1); then
     fail 'provider launched with legacy worktrees'; return 1
   fi
-  assert_output_contains "$output" 'earlier supporting Lemurs release' || return 1
+  assert_output_contains "$output" 'run: lemurs migrate-worktrees --yes' || return 1
   assert_not_contains "$MOCK_LOG" 'PROMPT=' || return 1
+  [ ! -e .lemurs/plans/blocked ] || { fail 'refused meeting left a draft'; return 1; }
   assert_dir "$legacy" || return 1
   git worktree list --porcelain | grep -Fqx "worktree $legacy" || return 1
 )
