@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="3.4.0"
+LEMURS_VERSION="3.5.0"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
 LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation merged-status)
