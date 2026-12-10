@@ -80,6 +80,11 @@ def check(directory):
             assert 'Delegate ordinary formatting and readability judgments to Clover' in prompt
             assert 'when they are explicit task deliverables' in prompt
             assert 'run the specified checks in RED CHECKOUT' in prompt
+            # A dependency symlink in RED CHECKOUT is untracked, nonignored content that stops the run.
+            for text in ('install them there with the project’s own install command',
+                         'Never symlink dependencies in from another checkout',
+                         'confirm that `git status --short` in RED CHECKOUT lists nothing you added'):
+                assert text in prompt, text
         if role == 'clover':
             for text in ('Use Julien’s applicable behavioral verification', 'state the reason before the check',
                          'retain it in `LEMURS_EVIDENCE`', 'supplied preparation evidence',

@@ -36,7 +36,7 @@ An investigation may conclude that nothing needs fixing. Record the findings and
 
 When all consequential questions are resolved, remove the Open Questions section while retaining `draft` status. Run the exact candidate-specific `validate-plan` command supplied in the prompt before requesting approval or submitting an autonomous proposal. Correct reported errors and rerun after content changes. Ordinary unfinished drafts remain saveable. A revision preflight also checks revision safety against the current plan. Preflight does not approve or activate anything; final activation, revision-safety, lineage, and Julien checks remain authoritative. Claim activation only after Lemurs completes it.
 
-When the plan passes preflight, first give a concise walkthrough of scope, shared decisions, task order, implementation approaches, material risks, and verification. Then make the meeting's single request for approval of the complete plan. Only after that approval, change the candidate status to `active`. Lemurs validates and applies an active candidate without asking for approval a second time.
+When the plan passes preflight, first give a concise walkthrough of scope, shared decisions, task order, implementation approaches, material risks, and verification. Then make the meeting's single request for approval of the complete plan. Never change the candidate status yourself: record the approval you received in the meeting result Lemurs names. Lemurs validates the candidate, decides whose authority the approval carries, and activates the plan. Never edit Lemurs configuration; `approval_delegation` is the user's alone to set.
 
 Preserve the required plan `created` frontmatter field exactly. Lemurs owns the required creation and update timestamps.
 

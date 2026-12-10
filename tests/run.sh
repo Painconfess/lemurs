@@ -495,6 +495,8 @@ if outcome == 'history':
     all_sources = sorted({g['id'] for owner in contributions.values() for g in owner['groups']})
     result.update(combine=True, correction=[{'title': 'Clarify correction behavior', 'sources': sources}],
                   delivery=[{'title': 'Feature and corrected behavior', 'sources': all_sources}])
+if os.environ.get('MOCK_PR_REVIEW_FINDINGS'):
+    result['findings'] = json.loads(os.environ['MOCK_PR_REVIEW_FINDINGS'])
 (candidate / 'result.json').write_text(json.dumps(result))
 (candidate / 'summary.md').write_text('Assessment: inspected feature.txt. User decision: preserve the feature contract. Proposed change: clarify behavior.\n')
 (candidate / 'classification.json').write_text(json.dumps({'actionable': ids if outcome == 'approved' else [], 'ignored': ids if outcome != 'approved' else [], 'lessons': []}))
@@ -553,6 +555,9 @@ elif defect == 'signal':
     import time
     time.sleep(60)
 PYREVIEW
+  if [ -n "${MOCK_MEETING_MESSAGE:-}" ] && [ "$structured_output" = 1 ]; then
+    python3 -c 'import json, sys; print(json.dumps({"type": "turn.completed", "status": "success", "result": sys.argv[1]}))' "$MOCK_MEETING_MESSAGE"
+  fi
   exit "${MOCK_PR_REVIEW_EXIT:-0}"
 fi
 if [[ "$prompt" == *"--- GitHub correction planning ---"* ]]; then
@@ -818,7 +823,7 @@ case "$prompt" in
       printf 'LEMURS_REVIEW: %s\n' "$(sequence_value MOCK_PREREQUISITE_SEQUENCE "${MOCK_PREREQUISITE_REVIEW:-approve}")"
       printf 'LEMURS_FEEDBACK: %s\n' "${MOCK_PREREQUISITE_FEEDBACK:-all explicit prerequisites have task Requires and correct readiness}"
       printf 'LEMURS_EVIDENCE: candidate and supplied source contracts\n'
-      printf 'LEMURS_USER_DECISION: none\n'
+      printf 'LEMURS_USER_DECISION: %s\n' "${MOCK_PREREQUISITE_DECISION:-none}"
     } | mock_review_output
     exit "${MOCK_PREREQUISITE_EXIT:-0}"
     ;;
@@ -1240,6 +1245,18 @@ PYDESIGN
     if [ -n "$immutable_origin" ] && [ "${MOCK_MUTATE_IMMUTABLE_ORIGIN:-0}" = 1 ]; then
       chmod 644 "$immutable_origin" 2>/dev/null || true
       printf '%s\n' 'unauthorized immutable origin change' >>"$immutable_origin"
+    fi
+    meeting_result=$(printf '%s\n' "$prompt" | sed -n 's/^Write the meeting result to: //p' | sed -n '1p')
+    if [ -n "${MOCK_MEETING_RESULT:-}" ] && [ -n "$meeting_result" ]; then
+      printf '%s\n' "$MOCK_MEETING_RESULT" >"$meeting_result"
+    elif [ -n "$meeting_result" ] && [ "${MOCK_LEGACY_ACTIVE:-0}" != 1 ] && sed -n '2,/^---$/p' "$plan_file" | grep -q '^status: active$'; then
+      # Maurice reports the approval and leaves activation to Lemurs; MOCK_LEGACY_ACTIVE=1 keeps the older form.
+      sed -i.bak '2,/^---$/s/^status: active$/status: draft/' "$plan_file" && rm -f "$plan_file.bak"
+      printf '%s\n' '{"result":"approved","approval":"Approve the complete plan."}' >"$meeting_result"
+    fi
+    [ -z "${MOCK_SELF_DELEGATE:-}" ] || printf 'approval_delegation=%s\n' "$MOCK_SELF_DELEGATE" >>"$MOCK_SELF_DELEGATE_CONFIG"
+    if [ -n "${MOCK_MEETING_MESSAGE:-}" ] && [ "$structured_output" = 1 ]; then
+      python3 -c 'import json, sys; print(json.dumps({"type": "turn.completed", "status": "success", "result": sys.argv[1]}))' "$MOCK_MEETING_MESSAGE"
     fi
     exit "${MOCK_EXIT:-0}"
     ;;
@@ -1738,6 +1755,13 @@ prepare_commit_repo() {
   git commit -qm "Initialize repository" || return 1
 }
 
+# Stands in for the user's terminal confirmation of `lemurs config set approval-delegation SCOPES`.
+delegate() {
+  grep -v '^approval_delegation=' .lemurs/config >.lemurs/config.delegate
+  printf 'approval_delegation=%s\n' "$1" >>.lemurs/config.delegate
+  mv .lemurs/config.delegate .lemurs/config
+}
+
 activate_plan() {
   activate_name=$1
   activate_tasks=${2:-1}
@@ -2078,7 +2102,8 @@ version = re.search(r"^LEMURS_VERSION=\"(.*)\"$", text, re.M).group(1)
 data = json.load(sys.stdin)
 assert list(data) == ["version", "interface", "capabilities"], data
 assert data["version"] == version and data["interface"] == 1, data
-assert isinstance(data["capabilities"], list) and {"exit-codes", "message-json", "request-sources", "plan-from-requests"} <= set(data["capabilities"]), data
+assert isinstance(data["capabilities"], list) and {"exit-codes", "message-json", "request-sources", "plan-from-requests",
+    "message-closing", "correction-withdraw", "review-message", "approval-delegation"} <= set(data["capabilities"]), data
 ' "$LEMURS" || return 1
   done
   if "$LEMURS" --version --bogus >/dev/null 2>&1; then return 1; fi
@@ -2220,6 +2245,10 @@ test_command_specific_help() {
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "--requests ID[,ID...]         With --new, seed the plan with these open requests." || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "claimed request stays open until the plan is approved, then it is adopted;" || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" pr --help)" "--fix and --handoff exit like lemurs mort: 0 done, 2 coordination failure," || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" pr --help)" "lemurs pr PLAN --review --message TEXT [--json]" || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" pr --help)" "lemurs pr PLAN --withdraw --reason TEXT [--json]" || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" '"next_command","requests","message","waiting_for","authority","delegation"}' || return 1
+  assert_output_contains "$config_help" "approval_delegation, approval-delegation" || return 1
   assert_output_contains "$follow_help" "lemurs follow [--verbose]" || return 1
   assert_output_contains "$follow_help" "replays the active autonomous run from its first event" || return 1
   assert_output_contains "$follow_help" "JSON events, hidden reasoning, and thinking content are never" || return 1
@@ -5731,7 +5760,7 @@ test_maurice_one_message_answer() (
     assert_equals "$question_status" 3 || { fail "$output"; return 1; }
     assert_output_contains "$output" 'Maurice needs more input to continue.' || { fail "$output"; return 1; }
     assert_file ".lemurs/plans/$name/message-followup" || return 1
-    assert_contains "$MOCK_LOG" "User's one-message answer ---" || return 1
+    assert_contains "$MOCK_LOG" "--- One-message meeting ---" || return 1
     assert_contains "$MOCK_LOG" 'I choose A' || return 1
     : >"$MOCK_LOG"
     output=$(maurice_terminal yes env HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice "$name" 2>&1) || return 1
@@ -5745,6 +5774,7 @@ test_maurice_one_message_answer() (
   assert_output_contains "$output" '--message must not be blank' || return 1
   HOME="$TEST_HOME" "$LEMURS" config set maurice-agent codex >/dev/null || return 1
   HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new auto-answer >/dev/null || return 1
+  delegate plan
   output=$(HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice auto-answer --message 'Approve the completed plan' 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Mort session started' || { fail "$output"; return 1; }
   local failure_status=0
@@ -6759,6 +6789,7 @@ test_exit_codes() (
 
   # maurice --message passes the code of the Mort run it starts.
   exit_code_repo message || return 1
+  delegate plan
   HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new answer >/dev/null || return 1
   expect_code 3 MOCK_ACTION=activate MOCK_REVIEW=escalate "$LEMURS" maurice answer --message 'Approve the plan' || return 1
   assert_output_contains "$output" 'Mort session started' || return 1
@@ -11447,8 +11478,10 @@ import json, sys
 lines = open(sys.argv[1]).read().splitlines()
 assert len(lines) == 1, lines
 data = json.loads(lines[0])
-assert list(data) == ["interface", "plan", "outcome", "questions", "reason", "next_command", "requests"], data
+assert list(data) == ["interface", "plan", "outcome", "questions", "reason", "next_command", "requests", "message", "waiting_for", "authority", "delegation"], data
 assert data["requests"] == [], data
+assert data["delegation"] == ["plan"] and data["authority"] == ("delegation:plan" if data["outcome"] == "approved" else None), data
+assert data["waiting_for"] == ("question" if data["outcome"] == "questions_remain" else "nothing"), data
 assert data["interface"] == 1, data
 print(json.dumps(data[sys.argv[2]]))
 ' "$TEST_HOME/out" "$1"
@@ -11457,6 +11490,7 @@ print(json.dumps(data[sys.argv[2]]))
   new_repo "maurice-message-json"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
+  delegate plan
 
   # Escalate, answer with --no-start --json, then resume with a separate Mort run.
   write_active_plan esc || return 1
@@ -11520,10 +11554,313 @@ print(json.dumps(data[sys.argv[2]]))
   done
 )
 
+# The --json result says what Maurice last said and what it waits for (docs/planning.md).
+test_maurice_message_closing() (
+  local status
+  run_message() {
+    status=0
+    HOME="$TEST_HOME" "$@" </dev/null >"$TEST_HOME/out" 2>"$TEST_HOME/err" || status=$?
+  }
+  json_field() {
+    python3 -B "$PROJECT_DIR/tests/status_json.py" "$PROJECT_DIR/docs/schemas/meeting.schema.json" --record "$TEST_HOME/out" ||
+      { fail "result disagrees with docs/schemas/meeting.schema.json: $(cat "$TEST_HOME/out")"; return 1; }
+    python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' "$TEST_HOME/out" "$1"
+  }
+  new_repo "maurice-message-closing"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new ready </dev/null >/dev/null 2>&1 || return 1
+  # The 2026-12-10 gap: a draft without Open Questions whose Maurice wants an approval.
+  python3 - <<'PYREADY' || return 1
+import pathlib, re
+p = pathlib.Path('.lemurs/plans/ready/plan.md')
+p.write_text(re.sub(r'## Open Questions\n.*?(?=## )', '', p.read_text(), flags=re.S))
+PYREADY
+  run_message env MOCK_ACTION=save MOCK_MEETING_RESULT='{"result":"approval"}' \
+    MOCK_MEETING_MESSAGE=$'Walkthrough: two tasks.\nApprove the complete plan to activate it.' \
+    "$LEMURS" maurice ready --message 'Draft it' --no-start --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"questions_remain"' || return 1
+  assert_equals "$(json_field waiting_for)" '"approval"' || return 1
+  assert_equals "$(json_field message)" '"Walkthrough: two tasks.\nApprove the complete plan to activate it."' || return 1
+  assert_equals "$(json_field questions)" '["Approve the complete plan: ready"]' || return 1
+  assert_equals "$(json_field reason)" 'null' || return 1
+  assert_contains "$TEST_HOME/err" 'Approve the complete plan to activate it.' || return 1
+  [ ! -e .lemurs/plans/ready/meeting-result.json ] || { fail 'meeting result was retained'; return 1; }
+
+  # A question Maurice asks outside Open Questions is still returned.
+  run_message env MOCK_ACTION=save MOCK_MEETING_RESULT='{"result":"question","questions":["Which API shape?"]}' \
+    "$LEMURS" maurice ready --message 'Continue' --no-start --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field waiting_for)" '"question"' || return 1
+  assert_equals "$(json_field questions)" '["Which API shape?"]' || return 1
+  assert_equals "$(json_field message)" 'null' || return 1
+
+  # Maurice needs nothing and requested no approval: exit 5 with its reason, never an empty question list.
+  run_message env MOCK_ACTION=save MOCK_MEETING_RESULT='{"result":"nothing"}' MOCK_MEETING_MESSAGE='Nothing needs fixing.' \
+    "$LEMURS" maurice ready --message 'Investigate' --no-start --json
+  assert_equals "$status" 5 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"rejected"' || return 1
+  assert_equals "$(json_field waiting_for)" '"nothing"' || return 1
+  assert_equals "$(json_field reason)" '"Maurice kept the draft, asked nothing and requested no approval"' || return 1
+  assert_equals "$(json_field message)" '"Nothing needs fixing."' || return 1
+
+  # No result and no Open Questions: a provider contract failure, not a guess.
+  for result in '' 'not JSON' '{"result":"later"}'; do
+    run_message env MOCK_ACTION=save MOCK_MEETING_RESULT="$result" "$LEMURS" maurice ready --message 'Continue' --no-start --json
+    assert_equals "$status" 5 || { fail "result '$result': $(cat "$TEST_HOME/err")"; return 1; }
+    assert_equals "$(json_field reason)" '"Maurice returned no valid meeting result"' || return 1
+    assert_equals "$(json_field questions)" '[]' || return 1
+  done
+
+  # Approved and refused results wait for nothing.
+  delegate plan
+  run_message env MOCK_ACTION=activate MOCK_MEETING_MESSAGE='Activated as approved.' \
+    "$LEMURS" maurice ready --message 'Approve' --no-start --json
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"approved"' || return 1
+  assert_equals "$(json_field waiting_for)" '"nothing"' || return 1
+  assert_equals "$(json_field message)" '"Activated as approved."' || return 1
+)
+
+# Activation is Lemurs' act, and an approval nobody typed into a meeting needs an authority
+# (docs/configuration.md#approval-delegation).
+test_approval_delegation() (
+  local status output
+  run_message() {
+    status=0
+    HOME="$TEST_HOME" "$@" </dev/null >"$TEST_HOME/out" 2>"$TEST_HOME/err" || status=$?
+  }
+  json_field() {
+    python3 -B "$PROJECT_DIR/tests/status_json.py" "$PROJECT_DIR/docs/schemas/meeting.schema.json" --record "$TEST_HOME/out" ||
+      { fail "result disagrees with docs/schemas/meeting.schema.json: $(cat "$TEST_HOME/out")"; return 1; }
+    python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' "$TEST_HOME/out" "$1"
+  }
+  approvals() {
+    python3 -c 'import json, sys
+print(json.dumps([json.loads(line)["data"] for line in open(sys.argv[1]) if "\"approval\"" in line]))' ".lemurs/plans/$1/events.jsonl"
+  }
+  new_repo "approval-delegation"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+
+  # Off by default, project-only, and switched on only by the user at a terminal after a default-No confirmation.
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'approval_delegation=none (default)' || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" config set approval-delegation plan </dev/null 2>&1) && { fail 'switched on without a terminal'; return 1; }
+  assert_output_contains "$output" 'only by the user at a terminal' || return 1
+  HOME="$TEST_HOME" "$LEMURS" config --global set approval-delegation none >/dev/null 2>&1; assert_equals "$?" 64 || return 1
+  for output in '' plan,plan everything 'plan correction'; do
+    if HOME="$TEST_HOME" TERMINAL_PROMPT='Delegate these approvals' feedback_terminal yes "$LEMURS" config set approval-delegation "$output" >/dev/null 2>&1; then
+      fail "accepted approval_delegation '$output'"; return 1
+    fi
+  done
+  HOME="$TEST_HOME" TERMINAL_PROMPT='Delegate these approvals' feedback_terminal no "$LEMURS" config set approval-delegation plan >/dev/null 2>&1 &&
+    { fail 'a declined confirmation switched the delegation on'; return 1; }
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" none || return 1
+  mkdir -p .lemurs/.locks/plans/busy && printf '%s\n' "$$" >.lemurs/.locks/plans/busy/pid
+  output=$(HOME="$TEST_HOME" TERMINAL_PROMPT='Delegate these approvals' feedback_terminal yes "$LEMURS" config set approval-delegation plan 2>&1) &&
+    { fail 'widened the delegation while a session held a plan lock'; return 1; }
+  assert_output_contains "$output" 'cannot be widened while a Lemurs command runs' || return 1
+  rm -rf .lemurs/.locks/plans/busy
+
+  # A one-message approval without a terminal and without a delegation is not applied, in either form Maurice reports it.
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new ready >/dev/null 2>&1 || return 1
+  for legacy in 0 1; do
+    run_message env MOCK_ACTION=activate MOCK_LEGACY_ACTIVE="$legacy" "$LEMURS" maurice ready --message 'I approve the plan' --no-start --json
+    assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+    assert_equals "$(json_field outcome)" '"questions_remain"' || return 1
+    assert_equals "$(json_field waiting_for)" '"approval"' || return 1
+    assert_equals "$(json_field reason)" "\"the approval was not applied: it needs the user at a terminal or approval_delegation 'plan'\"" || return 1
+    assert_equals "$(json_field authority)" 'null' || return 1
+    assert_equals "$(json_field delegation)" '[]' || return 1
+    assert_contains .lemurs/plans/ready/plan.md 'status: draft' || return 1
+    [ ! -e .lemurs/plans/ready/events.jsonl ] || { fail 'an unapplied approval was logged'; return 1; }
+  done
+  assert_contains "$MOCK_LOG" 'Never change the candidate status' || return 1
+  assert_not_contains "$MOCK_LOG" "Treat the text above as the user's answer" || return 1
+
+  # Maurice cannot switch the delegation on for itself: the value is restored and the approval is not applied.
+  run_message env MOCK_ACTION=activate MOCK_SELF_DELEGATE=plan MOCK_SELF_DELEGATE_CONFIG="$TEST_REPO/.lemurs/config" \
+    "$LEMURS" maurice ready --message 'I approve the plan' --no-start --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_contains "$TEST_HOME/err" "approval_delegation changed to 'plan' while this command ran; restored 'none'" || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" none || return 1
+
+  # A delegation covers only its scopes; the one relied on is in the result, the output and the event log.
+  HOME="$TEST_HOME" TERMINAL_PROMPT='Delegate these approvals' feedback_terminal yes "$LEMURS" config set approval-delegation correction,no-change >/dev/null 2>&1 || return 1
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'approval_delegation=correction,no-change (project)' || return 1
+  run_message env MOCK_ACTION=activate "$LEMURS" maurice ready --message 'I approve the plan' --no-start --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field delegation)" '["correction", "no-change"]' || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set approval-delegation none </dev/null >/dev/null 2>&1 || { fail 'switching off needed a terminal'; return 1; }
+  delegate plan
+  run_message env MOCK_ACTION=activate "$LEMURS" maurice ready --message 'I approve the plan' --no-start --json
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"approved"' || return 1
+  assert_equals "$(json_field authority)" '"delegation:plan"' || return 1
+  assert_contains "$TEST_HOME/err" 'Approval delegation in force: plan' || return 1
+  assert_contains "$TEST_HOME/err" 'Authority relied on: delegation:plan' || return 1
+  assert_contains .lemurs/plans/ready/plan.md 'status: active' || return 1
+  assert_equals "$(approvals ready)" '[{"decision": "plan", "authority": "delegation", "scope": "plan"}]' || return 1
+
+  # At the user's terminal a one-message approval is the user's own; no delegation is needed.
+  delegate none
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new typed >/dev/null 2>&1 || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=activate feedback_terminal eof "$LEMURS" maurice typed --message 'I approve the plan' --no-start 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Authority relied on: user' || return 1
+  assert_equals "$(approvals typed)" '[{"decision": "plan", "authority": "user", "scope": null}]' || return 1
+
+  # In a meeting the user is present: Lemurs activates on Maurice's report and logs no delegation.
+  HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new met >/dev/null 2>&1 || return 1
+  assert_contains .lemurs/plans/met/plan.md 'status: active' || return 1
+  [ ! -e .lemurs/plans/met/meeting-result.json ] || { fail 'meeting result was retained'; return 1; }
+)
+
+# pr --review --message assesses without a terminal; pr --withdraw retires a correction without a meeting
+# (docs/delivery.md).
+test_pr_review_message() (
+  local status output
+  run_pr() {
+    status=0
+    HOME="$TEST_HOME" "$@" </dev/null >"$TEST_HOME/out" 2>"$TEST_HOME/err" || status=$?
+  }
+  json_field() {
+    python3 -B "$PROJECT_DIR/tests/status_json.py" "$PROJECT_DIR/docs/schemas/review.schema.json" --record "$TEST_HOME/out" ${json_def:-} ||
+      { fail "result disagrees with docs/schemas/review.schema.json: $(cat "$TEST_HOME/out")"; return 1; }
+    python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' "$TEST_HOME/out" "$1"
+  }
+  state() {
+    python3 -c 'import json, sys
+value = json.load(open(".lemurs/plans/feature/delivery.json"))
+for key in sys.argv[1:]:
+    value = value[int(key) if key.lstrip("-").isdigit() else key]
+print(json.dumps(value))' "$@"
+  }
+  local clear='[{"kind":"clear","title":"feature.txt lacks the clarification","evidence":"cat feature.txt"}]'
+  new_repo "pr-review-message"
+  cd "$TEST_REPO" || return 1
+  init_repo && activate_plan feature || return 1
+  HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
+  git switch -q master || return 1
+  for arguments in '--review --message' '--fix --message x' '--message x' '--review --json' '--withdraw' '--withdraw --reason' '--review --reason x' '--fix --json'; do
+    HOME="$TEST_HOME" "$LEMURS" pr feature $arguments </dev/null >/dev/null 2>&1
+    assert_equals "$?" 64 || { fail "accepted invalid arguments $arguments"; return 1; }
+  done
+  HOME="$TEST_HOME" "$LEMURS" pr feature --review --message '  ' </dev/null >/dev/null 2>&1; assert_equals "$?" 64 || return 1
+  run_pr "$LEMURS" pr feature --withdraw --reason 'nothing planned'
+  assert_equals "$status" 5 || return 1
+  assert_contains "$TEST_HOME/err" 'no correction is being planned; nothing to withdraw' || return 1
+
+  # A result without findings is a malformed provider result.
+  run_pr env MOCK_PR_REVIEW_OUTCOME=none "$LEMURS" pr feature --review --message 'Assess the PR' --json
+  assert_equals "$status" 5 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_contains "$TEST_HOME/err" 'lists findings as {kind: clear|decision, title, evidence}' || return 1
+
+  # A correction Maurice proposes is a decision: without an authority it stays unfinished and is returned.
+  : >"$MOCK_LOG"
+  run_pr env MOCK_PR_REVIEW_OUTCOME=approved MOCK_PR_REVIEW_FINDINGS="$clear" MOCK_MEETING_MESSAGE='One clear issue; approve the correction.' \
+    "$LEMURS" pr feature --review --message 'Assess the PR' --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_contains "$MOCK_LOG" '--- One-message meeting ---' || return 1
+  assert_contains "$MOCK_LOG" 'Assess the PR' || return 1
+  assert_equals "$(json_field outcome)" '"unfinished"' || return 1
+  assert_equals "$(json_field waiting_for)" '"approval"' || return 1
+  assert_equals "$(json_field findings)" "$(python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1])))' "$clear")" || return 1
+  assert_equals "$(json_field message)" '"One clear issue; approve the correction."' || return 1
+  assert_equals "$(json_field reason)" "\"this decision needs the user at a terminal or approval_delegation 'correction'\"" || return 1
+  assert_equals "$(json_field authority)" 'null' || return 1
+  assert_equals "$(json_field next_command)" 'null' || return 1
+  assert_equals "$(json_field correction | python3 -c 'import json, sys; print(json.load(sys.stdin)["plan"])')" feature-fix-001 || return 1
+  assert_equals "$(state pr_review status)" '"unfinished"' || return 1
+  HOME="$TEST_HOME" "$LEMURS" pr feature --handoff >/dev/null 2>&1 && { fail 'an unfinished review was handed off'; return 1; }
+
+  # Maurice may leave a decision to the user itself.
+  run_pr env MOCK_PR_REVIEW_OUTCOME=unfinished MOCK_PR_REVIEW_FINDINGS='[{"kind":"decision","title":"Rename the feature?","evidence":"README and feature.txt disagree"}]' \
+    "$LEMURS" pr feature --review --message 'Assess the PR' --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field waiting_for)" '"decision"' || return 1
+  assert_equals "$(json_field reason)" 'null' || return 1
+
+  # Nothing found and nothing submitted: nothing to decide, and the plan is ready for handoff.
+  run_pr env MOCK_PR_REVIEW_OUTCOME=none MOCK_PR_REVIEW_FINDINGS='[]' "$LEMURS" pr feature --review --message 'Assess the PR' --json
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"no_change"' || return 1
+  assert_equals "$(json_field waiting_for)" '"nothing"' || return 1
+  assert_equals "$(json_field authority)" 'null' || return 1
+  assert_equals "$(json_field correction)" 'null' || return 1
+  assert_equals "$(json_field next_command)" '"lemurs pr feature --handoff"' || return 1
+  assert_equals "$(state pr_review status)" '"closed"' || return 1
+  [ ! -e .lemurs/.lock ] || return 1
+
+  # Closing a review that has findings without a change is a decision too (scope no-change).
+  run_pr env MOCK_PR_REVIEW_OUTCOME=none MOCK_PR_REVIEW_FINDINGS="$clear" "$LEMURS" pr feature --review --message 'No change' --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field reason)" "\"this decision needs the user at a terminal or approval_delegation 'no-change'\"" || return 1
+
+  # The delegation for corrections approves the proposal; the authority is in the result and the event log.
+  delegate correction
+  run_pr env MOCK_PR_REVIEW_OUTCOME=approved MOCK_PR_REVIEW_FINDINGS="$clear" "$LEMURS" pr feature --review --message 'Fix clear issues' --json
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"correction_approved"' || return 1
+  assert_equals "$(json_field authority)" '"delegation:correction"' || return 1
+  assert_equals "$(json_field delegation)" '["correction"]' || return 1
+  assert_equals "$(json_field next_command)" '"lemurs pr feature --fix"' || return 1
+  assert_contains .lemurs/plans/feature/events.jsonl '"type":"approval","data":{"decision":"correction","authority":"delegation","scope":"correction"}' || return 1
+  python3 - <<'PYRESULT' || return 1
+import json, pathlib
+review = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())['pr_review']
+assert json.loads(pathlib.Path(review['directory'], 'result.json').read_text())['authority'] == 'delegation:correction'
+PYRESULT
+
+  # Julien's feedback review escalates the approved correction; it is still being planned.
+  run_pr env MOCK_PREREQUISITE_REVIEW=escalate MOCK_PREREQUISITE_DECISION='withdraw or keep the correction' "$LEMURS" pr feature --fix
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/out" "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(state rounds -1 status)" '"planning"' || return 1
+
+  # Withdrawal needs its own scope; without it nothing changes.
+  local json_def=withdrawal before
+  before=$(cksum .lemurs/plans/feature/delivery.json)
+  run_pr "$LEMURS" pr feature --withdraw --reason 'The finding was false' --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(json_field outcome)" '"needs_authority"' || return 1
+  assert_equals "$(json_field correction)" '"feature-fix-001"' || return 1
+  assert_equals "$(cksum .lemurs/plans/feature/delivery.json)" "$before" || return 1
+
+  # A one-message meeting on the correction leaves a revision pending; withdrawal abandons it with the correction.
+  delegate correction,no-change
+  json_def= run_pr env MOCK_ACTION=save "$LEMURS" maurice feature-fix-001 --message 'Decision: withdraw' --no-start --json
+  assert_file .lemurs/plans/feature/revision-session.json || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  : >"$MOCK_LOG"
+  run_pr "$LEMURS" pr feature --withdraw --reason 'The finding was false' --json
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  [ ! -s "$MOCK_LOG" ] || { fail 'withdrawal launched a provider'; return 1; }
+  assert_equals "$(json_field outcome)" '"withdrawn"' || return 1
+  assert_equals "$(json_field authority)" '"delegation:no-change"' || return 1
+  assert_equals "$(json_field reason)" '"The finding was false"' || return 1
+  assert_equals "$(json_field next_command)" '"lemurs pr feature --handoff"' || return 1
+  assert_equals "$(state rounds -1 status)" '"superseded"' || return 1
+  assert_equals "$(state rounds -1 withdrawn authority)" '"delegation:no-change"' || return 1
+  assert_equals "$(state rounds -1 withdrawn reason)" '"The finding was false"' || return 1
+  assert_equals "$(state stage)" '"author-review"' || return 1
+  assert_equals "$(state pending)" 'null' || return 1
+  [ ! -e .lemurs/plans/feature/revision-session.json ] || { fail 'the pending revision was kept'; return 1; }
+  assert_contains .lemurs/plans/feature/events.jsonl '"decision":"withdrawal","authority":"delegation","scope":"no-change","correction":"feature-fix-001","reason":"The finding was false"' || return 1
+  [ ! -e .lemurs/.lock ] || return 1
+  assert_status_json feature || return 1
+  run_pr "$LEMURS" pr feature --withdraw --reason 'again'
+  assert_equals "$status" 5 || return 1
+
+  # The delivery is ready for handoff again.
+  output=$(HOME="$TEST_HOME" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+)
+
 run_test "external worktree provider launch guard preserves legacy storage" test_external_worktree_launch_guard
 
 run_test "Maurice one-message answers hand off drafts and reopen with saved context" test_maurice_one_message_answer
 run_test "Maurice one-message JSON answers escalations without starting Mort" test_maurice_message_json
+run_test "Maurice one-message JSON carries the closing message and what Maurice waits for" test_maurice_message_closing
+run_test "approval delegation gates one-message approvals and Lemurs activates" test_approval_delegation
+run_test "PR review by message and correction withdrawal run without a terminal" test_pr_review_message
 run_test "Maurice terminal continuations default to No and execute confirmed actions" test_maurice_terminal_continuations
 run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
 run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration

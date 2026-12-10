@@ -185,10 +185,13 @@ If the runner exits while its lock remains, an attached follower prints any rema
 `lemurs mort`, `lemurs pr PLAN --fix` and `lemurs pr PLAN --handoff` exit with one
 of these codes, so a caller can decide what to do from the code alone. `lemurs
 maurice PLAN --message` follows it too: it passes through the code of the Mort run
-it starts, exits 0 for an approval with `--no-start`, 3 when questions remain, 4
-when another execution is active and Mort was not started, and 5 when Lemurs
-refuses the candidate (see [planning](planning.md)). Interactive `maurice` keeps
-exit 1 for errors.
+it starts, exits 0 for an approval with `--no-start`, 3 when questions remain or
+an approval is still needed, 4 when another execution is active and Mort was not
+started, and 5 when Lemurs refuses the candidate (see [planning](planning.md)).
+Interactive `maurice` keeps exit 1 for errors. `lemurs pr PLAN --review --message`
+and `lemurs pr PLAN --withdraw` follow it as well: 0 decided or withdrawn, 3 when
+the review stays unfinished or no authority covers the decision (see
+[delivery](delivery.md#review-without-a-terminal)).
 `lemurs --version --json` lists `exit-codes` in `capabilities`.
 
 | Code | Outcome | Caller action |
@@ -240,6 +243,7 @@ never pruned and is removed only with the plan.
 | `commit` | `task`, `sha`, `subject` |
 | `waiting` / `resumed` | `task`, `reason` |
 | `escalation` | `task`, `decision` |
+| `approval` | `decision` (`plan`, `correction`, `no-change` or `withdrawal`), `authority` (`user` or `delegation`), `scope` (the delegation scope relied on, else null); a withdrawal adds `correction` and `reason`. Written by `maurice --message`, `pr --review --message` and `pr --withdraw` when a decision is applied, outside any run (`run` is null) |
 | `completed` | `draft_pr` (when published), `retro_needed` |
 
 Token counts and elapsed seconds are numbers, or `"unavailable"`. Poll without
@@ -359,6 +363,11 @@ The repository owns dependency installation/copy policy and prerequisite checks.
 Setup output, script path and hash, exit status, and retained worktree location
 are recorded under the plan's `worktree-setup/` directory separately from approved
 TDD evidence.
+
+Without a setup script, a TDD red checkout holds no ignored dependencies, and
+Julien installs them there in every review. Anything a reviewer adds that Git
+does not ignore in that checkout stops the run. That includes a `node_modules`
+symlink when the ignore pattern is the directory-only `/node_modules/`.
 
 Setup failures stop before regrouping or agent retries. Use `lemurs pr PLAN` for
 the failed phase, command, status, evidence, and recovery command. Repair the

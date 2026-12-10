@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Painconfess/lemurs/docs/schemas/meeting.schema.json",
+  "title": "lemurs maurice PLAN --message TEXT --no-start --json",
+  "description": "The single result object of a one-message Maurice meeting.",
+  "type": "object",
+  "required": ["interface", "plan", "outcome", "questions", "reason", "next_command", "requests", "message", "waiting_for",
+               "authority", "delegation"],
+  "additionalProperties": false,
+  "properties": {
+    "interface": {"type": "integer", "description": "LEMURS_INTERFACE of the CLI that printed the record."},
+    "plan": {"type": "string"},
+    "outcome": {"enum": ["approved", "questions_remain", "rejected"],
+                "description": "approved exits 0, questions_remain exits 3, rejected exits 5."},
+    "questions": {"type": "array", "items": {"type": "string"},
+                  "description": "Never empty for questions_remain: the candidate's top-level Open Questions, else the questions Maurice stated, or the one approval it requests. Empty otherwise."},
+    "reason": {"type": ["string", "null"],
+               "description": "Why the candidate was refused, or why an approval in the message was not applied (questions_remain with waiting_for approval); null otherwise."},
+    "next_command": {"type": ["string", "null"], "description": "lemurs mort PLAN after approval; null otherwise."},
+    "requests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "state"],
+        "additionalProperties": false,
+        "properties": {"id": {"type": "string"}, "state": {"enum": ["claimed", "adopted"]}}
+      }
+    },
+    "message": {"type": ["string", "null"], "description": "Maurice's closing message of this meeting, verbatim; null when it said nothing."},
+    "waiting_for": {"enum": ["question", "approval", "nothing"],
+                    "description": "What Maurice needs next: answers to `questions`, approval of the complete plan, or nothing (approved and rejected)."},
+    "authority": {"type": ["string", "null"],
+                  "description": "The authority this approval relied on: `user` (the command ran at the user's terminal) or `delegation:SCOPE`; null unless outcome is approved."},
+    "delegation": {"$ref": "#/$defs/delegation"}
+  },
+  "$defs": {
+    "delegation": {"type": "array", "items": {"enum": ["no-change", "correction", "plan"]},
+                   "description": "The approval_delegation scopes in force for this command; [] when off."}
+  }
+}

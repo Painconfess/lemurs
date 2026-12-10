@@ -2665,19 +2665,88 @@ def delivery_status(root, plan):
     print(f"Next: {record['next_action']['text']}")
 
 
-def message_record(plan, interface, outcome, reason, next_command, candidate, adopted=''):
-    """maurice --message --json: one outcome object (docs/planning.md)."""
+def meeting_result(root, plan, path, candidate):
+    """Maurice's meeting result file, normalized (docs/planning.md). An unusable file leaves result empty."""
+    value = {}
+    try:
+        value = json.loads(read(root, path))
+        require(isinstance(value, dict) and value.get('result') in ('approved', 'approval', 'question', 'nothing'),
+                'invalid meeting result')
+        require(value['result'] != 'approved' or isinstance(value.get('approval'), str) and value['approval'].strip(),
+                'an approved meeting result quotes the approval')
+    except (Invalid, OSError, ValueError):
+        value = {}
+    section = re.search(r'^## Open Questions[ \t]*\n(.*?)(?=^## |\Z)', Path(candidate).read_text(errors='replace'), re.M | re.S)
+    # Top-level list items only; nested bullets are details of the question above.
+    questions = re.findall(r'^(?:[-*+]|\d+[.)])[ \t]+(.+?)[ \t]*$', section.group(1), re.M) if section else []
+    result = value.get('result', '')
+    if questions and result != 'approved':
+        result = 'question'
+    if not questions and isinstance(value.get('questions'), list):
+        questions = [q.strip() for q in value['questions'] if isinstance(q, str) and q.strip()]
+    # A question result names its questions; anything else is no result.
+    return {'result': result if result != 'question' or questions else '', 'questions': questions,
+            'approval': value.get('approval', '') if result == 'approved' else ''}
+
+
+def scopes(delegation):
+    """The approval_delegation setting as a list of scopes; none is empty."""
+    return [] if delegation in ('', 'none') else delegation.split(',')
+
+
+def message_record(plan, interface, outcome, reason, next_command, adopted='', meeting='', message='', waiting='',
+                   authority='', delegation=''):
+    """maurice --message --json: one outcome object (docs/schemas/meeting.schema.json)."""
     claims = plan / 'request-claims.json'
     requests = [{'id': item, 'state': 'adopted'} for item in adopted.split()]
     requests += [{'id': item, 'state': 'claimed'} for item in (json.loads(claims.read_text()) if claims.is_file() else [])]
     questions = []
-    if outcome == 'questions_remain' and candidate:
-        section = re.search(r'^## Open Questions[ \t]*\n(.*?)(?=^## |\Z)', Path(candidate).read_text(errors='replace'), re.M | re.S)
-        # Top-level list items only; nested bullets are details of the question above.
-        questions = re.findall(r'^(?:[-*+]|\d+[.)])[ \t]+(.+?)[ \t]*$', section.group(1), re.M) if section else []
-        reason = reason or (None if questions else 'Maurice needs more input')
+    if outcome == 'questions_remain':
+        questions = json.loads(meeting)['questions'] if waiting == 'question' else [f'Approve the complete plan: {plan.name}']
     return {'interface': int(interface), 'plan': plan.name, 'outcome': outcome, 'questions': questions,
-            'reason': reason or None, 'next_command': next_command or None, 'requests': requests}
+            'reason': reason or None, 'next_command': next_command or None, 'requests': requests,
+            'message': message.strip() or None, 'waiting_for': waiting if outcome == 'questions_remain' else 'nothing',
+            'authority': authority or None if outcome == 'approved' else None, 'delegation': scopes(delegation)}
+
+
+def correction_withdraw(root, plan, operation, interface=None, authority='', delegation='', reason=''):
+    """pr PLAN --withdraw: retire the correction that is still being planned (docs/delivery.md)."""
+    parent, state = delivery_state(root, plan)
+    session = safe(root, parent / 'revision-session.json')
+    pending = load(root, session) if session.exists() else None
+    # A revision meeting of this correction is abandoned with it; judge the state it started from.
+    effective = pending['baseline']['delivery'] if pending else state
+    round = effective['rounds'][-1] if effective['rounds'] else {}
+    require(effective['stage'] == 'corrections' and round.get('status') == 'planning',
+            'no correction is being planned; nothing to withdraw')
+    require(not pending or pending['plan'] == round['plan'],
+            f'a delivery revision is pending; finish it with lemurs maurice {parent.name}')
+    require(not any(round.get(key) for key in ('internal', 'carried', 'guidance', 'base_integration')),
+            f'this correction answers a Lemurs finding, not a review; decide it with lemurs pr {parent.name} --review')
+    if operation == 'check':
+        return round['plan']
+    require(operation == 'apply', 'unknown withdrawal operation')
+    record = {'interface': int(interface), 'plan': parent.name, 'outcome': 'withdrawn', 'correction': round['plan'],
+              'authority': authority or None, 'delegation': scopes(delegation), 'reason': reason, 'next_command': None}
+    if not authority:
+        record['outcome'] = 'needs_authority'
+        return json.dumps(record, ensure_ascii=False)
+    if pending:
+        revision_finish(root, safe(root, f".lemurs/plans/{round['plan']}"), 'abandon')
+        parent, state = delivery_state(root, plan)
+        round = state['rounds'][-1]
+    round.update(status='superseded', withdrawn={'at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                                 'authority': authority, 'reason': reason})
+    state['pending'] = None
+    state.pop('blocker', None)
+    state['stage'] = 'author-review' if round['role'] == 'draft' else 'colleague-review'
+    store_delivery(root, parent, state)
+    # Comments the correction answered are open again; without any, the draft can be handed off.
+    if round['feedback']:
+        record['next_command'] = f'lemurs pr {parent.name} --review'
+    elif state['stage'] == 'author-review':
+        record['next_command'] = f'lemurs pr {parent.name} --handoff'
+    return json.dumps(record, ensure_ascii=False)
 
 
 def plans_json(root, interface, rows):
@@ -4720,6 +4789,59 @@ def pr_review(root, plan, operation, provider_status='0', session=None, session_
     return round['plan']
 
 
+def pr_review_authorize(root, plan, user, delegation):
+    """Headless review: Maurice's outcome applies only on an authority that covers it (docs/delivery.md)."""
+    parent, state = delivery_state(root, plan)
+    review = state['pr_review']
+    path = Path(review['directory']) / 'candidate/result.json'
+    result = json.loads(read(root, path))
+    findings = result.get('findings') if isinstance(result, dict) else None
+    require(isinstance(findings, list) and all(
+        isinstance(f, dict) and set(f) == {'kind', 'title', 'evidence'} and f['kind'] in ('clear', 'decision') and
+        all(isinstance(f[key], str) and f[key].strip() for key in ('title', 'evidence')) for f in findings),
+        'a review by message lists findings as {kind: clear|decision, title, evidence}')
+    outcome = result.get('outcome')
+    # Nothing found and nothing submitted leaves nothing to decide; every other conclusion is a decision.
+    scope = {'approved': 'correction', 'abandon': 'no-change', 'history': 'meeting',
+             'none': 'no-change' if findings or review['inputs']['feedback'] else None}.get(outcome)
+    authority = None
+    if scope and scope != 'meeting':
+        authority = 'user' if user == '1' else f'delegation:{scope}' if scope in scopes(delegation) else None
+    reason = None
+    if scope and not authority:
+        reason = ('history recovery needs a review meeting at a terminal' if scope == 'meeting' else
+                  f"this decision needs the user at a terminal or approval_delegation '{scope}'")
+        result.update(requested=outcome, outcome='unfinished')
+    elif outcome == 'none' and not scope and not str(result.get('approval') or '').strip():
+        result['approval'] = 'No findings and no submitted comments: nothing to decide.'
+    if authority:
+        result['authority'] = authority
+    atomic(root, path, (json.dumps(result, ensure_ascii=False) + '\n').encode())
+    return json.dumps({'requested': outcome, 'scope': scope if authority else None, 'authority': authority,
+                       'reason': reason, 'findings': findings}, ensure_ascii=False)
+
+
+def pr_review_record(root, plan, interface, status, authorization, message, delegation):
+    """pr PLAN --review --message --json: one result object (docs/schemas/review.schema.json)."""
+    parent, state = delivery_state(root, plan)
+    review = state['pr_review']
+    decided = json.loads(authorization)
+    proposed = review.get('action') == 'proposed' or decided['requested'] == 'approved'
+    outcome = {'closed': 'no_change', 'abandoned': 'abandoned', 'unfinished': 'unfinished'}.get(
+        status, 'correction_approved' if review.get('action') == 'proposed' else 'no_change')
+    next_command = None
+    if status == 'approved':
+        next_command = f'lemurs pr {parent.name} --fix'
+    elif status in ('closed', 'abandoned') and state['stage'] == 'author-review':
+        next_command = f'lemurs pr {parent.name} --handoff'
+    waiting = 'nothing' if status != 'unfinished' else 'approval' if decided['reason'] else 'decision'
+    return {'interface': int(interface), 'plan': parent.name, 'outcome': outcome, 'findings': decided['findings'],
+            'correction': {'plan': review['plan'], 'proposal': str(Path(review['directory']) / 'revision.md')} if proposed else None,
+            'message': message.strip() or None, 'waiting_for': waiting, 'authority': decided['authority'],
+            'delegation': scopes(delegation), 'reason': decided['reason'], 'next_command': next_command,
+            'review': review['directory']}
+
+
 def feedback_begin(root, plan, internal=None, materialize=True, guidance=None):
     parent, state = delivery_open(root, plan)
     recover_handoff = not internal and state['stage'] == 'colleague-preparation'
@@ -6034,8 +6156,17 @@ def main():
         activate_delivery(root, plan, *args)
     elif command == "status":
         delivery_status(root, plan)
+    elif command == "meeting-result":
+        value = meeting_result(root, plan, *args)
+        print(value['result'] + '\n' + json.dumps(value, ensure_ascii=False))
     elif command == "message-json":
         print(json.dumps(message_record(plan, *args), ensure_ascii=False))
+    elif command == "correction-withdraw":
+        print(correction_withdraw(root, plan, *args))
+    elif command == "pr-review-authorize":
+        print(pr_review_authorize(root, plan, *args))
+    elif command == "pr-review-json":
+        print(json.dumps(pr_review_record(root, plan, *args), ensure_ascii=False))
     elif command == "status-json":
         print(json.dumps(status_record(root, plan, *args), ensure_ascii=False))
     elif command == "start":

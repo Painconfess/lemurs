@@ -2,6 +2,7 @@
 
 Usage: status_json.py SCHEMA JSON_FILE [PROSE_FILE [DECISION]]
        status_json.py SCHEMA --listing JSON_FILE
+       status_json.py SCHEMA --record JSON_FILE [DEF]
 """
 import json
 import sys
@@ -44,11 +45,15 @@ def main():
     if sys.argv[2] == "--listing":
         check(json.load(open(sys.argv[3])), schema["$defs"]["listing"], schema)
         return
-    text = open(sys.argv[2]).read()
+    record_only = sys.argv[2] == "--record"
+    text = open(sys.argv[3 if record_only else 2]).read()
     assert text.count("\n") == 1 and text.endswith("\n"), "stdout must be exactly one JSON line"
     record = json.loads(text)
-    check(record, schema, schema)
-    assert list(record) == schema["required"], ("record keys drifted from schema", list(record))
+    target = schema["$defs"][sys.argv[4]] if record_only and len(sys.argv) > 4 else schema
+    check(record, target, schema)
+    assert list(record) == target["required"], ("record keys drifted from schema", list(record))
+    if record_only:
+        return
     prose = open(sys.argv[3]).read() if len(sys.argv) > 3 and sys.argv[3] else ""
     if prose:
         lines = dict(line.split(": ", 1) for line in prose.splitlines()
