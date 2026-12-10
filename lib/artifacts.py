@@ -31,6 +31,10 @@ def capture(root, selected, parent, excluded):
         if path.parent == plans and path not in (selected, parent):
             return
         value = entry(path)
+        if path == root / '.lemurs/config' and value[2][0] == 'file':
+            # A delegation the user set with `config set` may change meanwhile; any other value is audited.
+            kept = b''.join(line for line in path.read_bytes().splitlines(True) if not line.startswith(b'approval_delegation='))
+            value[2][1] = hashlib.sha256(kept + b'\0' + os.environ.get('LEMURS_UNCONFIRMED_DELEGATION', '').encode()).hexdigest()
         records.append(value)
         if value[2] == ['directory']:
             for child in path.iterdir():

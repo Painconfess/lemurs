@@ -1314,6 +1314,7 @@ plan_event() {
 # Approval delegation (docs/configuration.md#approval-delegation): what a command without a terminal may
 # decide on the user's behalf. Read before any provider session of this command starts.
 load_approval_delegation() {
+  APPROVAL_DELEGATION_SINCE=$(date +%s)
   resolve_setting approval_delegation ""
   validate_setting approval_delegation "$RESOLVED_VALUE"
   APPROVAL_DELEGATION=$RESOLVED_VALUE
@@ -1321,18 +1322,39 @@ load_approval_delegation() {
   [ "$APPROVAL_DELEGATION" = none ] || say "Approval delegation in force: $APPROVAL_DELEGATION"
 }
 
-# No session may switch the delegation on or widen it. `config set` refuses to widen it while a Lemurs
-# command runs, so a wider value that appears meanwhile did not come from the user's command: the value
-# read at the start is restored and stays the one in force. A narrower value is taken as it is.
+# Where `config set approval-delegation` records the value it wrote, as "SECONDS VALUE ROOT": outside the
+# project, so a hand edit of .lemurs/config does not update it.
+approval_delegation_record() {
+  printf '%s/lemurs/approval-delegation/%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}" "$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+}
+
+# confirmed_approval_delegation VALUE [SINCE]: VALUE is what `config set` last wrote here, at or after SINCE.
+confirmed_approval_delegation() {
+  local record_time record_value record_root
+  read -r record_time record_value record_root 2>/dev/null <"$(approval_delegation_record)" || return 1
+  [ "$record_value" = "$1" ] && [ "$record_root" = "$ROOT" ] && [ "$record_time" -ge "${2:-0}" ] 2>/dev/null
+}
+
+# The delegation as the reviewer audit sees it: empty when it is none or what `config set` last wrote.
+unconfirmed_approval_delegation() {
+  resolve_setting approval_delegation ""
+  [ "$RESOLVED_VALUE" = none ] || confirmed_approval_delegation "$RESOLVED_VALUE" || printf '%s' "$RESOLVED_VALUE"
+}
+
+# No session may switch the delegation on or widen it. A command keeps the value it read at the start: a
+# wider value never takes effect in it, a narrower one does. A wider value the user confirmed with
+# `config set` while the command ran stays for the commands started afterwards; any other is put back.
 guard_approval_delegation() {
   [ "$APPROVAL_DELEGATION_GUARD" -eq 1 ] && [ -f "$ROOT/.lemurs/config" ] || return 0
-  local guard_scope guard_widened=0
+  local guard_scope guard_widened=0 guard_kept="" guard_allowed=$APPROVAL_DELEGATION
   resolve_setting approval_delegation ""
   [ "$RESOLVED_VALUE" != "$APPROVAL_DELEGATION" ] || return 0
+  ! confirmed_approval_delegation "$RESOLVED_VALUE" "$APPROVAL_DELEGATION_SINCE" || guard_allowed=$RESOLVED_VALUE
   for guard_scope in $(printf '%s' "$RESOLVED_VALUE" | tr ',' ' '); do
-    case ",$APPROVAL_DELEGATION,none," in *",$guard_scope,"*) ;; *) guard_widened=1 ;; esac
+    case ",$guard_allowed,none," in *",$guard_scope,"*) ;; *) guard_widened=1 ;; esac
+    case ",$APPROVAL_DELEGATION," in *",$guard_scope,"*) guard_kept=${guard_kept:+$guard_kept,}$guard_scope ;; esac
   done
-  if [ "$guard_widened" -eq 0 ]; then APPROVAL_DELEGATION=$RESOLVED_VALUE; return 0; fi
+  if [ "$guard_widened" -eq 0 ]; then APPROVAL_DELEGATION=${guard_kept:-none}; return 0; fi
   warn "approval_delegation changed to '$RESOLVED_VALUE' while this command ran; restored '$APPROVAL_DELEGATION'. Only the user sets it: lemurs config set approval-delegation"
   config_write "$ROOT/.lemurs/config" approval_delegation "$APPROVAL_DELEGATION"
 }
@@ -5096,6 +5118,7 @@ capture_reviewer_state() (
     fi
     # Protect this plan and shared review context, independent of tooling grants.
     if [ "$snapshot_root" = "$ROOT" ] && [ -d "$snapshot_root/.lemurs" ]; then
+      LEMURS_UNCONFIRMED_DELEGATION=$(unconfirmed_approval_delegation) \
       python3 -B "$(lemurs_lib_dir)/artifacts.py" control "$snapshot_root" "$snapshot_plan_dir" "${DELIVERY_PARENT_DIR:-/__no_delivery_parent__}" \
         "$review_snapshot" "$review_output" "${PLANNING_REVIEW:+$ROOT/.lemurs/instructions.md}" \
         "$ROOT/.lemurs/.messages.lock" "${COORDINATION_PLAN:+$ROOT/.lemurs/messages/outbox}" "$ROOT/.lemurs/messages/requests" \
@@ -6074,11 +6097,6 @@ cmd_config() {
       if [ "$config_key" = approval_delegation ] && [ "$config_value" != none ]; then
         [ "$USER_AT_TERMINAL" -eq 1 ] || die "approval_delegation is switched on only by the user at a terminal"
         require_initialized
-        local delegation_lock
-        for delegation_lock in "$ROOT/.lemurs/.lock" "$ROOT"/.lemurs/.locks/plans/*; do
-          ! kill -0 "$(cat "$delegation_lock/pid" 2>/dev/null)" 2>/dev/null ||
-            die "approval_delegation cannot be widened while a Lemurs command runs: $delegation_lock"
-        done
         say "approval_delegation lets a command that runs without a terminal decide for you in this project:"
         say "  no-change   withdraw a correction, or close a PR review without a change"
         say "  correction  approve a correction plan"
@@ -6092,7 +6110,19 @@ cmd_config() {
       else
         require_initialized
         config_file="$ROOT/.lemurs/config"
-        acquire_lock "$ROOT/.lemurs/.lock"
+        if [ "$config_key" = approval_delegation ]; then
+          # Set while other commands run: they keep the value they read (guard_approval_delegation). The
+          # record outside the project tells this change from a hand edit; it is written first.
+          mkdir -p "$ROOT/.lemurs/.locks" || die "cannot create $ROOT/.lemurs/.locks"
+          acquire_lock "$ROOT/.lemurs/.locks/config"
+          local delegation_record
+          delegation_record=$(approval_delegation_record)
+          mkdir -p "$(dirname -- "$delegation_record")" &&
+            printf '%s %s %s\n' "$(date +%s)" "$config_value" "$ROOT" >"$delegation_record" ||
+            die "cannot record approval_delegation in $delegation_record"
+        else
+          acquire_lock "$ROOT/.lemurs/.lock"
+        fi
       fi
       if [ "$config_key" = worktree_setup ]; then
         delivery setup-validate config "$config_value" || return 1

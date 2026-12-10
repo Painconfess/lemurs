@@ -648,6 +648,7 @@ case "$prompt" in
         commit) git -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm 'Unexpected Julien commit' ;;
       esac
     fi
+    [ -z "${MOCK_JULIEN_MEANWHILE:-}" ] || sh -c "$MOCK_JULIEN_MEANWHILE" </dev/null >/dev/null 2>&1 || true
     if [ -n "${MOCK_JULIEN_ARTIFACT_DIR:-}" ]; then
       printf '%s\n' verification-artifact >"$MOCK_JULIEN_ARTIFACT_DIR/check.txt"
     fi
@@ -1255,6 +1256,8 @@ PYDESIGN
       printf '%s\n' '{"result":"approved","approval":"Approve the complete plan."}' >"$meeting_result"
     fi
     [ -z "${MOCK_SELF_DELEGATE:-}" ] || printf 'approval_delegation=%s\n' "$MOCK_SELF_DELEGATE" >>"$MOCK_SELF_DELEGATE_CONFIG"
+    # Something the user does elsewhere while this session runs.
+    [ -z "${MOCK_MEANWHILE:-}" ] || sh -c "$MOCK_MEANWHILE" </dev/null >/dev/null 2>&1 || true
     if [ -n "${MOCK_MEETING_MESSAGE:-}" ] && [ "$structured_output" = 1 ]; then
       python3 -c 'import json, sys; print(json.dumps({"type": "turn.completed", "status": "success", "result": sys.argv[1]}))' "$MOCK_MEETING_MESSAGE"
     fi
@@ -11657,11 +11660,6 @@ print(json.dumps([json.loads(line)["data"] for line in open(sys.argv[1]) if "\"a
   HOME="$TEST_HOME" TERMINAL_PROMPT='Delegate these approvals' feedback_terminal no "$LEMURS" config set approval-delegation plan >/dev/null 2>&1 &&
     { fail 'a declined confirmation switched the delegation on'; return 1; }
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" none || return 1
-  mkdir -p .lemurs/.locks/plans/busy && printf '%s\n' "$$" >.lemurs/.locks/plans/busy/pid
-  output=$(HOME="$TEST_HOME" TERMINAL_PROMPT='Delegate these approvals' feedback_terminal yes "$LEMURS" config set approval-delegation plan 2>&1) &&
-    { fail 'widened the delegation while a session held a plan lock'; return 1; }
-  assert_output_contains "$output" 'cannot be widened while a Lemurs command runs' || return 1
-  rm -rf .lemurs/.locks/plans/busy
 
   # A one-message approval without a terminal and without a delegation is not applied, in either form Maurice reports it.
   HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new ready >/dev/null 2>&1 || return 1
@@ -11714,6 +11712,66 @@ print(json.dumps([json.loads(line)["data"] for line in open(sys.argv[1]) if "\"a
   HOME="$TEST_HOME" MOCK_ACTION=activate "$LEMURS" maurice --new met >/dev/null 2>&1 || return 1
   assert_contains .lemurs/plans/met/plan.md 'status: active' || return 1
   [ ! -e .lemurs/plans/met/meeting-result.json ] || { fail 'meeting result was retained'; return 1; }
+)
+
+# The user widens the delegation at the terminal while Lemurs commands run: a running command keeps the value
+# it loaded and leaves the user's change in place; hand edits are still restored
+# (docs/configuration.md#approval-delegation).
+test_confirmed_delegation_widening() (
+  local status output widen
+  run_message() {
+    status=0
+    HOME="$TEST_HOME" "$@" </dev/null >"$TEST_HOME/out" 2>"$TEST_HOME/err" || status=$?
+  }
+  in_result() { python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' "$TEST_HOME/out" "$1"; }
+  new_repo "confirmed-delegation-widening"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new ready >/dev/null 2>&1 || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new later >/dev/null 2>&1 || return 1
+
+  # Confirmed at the terminal, a widening is applied while other Lemurs commands hold their locks.
+  mkdir -p .lemurs/.lock .lemurs/.locks/plans/busy
+  printf '%s\n' "$$" >.lemurs/.lock/pid; printf '%s\n' "$$" >.lemurs/.locks/plans/busy/pid
+  output=$(HOME="$TEST_HOME" TERMINAL_PROMPT='Delegate these approvals' feedback_terminal yes "$LEMURS" config set approval-delegation no-change 2>&1) ||
+    { fail "a confirmed widening was refused while a command ran: $output"; return 1; }
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" no-change || return 1
+  output=$(HOME="$TEST_HOME" "$LEMURS" config set approval-delegation plan </dev/null 2>&1) && { fail 'widened without a terminal'; return 1; }
+  rm -rf .lemurs/.lock .lemurs/.locks/plans/busy
+
+  # A command running while the user confirms keeps its loaded value and does not write it back.
+  widen="cd '$TEST_REPO' && HOME='$TEST_HOME' TERMINAL_PROMPT='Delegate these approvals' python3 '$PROJECT_DIR/tests/feedback-terminal.py' yes '$LEMURS' config set approval-delegation plan,no-change"
+  run_message env MOCK_ACTION=activate MOCK_MEANWHILE="$widen" "$LEMURS" maurice ready --message 'I approve the plan' --no-start --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(in_result delegation)" '["no-change"]' || return 1
+  assert_not_contains "$TEST_HOME/err" 'restored' || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" plan,no-change || return 1
+  assert_contains .lemurs/plans/ready/plan.md 'status: draft' || return 1
+  # The next command applies it.
+  run_message env MOCK_ACTION=activate "$LEMURS" maurice ready --message 'I approve the plan' --no-start --json
+  assert_equals "$status" 0 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_equals "$(in_result authority)" '"delegation:plan"' || return 1
+
+  # A hand edit is restored, also one that repeats a value the user confirmed before the command started.
+  delegate none
+  sleep 1
+  run_message env MOCK_ACTION=activate MOCK_SELF_DELEGATE=plan,no-change MOCK_SELF_DELEGATE_CONFIG="$TEST_REPO/.lemurs/config" \
+    "$LEMURS" maurice later --message 'I approve the plan' --no-start --json
+  assert_equals "$status" 3 || { fail "$(cat "$TEST_HOME/err")"; return 1; }
+  assert_contains "$TEST_HOME/err" "approval_delegation changed to 'plan,no-change' while this command ran; restored 'none'" || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" none || return 1
+  assert_contains .lemurs/plans/later/plan.md 'status: draft' || return 1
+
+  # A reviewer's control-state audit lets the user's confirmed change through and still stops on a hand edit.
+  write_active_plan reviewed || return 1
+  output=$(env HOME="$TEST_HOME" MOCK_JULIEN_MEANWHILE="${widen%plan,no-change}correction" "$LEMURS" mort reviewed 2>&1) ||
+    { fail "a confirmed change failed the review audit: $output"; return 1; }
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" correction || return 1
+  write_active_plan edited || return 1
+  output=$(env HOME="$TEST_HOME" MOCK_JULIEN_MEANWHILE="printf 'approval_delegation=plan\n' >>'$TEST_REPO/.lemurs/config'" "$LEMURS" mort edited 2>&1) &&
+    { fail 'a hand edit passed the review audit'; return 1; }
+  assert_output_contains "$output" 'Protected repository or Lemurs control state changed during Julien review' || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get approval-delegation)" correction || return 1
 )
 
 # pr --review --message assesses without a terminal; pr --withdraw retires a correction without a meeting
@@ -11860,6 +11918,7 @@ run_test "Maurice one-message answers hand off drafts and reopen with saved cont
 run_test "Maurice one-message JSON answers escalations without starting Mort" test_maurice_message_json
 run_test "Maurice one-message JSON carries the closing message and what Maurice waits for" test_maurice_message_closing
 run_test "approval delegation gates one-message approvals and Lemurs activates" test_approval_delegation
+run_test "a confirmed delegation widening applies while commands run" test_confirmed_delegation_widening
 run_test "PR review by message and correction withdrawal run without a terminal" test_pr_review_message
 run_test "Maurice terminal continuations default to No and execute confirmed actions" test_maurice_terminal_continuations
 run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
