@@ -1587,6 +1587,9 @@ def json_stdout(root, *args, status=0, env=None):
 def plan_from_requests():
     root = repo("plan-from-requests")
     plans = root / ".lemurs/plans"
+    # The user delegated plan approvals, so a one-message approval without a terminal counts.
+    with (root / ".lemurs/config").open("a") as config:
+        config.write("approval_delegation=plan\n")
 
     def queue(text, *flags):
         return run(root, "messages", "request", *flags, text).split()[0]

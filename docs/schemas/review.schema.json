@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Painconfess/lemurs/docs/schemas/review.schema.json",
+  "title": "lemurs pr PLAN --review --message TEXT --json",
+  "description": "The single result object of a PR review by message. $defs/withdrawal is the object of lemurs pr PLAN --withdraw --reason TEXT --json.",
+  "type": "object",
+  "required": ["interface", "plan", "outcome", "findings", "correction", "message", "waiting_for", "authority", "delegation",
+               "reason", "next_command", "review"],
+  "additionalProperties": false,
+  "properties": {
+    "interface": {"type": "integer", "description": "LEMURS_INTERFACE of the CLI that printed the record."},
+    "plan": {"type": "string", "description": "Delivery (parent) plan name."},
+    "outcome": {"enum": ["no_change", "correction_approved", "abandoned", "unfinished"],
+                "description": "unfinished exits 3 and blocks --fix and --handoff until a later review decides it; the others exit 0."},
+    "findings": {
+      "type": "array",
+      "description": "What Maurice found, each marked by Maurice.",
+      "items": {
+        "type": "object",
+        "required": ["kind", "title", "evidence"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {"enum": ["clear", "decision"],
+                   "description": "clear: a verified defect with one defensible correction. decision: for the user (goal or scope, a choice between defensible answers, an unverified claim)."},
+          "title": {"type": "string"},
+          "evidence": {"type": "string", "description": "What Maurice verified, and how."}
+        }
+      }
+    },
+    "correction": {
+      "type": ["object", "null"],
+      "description": "The correction Maurice proposes; null when it proposes none.",
+      "required": ["plan", "proposal"],
+      "additionalProperties": false,
+      "properties": {
+        "plan": {"type": "string", "description": "Name the correction plan gets when --fix starts it."},
+        "proposal": {"type": "string", "description": "Absolute path of the retained proposal."}
+      }
+    },
+    "message": {"type": ["string", "null"], "description": "Maurice's closing message, verbatim; null when it said nothing."},
+    "waiting_for": {"enum": ["decision", "approval", "nothing"],
+                    "description": "decision: Maurice left a decision to the user. approval: Maurice reached a conclusion that no authority covered (see reason). nothing: decided."},
+    "authority": {"type": ["string", "null"],
+                  "description": "The authority the decision relied on: `user` or `delegation:SCOPE`; null when nothing was decided or nothing needed deciding."},
+    "delegation": {"$ref": "#/$defs/delegation"},
+    "reason": {"type": ["string", "null"], "description": "Why a conclusion was not applied; null otherwise."},
+    "next_command": {"type": ["string", "null"]},
+    "review": {"type": "string", "description": "Absolute path of the retained review: summary.md, revision.md, result.json."}
+  },
+  "$defs": {
+    "delegation": {"type": "array", "items": {"enum": ["no-change", "correction", "plan"]},
+                   "description": "The approval_delegation scopes in force for this command; [] when off."},
+    "withdrawal": {
+      "type": "object",
+      "required": ["interface", "plan", "outcome", "correction", "authority", "delegation", "reason", "next_command"],
+      "additionalProperties": false,
+      "properties": {
+        "interface": {"type": "integer"},
+        "plan": {"type": "string", "description": "Delivery (parent) plan name."},
+        "outcome": {"enum": ["withdrawn", "needs_authority"], "description": "withdrawn exits 0; needs_authority exits 3 and changes nothing."},
+        "correction": {"type": "string", "description": "The correction plan that was, or would be, withdrawn."},
+        "authority": {"type": ["string", "null"], "description": "`user` or `delegation:no-change`; null for needs_authority."},
+        "delegation": {"$ref": "#/$defs/delegation"},
+        "reason": {"type": "string", "description": "The --reason text, recorded with the withdrawal."},
+        "next_command": {"type": ["string", "null"]}
+      }
+    }
+  }
+}

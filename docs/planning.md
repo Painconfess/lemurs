@@ -9,20 +9,23 @@ Start with `lemurs maurice --new my-change --base main` if your target branch is
 | Approved with `--no-start` (prints `Run: lemurs mort PLAN`) | 0 |
 | Approved, Mort started | Mort's exit code |
 | Approved, another execution is active (Mort not started) | 4 |
-| Questions remain (draft retained) | 3 |
-| Candidate refused (validation, unsafe revision, invalid status, deletion request) or revision abandoned | 5 |
+| Questions remain, or Maurice requests an approval, or an approval in the message was not applied (draft retained) | 3 |
+| Candidate refused (validation, unsafe revision, invalid status, deletion request), revision abandoned, or Maurice kept the draft without asking for anything | 5 |
 | Lock held by a live process / provider failure | 4 |
 | Invalid usage | 64 |
 
-`--no-start` never starts Mort after approval. `--json` (requires `--message` and `--no-start`) prints exactly one JSON line on stdout and sends progress to stderr; `--version --json` lists `message-json`:
+`--no-start` never starts Mort after approval. `--json` (requires `--message` and `--no-start`) prints exactly one JSON line on stdout, validated by [`schemas/meeting.schema.json`](schemas/meeting.schema.json), and sends progress to stderr; `--version --json` lists `message-json`, and `message-closing` for the fields `message`, `waiting_for`, `authority` and `delegation`:
 
 ```json
-{"interface":1,"plan":"PLAN","outcome":"approved","questions":[],"reason":null,"next_command":"lemurs mort PLAN","requests":[]}
-{"interface":1,"plan":"PLAN","outcome":"questions_remain","questions":["Which API shape?"],"reason":null,"next_command":null,"requests":[]}
-{"interface":1,"plan":"PLAN","outcome":"rejected","questions":[],"reason":"unsafe revision","next_command":null,"requests":[]}
+{"interface":1,"plan":"PLAN","outcome":"approved","questions":[],"reason":null,"next_command":"lemurs mort PLAN","requests":[],"message":"Activated as approved.","waiting_for":"nothing","authority":"delegation:plan","delegation":["plan"]}
+{"interface":1,"plan":"PLAN","outcome":"questions_remain","questions":["Which API shape?"],"reason":null,"next_command":null,"requests":[],"message":"I need the API shape before I can finish the plan.","waiting_for":"question","authority":null,"delegation":[]}
+{"interface":1,"plan":"PLAN","outcome":"questions_remain","questions":["Approve the complete plan: PLAN"],"reason":null,"next_command":null,"requests":[],"message":"Walkthrough: … Approve the complete plan to activate it.","waiting_for":"approval","authority":null,"delegation":[]}
+{"interface":1,"plan":"PLAN","outcome":"rejected","questions":[],"reason":"unsafe revision","next_command":null,"requests":[],"message":null,"waiting_for":"nothing","authority":null,"delegation":[]}
 ```
 
-`questions` lists the top-level items under the candidate's `## Open Questions`; when the draft is retained without that section, it is `[]` and `reason` is `Maurice needs more input`. `requests` lists the [requests](#plan-from-requests) this meeting's plan claims, each `{"id":"<sha256>","state":"claimed"}`, or `"adopted"` for those this approval adopted. Other failures (lock, provider, unexpected errors) print no JSON; use the exit code.
+`message` is Maurice's closing message of this meeting, verbatim. `waiting_for` says what Maurice needs next: `question` (answers to `questions`), `approval` (of the complete plan) or `nothing`. `questions` is never empty for `questions_remain`: it lists the top-level items under the candidate's `## Open Questions`, else the questions Maurice stated in its meeting result, or the one approval it requests. A draft that Maurice keeps while asking for nothing is `rejected` with exit 5, as is a meeting that ends without a valid meeting result; `reason` says which.
+
+Maurice never activates a plan. It writes a meeting result (`approved` with the words that approved the plan, `approval`, `question` or `nothing`), and Lemurs validates the candidate and activates it. In a meeting the user is present, so the approval is the user's. An approval that arrives in `--message` is applied only on an authority: the command runs at the user's terminal (standard input and output are terminals), or the project's [approval delegation](configuration.md#approval-delegation) covers it (`plan` for a new plan or the revision of a plan, `correction` for a correction plan). Otherwise the draft is kept, the result is `questions_remain` with `waiting_for` `approval`, and `reason` names the missing scope. `authority` names what an `approved` result relied on (`user` or `delegation:SCOPE`), `delegation` lists the scopes in force, and the plan event log records an [`approval` event](execution.md#plan-event-log). `requests` lists the [requests](#plan-from-requests) this meeting's plan claims, each `{"id":"<sha256>","state":"claimed"}`, or `"adopted"` for those this approval adopted. Other failures (lock, provider, unexpected errors) print no JSON; use the exit code.
 
 ## Plan from requests
 
