@@ -2244,7 +2244,7 @@ test_command_specific_help() {
   assert_output_contains "$mort_help" "3    Escalated: the next step needs a human decision." || return 1
   assert_output_contains "$mort_help" "64   Invalid usage." || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "started Mort passes its exit code through" || return 1
-  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "--no-start                    With --message, never start Mort after approval." || return 1
+  assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "--no-start                    Never start or offer Mort after approval." || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "--requests ID[,ID...]         With --new, seed the plan with these open requests." || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" maurice --help)" "claimed request stays open until the plan is approved, then it is adopted;" || return 1
   assert_output_contains "$(env HOME="$help_home" XDG_CONFIG_HOME="$help_xdg" "$LEMURS" pr --help)" "--fix and --handoff exit like lemurs mort: 0 done, 2 coordination failure," || return 1
@@ -5828,6 +5828,29 @@ test_maurice_terminal_continuations() (
       fi
     done
   done
+
+  # --no-start: an approved meeting never offers Mort, even when the answer would be yes.
+  for kind in new resumed revision latest; do
+    name="no-start-$kind"
+    case "$kind" in
+      new) args=(--new "$name") ;;
+      resumed)
+        HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "$name" >/dev/null || return 1
+        args=("$name") ;;
+      revision) activate_plan "$name" || return 1; args=("$name") ;;
+      latest)
+        HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice --new "$name" >/dev/null || return 1
+        args=(--latest) ;;
+    esac
+    output=$(HOME="$TEST_HOME" MOCK_ACTION=activate maurice_terminal yes "$LEMURS" maurice "${args[@]}" --no-start 2>&1) || { fail "$output"; return 1; }
+    assert_output_contains "$output" "Mort not started (--no-start). Run: lemurs mort $name" || return 1
+    assert_output_not_contains "$output" 'Start Mort now' || return 1
+    assert_contains ".lemurs/plans/$name/plan.md" 'status: active' || return 1
+  done
+  # --no-start leaves the draft deletion offer as it is.
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=save maurice_terminal no "$LEMURS" maurice --new no-start-draft --no-start 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Proposed command: lemurs delete-plan' || return 1
+  assert_contains .lemurs/plans/no-start-draft/plan.md 'status: draft' || return 1
 
   for kind in new resumed followup; do
     for reply in yes no '' eof; do
@@ -11549,8 +11572,8 @@ print(json.dumps(data[sys.argv[2]]))
   [ ! -e .lemurs/plans/open/events.jsonl ] || ! grep -q run_started .lemurs/plans/open/events.jsonl ||
     { fail 'Mort started while locked'; return 1; }
 
-  # Usage: --no-start and --json need --message; --json needs --no-start.
-  for args in 'open --no-start' 'open --json' 'open --message x --json' 'open --json --no-start'; do
+  # Usage: --json needs --message and --no-start.
+  for args in 'open --json''open --message x --json' 'open --json --no-start'; do
     run_message "$LEMURS" maurice $args
     assert_equals "$status" 64 || { fail "maurice $args: $(cat "$TEST_HOME/err")"; return 1; }
     [ ! -s "$TEST_HOME/out" ] || { fail "maurice $args wrote stdout"; return 1; }
