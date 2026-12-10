@@ -20,7 +20,7 @@ git pull --ff-only
 lemurs --version
 ```
 
-Tools that drive Lemurs can run `lemurs --version --json` to get the version, the `interface` number and a list of `capabilities`. The interface number increases only on a breaking change to a JSON shape, an event type or an exit code. Capabilities: `events` (the plan event log and `follow PLAN --json`), `status-json` (`pr PLAN --json` and `list-plans --json`, see [delivery](delivery.md#status-as-json)), `exit-codes` (the [exit-code contract](execution.md#exit-codes) of `mort`, `maurice --message`, `pr --fix` and `pr --handoff`), `message-json` (`maurice --message --no-start --json`, see [planning](planning.md)), `request-sources` (`messages request --source` and `messages requests --json`, see [execution](execution.md#queue-an-unplanned-request)), and `plan-from-requests` (`maurice --new PLAN --requests` and `--open-requests`, see [planning](planning.md#plan-from-requests)).
+Tools that drive Lemurs can run `lemurs --version --json` to get the version, the `interface` number and a list of `capabilities`. The interface number increases only on a breaking change to a JSON shape, an event type or an exit code. Capabilities: `events` (the plan event log and `follow PLAN --json`), `status-json` (`pr PLAN --json` and `list-plans --json`, see [delivery](delivery.md#status-as-json)), `exit-codes` (the [exit-code contract](execution.md#exit-codes) of `mort`, `maurice --message`, `pr --fix` and `pr --handoff`), `message-json` (`maurice --message --no-start --json`, see [planning](planning.md)), `request-sources` (`messages request --source` and `messages requests --json`, see [execution](execution.md#queue-an-unplanned-request)), `plan-from-requests` (`maurice --new PLAN --requests` and `--open-requests`, see [planning](planning.md#plan-from-requests)), `message-closing` (`message`, `waiting_for`, `authority` and `delegation` in the `maurice --message --json` result), `correction-withdraw` (`pr PLAN --withdraw --reason`, see [delivery](delivery.md#withdraw-a-correction)), `review-message` (`pr PLAN --review --message`, see [delivery](delivery.md#review-without-a-terminal)), and `approval-delegation` (the setting below, and Lemurs activating plans itself).
 
 ## Set defaults once for new projects
 
@@ -167,6 +167,33 @@ speed, not verified effective speed. Codex receives `service_tier="fast"` and
 `features.fast_mode=true`; Claude receives `--settings '{"fastMode":true}'`.
 Native providers handle availability, model changes, fallbacks, and errors.
 Fast mode increases usage charges; Claude may switch an unsupported model to Opus.
+
+## Approval delegation
+
+Approving a plan, approving a correction and deciding that a correction is not needed are the user's decisions. In a Maurice meeting the user is present. A command that carries the decision in an argument (`maurice PLAN --message`, `pr PLAN --review --message`, `pr PLAN --withdraw`) counts as the user's only when it runs at the user's terminal, with standard input and output both terminals. `approval_delegation` says what such a command may decide when it runs without a terminal, for example when an orchestrating agent drives Lemurs:
+
+| Scope | Lets a command without a terminal |
+| --- | --- |
+| `no-change` | withdraw a correction that is still being planned (`pr PLAN --withdraw`), and close or abandon a PR review without a correction |
+| `correction` | approve a correction: the proposal of `pr PLAN --review --message`, and a correction plan or its revision through `maurice CHILD --message` |
+| `plan` | approve a new plan, or the revision of a plan, through `maurice PLAN --message` |
+
+```bash
+lemurs config set approval-delegation no-change,correction   # at your terminal; asks for confirmation, default No
+lemurs config set approval-delegation none                   # off, the default
+lemurs config                                                # shows approval_delegation=… and its source
+```
+
+Only the user sets it:
+
+- It is project-only and lives in the ignored `.lemurs/config`; there is no global value, command-line option or environment variable.
+- `config set` switches it on or widens it only at a terminal, after an explicit confirmation that defaults to No, and not while another Lemurs command runs in the project. Switching it off needs neither.
+- No message, plan, review comment or role instruction can set it, and Maurice is told never to edit configuration. Every command that starts a provider session reads the value first; a wider value that appears while the command runs is put back with a warning and is not honoured.
+- This is a control of procedure, not of cryptography: Lemurs runs as you, so a process with your file permissions can still edit `.lemurs/config` between commands. `lemurs config` always prints the value, and while it is on every Mort run, meeting, review and withdrawal starts with `Approval delegation in force: …`.
+
+Every decision applied without a meeting names its authority: the JSON result carries `authority` (`user` or `delegation:SCOPE`) and `delegation` (the scopes in force), the command prints `Authority relied on: …`, and the plan event log gets an [`approval` event](execution.md#plan-event-log). Without an authority the command changes nothing, reports what is missing and exits 3.
+
+Lemurs, not Maurice, activates a plan. Maurice writes a meeting result that reports the approval it received; Lemurs validates the candidate, decides whose authority the approval carries and sets the status. No agent session has to judge whether an approval is genuine in order to edit a plan's status.
 
 ## Provider permissions
 

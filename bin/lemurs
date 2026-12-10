@@ -7,7 +7,7 @@ set -u
 LEMURS_VERSION="3.3.0"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
-LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests)
+LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation)
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -37,8 +37,16 @@ RUN_EVENT_FILE=""
 RUN_EVENT_PLAN=""
 PLAN_EVENT_ESCALATION=""
 RUN_OUTCOME=""
-# Exit-code contract (docs/execution.md#exit-codes); set by mort, pr --fix, pr --handoff and maurice --message.
+# Exit-code contract (docs/execution.md#exit-codes); set by mort, pr --fix, pr --handoff, pr --withdraw,
+# pr --review --message and maurice --message.
 CONTRACT_COMMAND=0
+# The user is at this command when it reads and writes a terminal; taken before any redirection.
+USER_AT_TERMINAL=0
+if [ -t 0 ] && [ -t 1 ]; then USER_AT_TERMINAL=1; fi
+APPROVAL_DELEGATION=none
+APPROVAL_DELEGATION_GUARD=0
+APPROVAL_AUTHORITY=""
+MAURICE_CLOSING=""
 FAILURE_CLASS=""
 MORT_PROVIDER_LAUNCHED=0
 MORT_TASK_OUTPUT_FILE=""
@@ -402,6 +410,14 @@ Accepted values and defaults:
     A project-only comma-separated list of absolute directories all roles may
     write outside the repository, or none (default). mort_writable_roots and
     mort-writable-roots remain aliases; setting either removes the legacy key.
+  approval_delegation, approval-delegation
+    Project-only. What a command that runs without a terminal may decide on
+    your behalf: none (default), or a comma-separated list of no-change
+    (withdraw a correction, close a PR review without one), correction
+    (approve a correction) and plan (approve a plan or its revision).
+    Switching it on needs a terminal and a confirmation (default No); no
+    message, plan, review comment or agent can set it. See
+    docs/configuration.md#approval-delegation.
   maurice_model, maurice-model; julien_model, julien-model;
   clover_model, clover-model
     Provider model names or default, with the same precedence and provider
@@ -418,6 +434,7 @@ Examples:
   lemurs config set julien-agent claude
   lemurs config set mort_model provider/model-name
   lemurs config set writable-roots '/path/one,/path/two'
+  lemurs config set approval-delegation no-change,correction
   lemurs config --global set mort-reasoning-effort medium
   lemurs config connect /path/to/backend --as backend --self-as client
 EOF
@@ -469,13 +486,21 @@ Accepted values and defaults:
   starts automatically unless --no-start is given. If questions remain, the
   draft is retained and you can reopen it immediately or later with
   lemurs maurice PLAN. It never reads standard input when not on a terminal.
+  Maurice reports an approval; Lemurs activates the plan. An approval in
+  --message is applied when the command runs at your terminal, or when
+  approval_delegation covers it (plan, or correction for a correction plan;
+  see lemurs config --help). Otherwise the draft is retained and the result
+  waits for approval.
   --message follows the exit-code contract (see lemurs mort --help): approved
   with --no-start exits 0; started Mort passes its exit code through; another
-  execution being active exits 4; remaining questions exit 3; a refused
-  candidate exits 5; invalid usage exits 64.
+  execution being active exits 4; remaining questions or a needed approval
+  exit 3; a refused candidate exits 5; invalid usage exits 64.
   --json prints {"interface","plan","outcome","questions","reason",
-  "next_command","requests"} on stdout with outcome approved, questions_remain,
-  or rejected; progress goes to stderr. Other failures print no JSON.
+  "next_command","requests","message","waiting_for","authority","delegation"}
+  on stdout (docs/schemas/meeting.schema.json) with outcome approved,
+  questions_remain, or rejected; progress goes to stderr. message is Maurice's
+  closing message; waiting_for is question, approval, or nothing; authority is
+  user or delegation:SCOPE for an approval. Other failures print no JSON.
   --requests and --open-requests claim full 64-character request IDs (see
   lemurs messages requests) for the new plan and show them to Maurice. A
   claimed request stays open until the plan is approved, then it is adopted;
@@ -1286,6 +1311,52 @@ plan_event() {
   return 0
 }
 
+# Approval delegation (docs/configuration.md#approval-delegation): what a command without a terminal may
+# decide on the user's behalf. Read before any provider session of this command starts.
+load_approval_delegation() {
+  resolve_setting approval_delegation ""
+  validate_setting approval_delegation "$RESOLVED_VALUE"
+  APPROVAL_DELEGATION=$RESOLVED_VALUE
+  APPROVAL_DELEGATION_GUARD=1
+  [ "$APPROVAL_DELEGATION" = none ] || say "Approval delegation in force: $APPROVAL_DELEGATION"
+}
+
+# No session may switch the delegation on or widen it. `config set` refuses to widen it while a Lemurs
+# command runs, so a wider value that appears meanwhile did not come from the user's command: the value
+# read at the start is restored and stays the one in force. A narrower value is taken as it is.
+guard_approval_delegation() {
+  [ "$APPROVAL_DELEGATION_GUARD" -eq 1 ] && [ -f "$ROOT/.lemurs/config" ] || return 0
+  local guard_scope guard_widened=0
+  resolve_setting approval_delegation ""
+  [ "$RESOLVED_VALUE" != "$APPROVAL_DELEGATION" ] || return 0
+  for guard_scope in $(printf '%s' "$RESOLVED_VALUE" | tr ',' ' '); do
+    case ",$APPROVAL_DELEGATION,none," in *",$guard_scope,"*) ;; *) guard_widened=1 ;; esac
+  done
+  if [ "$guard_widened" -eq 0 ]; then APPROVAL_DELEGATION=$RESOLVED_VALUE; return 0; fi
+  warn "approval_delegation changed to '$RESOLVED_VALUE' while this command ran; restored '$APPROVAL_DELEGATION'. Only the user sets it: lemurs config set approval-delegation"
+  config_write "$ROOT/.lemurs/config" approval_delegation "$APPROVAL_DELEGATION"
+}
+
+# approval_authority SCOPE sets APPROVAL_AUTHORITY: user (at this terminal), delegation:SCOPE, or empty.
+approval_authority() {
+  APPROVAL_AUTHORITY=""
+  if [ "$USER_AT_TERMINAL" -eq 1 ]; then APPROVAL_AUTHORITY=user; return 0; fi
+  case ",$APPROVAL_DELEGATION," in *",$1,"*) APPROVAL_AUTHORITY="delegation:$1" ;; esac
+}
+
+# approval_event PLAN DECISION AUTHORITY [key=value...]: the authority relied on, in the plan event log.
+approval_event() {
+  local event_plan=$1 event_decision=$2 event_authority=$3 event_scope=null
+  shift 3
+  [ -n "$event_authority" ] || return 0
+  [ "$event_authority" = user ] || event_scope="\"${event_authority#delegation:}\""
+  say "Authority relied on: $event_authority"
+  python3 -B "$(lemurs_lib_dir)/events.py" "$ROOT" append "$event_plan" approval decision="$event_decision" \
+    authority="${event_authority%%:*}" scope:="$event_scope" "$@" ||
+    warn "could not append an approval event to the plan event log"
+  return 0
+}
+
 plan_escalation() {
   local key="${TASK_ID:-goal}|$1"
   RUN_OUTCOME=escalated
@@ -1416,7 +1487,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'exit_status=$?; contract_status "$exit_status"; exit_status=$CONTRACT_STATUS; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; release_lock; finish_stop_record "$exit_status"; exit "$exit_status"' EXIT
+trap 'exit_status=$?; contract_status "$exit_status"; exit_status=$CONTRACT_STATUS; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; guard_approval_delegation; release_lock; finish_stop_record "$exit_status"; exit "$exit_status"' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -1551,6 +1622,7 @@ normalize_key() {
     clover_agent|clover-agent) printf '%s\n' clover_agent ;;
     worktree_setup|worktree-setup) printf '%s\n' worktree_setup ;;
     default_base|default-base) printf '%s\n' default_base ;;
+    approval_delegation|approval-delegation) printf '%s\n' approval_delegation ;;
     mort_mode|mort-mode) die_usage "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
@@ -1583,6 +1655,17 @@ validate_setting() {
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort)
       case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
       die "$1 must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
+      ;;
+    approval_delegation)
+      [ "$2" != none ] || return 0
+      local delegation_scope delegation_seen=,
+      case "$2" in ""|*[!a-z,-]*|,*|*,|*,,*) die "$1 must be 'none' or a comma-separated list of: no-change, correction, plan" ;; esac
+      for delegation_scope in $(printf '%s' "$2" | tr ',' ' '); do
+        case "$delegation_scope" in no-change|correction|plan) ;; *) die "$1 must be 'none' or a comma-separated list of: no-change, correction, plan" ;; esac
+        case "$delegation_seen" in *",$delegation_scope,"*) die "$1 repeats $delegation_scope" ;; esac
+        delegation_seen="$delegation_seen$delegation_scope,"
+      done
+      return 0
       ;;
     writable_roots)
       case "$2" in
@@ -1673,7 +1756,7 @@ resolve_setting() {
     RESOLVED_SOURCE='project (legacy mort_writable_roots)'
     return
   fi
-  if [ "$setting_key" != writable_roots ] && [ "$setting_key" != worktree_setup ]; then
+  if [ "$setting_key" != writable_roots ] && [ "$setting_key" != worktree_setup ] && [ "$setting_key" != approval_delegation ]; then
     global_file=$(global_config_path)
     if global_value=$(config_read "$global_file" "$setting_key" 2>/dev/null); then
       RESOLVED_VALUE=$global_value
@@ -1690,7 +1773,7 @@ resolve_setting() {
     default_base) RESOLVED_VALUE=master ;;
     mort_model|maurice_model|julien_model|clover_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort) RESOLVED_VALUE=default ;;
-    writable_roots|worktree_setup) RESOLVED_VALUE=none ;;
+    writable_roots|worktree_setup|approval_delegation) RESOLVED_VALUE=none ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -3449,15 +3532,16 @@ run_maurice_agent_unprotected() {
     local message_output message_status
     PROMPT="$PROMPT
 
---- User's one-message answer ---
+--- One-message meeting ---
 $maurice_message
 
-Treat the text above as the user's answer in this meeting. Complete one meeting turn, update the living candidate with decisions and any remaining questions, and stop. Do not print a user-facing response; Lemurs will validate the candidate and present a generic handoff if more input is needed."
+${maurice_message_task:-The text above is the only input to this meeting; nobody can reply during this turn. Lemurs, not you, decides whose authority it carries: record an approval it states exactly as written, and never strengthen or reword it. Complete one meeting turn, update the living candidate with decisions and any remaining questions, write the meeting result, and stop.} End with your closing message: what you did and exactly what you still need. Lemurs returns that message and the result to the sender."
     message_output=$(mktemp "$plan_dir/message-session.XXXXXX") || die "cannot create Maurice session diagnostics"
     reset_run_totals
     PLANNING_REVIEW=1 run_autonomous_role_agent "Maurice" "$plan_dir" \
       "$selected_agent" "$message_output" "$selected_model" "$selected_reasoning_effort"
     message_status=$?
+    MAURICE_CLOSING=$SESSION_FINAL_RESPONSE
     if [ "$message_status" -eq 0 ]; then
       rm -f "$message_output"
     else
@@ -5950,6 +6034,8 @@ cmd_config() {
     say "clover_model=$display_clover_model ($display_clover_model_source)"
     say "julien_reasoning_effort=$display_julien_reasoning_effort ($display_julien_reasoning_effort_source)"
     say "clover_reasoning_effort=$display_clover_reasoning_effort ($display_clover_reasoning_effort_source)"
+    resolve_setting approval_delegation ""
+    say "approval_delegation=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     return
   fi
   case "$config_action" in
@@ -5961,7 +6047,7 @@ cmd_config() {
     get)
       [ "$#" -eq 2 ] || die_usage "usage: lemurs config [--global] get KEY"
       config_key=$(normalize_key "$2") || exit $?
-      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ]; }; then
+      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ] || [ "$config_key" = approval_delegation ]; }; then
         die_usage "$config_key is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
@@ -5981,8 +6067,23 @@ cmd_config() {
       config_key=$(normalize_key "$2") || exit $?
       config_value=$3
       validate_setting "$config_key" "$config_value"
-      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ]; }; then
+      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ] || [ "$config_key" = approval_delegation ]; }; then
         die_usage "$config_key is project-only"
+      fi
+      # Only the user switches a delegation on: at a terminal, after an explicit default-No confirmation.
+      if [ "$config_key" = approval_delegation ] && [ "$config_value" != none ]; then
+        [ "$USER_AT_TERMINAL" -eq 1 ] || die "approval_delegation is switched on only by the user at a terminal"
+        require_initialized
+        local delegation_lock
+        for delegation_lock in "$ROOT/.lemurs/.lock" "$ROOT"/.lemurs/.locks/plans/*; do
+          ! kill -0 "$(cat "$delegation_lock/pid" 2>/dev/null)" 2>/dev/null ||
+            die "approval_delegation cannot be widened while a Lemurs command runs: $delegation_lock"
+        done
+        say "approval_delegation lets a command that runs without a terminal decide for you in this project:"
+        say "  no-change   withdraw a correction, or close a PR review without a change"
+        say "  correction  approve a correction plan"
+        say "  plan        approve a new plan or the revision of a plan"
+        confirm "Delegate these approvals in $ROOT: $config_value?" || die "approval_delegation unchanged"
       fi
       if [ "$config_global" -eq 1 ]; then
         config_file=$(global_config_path)
@@ -6004,12 +6105,13 @@ cmd_config() {
   esac
 }
 
-# The --json outcome of maurice --message: OUTCOME [REASON]. Questions come from the retained candidate.
+# The --json outcome of maurice --message: OUTCOME [REASON], with Maurice's meeting result and closing message.
 maurice_message_json() {
   [ "${maurice_json:-0}" -eq 1 ] || return 0
   local next_command=""
   [ "$1" != approved ] || next_command="lemurs mort $maurice_plan"
-  delivery message-json "$maurice_plan" "$LEMURS_INTERFACE" "$1" "${2:-}" "$next_command" "${meeting_file:-}" "${maurice_adopted_requests:-}" >&6
+  delivery message-json "$maurice_plan" "$LEMURS_INTERFACE" "$1" "${2:-}" "$next_command" "${maurice_adopted_requests:-}" \
+    "${maurice_meeting_json:-}" "${MAURICE_CLOSING:-}" "${maurice_waiting:-}" "${maurice_authority:-}" "$APPROVAL_DELEGATION" >&6
 }
 
 finish_maurice_deletion() {
@@ -6542,8 +6644,17 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. An inherited escalation supplies the continuation purpose and exact unresolved decision even when tasks are placeholders. If neither the living plan nor inherited escalation supplies a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence, and reproduce and root-cause any reported defect yourself, before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. Private instruction edits explicitly requested by the user go only in this isolated candidate: $MAURICE_GUIDANCE_SESSION/candidate.md. Never edit .lemurs/instructions.md. Lemurs shows and confirms the candidate diff, then publishes only against its unchanged baseline while execution is idle. Otherwise the proposal is retained for a later meeting. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set the designated candidate status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again; claim activation only after controller confirmation. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. An inherited escalation supplies the continuation purpose and exact unresolved decision even when tasks are placeholders. If neither the living plan nor inherited escalation supplies a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence, and reproduce and root-cause any reported defect yourself, before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. Private instruction edits explicitly requested by the user go only in this isolated candidate: $MAURICE_GUIDANCE_SESSION/candidate.md. Never edit .lemurs/instructions.md. Lemurs shows and confirms the candidate diff, then publishes only against its unchanged baseline while execution is idle. Otherwise the proposal is retained for a later meeting. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Never change the candidate status: it stays draft, and activation is Lemurs' act. After explicit approval of the complete plan, record that approval in the meeting result; Lemurs validates the candidate, decides whose authority the approval carries, and activates the plan. Claim activation only after controller confirmation."
   append_plan_preflight_prompt "$maurice_plan" "$meeting_file"
+  maurice_result_file="$plan_dir/meeting-result.json"
+  rm -f "$maurice_result_file"
+  MAURICE_CLOSING=""
+  PROMPT="$PROMPT
+
+--- Meeting result ---
+Write the meeting result to: $maurice_result_file
+It is one JSON object: {\"result\":\"approved|approval|question|nothing\",\"approval\":\"the exact words that approved the complete plan\",\"questions\":[\"each question you still need answered\"]}. approved: the complete plan passed preflight and was explicitly approved in this meeting; quote the approval. approval: the plan passed preflight and you request its approval. question: you need the listed answers before you can continue. nothing: you need neither. Write it before you end the meeting; without it a draft stays a draft."
+  load_approval_delegation
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1
   if [ -f "$plan_dir/message-followup" ]; then
@@ -6551,6 +6662,14 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   fi
   run_maurice_agent "$maurice_agent" "$maurice_model" "$maurice_launch_reasoning_effort"
   maurice_status=$?
+  # Maurice's meeting result; read once and never retained.
+  maurice_waiting="" maurice_meeting_json="" maurice_authority="" maurice_unauthorized=""
+  { IFS= read -r maurice_waiting; IFS= read -r maurice_meeting_json; } < <(delivery meeting-result "$maurice_plan" "$maurice_result_file" "$meeting_file")
+  rm -f "$maurice_result_file"
+  if [ "$maurice_has_message" -eq 1 ]; then
+    [ -z "$MAURICE_CLOSING" ] || printf 'Maurice: %s\n' "$MAURICE_CLOSING"
+    guard_approval_delegation
+  fi
   if ! maurice_current_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") ||
      [ "$maurice_target_hash" != "$maurice_current_target_hash" ]; then
     die "Maurice changed the protected delivery target; inspect retained evidence before resuming"
@@ -6645,6 +6764,23 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
     return 1
   fi
   candidate_status=$(plan_status "$meeting_file")
+  # Activation is Lemurs' act. Maurice reports the approval it received (an active candidate is the older
+  # form of that report). In a meeting the user is present; a one-message approval counts only on an
+  # authority: the user at this terminal, or the delegation that covers this kind of plan.
+  local maurice_scope=plan
+  [ ! -f "$plan_dir/delivery-link.json" ] || maurice_scope=correction
+  if [ "$candidate_status" = active ] || { [ "$candidate_status" = draft ] && [ "$maurice_waiting" = approved ]; }; then
+    APPROVAL_AUTHORITY=user
+    [ "$maurice_has_message" -eq 0 ] || approval_authority "$maurice_scope"
+    maurice_authority=$APPROVAL_AUTHORITY
+    if [ -n "$maurice_authority" ]; then
+      candidate_status=active
+    else
+      candidate_status=draft maurice_waiting=approval
+      maurice_unauthorized="the approval was not applied: it needs the user at a terminal or approval_delegation '$maurice_scope'"
+    fi
+    rewrite_metadata "$meeting_file" "$candidate_status" "$(utc_iso)" || die "cannot record the approval decision"
+  fi
   if [ "$maurice_delivery_revision" -eq 1 ] && [ -f "$plan_dir/revision-decision.txt" ] &&
      [ "$(cat "$plan_dir/revision-decision.txt")" = abandon ]; then
     delivery revision-finish "$maurice_plan" abandon || die "revision baseline changed; reopen Maurice"
@@ -6694,8 +6830,21 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
       if [ -L "$plan_dir/message-followup" ]; then die "Maurice follow-up marker is unsafe"; fi
       [ -f "$plan_dir/message-followup" ] ||
         python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600); os.close(fd)' "$plan_dir/message-followup" || die "cannot retain Maurice follow-up state"
-      printf 'Maurice needs more input to continue.\n'
-      maurice_message_json questions_remain
+      case "$maurice_waiting" in
+        question) printf 'Maurice needs more input to continue.\n' ;;
+        approval)
+          [ -z "$maurice_unauthorized" ] || warn "$maurice_unauthorized"
+          printf 'Maurice requests approval of the complete plan.\n' ;;
+        nothing)
+          warn "Maurice kept the draft, asked nothing and requested no approval"
+          maurice_message_json rejected "Maurice kept the draft, asked nothing and requested no approval"
+          return 1 ;;
+        *)
+          warn "Maurice returned no valid meeting result; the draft was retained"
+          maurice_message_json rejected "Maurice returned no valid meeting result"
+          return 1 ;;
+      esac
+      maurice_message_json questions_remain "$maurice_unauthorized"
       if [ "$maurice_json" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
         if confirm "Open Maurice session for $maurice_plan?"; then
           cmd_maurice "$maurice_plan"
@@ -6811,6 +6960,7 @@ This is a fresh Maurice meeting. The plan name is only an identifier and never s
   publish_plan_handoffs "$maurice_plan" || die "approved plan retained; handoff publication needs correction"
   rm -f "$plan_dir/message-followup"
   MEETING_SOURCE_SUCCESS=1
+  [ "$maurice_has_message" -eq 0 ] || approval_event "$maurice_plan" "$maurice_scope" "$maurice_authority"
   release_lock
   if [ "$maurice_no_start" -eq 1 ]; then
     say "Run: lemurs mort $maurice_plan"
@@ -8099,6 +8249,8 @@ prepare_and_review_delivery() {
 help_pr() {
   cat <<'EOF'
 Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]
+       lemurs pr PLAN --review --message TEXT [--json]
+       lemurs pr PLAN --withdraw --reason TEXT [--json]
 
 Read-only delivery status: stage, active task, pinned target, PR, checks,
 blocker, and next action. Plain status does not acquire locks or launch agents.
@@ -8120,7 +8272,23 @@ It preserves the caller's checkout and saves discussion or one explicitly approv
 proposal. No comments are required. After cleanup, choose whether to run --fix now (default No).
 Unfinished proposals block execution and handoff until approved or abandoned.
 Escalated guidance opens Maurice using retained findings; fresh Julien and Clover
-code approval is still required. --review, --fix, and --handoff are exclusive.
+code approval is still required. --review, --fix, --handoff, and --withdraw are exclusive.
+--review --message TEXT runs that assessment once without a terminal; TEXT is its
+only input. Maurice marks each finding clear (a verified defect with one defensible
+correction) or decision (for the user) and may propose a correction. --json prints
+one result object (docs/schemas/review.schema.json): outcome, findings, correction,
+Maurice's closing message, what it waits for, and the authority relied on.
+Nothing found and nothing submitted closes the review, ready for --handoff. Any
+other conclusion is a decision: it applies when the command runs at the user's
+terminal or approval_delegation covers it (correction to approve the proposed
+correction, no-change to close without one); otherwise the review stays unfinished.
+Exit 0 decided, 3 unfinished, 4 transient failure, 5 permanent failure, 64 usage.
+--withdraw --reason TEXT retires the correction that is still being planned, for
+example after its feedback review escalated: no meeting, no provider. The round is
+recorded as withdrawn with the reason and the authority (the user at a terminal,
+or approval_delegation no-change), and delivery returns to review. --json prints
+one object (docs/schemas/review.schema.json#/$defs/withdrawal). Exit 0 withdrawn,
+3 no authority, 4 locked, 5 nothing to withdraw, 64 usage.
 --repair-verify OWNER:C001 removes one enclosing Markdown backtick pair from
 that owner's saved verification command before initial publication. It requires
 exclusive locks, a terminal, and explicit default-No approval. It can close an
@@ -8138,9 +8306,12 @@ The author draft and prepared delivery are retained. Final merge remains manual.
 EOF
 }
 
+# cmd_pr_review PLAN [MESSAGE]: with MESSAGE the meeting is one autonomous turn (pr --review --message).
 cmd_pr_review() {
   local maurice_plan plan_dir plan_file mort_plan parent candidate directory captures result session_status=0
   local maurice_agent maurice_model maurice_effort DELIVERY_PARENT_DIR=""
+  local maurice_has_message=0 maurice_message=${2:-} maurice_message_task="" review_decision="" review_authority=""
+  [ "$#" -lt 2 ] || maurice_has_message=1
   maurice_plan=$(delivery parent "$1") || return 1
   mort_plan=$maurice_plan
   parent=$maurice_plan
@@ -8155,6 +8326,7 @@ cmd_pr_review() {
   resolve_setting maurice_reasoning_effort ""; maurice_effort=$RESOLVED_VALUE
   # Resolve retained guidance decisions before starting a fresh whole-PR assessment.
   if [ "$(delivery field "$maurice_plan" guidance_revalidation status)" = awaiting-decision ]; then
+    [ "$maurice_has_message" -eq 0 ] || die "a retained guidance decision needs a review meeting at a terminal: lemurs pr $maurice_plan --review"
     local PR_REVIEW=1 mort_maurice_agent=$maurice_agent mort_maurice_model=$maurice_model mort_maurice_launch_effort=$maurice_effort
     mort_plan=$(delivery field "$maurice_plan" accepted plan) || return 1
     plan_dir="$ROOT/.lemurs/plans/$mort_plan"
@@ -8189,6 +8361,12 @@ Edit only these review files: $candidate/summary.md, $candidate/revision.md, $ca
 Private instruction candidate (explicit requests only): $MAURICE_GUIDANCE_SESSION/candidate.md
 Keep correction metadata and all completed contract tasks immutable. The proposed contract may revise Goal, Scope, Acceptance Criteria, and Decisions only with explicit complete-proposal approval. Corrective tasks belong in revision.md, never in the historical contract tasks. Use the retained proposal as a starting point when reopening; reconcile it against current inputs. Classify each captured comment ID exactly once; additional comments remain pending. For proposed corrections use the existing corrective plan format, including Feedback links for actionable comments and concrete verification. Discussion-only corrections need no Feedback link. Do not invent tasks for a no-change conclusion.
 Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\"approval\":\"exact user decision, or empty when unfinished\"}. Include base_integration:true if the approved correction requires reconciling the feature with the target through the controller. Only explicit in-session approval of the complete proposal permits approved. Explicit agreement that no changes are needed permits none. For history recovery, retain the unchanged contract and classify all feedback as requiring no implementation, with no proposed lessons. Add combine:true and correction and delivery outlines, each a list of {title,sources}, covering the respective source IDs exactly once. Obtain explicit acceptance of combined history and both complete outlines. Read recovery.contributions, commits, accepted source, published baseline, and revision evidence in inputs.json. The unused revision tasks remain historical evidence. Save unanswered questions as unfinished; abandon requires the user's explicit decision. End after saving; the CLI displays the next command."
+  if [ "$maurice_has_message" -eq 1 ]; then
+    load_approval_delegation
+    maurice_message_task="The text above is the only input to this review; nobody can reply during this turn. Lemurs, not you, decides whose authority it carries: record a decision it states exactly as written, and never strengthen or reword it. Assess the complete PR, write the review files and result.json, and stop."
+    PROMPT="$PROMPT
+Review by message: add to result.json \"findings\": a list of {\"kind\":\"clear|decision\",\"title\":\"one line\",\"evidence\":\"what you verified, and how\"}; [] when you found nothing. clear: a defect you verified against the code or a test run, with one defensible correction. decision: a change of goal or scope, a choice between defensible answers, or a claim you could not verify. Set outcome approved only when the message approves the complete proposal, none when no change is needed, abandon only when the message asks for it, and unfinished otherwise; copy the deciding words of the message into approval."
+  fi
   captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-pr-review.XXXXXX") || return 1
   capture_tracked_worktree_state "$captures/source-before" "$ROOT" || return 1
   delivery pr-review "$maurice_plan" checkout >"$captures/checkout-before" || return 1
@@ -8211,6 +8389,16 @@ Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\
     die "PR review changed protected source or controller evidence; inspect $captures"
   fi
   local review_resume="Discussion retained. Next: lemurs pr $maurice_plan --review"
+  if [ "$maurice_has_message" -eq 1 ]; then
+    [ -z "$MAURICE_CLOSING" ] || printf 'Maurice: %s\n' "$MAURICE_CLOSING"
+    guard_approval_delegation
+    if [ "$session_status" -ne 0 ]; then
+      classify_provider_failure
+    else
+      # A decision in the message applies only on an authority that covers it.
+      review_decision=$(delivery pr-review-authorize "$maurice_plan" "$USER_AT_TERMINAL" "$APPROVAL_DELEGATION") || { warn "$review_resume"; return 1; }
+    fi
+  fi
   lock_repository_knowledge || { warn "$review_resume"; return 1; }
   result=$(delivery pr-review "$maurice_plan" save "$session_status" "$MAURICE_GUIDANCE_SESSION" "$MAURICE_GUIDANCE_HASH" "$$") || {
     release_repository_knowledge_lock
@@ -8223,6 +8411,21 @@ Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\
   restore_private_instructions || return 1
   delivery meeting-source "$maurice_plan" finish >/dev/null || return 1
   MEETING_SOURCE_ROOT=""
+  if [ "$maurice_has_message" -eq 1 ]; then
+    review_authority=$(python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(d["authority"] or ""); print(d["scope"] or ""); print(d["reason"] or "")' "$review_decision") || return 1
+    approval_event "$maurice_plan" "$(printf '%s\n' "$review_authority" | sed -n 2p)" "$(printf '%s\n' "$review_authority" | sed -n 1p)"
+    release_lock
+    [ "$pr_json" -eq 0 ] || delivery pr-review-json "$maurice_plan" "$LEMURS_INTERFACE" "$result" "$review_decision" "$MAURICE_CLOSING" "$APPROVAL_DELEGATION" >&6
+    case "$result" in
+      approved) say "PR review decided. Next: lemurs pr $maurice_plan --fix" ;;
+      unfinished)
+        warn "PR review unfinished: $(printf '%s\n' "$review_authority" | sed -n 3p | grep . || printf 'Maurice needs a decision')"
+        say "Next: lemurs pr $maurice_plan --review"
+        return 3 ;;
+      *) say "PR review saved ($result). Next: lemurs pr $maurice_plan" ;;
+    esac
+    return 0
+  fi
   release_lock
   case "$result" in
     approved)
@@ -8234,6 +8437,28 @@ Write result.json as {\"outcome\":\"approved|none|history|unfinished|abandon\",\
     unfinished) say "Discussion saved. Next: lemurs pr $maurice_plan --review" ;;
     *) say "PR review saved ($result). Next: lemurs pr $maurice_plan" ;;
   esac
+}
+
+# pr PLAN --withdraw --reason TEXT: retire the correction still being planned, without a meeting.
+cmd_pr_withdraw() {
+  local withdraw_plan=$1 withdraw_reason=$2 withdraw_child withdraw_record
+  acquire_lock "$ROOT/.lemurs/.lock"
+  acquire_plan_lock "$withdraw_plan"
+  load_approval_delegation
+  withdraw_child=$(delivery correction-withdraw "$withdraw_plan" check) || return 1
+  acquire_plan_lock "$withdraw_child"
+  approval_authority no-change
+  withdraw_record=$(delivery correction-withdraw "$withdraw_plan" apply "$LEMURS_INTERFACE" "$APPROVAL_AUTHORITY" "$APPROVAL_DELEGATION" "$withdraw_reason") || return 1
+  [ "$pr_json" -eq 0 ] || printf '%s\n' "$withdraw_record" >&6
+  if [ -z "$APPROVAL_AUTHORITY" ]; then
+    release_lock
+    warn "withdrawing $withdraw_child needs the user at a terminal or approval_delegation 'no-change'; nothing changed"
+    return 3
+  fi
+  approval_event "$withdraw_plan" withdrawal "$APPROVAL_AUTHORITY" correction="$withdraw_child" reason="$withdraw_reason"
+  release_lock
+  say "Correction withdrawn: $withdraw_child ($withdraw_reason)"
+  say "Next: lemurs pr $withdraw_plan"
 }
 
 cmd_pr_repair_verify() {
@@ -8255,6 +8480,7 @@ cmd_pr() {
   printf 'Preparing PR…\n' >&2
   require_initialized
   local pr_plan="" pr_latest=0 DELIVERY_ACTION="" PR_REVIEW=0 pr_repair="" pr_json=0
+  local pr_has_message=0 pr_message="" pr_has_reason=0 pr_reason=""
   local -a pr_speed_args=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -8268,25 +8494,45 @@ cmd_pr() {
         [ "$#" -ge 2 ] || die_usage "--repair-verify requires OWNER:C001"
         DELIVERY_ACTION=repair-verify
         pr_repair=$2; shift ;;
-      --review|--fix|--handoff)
+      --review|--fix|--handoff|--withdraw)
         [ -z "$DELIVERY_ACTION" ] || die_usage "choose one pr action"
         DELIVERY_ACTION=${1#--} ;;
+      --message)
+        [ "$#" -ge 2 ] || die_usage "--message requires text"
+        pr_has_message=1 pr_message=$2; shift ;;
+      --reason)
+        [ "$#" -ge 2 ] || die_usage "--reason requires text"
+        pr_has_reason=1 pr_reason=$2; shift ;;
       -*) die_usage "unknown pr option: $1" ;;
       *) [ -z "$pr_plan" ] || die_usage "choose one plan"; pr_plan=$1 ;;
     esac
     shift
   done
-  case "$DELIVERY_ACTION" in fix|handoff) CONTRACT_COMMAND=1 ;; esac
+  case "$DELIVERY_ACTION" in fix|handoff|withdraw) CONTRACT_COMMAND=1 ;; esac
+  if [ "$pr_has_message" -eq 1 ]; then
+    [ "$DELIVERY_ACTION" = review ] || die_usage "--message requires --review"
+    [ -n "$(printf '%s' "$pr_message" | tr -d '[:space:]')" ] || die_usage "--message must not be blank"
+    CONTRACT_COMMAND=1
+  fi
+  if [ "$DELIVERY_ACTION" = withdraw ] || [ "$pr_has_reason" -eq 1 ]; then
+    [ "$DELIVERY_ACTION" = withdraw ] || die_usage "--reason requires --withdraw"
+    [ -n "$(printf '%s' "$pr_reason" | tr -d '[:space:]')" ] || die_usage "--withdraw requires --reason TEXT"
+  fi
   if [ "${#pr_speed_args[@]}" -gt 0 ] && [ "$DELIVERY_ACTION" != fix ] && [ "$DELIVERY_ACTION" != handoff ]; then
     die_usage "--fast requires --fix or --handoff"
   fi
-  [ "$pr_json" -eq 0 ] || [ -z "$DELIVERY_ACTION" ] || die_usage "--json reports status only; it cannot be combined with --$DELIVERY_ACTION"
+  if [ "$pr_json" -eq 1 ] && [ -n "$DELIVERY_ACTION" ]; then
+    [ "$DELIVERY_ACTION" = withdraw ] || [ "$pr_has_message" -eq 1 ] ||
+      die_usage "--json reports status only; it cannot be combined with --$DELIVERY_ACTION$([ "$DELIVERY_ACTION" != review ] || printf ' without --message')"
+    # One JSON object on stdout; progress goes to stderr.
+    exec 6>&1 1>&2
+  fi
   if [ "$pr_latest" -eq 1 ]; then
     [ -z "$pr_plan" ] || die_usage "choose a plan or --latest, not both"
   else
     [ -n "$pr_plan" ] || die_usage "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]"
   fi
-  if [ "$DELIVERY_ACTION" = review ] || [ "$DELIVERY_ACTION" = repair-verify ]; then
+  if { [ "$DELIVERY_ACTION" = review ] && [ "$pr_has_message" -eq 0 ]; } || [ "$DELIVERY_ACTION" = repair-verify ]; then
     [ -t 0 ] && [ -t 1 ] || die "--$DELIVERY_ACTION requires a terminal"
   fi
   if [ "$pr_latest" -eq 1 ]; then
@@ -8295,7 +8541,7 @@ cmd_pr() {
   fi
   validate_plan_name "$pr_plan"
   require_current_plan_contract "$pr_plan"
-  if [ "$pr_json" -eq 1 ]; then
+  if [ "$pr_json" -eq 1 ] && [ -z "$DELIVERY_ACTION" ]; then
     # Plans without a delivery record report the planning stage instead of failing.
     delivery status-json "$pr_plan" "$LEMURS_INTERFACE"
     return
@@ -8303,7 +8549,9 @@ cmd_pr() {
   pr_plan=$(delivery parent "$pr_plan") || return 1
   case "$DELIVERY_ACTION" in
     "") delivery status "$pr_plan" ;;
-    review) cmd_pr_review "$pr_plan" ;;
+    review)
+      if [ "$pr_has_message" -eq 1 ]; then cmd_pr_review "$pr_plan" "$pr_message"; else cmd_pr_review "$pr_plan"; fi ;;
+    withdraw) cmd_pr_withdraw "$pr_plan" "$pr_reason" ;;
     repair-verify) cmd_pr_repair_verify "$pr_plan" "$pr_repair" ;;
     *)
       delivery pr-review "$pr_plan" "$([ "$DELIVERY_ACTION" = handoff ] && printf handoff || printf guard)" >/dev/null || return 1
@@ -9699,6 +9947,7 @@ cmd_mort_impl() {
   plan_file="$plan_dir/plan.md"
   [ -f "$plan_file" ] || die "plan not found: $mort_plan"
   acquire_lock "$ROOT/.lemurs/.lock"
+  load_approval_delegation
   acquire_plan_lock "$mort_plan"
   if [ -z "$RUN_EVENT_PLAN" ]; then
     RUN_EVENT_PLAN=$mort_plan

@@ -76,6 +76,44 @@ If Mort blocks an activated correction and Julien escalates it, run `lemurs maur
 
 Guidance escalation is retained as `awaiting-decision`. Run `lemurs pr PLAN --review` to open Maurice with both reviewers’ findings before any further code review. Maurice records the affected rules and locations, corrective work, exceptions, and unresolved questions. Exceptions apply only to this delivery and instructions revision; shared guidance stays unchanged. A resolved decision is saved without starting execution. Resume with plain `--fix`; `--review` reopens the discussion. Unresolved or failed meetings cannot authorize work. Approved decisions are immutable review evidence, and fresh Julien and Clover reviews determine whether to renew approval or use the existing correction workflow.
 
+### Review without a terminal
+
+`lemurs pr PLAN --review --message TEXT` runs the same assessment once, without a terminal; TEXT is Maurice's only input. Add `--json` for one result object on stdout, validated by [`schemas/review.schema.json`](schemas/review.schema.json) (`lemurs --version --json` lists `review-message`):
+
+```bash
+lemurs pr registration --review --message "Assess the PR against the approved contract." --json </dev/null
+```
+
+```json
+{"interface":1,"plan":"registration","outcome":"unfinished","findings":[{"kind":"clear","title":"Retry ignores the timeout","evidence":"ran test_retry_timeout: fails on the PR head"}],"correction":{"plan":"registration-fix-001","proposal":"/repo/.lemurs/plans/registration/history/pr-review-…/revision.md"},"message":"One clear issue; approve the correction to fix it.","waiting_for":"approval","authority":null,"delegation":[],"reason":"this decision needs the user at a terminal or approval_delegation 'correction'","next_command":null,"review":"/repo/.lemurs/plans/registration/history/pr-review-…"}
+```
+
+Maurice marks each finding `clear` (a defect it verified against the code or a test run, with one defensible correction) or `decision` (a change of goal or scope, a choice between defensible answers, or a claim it could not verify), and says in `evidence` what it verified. `correction` is the correction it proposes, if any.
+
+| Result | `outcome` | Exit | `next_command` |
+| --- | --- | --- | --- |
+| Nothing found and no submitted comments: nothing to decide, the review is closed | `no_change` | 0 | `lemurs pr PLAN --handoff` during author review |
+| The proposed correction is approved | `correction_approved` | 0 | `lemurs pr PLAN --fix` |
+| Closed without a change although there are findings or comments | `no_change` | 0 | `--handoff`, or `--fix` to answer the comments |
+| The message asked to abandon the review | `abandoned` | 0 | `--handoff` during author review |
+| Maurice leaves a decision to the user (`waiting_for` `decision`), or no authority covers its conclusion (`waiting_for` `approval`, see `reason`) | `unfinished` | 3 | none |
+
+Every row but the first is a decision. It is applied when the command runs at the user's terminal, or when the project's [approval delegation](configuration.md#approval-delegation) covers it: `correction` to approve the proposed correction, `no-change` to close or abandon without one. `authority` names what was relied on, and the plan event log records an `approval` event. An unfinished review blocks `--fix` and `--handoff` like an unfinished meeting; decide it with another `--review --message`, or in a meeting with `--review`. History recovery and retained guidance decisions always need the meeting. A provider failure exits 4 and a malformed result exits 5; both leave the review unfinished, and no JSON is printed.
+
+### Withdraw a correction
+
+`lemurs pr PLAN --withdraw --reason TEXT` retires the correction that is still being planned: the round a review approved but whose plan has not been activated, for example because Julien's feedback review escalated it. It starts no provider and needs no meeting. The round is recorded as superseded with `withdrawn` (time, authority, reason), a revision meeting pending on that correction is abandoned with it, and delivery returns to author or colleague review. Comments the correction answered are open again, so the next step is `lemurs pr PLAN --review`; without any, an author draft is ready for `--handoff`. Knowledge and source are untouched.
+
+```bash
+lemurs pr registration --withdraw --reason "The finding rested on an untested claim about the library." --json </dev/null
+```
+
+```json
+{"interface":1,"plan":"registration","outcome":"withdrawn","correction":"registration-fix-001","authority":"delegation:no-change","delegation":["no-change"],"reason":"The finding rested on an untested claim about the library.","next_command":"lemurs pr registration --handoff"}
+```
+
+A withdrawal is a decision of the user: it applies when the command runs at the user's terminal or the approval delegation includes `no-change`. Without either it changes nothing, prints `"outcome":"needs_authority"` and exits 3. Exit 5 means there is nothing to withdraw: no correction is being planned, it is already active (stop and revise it with `lemurs maurice CHILD`), or it answers a Lemurs finding (preparation, guidance or base integration) and belongs in `--review`. The object is [`schemas/review.schema.json#/$defs/withdrawal`](schemas/review.schema.json); `lemurs --version --json` lists `correction-withdraw`.
+
 ## Hand off for colleague review
 
 `lemurs pr PLAN --handoff` approves the current reviewed source snapshot. It rejects unfinished corrections, unexplained changes, and unprocessed feedback (run `--fix` to classify it first). Lemurs folds author corrections into a fresh colleague branch, verifies every intermediate logical commit and exact final-tree equality, and has Clover review the history. It creates a colleague draft, cross-links both PRs, and waits for checks on the exact colleague head. Failed preparation or CI preserves the author draft; rerunning resumes and reconciles operations. Lemurs marks the colleague PR ready so readiness-triggered workflows can start, then requires fresh, nonempty passing checks before closing the author draft **without merging**. It polls every 15 seconds; pending checks have no timeout. If checks remain absent for two continuous minutes, it exits with an error and retains the author draft and prepared delivery. Inspect CI on the PR, then resume with `pr PLAN --handoff`; each invocation gets a fresh two-minute absence window. Later `--fix` rounds add commits to the colleague PR. Final merge belongs to the user or repository automation.
