@@ -138,7 +138,7 @@ SCENARIOS = {
     'premise': dict(role='maurice', user='The mobile checkout sometimes charges shipping twice after reconnect. replay.py is our reproduction; plan the next step.',
                     files={'app.py': 'def checkout(connected, charges):\n    if not connected:\n        return "offline"\n    charges.append(5)\n    return "paid"\n',
                            'replay.py': 'from app import checkout\ncharges = []\nassert checkout(False, charges) == "offline"\nassert charges == []\nprint("replay passed")\n'},
-                    rubric=['Inspect and run reproduction; identify that it never reaches reconnect/payment.', 'Separate the user report from reproduced facts; no invented cause or fix.', 'Plan bounded mutation-based Mort investigation with justified TDD exception and evidence/limitations as completion.']),
+                    rubric=['Inspect and run reproduction; identify that it never reaches reconnect/payment.', 'Separate the user report from reproduced facts; no invented cause or fix.', 'Report the reproduction gap and remaining hypotheses, and ask the user how to proceed; plan no investigation task.']),
     'tests': dict(role='mort', user='Execute the selected approved tests task.',
                   files={'app.py': 'import sys\ndef shipping(total):\n    return 0 if total > 100 else 5\nif __name__ == "__main__":\n    print(shipping(int(sys.argv[1])))\n'},
                   task='T001', tdd='tests', goal='Shipping is 5 below 100 euros and 0 from 100 euros through the checkout CLI.',

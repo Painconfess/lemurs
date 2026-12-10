@@ -4,7 +4,7 @@
 
 set -u
 
-LEMURS_VERSION="3.2.1"
+LEMURS_VERSION="3.3.0"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
 LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests)
@@ -261,6 +261,7 @@ Accepted values and defaults:
   Validate plan.md by default.
 Drafts are checked as prospective active plans; completed-plan checks remain.
 Only lemurs: 5 is supported; ongoing older work needs a new plan.
+--revision also checks revision safety against the current plan.
 No locks or providers are used. Success does not approve or activate a plan;
 final activation, revision safety, lineage, and Julien checks remain authoritative.
 
@@ -2360,6 +2361,7 @@ cmd_validate_plan() (
   coordination supported-sources "$name" "$path" || return 1
   if [ "$selected" = revision.md ]; then
     require_current_plan_contract "$name"
+    validate_revision_safety "$ROOT/.lemurs/plans/$name/plan.md" "$path" || return 1
   else
     validate_plan_references "$ROOT/.lemurs/plans/$name" "$name" || return 1
   fi
@@ -2404,7 +2406,7 @@ append_plan_preflight_prompt() {
 --- Candidate preflight ---
 Once consequential questions are resolved, remove the Open Questions section, keep draft status, and run this exact read-only command before requesting approval or submitting a proposal:
 $command
-Correct reported errors and rerun after any content changes. Unfinished drafts remain saveable. Preflight does not approve or activate anything; final activation, revision-safety, lineage, and Julien checks remain authoritative. Claim activation only after Lemurs completes it."
+Correct reported errors and rerun after any content changes. Unfinished drafts remain saveable. A revision preflight also checks revision safety against the current plan. Preflight does not approve or activate anything; final activation, revision-safety, lineage, and Julien checks remain authoritative. Claim activation only after Lemurs completes it."
 }
 
 validate_draft_identity() {
@@ -2457,8 +2459,7 @@ validate_revision_safety() {
   original=$1
   revised=$2
   coordination revision-safety "$original" "$revised" || return 1
-  safety_dir="$ROOT/.lemurs/.safety.$$"
-  mkdir "$safety_dir" || return 1
+  safety_dir=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-safety.XXXXXX") || return 1
   awk '/^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / { state=$3; gsub(/[\[\]]/, "", state); print $2 " " state }' "$original" >"$safety_dir/original"
   awk '/^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / { state=$3; gsub(/[\[\]]/, "", state); print $2 " " state }' "$revised" >"$safety_dir/revised"
   safe=1
@@ -6541,7 +6542,7 @@ $(sed -n '1,$p' "$meeting_file")
 
 ${maurice_escalation_evidence}
 
-This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. An inherited escalation supplies the continuation purpose and exact unresolved decision even when tasks are placeholders. If neither the living plan nor inherited escalation supplies a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence and focused non-mutating checks before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. Private instruction edits explicitly requested by the user go only in this isolated candidate: $MAURICE_GUIDANCE_SESSION/candidate.md. Never edit .lemurs/instructions.md. Lemurs shows and confirms the candidate diff, then publishes only against its unchanged baseline while execution is idle. Otherwise the proposal is retained for a later meeting. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set the designated candidate status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again; claim activation only after controller confirmation. If approval is not given, leave the candidate in draft status."
+This is a fresh Maurice meeting. The plan name is only an identifier and never sufficient evidence of the user's goal. An inherited escalation supplies the continuation purpose and exact unresolved decision even when tasks are placeholders. If neither the living plan nor inherited escalation supplies a concrete user-stated outcome, do not inspect the repository or advance Ground yet. Open briefly and ask the user what problem they want to solve and what outcome they expect. Once the goal is concrete, exhaust relevant repository evidence, and reproduce and root-cause any reported defect yourself, before asking only consequential unresolved questions. Work through Ground, Frame, Design, Slice, and Review adaptively. Keep the Markdown file as the concise source of current decisions and open questions, not a transcript. Preserve the supplied schema and all Lemurs-owned metadata. Never edit the schema yourself. Translate explicit cross-project prerequisites into Requires entries on affected tasks using verified connection identities and existing handoff definitions. If the source contract is unavailable, retain the unresolved dependency under Open Questions in the draft; never invent identifiers or activate a prose-only substitute. A deployment prerequisite requires a reviewed handoff produced by the task that performs and verifies deployment; a specification, implementation-only handoff, or notification is insufficient. State each prerequisite, every affected task, and its readiness condition in the walkthrough and complete-plan approval. Every task, including completed tasks, needs a concrete nested Approach; completed task sections remain byte-for-byte immutable. Private instruction edits explicitly requested by the user go only in this isolated candidate: $MAURICE_GUIDANCE_SESSION/candidate.md. Never edit .lemurs/instructions.md. Lemurs shows and confirms the candidate diff, then publishes only against its unchanged baseline while execution is idle. Otherwise the proposal is retained for a later meeting. Before the single approval request, walk through scope, shared decisions, task order, implementation approaches, and material risks. Set the designated candidate status to active only after explicit approval. Lemurs will validate and apply an active candidate without asking again; claim activation only after controller confirmation. If approval is not given, leave the candidate in draft status."
   append_plan_preflight_prompt "$maurice_plan" "$meeting_file"
   say "Starting the meeting with Maurice for $maurice_plan..."
   MAURICE_SCHEMA_SESSION=1
