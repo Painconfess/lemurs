@@ -360,6 +360,11 @@ Setup output, script path and hash, exit status, and retained worktree location
 are recorded under the plan's `worktree-setup/` directory separately from approved
 TDD evidence.
 
+Without a setup script, a TDD red checkout holds no ignored dependencies, and
+Julien installs them there in every review. Anything a reviewer adds that Git
+does not ignore in that checkout stops the run. That includes a `node_modules`
+symlink when the ignore pattern is the directory-only `/node_modules/`.
+
 Setup failures stop before regrouping or agent retries. Use `lemurs pr PLAN` for
 the failed phase, command, status, evidence, and recovery command. Repair the
 script for **fresh** worktrees, then run `lemurs mort PLAN`; retries preserve the
