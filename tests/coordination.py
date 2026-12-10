@@ -1666,6 +1666,20 @@ def plan_from_requests():
     run(root, "messages", "dismiss", d, "--reason", "Done")
     assert "no unclaimed open requests" in run(root, "maurice", "--new", "q", "--open-requests", status=5)
     assert not (plans / "q").exists()
+    # Unmigrated legacy worktrees refuse the meeting before a plan, claim or meeting worktree exists.
+    h = queue("After migration")
+    legacy = root / ".lemurs/.delivery-worktrees/old" / ("draft-" + "a" * 32)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(legacy), "HEAD"], cwd=root, check=True)
+    registered = subprocess.run(["git", "worktree", "list"], cwd=root, capture_output=True, text=True).stdout
+    assert "lemurs migrate-worktrees --yes" in run(root, "maurice", "--new", "q", "--requests", h, "--message", "x",
+                                                   "--no-start", "--json", status=5)
+    assert not (plans / "q").exists() and states()[h] == ("open", None, None)
+    assert subprocess.run(["git", "worktree", "list"], cwd=root, capture_output=True, text=True).stdout == registered
+    assert str(legacy) in run(root, "migrate-worktrees")
+    run(root, "migrate-worktrees", "--yes")
+    assert not (root / ".lemurs/.delivery-worktrees").exists()
+    run(root, "maurice", "--new", "q", "--requests", h, env={"MOCK_ACTION": "save"})
+    assert states()[h] == ("open", None, "q")
 
 
 def created_at(data):

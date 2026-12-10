@@ -238,6 +238,7 @@ Commands:
   follow       Follow autonomous Mort runs and their reviews.
   messages     Guide a plan and exchange messages between connected projects.
   cleanup-worktrees  Preview or remove worktrees for verified merged plans.
+  migrate-worktrees  Preview or apply migration of legacy worktrees to external storage.
   list-plans   List plans and optionally filter them by status.
   delete-plan  Permanently delete a plan, safe worktrees, and retained data.
 
@@ -5877,6 +5878,25 @@ Execution and other planning sessions must be idle; finish legacy migration firs
   fi
 }
 
+cmd_migrate_worktrees() {
+  case "${1:-}" in
+    --help|-h) say "Usage: lemurs migrate-worktrees [--yes]
+Preview moves of legacy worktrees (.lemurs/.delivery-worktrees) to external
+storage, with blockers. --yes applies while execution and planning are idle."; return ;;
+    --yes) [ "$#" -eq 1 ] || die_usage "usage: lemurs migrate-worktrees [--yes]" ;;
+    '') ;;
+    *) die_usage "usage: lemurs migrate-worktrees [--yes]" ;;
+  esac
+  require_initialized
+  if [ "$#" -eq 0 ]; then
+    delivery migrate-worktrees storage
+  else
+    acquire_lock "$ROOT/.lemurs/.lock"
+    lock_repository_knowledge || die "cannot lock planning for migration"
+    delivery migrate-worktrees storage "$$"
+  fi
+}
+
 cmd_init() {
   init_mort_agent=""
   init_maurice_agent=""
@@ -6329,6 +6349,7 @@ cmd_maurice() {
     coordination claim-check "$maurice_plan" $maurice_request_ids ||
       DIE_STATUS=5 die "requests cannot be claimed for $maurice_plan; no plan was created"
   fi
+  delivery worktrees-ready storage || DIE_STATUS=5 die "worktree migration required; nothing was created"
   MAURICE_PLANNING=1
   MAURICE_PLANNING_TOKEN=$(python3 -c 'import uuid; print(uuid.uuid4().hex)') || die "cannot identify planning session"
   if [ "$maurice_new" -eq 0 ]; then
@@ -10878,6 +10899,7 @@ main() {
       esac ;;
     --help|-h|help|"") usage ;;
     cleanup-worktrees) shift; cmd_cleanup_worktrees "$@" ;;
+    migrate-worktrees) shift; cmd_migrate_worktrees "$@" ;;
     validate-plan) shift; cmd_validate_plan "$@" ;;
     init) shift; cmd_init "$@" ;;
     config) shift; cmd_config "$@" ;;
