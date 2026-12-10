@@ -261,6 +261,7 @@ Accepted values and defaults:
   Validate plan.md by default.
 Drafts are checked as prospective active plans; completed-plan checks remain.
 Only lemurs: 5 is supported; ongoing older work needs a new plan.
+--revision also checks revision safety against the current plan.
 No locks or providers are used. Success does not approve or activate a plan;
 final activation, revision safety, lineage, and Julien checks remain authoritative.
 
@@ -2360,6 +2361,7 @@ cmd_validate_plan() (
   coordination supported-sources "$name" "$path" || return 1
   if [ "$selected" = revision.md ]; then
     require_current_plan_contract "$name"
+    validate_revision_safety "$ROOT/.lemurs/plans/$name/plan.md" "$path" || return 1
   else
     validate_plan_references "$ROOT/.lemurs/plans/$name" "$name" || return 1
   fi
@@ -2404,7 +2406,7 @@ append_plan_preflight_prompt() {
 --- Candidate preflight ---
 Once consequential questions are resolved, remove the Open Questions section, keep draft status, and run this exact read-only command before requesting approval or submitting a proposal:
 $command
-Correct reported errors and rerun after any content changes. Unfinished drafts remain saveable. Preflight does not approve or activate anything; final activation, revision-safety, lineage, and Julien checks remain authoritative. Claim activation only after Lemurs completes it."
+Correct reported errors and rerun after any content changes. Unfinished drafts remain saveable. A revision preflight also checks revision safety against the current plan. Preflight does not approve or activate anything; final activation, revision-safety, lineage, and Julien checks remain authoritative. Claim activation only after Lemurs completes it."
 }
 
 validate_draft_identity() {
@@ -2457,8 +2459,7 @@ validate_revision_safety() {
   original=$1
   revised=$2
   coordination revision-safety "$original" "$revised" || return 1
-  safety_dir="$ROOT/.lemurs/.safety.$$"
-  mkdir "$safety_dir" || return 1
+  safety_dir=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-safety.XXXXXX") || return 1
   awk '/^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / { state=$3; gsub(/[\[\]]/, "", state); print $2 " " state }' "$original" >"$safety_dir/original"
   awk '/^### T[0-9][0-9][0-9] \[(pending|review|done|blocked)\] / { state=$3; gsub(/[\[\]]/, "", state); print $2 " " state }' "$revised" >"$safety_dir/revised"
   safe=1

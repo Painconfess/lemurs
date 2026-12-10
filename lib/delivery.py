@@ -1123,6 +1123,14 @@ def tdd_revision(root, before, after):
                 require(owner in proposed and proposed[owner]['kind'] == 'implementation' and
                         proposed[owner]['ref'] == original[owner]['ref'] and proposed[owner]['group'] == item['group'],
                         'completed test evidence cannot be detached from implementation')
+    # tdd_enter rejects a started task whose ownership changed; reject it before approval instead.
+    for task, record in tdd_state(root, Path(before).parent)['tasks'].items():
+        if task in original and original[task]['state'] != 'done':
+            item = proposed.get(task, {})
+            ref = record['owner'] if record['kind'] == 'correction' else record.get('tests', {}).get('task', '')
+            require(all(item.get(key) == record[key] for key in ('kind', 'owner', 'group')),
+                    f"{task} already started as TDD {record['kind']} {ref}".rstrip()
+                    + f" in {record['group']}; keep its TDD field and Review Commits group")
 
 
 def tdd_state(root, plan):

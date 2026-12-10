@@ -4220,6 +4220,60 @@ test_plan_field_preflight() {
   HOME="$TEST_HOME" "$LEMURS" validate-plan --help >/dev/null || return 1
 }
 
+test_revision_preflight_safety() {
+  new_repo "revision preflight safety"
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan retire 2026-07-17T12:00:00Z 2 || return 1
+  local plan="$TEST_REPO/.lemurs/plans/retire" output before variant
+  HOME="$TEST_HOME" python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" tdd-enter retire T001 >/dev/null || return 1
+  # Write revision.md as a draft variant of plan.md.
+  revise() {
+    python3 -B - "$plan/plan.md" "$plan/revision.md" "$1" <<'PYREVISE'
+import sys
+s = open(sys.argv[1]).read().replace('status: active', 'status: draft')
+variant = sys.argv[3]
+if variant == 'move':
+    s = s.replace('#### C001 ', '#### C002 ')
+elif variant == 'kind':
+    s = s.replace('- TDD: exception', '- TDD: tests', 1).replace('- TDD: exception', '- TDD: implementation T001', 1)
+elif variant == 'remove':
+    s = s[:s.index('### T002')].replace('- Tasks: T001 T002', '- Tasks: T001')
+elif variant == 'noop':
+    s = s.replace('Implement the first objective', 'Make no change: the user no longer wants it')
+    s = s.replace('- Change: Implement the selected behavior.', '- Change: None. Retired because the user no longer wants it.', 1)
+open(sys.argv[2], 'w').write(s)
+PYREVISE
+  }
+  for variant in move kind remove; do
+    revise "$variant" || return 1
+    before=$(lemurs_state_snapshot)
+    if output=$(HOME="$TEST_HOME" "$LEMURS" validate-plan retire --revision 2>&1); then
+      fail "preflight accepted unsafe $variant revision"; return 1
+    fi
+    case "$variant" in
+      remove) assert_output_contains "$output" 'revision removed or duplicated stable task ID T002' || return 1 ;;
+      *) assert_output_contains "$output" 'T001 already started as TDD exception in C001; keep its TDD field and Review Commits group' || return 1 ;;
+    esac
+    assert_equals "$(lemurs_state_snapshot)" "$before" || return 1
+  done
+  revise move || return 1
+  for action in save approve_existing; do
+    if output=$(HOME="$TEST_HOME" MOCK_ACTION=$action "$LEMURS" maurice retire </dev/null 2>&1); then
+      fail "meeting applied a moved started task ($action)"; return 1
+    fi
+    assert_output_contains "$output" 'T001 already started as TDD exception in C001' || return 1
+    assert_output_contains "$output" 'unsafe revision was retained and not applied' || return 1
+    assert_not_contains "$plan/plan.md" 'C002' || return 1
+  done
+  revise noop || return 1
+  before=$(lemurs_state_snapshot)
+  HOME="$TEST_HOME" "$LEMURS" validate-plan retire --revision >/dev/null || return 1
+  assert_equals "$(lemurs_state_snapshot)" "$before" || return 1
+  HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice retire </dev/null >/dev/null 2>&1 || return 1
+  assert_contains "$plan/plan.md" 'Make no change: the user no longer wants it' || return 1
+}
+
 test_plan_field_activation() {
   new_repo "plan field activation"
   cd "$TEST_REPO" || return 1
@@ -11544,6 +11598,7 @@ run_test "autonomous roles always restore private repository guidance changes" t
 run_test "task headers are explicit and malformed headings remain drafts" test_task_header_contract_and_activation_validation
 run_test "plan field activation accepts nested fields and rejects empty fields" test_plan_field_activation
 run_test "plan field preflight accepts nested content and rejects invalid candidates without writes" test_plan_field_preflight
+run_test "revision preflight and meetings reject unsafe revisions and started TDD moves" test_revision_preflight_safety
 run_test "schema-5 approaches validate and reach direct Mort and Julien prompts" test_schema5_approach_contract_and_execution_prompts
 run_test "unsupported schema matrix rejects operations revisions and ancestors without mutation" test_unsupported_schemas
 run_test "current-contract cutoff rejects old plans before mutation or provider launch" test_current_contract_rejections_before_execution

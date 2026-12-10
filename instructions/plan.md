@@ -80,11 +80,11 @@ Each task has one cohesive objective feasible in one fresh Mort session, with li
 
 Whitespace and empty bullets do not count; content from another field, task, or section cannot satisfy a field. `Approach` still requires a non-empty nested bullet.
 
-Run `lemurs validate-plan PLAN` before approval, or `lemurs validate-plan PLAN --revision` to check exactly `revision.md`. This read-only structural preflight checks drafts as prospective active plans without changing files, status, or timestamps. Resolve questions and remove `Open Questions` first, retaining draft status. It uses no locks or providers and does not replace final activation, revision-safety, lineage, or Julien checks.
+Run `lemurs validate-plan PLAN` before approval, or `lemurs validate-plan PLAN --revision` to check exactly `revision.md`. This read-only structural preflight checks drafts as prospective active plans without changing files, status, or timestamps. Resolve questions and remove `Open Questions` first, retaining draft status. With `--revision` it also checks revision safety against the current plan. It uses no locks or providers and does not replace final activation, revision-safety, lineage, or Julien checks.
 
 Every task, including a completed task, also has an `Approach` field with at least one non-empty nested list item. The approach identifies relevant components or interfaces and the implementation sequence, and records material data-flow, failure, compatibility, preservation, and testing details. Keep it concise and concrete rather than producing an exhaustive file inventory or line-level edit script.
 
-Plan-level `Decisions` record choices shared across tasks. A task's `Approach` records how that specific objective will be implemented. File order is execution order. Task IDs remain stable, and completed task headers and bodies are immutable.
+Plan-level `Decisions` record choices shared across tasks. A task's `Approach` records how that specific objective will be implemented. File order is execution order. Task IDs remain stable, and completed task headers and bodies are immutable. A revision never removes or renumbers a task: retire unwanted unfinished work as a `pending` `Make no change: <reason>` no-op that keeps its ID, position, `TDD` field, and Review Commits group.
 
 
 ## Project coordination
