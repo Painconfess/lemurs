@@ -444,6 +444,10 @@ if [[ "$prompt" == *"--- Julien base compatibility review ---"* ]]; then
     touch "$HOME/base-reviewed"
   fi
   [[ "$prompt" != *'Review kind: base-failure'* ]] || outcome=${MOCK_BASE_FAILURE:-replan}
+  # Julien judging Maurice's check-selection escalation rather than a failed check.
+  if [[ "$prompt" == *'Review kind: base-failure'* && "$prompt" == *'"outcome":"escalate"'* ]]; then
+    outcome=${MOCK_BASE_ESCALATION_REVIEW:-$outcome}
+  fi
   decision=none
   [ "$outcome" != escalate ] || decision=${MOCK_BASE_DECISION:-Choose the required base behavior.}
   printf 'LEMURS_REVIEW: %s\nLEMURS_FEEDBACK: Correct the feature for the advanced base\nLEMURS_EVIDENCE: Inspected retained merge checks\nLEMURS_USER_DECISION: %s\n' "$outcome" "$decision"
@@ -10378,7 +10382,7 @@ test_delivery_revision_escalation() (
   export MOCK_BASE_CHECKS_AFTER_FIRST=escalate MOCK_BASE_DECISION='Choose whether the advanced-base behavior is required.'
   if [ "$planner" = 1 ]; then
     unset MOCK_BASE_CHECKS_AFTER_FIRST
-    export MOCK_BASE_PLANNING_AFTER_FIRST=escalate MOCK_BASE_DETAILS="$MOCK_BASE_DECISION"
+    export MOCK_BASE_PLANNING_AFTER_FIRST=escalate MOCK_BASE_DETAILS="$MOCK_BASE_DECISION" MOCK_BASE_ESCALATION_REVIEW=escalate
   fi
   local parent=.lemurs/plans/feature prior=.lemurs/plans/feature-fix-001 child=.lemurs/plans/feature-fix-002 output target report
   if HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff >"$TEST_HOME/mort.log" 2>&1; then
@@ -11265,6 +11269,7 @@ test_base_planning_result() (
   export MOCK_BASE_PLANNING=$scenario MOCK_BASE_DETAILS='Resolve the runbook convention conflict.'
   case "$scenario" in
     failed) export MOCK_BASE_STATUS=23 ;;
+    escalate) export MOCK_BASE_ESCALATION_REVIEW=escalate ;;  # Julien confirms that the user decides.
     cancelled) export MOCK_BASE_STATUS=130 ;;
   esac
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
@@ -11282,7 +11287,12 @@ test_base_planning_result() (
     *) assert_output_contains "$output" 'missing or invalid output' || return 1 ;;
   esac
   if [ "$scenario" != cancelled ]; then assert_output_contains "$output" 'Report:' || return 1; fi
-  assert_not_contains "$MOCK_LOG" '--- Julien base compatibility review ---' || return 1
+  if [ "$scenario" = escalate ]; then
+    assert_contains "$MOCK_LOG" 'Review kind: base-failure' || return 1
+    assert_not_contains "$MOCK_LOG" 'Review kind: base-checks' || return 1
+  else
+    assert_not_contains "$MOCK_LOG" '--- Julien base compatibility review ---' || return 1
+  fi
   python3 - "$scenario" <<'PYRESULT' || return 1
 import hashlib, json, pathlib, sys
 s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
@@ -11313,12 +11323,21 @@ test_base_compatibility() (
   printf 'advanced\n' >base.txt
   git add base.txt && git commit -qm 'Advance base' && git push -q origin master || return 1
   export MOCK_STATE_DIR="$TEST_HOME/base-sequence"
-  if [ "$scenario" = correction ]; then
+  if [ "$scenario" = correction ] || [ "$scenario" = escalated ]; then
     export MOCK_BASE_CHECK='test "$(git show HEAD:feature.txt)" = corrected'
     export MOCK_IMPLEMENT_SEQUENCE=initial,corrected
   fi
+  # Maurice escalates a conflict a correction can fix: Julien's base-failure review decides, as for failed checks.
+  if [ "$scenario" = escalated ]; then
+    export MOCK_BASE_PLANNING=escalate MOCK_BASE_PLANNING_AFTER_FIRST=proposed
+    export MOCK_BASE_DETAILS='Base script drives the old flow; needs a corrective task on the merged base.'
+  fi
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
   assert_output_contains "$output" 'Author draft ready:' || return 1
+  if [ "$scenario" = escalated ]; then
+    assert_contains "$MOCK_LOG" 'Review kind: base-failure' || return 1
+    assert_contains "$MOCK_LOG" "$MOCK_BASE_DETAILS" || return 1
+  fi
   assert_contains "$MOCK_LOG" '--- Base compatibility check selection ---' || return 1
   assert_contains "$MOCK_LOG" '--- Julien base compatibility review ---' || return 1
   for prompt in "$TEST_HOME/base-planner-prompt" "$TEST_HOME/base-reviewer-prompt"; do
@@ -11333,12 +11352,16 @@ import json, pathlib, subprocess, sys
 s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
 r = s['compatibility']
 assert s['start'] == sys.argv[1] and r['status'] == 'passed' and r['review']
-assert pathlib.Path('base.txt').exists() == (sys.argv[2] == 'correction'), 'base integration policy changed'
+assert pathlib.Path('base.txt').exists() == (sys.argv[2] != 'clean'), 'base integration policy changed'
 assert r['inputs']['base'] == subprocess.check_output(['git', 'rev-parse', 'master'], text=True).strip()
 assert s['prs']['draft']['headRefOid'] == subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-if sys.argv[2] == 'correction':
+if sys.argv[2] != 'clean':
     assert len(s['rounds']) == 1 and s['rounds'][0]['status'] == 'completed'
     assert any(r['status'] == 'failed' for r in s['compatibilities'])
+if sys.argv[2] == 'escalated':
+    assert s['rounds'][0]['base_integration']['phase'] == 'completed', s['rounds'][0]
+    failed = [r for r in s['compatibilities'] if r['status'] == 'failed']
+    assert failed[0]['failure']['phase'] == 'planning' and failed[0]['planning_result']['outcome'] == 'escalate', failed
 PYBASE
 )
 
@@ -11944,6 +11967,7 @@ run_test "Maurice one-message JSON carries the closing message and what Maurice 
 run_test "approval delegation gates one-message approvals and Lemurs activates" test_approval_delegation
 run_test "a confirmed delegation widening applies while commands run" test_confirmed_delegation_widening
 run_test "PR review by message and correction withdrawal run without a terminal" test_pr_review_message
+run_test "withdrawal retires an activated correction without commits" python3 "$PROJECT_DIR/tests/correction_withdraw.py"
 run_test "Maurice terminal continuations default to No and execute confirmed actions" test_maurice_terminal_continuations
 run_test "Maurice terminal recovery retains revisions failures and locked drafts" test_maurice_terminal_recovery
 run_test "removed planning configuration ignores stale Mort modes" test_removed_planning_configuration
@@ -12016,6 +12040,7 @@ run_test "base compatibility planning malformed" test_base_planning_result malfo
 run_test "base compatibility revision recovery Maurice" test_delivery_revision_escalation 1
 run_test "base compatibility CLI clean merge" test_base_compatibility clean
 run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
+run_test "base compatibility CLI planning escalation becomes reviewed integration" test_base_compatibility escalated
 run_test "base integration CLI retained planning recovery" test_base_integration_retained
 run_test "base integration retained correction and history" python3 "$PROJECT_DIR/tests/base_integration.py"
 run_test "base compatibility isolated verification and recovery" python3 "$PROJECT_DIR/tests/base_compatibility.py"

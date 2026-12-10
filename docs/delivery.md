@@ -103,7 +103,7 @@ Every row but the first is a decision. It is applied when the command runs at th
 
 ### Withdraw a correction
 
-`lemurs pr PLAN --withdraw --reason TEXT` retires the correction that is still being planned: the round a review approved but whose plan has not been activated, for example because Julien's feedback review escalated it. It starts no provider and needs no meeting. The round is recorded as superseded with `withdrawn` (time, authority, reason), a revision meeting pending on that correction is abandoned with it, and delivery returns to author or colleague review. Comments the correction answered are open again, so the next step is `lemurs pr PLAN --review`; without any, an author draft is ready for `--handoff`. Knowledge and source are untouched.
+`lemurs pr PLAN --withdraw --reason TEXT` retires the correction that is still being planned: the round a review approved but whose plan has not been activated, for example because Julien's feedback review escalated it, or an activated correction that has committed nothing, for example one whose first task blocked. It starts no provider and needs no meeting. The round is recorded as superseded with `withdrawn` (time, authority, reason), a revision meeting pending on that correction is abandoned with it, and delivery returns to where the correction started: author or colleague review, or draft preparation before any PR (`next_command` `lemurs mort PLAN`). Comments the correction answered are open again, so the next step is `lemurs pr PLAN --review`; without any, an author draft is ready for `--handoff`. Knowledge and source are untouched.
 
 ```bash
 lemurs pr registration --withdraw --reason "The finding rested on an untested claim about the library." --json </dev/null
@@ -113,7 +113,7 @@ lemurs pr registration --withdraw --reason "The finding rested on an untested cl
 {"interface":1,"plan":"registration","outcome":"withdrawn","correction":"registration-fix-001","authority":"delegation:no-change","delegation":["no-change"],"reason":"The finding rested on an untested claim about the library.","next_command":"lemurs pr registration --handoff"}
 ```
 
-A withdrawal is a decision of the user: it applies when the command runs at the user's terminal or the approval delegation includes `no-change`. Without either it changes nothing, prints `"outcome":"needs_authority"` and exits 3. Exit 5 means there is nothing to withdraw: no correction is being planned, it is already active (stop and revise it with `lemurs maurice CHILD`), or it answers a Lemurs finding (preparation, guidance or base integration) and belongs in `--review`. The object is [`schemas/review.schema.json#/$defs/withdrawal`](schemas/review.schema.json); `lemurs --version --json` lists `correction-withdraw`.
+A withdrawal is a decision of the user: it applies when the command runs at the user's terminal or the approval delegation includes `no-change`. Without either it changes nothing, prints `"outcome":"needs_authority"` and exits 3. Exit 5 means there is nothing to withdraw: no correction is being planned, it already committed work (revise it with `lemurs maurice CHILD`), or it answers a Lemurs finding (preparation, guidance or base integration) and belongs in `--review`. The object is [`schemas/review.schema.json#/$defs/withdrawal`](schemas/review.schema.json); `lemurs --version --json` lists `correction-withdraw`.
 
 ## Hand off for colleague review
 
@@ -138,6 +138,8 @@ Afterwards status reads `merged` without asking GitHub, `Next:` names `lemurs ma
 A PR closed without merging is not finished work, because it can be reopened. Status keeps the recorded stage, task, blocker, and next action, adds `PR state: closed without merging` (`pr.state` `closed`), and `--merged` refuses it.
 
 ## Resume corrections that need an advanced base
+
+When Maurice escalates during check selection instead of proposing checks, Julien's base-failure review judges the escalation like a failed check. `replan` (a conflict a correction can fix, such as a script the base added that the feature breaks) records the compatibility as failed with phase `planning` and starts the reviewed base-integration correction below. `escalate` leaves the decision to the user, as before (`Recovery: lemurs maurice PLAN`).
 
 Run `lemurs pr PLAN --fix` to resume the correction. Lemurs validates retained structured compatibility findings and the
 reviewed failure report, then replans in the same correction round. The original
