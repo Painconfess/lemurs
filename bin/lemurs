@@ -451,6 +451,7 @@ Usage:
   lemurs maurice [PLAN|--latest] --follow-up [OPTIONS]
   lemurs maurice [PLAN|--latest] --retro [OPTIONS]
   lemurs maurice [PLAN|--latest|--new PLAN] --message TEXT [--no-start [--json]]
+  lemurs maurice [PLAN|--latest|--new PLAN] --no-start
 
 Arguments:
   PLAN  A plan name made from ASCII letters (A-Z, a-z), digits, and interior hyphens.
@@ -463,7 +464,7 @@ Options:
   --follow-up                   Create a related plan from a completed parent.
   --retro                       Review a completed plan and save a retrospective.
   --message TEXT                Answer one plan meeting without an interactive turn.
-  --no-start                    With --message, never start Mort after approval.
+  --no-start                    Never start or offer Mort after approval.
   --json                        With --message --no-start, print one outcome object.
   -h, --help                    Show this help page.
 
@@ -479,7 +480,8 @@ Accepted values and defaults:
   EFFORT default, none, minimal, low, medium, high, xhigh, max, ultra.
   Successful terminal meetings offer to start autonomous Mort after activation
   or revision approval, or permanently delete a saved draft and its retained
-  data. Both default to No (including blank input and EOF). Unfinished revisions
+  data. Both default to No (including blank input and EOF). With --no-start an
+  approval prints the mort command instead of offering it. Unfinished revisions
   and failed meetings retain recovery data without a continuation prompt.
   --message runs one meeting with your answer as Maurice's first input. If the
   answer settles all decisions, normal validation and activation apply and Mort
@@ -6253,7 +6255,6 @@ cmd_maurice() {
     [ "$maurice_retrospective" -eq 0 ] || die_usage "--message cannot be combined with --retro"
     [ "$maurice_latest" -eq 1 ] || [ -n "$maurice_plan" ] || die_usage "--message requires a plan, --new PLAN, or --latest"
   fi
-  [ "$maurice_no_start" -eq 0 ] || [ "$maurice_has_message" -eq 1 ] || die_usage "--no-start requires --message"
   [ "$maurice_json" -eq 0 ] || [ "$maurice_has_message" -eq 1 ] || die_usage "--json requires --message"
   [ "$maurice_json" -eq 0 ] || [ "$maurice_no_start" -eq 1 ] || die_usage "--json requires --no-start"
   [ -z "$maurice_request_ids" ] || [ "$maurice_open_requests" -eq 0 ] || die_usage "--requests and --open-requests cannot be combined"
@@ -6963,7 +6964,7 @@ It is one JSON object: {\"result\":\"approved|approval|question|nothing\",\"appr
   [ "$maurice_has_message" -eq 0 ] || approval_event "$maurice_plan" "$maurice_scope" "$maurice_authority"
   release_lock
   if [ "$maurice_no_start" -eq 1 ]; then
-    say "Run: lemurs mort $maurice_plan"
+    say "Mort not started (--no-start). Run: lemurs mort $maurice_plan"
     maurice_message_json approved
     return 0
   fi
