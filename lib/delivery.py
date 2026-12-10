@@ -627,6 +627,36 @@ def deletion_delivery(root, plan, force=False):
                       f"lemurs delete-plan {shlex.quote(plan.name)} --force") from error
 
 
+def record_merge(root, plan, operation):
+    """pr PLAN --merged: record the merge GitHub reports and retire the corrections it left undeliverable."""
+    parent, state = delivery_state(root, plan)
+    retired = [r for r in state['rounds'] if r['status'] not in ('completed', 'noop', 'superseded')]
+    if operation == 'locks':
+        return '\n'.join([parent.name] + [r['plan'] for r in retired])
+    require(operation == 'apply', 'unknown merge operation')
+    role = 'colleague' if 'colleague' in state['prs'] else 'draft'
+    pr = state['prs'].get(role)
+    require(pr, 'no delivery PR to verify')
+    if not state.get('merged'):
+        remote = gh_json(root, state, 'pr', 'view', str(pr['number']), '--json', 'state,mergedAt')
+        require(remote.get('state') == 'MERGED' and remote.get('mergedAt'),
+                f"delivery PR #{pr['number']} has not merged ({remote.get('state', 'unknown')})")
+        state['merged'] = {'role': role, 'number': pr['number'], 'at': remote['mergedAt']}
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    # ponytail: a revision meeting paused on a retired correction stays as recorded; abandon it here if one ever occurs.
+    for round in retired:
+        round.update(status='superseded', retired={'reason': 'delivery merged', 'at': now, 'from': round['status']})
+    if retired:
+        # As when a review abandons a correction: its pending operation and blocker go with it.
+        state['pending'] = None
+        state.pop('blocker', None)
+        state.pop('blocker_phase', None)
+        state['stage'] = 'author-review' if role == 'draft' else 'colleague-review'
+    store_delivery(root, parent, state)
+    return '\n'.join([f"Delivery merged: {pr.get('url')} ({state['merged']['at']})"] +
+                     [f"Retired correction: {r['plan']}" for r in retired])
+
+
 def cleanup_index_tree(directory):
     require(not merge_head(directory), 'unfinished merge evidence must be retained')
     with tempfile.TemporaryDirectory() as temporary:
@@ -2368,6 +2398,7 @@ STATUS_ACTIONS = {'planning': 'approve the plan with Maurice', 'implementation':
                   'author-review': 'review the draft; pr --fix or pr --handoff', 'corrections': 'pr --fix to resume',
                   'colleague-preparation': 'pr --handoff to resume', 'colleague-review': 'colleague review; pr --fix; manual merge',
                   'no-changes': 'No changes to publish.'}
+PR_STATES = {'OPEN': 'open', 'MERGED': 'merged', 'CLOSED': 'closed'}
 ALREADY_BLOCKED = 'The first unfinished task is already blocked.'
 LOCK_HOLDERS = {'mort': 'mort', 'pr --fix': 'pr-fix', 'pr --handoff': 'pr-handoff'}
 
@@ -2493,19 +2524,37 @@ def status_record(root, plan, interface=None):
         record.update(status=frontmatter_field(text, 'status'), stage='planning', task=None, target=None, pr=None,
                       compatibility=None, guidance={'instructions_changed': False, 'revalidation': None},
                       tdd=tdd_state(root, plan), recorded_blocker=None, pending=None, blocker=None, failure=None,
-                      pr_review=None, preparation_only=False,
+                      pr_review=None, preparation_only=False, obsolete_corrections=[],
                       next_action={'token': 'planning', 'text': STATUS_ACTIONS['planning']}, run=run, locks=locks)
         return status_fields(root, record)
     parent, state = delivery_state(root, plan)
     plan = parent
-    if state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
+    role = 'colleague' if 'colleague' in state['prs'] else 'draft'
+    pr = None
+    if role in state['prs']:
+        failed, known, merged_at = False, 'unknown', None
+        try:
+            # A recorded merge is final; otherwise this is the one GitHub read plain status makes.
+            remote = {'state': 'MERGED', 'mergedAt': state['merged']['at']} if state.get('merged') else pr_view(root, state, role)
+            known, merged_at = PR_STATES[remote['state']], remote.get('mergedAt') or None
+            detail = (check_ci(root, state, role, remote) if known == 'open' else
+                      f"not verified: PR {'merged' if known == 'merged' else 'closed without merging'}")
+        except (Invalid, OSError, ValueError, KeyError, TypeError) as error:
+            detail, failed = str(error), True
+        value = state['prs'][role]
+        pr = {'role': role, 'url': value.get('url'), 'number': value.get('number'), 'draft': role == 'draft',
+              'state': known, 'merged_at': merged_at, 'checks': checks_class(detail, failed), 'checks_detail': detail}
+    # A merge ends delivery: nothing more can reach the PR, so no task or blocker of an unfinished correction is current.
+    merged = bool(pr) and pr['state'] == 'merged'
+    unfinished = [r['plan'] for r in state['rounds'] if r['status'] not in ('completed', 'noop', 'superseded')]
+    if not merged and state['rounds'] and state['rounds'][-1]['status'] not in ('completed', 'noop', 'superseded'):
         child = safe(root, f".lemurs/plans/{state['rounds'][-1]['plan']}")
         if (child / 'plan.md').exists():
             plan = child
     text = read(root, plan / 'plan.md').decode()
     tasks = re.findall(r'^### (T\d{3}) \[(pending|review|done|blocked)\] (.+)$', text, re.M)
     preparation_only = bool(state['rounds'] and state['rounds'][-1].get('preparation_only'))
-    active = None if preparation_only else next((i for i, t in enumerate(tasks) if t[1] in ('pending', 'review', 'blocked')), None)
+    active = None if preparation_only or merged else next((i for i, t in enumerate(tasks) if t[1] in ('pending', 'review', 'blocked')), None)
     log = status_events(root, parent.name)
     task = None
     if active is not None:
@@ -2514,17 +2563,6 @@ def status_record(root, plan, interface=None):
                         isinstance(e.get('data'), dict) and e['data'].get('task') == task_id), {})
         task = {'id': task_id, 'title': title, 'state': task_state, 'index': active + 1, 'total': len(tasks),
                 'attempt': attempt.get('attempt'), 'max_attempts': attempt.get('max_attempts')}
-    role = 'colleague' if 'colleague' in state['prs'] else 'draft'
-    pr = None
-    if role in state['prs']:
-        failed = False
-        try:
-            detail = check_ci(root, state, role)
-        except (Invalid, OSError, ValueError, KeyError, TypeError) as error:
-            detail, failed = str(error), True
-        value = state['prs'][role]
-        pr = {'role': role, 'url': value.get('url'), 'number': value.get('number'), 'draft': role == 'draft',
-              'checks': checks_class(detail, failed), 'checks_detail': detail}
     compatibility = None
     if state.get('compatibility'):
         value = state['compatibility']
@@ -2542,21 +2580,22 @@ def status_record(root, plan, interface=None):
                    'exit_status': failure['exit_status'], 'evidence': failure['evidence'], 'recovery': f'lemurs mort {plan.name}'}
     run, locks = status_run_and_locks(root, [parent.name, plan.name], log)
     record.update(
-        active_plan=plan.name, status=frontmatter_field(read(root, parent / 'plan.md').decode(), 'status'), stage=state['stage'], task=task,
+        active_plan=plan.name, status=frontmatter_field(read(root, parent / 'plan.md').decode(), 'status'),
+        stage='merged' if merged else state['stage'], task=task, obsolete_corrections=unfinished if merged else [],
         target={'repository': state['repository'], 'base': state['base'], 'start': state['start']}, pr=pr, compatibility=compatibility,
         guidance={'instructions_changed': bool(state.get('accepted')) and
                   digest(read(root, '.lemurs/instructions.md')) != state['accepted']['guidance']['instructions.md'],
                   'revalidation': (state.get('guidance_revalidation') or {}).get('status')},
         tdd=tdd_state(root, plan), recorded_blocker=state.get('blocker') or None, pending=state.get('pending') or None,
-        blocker=status_blocker(state, plan, task, tasks, log), failure=failure,
+        blocker=None if merged else status_blocker(state, plan, task, tasks, log), failure=failure,
         pr_review={'status': state['pr_review']['status'], 'directory': state['pr_review']['directory']} if state.get('pr_review') else None,
-        preparation_only=preparation_only, next_action=status_next(root, parent, state), run=run, locks=locks)
+        preparation_only=preparation_only, next_action=status_next(root, parent, state, merged), run=run, locks=locks)
     return status_fields(root, record)
 
 
 STATUS_FIELDS = ('interface', 'plan', 'active_plan', 'status', 'stage', 'task', 'blocker', 'next_action', 'pr', 'run', 'locks',
                  'open_requests', 'target', 'compatibility', 'guidance', 'failure', 'pr_review', 'preparation_only',
-                 'recorded_blocker', 'pending', 'tdd')
+                 'recorded_blocker', 'pending', 'tdd', 'obsolete_corrections')
 
 
 def status_fields(root, record):
@@ -2567,7 +2606,11 @@ def status_fields(root, record):
     return {key: record[key] for key in STATUS_FIELDS}
 
 
-def status_next(root, parent, state):
+def status_next(root, parent, state, merged=False):
+    if merged:
+        if state.get('merged'):
+            return {'token': 'merged', 'text': f'merged; new work: lemurs maurice {parent.name} --follow-up'}
+        return {'token': 'record-merge', 'text': f'lemurs pr {parent.name} --merged'}
     if safe(root, parent / 'revision-session.json').exists():
         if (state.get('pr_review') or {}).get('action') == 'history' and state['pr_review']['status'] == 'approved':
             return {'token': 'approved-history-recovery', 'text': f'approved history recovery; lemurs pr {parent.name} --fix'}
@@ -2595,7 +2638,11 @@ def delivery_status(root, plan):
     print(f"Target: {target['repository']} {target['base']} at {target['start']}")
     pr = record['pr']
     print(f"PR: {pr['url'] if pr and pr['url'] is not None else 'not created'}")
+    if pr and pr['state'] in ('merged', 'closed'):
+        print('PR state: ' + (f"merged {pr['merged_at']}" if pr['state'] == 'merged' else 'closed without merging'))
     print(f"Checks: {pr['checks_detail'] if pr else 'not verified'}")
+    for name in record['obsolete_corrections']:
+        print(f'Obsolete correction: {name} (the delivery merged first)')
     if record['compatibility']:
         print(f"Base compatibility: {record['compatibility']['status']} at {record['compatibility']['base']}")
         # The retained escalation report needs a fresh base (a fetch), so only prose shows it.
@@ -2718,7 +2765,11 @@ def plans_json(root, interface, rows):
             if link.exists():
                 source = safe(root, f".lemurs/plans/{json.loads(link.read_text())['parent']}")
             path = safe(root, source / 'delivery.json')
-            stage = json.loads(path.read_text())['stage'] if path.exists() else ('planning' if status != 'unsupported' else None)
+            state = json.loads(path.read_text()) if path.exists() else {'stage': 'planning' if status != 'unsupported' else None}
+            stage = state['stage']
+            # The listing never asks GitHub: merged is the merge that pr PLAN --merged recorded.
+            if state.get('merged'):
+                stage = 'merged'
         except (Invalid, OSError, ValueError, KeyError, TypeError):
             stage = None
         text = (directory / 'plan.md').read_text(errors='replace')
@@ -5691,9 +5742,13 @@ def lessons_publish(root, plan, approval, evidence, owner, maximum=None):
 
 
 
-def check_ci(root, state, role):
+def pr_view(root, state, role):
+    return gh_json(root, state, 'pr', 'view', str(state['prs'][role]['number']), '--json', 'headRefOid,statusCheckRollup,state,mergedAt')
+
+
+def check_ci(root, state, role, value=None):
     pr = state['prs'][role]
-    value = gh_json(root, state, 'pr', 'view', str(pr['number']), '--json', 'headRefOid,statusCheckRollup,state')
+    value = value or pr_view(root, state, role)
     require(value['headRefOid'] == pr['headRefOid'] and value['state'] == 'OPEN', 'PR head or state changed during CI verification')
     checks = value['statusCheckRollup']
     if not checks:
@@ -6090,6 +6145,8 @@ def main():
         print(finish_correction(root, plan))
     elif command == "parent":
         print(delivery_state(root, plan)[0].name)
+    elif command == "record-merge":
+        print(record_merge(root, plan, *args))
     elif command == "target":
         value = target(root, plan, *args)
         print(f"{value['repository']} {value['base']} at {value['start']}")

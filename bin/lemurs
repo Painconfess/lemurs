@@ -7,7 +7,7 @@ set -u
 LEMURS_VERSION="3.3.0"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
-LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation)
+LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation merged-status)
 MAX_RETRIES_DEFAULT=5
 PROGRAM_NAME="lemurs"
 INVOCATION_DIR=$(pwd -P)
@@ -8248,7 +8248,7 @@ prepare_and_review_delivery() {
 
 help_pr() {
   cat <<'EOF'
-Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]
+Usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--merged|--repair-verify OWNER:C001] [--fast] [--json]
        lemurs pr PLAN --review --message TEXT [--json]
        lemurs pr PLAN --withdraw --reason TEXT [--json]
 
@@ -8300,6 +8300,12 @@ and closes the author draft only after reported checks pass, without merging.
 Polls every 15 seconds; pending checks have no timeout. If checks stay absent
 for two minutes, inspect CI on the PR and resume with pr PLAN --handoff.
 The author draft and prepared delivery are retained. Final merge remains manual.
+Once GitHub reports the PR merged, status reads stage merged with no task or
+blocker and lists unfinished corrections as obsolete. --merged records that
+merge under the delivery locks and retires those corrections; their plans and
+evidence are kept. It starts no provider: exit 0 recorded, 4 locked, 5 not merged.
+list-plans --json reports stage merged once the merge is recorded. A PR closed
+without merging keeps its stage.
 --fix and --handoff exit like lemurs mort: 0 done, 2 coordination failure,
 3 escalated, 4 transient failure, 5 permanent failure, 64 invalid usage,
 130 cancelled (docs/execution.md#exit-codes).
@@ -8476,6 +8482,16 @@ cmd_pr_repair_verify() {
   release_lock
 }
 
+# pr PLAN --merged: record the merge GitHub reports and retire the corrections it left undeliverable.
+cmd_pr_merged() {
+  local owner locks
+  acquire_lock "$ROOT/.lemurs/.lock"
+  locks=$(delivery record-merge "$1" locks) || return 1
+  while IFS= read -r owner; do acquire_plan_lock "$owner"; done <<< "$locks"
+  delivery record-merge "$1" apply || return 1
+  release_lock
+}
+
 cmd_pr() {
   printf 'Preparing PR…\n' >&2
   require_initialized
@@ -8489,6 +8505,9 @@ cmd_pr() {
       --latest)
         [ "$pr_latest" -eq 0 ] || die_usage "duplicate --latest"
         pr_latest=1 ;;
+      --merged)
+        [ -z "$DELIVERY_ACTION" ] || die_usage "choose one pr action"
+        DELIVERY_ACTION=merged CONTRACT_COMMAND=1 ;;
       --repair-verify)
         [ -z "$DELIVERY_ACTION" ] || die_usage "choose one pr action"
         [ "$#" -ge 2 ] || die_usage "--repair-verify requires OWNER:C001"
@@ -8530,7 +8549,7 @@ cmd_pr() {
   if [ "$pr_latest" -eq 1 ]; then
     [ -z "$pr_plan" ] || die_usage "choose a plan or --latest, not both"
   else
-    [ -n "$pr_plan" ] || die_usage "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]"
+    [ -n "$pr_plan" ] || die_usage "usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--merged|--repair-verify OWNER:C001] [--fast] [--json]"
   fi
   if { [ "$DELIVERY_ACTION" = review ] && [ "$pr_has_message" -eq 0 ]; } || [ "$DELIVERY_ACTION" = repair-verify ]; then
     [ -t 0 ] && [ -t 1 ] || die "--$DELIVERY_ACTION requires a terminal"
@@ -8553,6 +8572,7 @@ cmd_pr() {
       if [ "$pr_has_message" -eq 1 ]; then cmd_pr_review "$pr_plan" "$pr_message"; else cmd_pr_review "$pr_plan"; fi ;;
     withdraw) cmd_pr_withdraw "$pr_plan" "$pr_reason" ;;
     repair-verify) cmd_pr_repair_verify "$pr_plan" "$pr_repair" ;;
+    merged) cmd_pr_merged "$pr_plan" ;;
     *)
       delivery pr-review "$pr_plan" "$([ "$DELIVERY_ACTION" = handoff ] && printf handoff || printf guard)" >/dev/null || return 1
       cmd_mort "$pr_plan" ${pr_speed_args[@]+"${pr_speed_args[@]}"} ;;

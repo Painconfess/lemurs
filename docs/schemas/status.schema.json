@@ -6,16 +6,16 @@
   "type": "object",
   "required": ["interface", "plan", "active_plan", "status", "stage", "task", "blocker", "next_action", "pr", "run", "locks",
                "open_requests", "target", "compatibility", "guidance", "failure", "pr_review", "preparation_only",
-               "recorded_blocker", "pending", "tdd"],
+               "recorded_blocker", "pending", "tdd", "obsolete_corrections"],
   "properties": {
     "interface": {"type": "integer", "description": "LEMURS_INTERFACE of the CLI that printed the record."},
     "plan": {"type": "string", "description": "Delivery (parent) plan name."},
-    "active_plan": {"type": "string", "description": "Plan whose tasks are reported: the unfinished correction plan, else the delivery plan."},
+    "active_plan": {"type": "string", "description": "Plan whose tasks are reported: the unfinished correction plan, else the delivery plan. Always the delivery plan once the PR is merged."},
     "status": {"type": ["string", "null"], "description": "plan.md frontmatter status of the delivery plan: draft, active or completed."},
     "stage": {"$ref": "#/$defs/stage"},
     "task": {
       "type": ["object", "null"],
-      "description": "First pending, review or blocked task of active_plan; null when none or for a preparation-only correction.",
+      "description": "First pending, review or blocked task of active_plan; null when none, for a preparation-only correction, or once the PR is merged.",
       "required": ["id", "title", "state", "index", "total", "attempt", "max_attempts"],
       "properties": {
         "id": {"type": "string"},
@@ -29,7 +29,7 @@
     },
     "blocker": {
       "type": ["object", "null"],
-      "description": "escalation: the latest escalation event (its decision is the text printed after `User action required:`), for the blocked task, or a goal-level escalation of the latest run that did not complete. blocked: a blocked task without an escalation event. environment / delivery: the recorded delivery blocker (environment when recorded for the integrity/environment phase). pending-operation: an interrupted or in-progress delivery operation.",
+      "description": "escalation: the latest escalation event (its decision is the text printed after `User action required:`), for the blocked task, or a goal-level escalation of the latest run that did not complete. blocked: a blocked task without an escalation event. environment / delivery: the recorded delivery blocker (environment when recorded for the integrity/environment phase). pending-operation: an interrupted or in-progress delivery operation. Null once the PR is merged: nothing more can be delivered to it.",
       "required": ["kind", "task", "decision"],
       "properties": {
         "kind": {"enum": ["escalation", "blocked", "environment", "delivery", "pending-operation"]},
@@ -43,20 +43,24 @@
       "properties": {
         "token": {"enum": ["planning", "implementation", "draft-preparation", "author-review", "colleague-preparation",
                            "colleague-review", "no-changes", "revision-paused", "approved-history-recovery",
-                           "environment-blocker", "base-integration", "pending-planning-decision", "corrections-fix"]},
+                           "environment-blocker", "base-integration", "pending-planning-decision", "corrections-fix",
+                           "record-merge", "merged"],
+                  "description": "record-merge: GitHub reports the PR merged; `lemurs pr PLAN --merged` records it and retires obsolete corrections. merged: the merge is recorded."},
         "text": {"type": "string", "description": "Exactly the prose `Next:` line content."}
       }
     },
     "pr": {
       "type": ["object", "null"],
       "description": "The colleague PR once created, else the author draft; null before publication.",
-      "required": ["role", "url", "number", "draft", "checks", "checks_detail"],
+      "required": ["role", "url", "number", "draft", "state", "merged_at", "checks", "checks_detail"],
       "properties": {
         "role": {"enum": ["draft", "colleague"]},
         "url": {"type": ["string", "null"]},
         "number": {"type": ["integer", "null"]},
-        "draft": {"type": "boolean", "description": "True for the author draft PR."},
-        "checks": {"enum": ["pending", "passing", "failing", "unknown"], "description": "unknown when no checks are reported, the PR head or state changed, or gh failed."},
+        "draft": {"type": "boolean", "description": "True for the author draft PR: the role, not GitHub's draft flag."},
+        "state": {"enum": ["open", "merged", "closed", "unknown"], "description": "The PR's state on GitHub, or a recorded merge. closed is closed without merging; unknown when gh failed."},
+        "merged_at": {"type": ["string", "null"], "description": "GitHub's merge time when state is merged."},
+        "checks": {"enum": ["pending", "passing", "failing", "unknown"], "description": "unknown when no checks are reported, the PR head changed, the PR is merged or closed, or gh failed."},
         "checks_detail": {"type": "string", "description": "The prose `Checks:` text."}
       }
     },
@@ -123,11 +127,14 @@
     "preparation_only": {"type": "boolean"},
     "recorded_blocker": {"type": ["string", "null"], "description": "Blocker text recorded in the delivery state."},
     "pending": {"type": ["object", "null"], "description": "Delivery operation in progress or interrupted."},
-    "tdd": {"type": "object", "description": "The complete retained reviewed TDD state (tdd.json)."}
+    "tdd": {"type": "object", "description": "The complete retained reviewed TDD state (tdd.json)."},
+    "obsolete_corrections": {"type": "array", "items": {"type": "string"},
+                             "description": "Unfinished correction plans of a merged delivery: they can no longer be delivered. `lemurs pr PLAN --merged` retires them."}
   },
   "$defs": {
     "stage": {"enum": ["planning", "implementation", "draft-preparation", "author-review", "corrections",
-                       "colleague-preparation", "colleague-review", "no-changes"]},
+                       "colleague-preparation", "colleague-review", "no-changes", "merged"],
+              "description": "merged: the delivery PR is merged on GitHub (pr PLAN --json), or that merge is recorded (also list-plans --json). Otherwise the delivery.json stage."},
     "listing": {
       "title": "lemurs list-plans --json",
       "type": "object",
@@ -144,7 +151,7 @@
               "plan": {"type": "string"},
               "status": {"type": ["string", "null"], "description": "draft, active, completed, or unsupported (listed with --all)."},
               "updated_at": {"type": ["string", "null"], "description": "Frontmatter `updated`, else the last event time, else plan.md modification time (UTC)."},
-              "stage": {"type": ["string", "null"], "description": "delivery.json stage (a correction plan reports its delivery's); planning without one; null for unsupported or unreadable plans."}
+              "stage": {"type": ["string", "null"], "description": "delivery.json stage (a correction plan reports its delivery's), or merged once `lemurs pr PLAN --merged` recorded the merge: the listing never asks GitHub. planning without a delivery record; null for unsupported or unreadable plans."}
             }
           }
         }
