@@ -2680,7 +2680,7 @@ test_pr_fast_validation() (
   assert_output_contains "$output" 'every agent session' || return 1
   assert_output_contains "$output" 'It is not saved' || return 1
   output=$(HOME="$TEST_HOME" "$LEMURS" pr --fix --fast 2>&1) && return 1
-  assert_output_contains "$output" 'usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--repair-verify OWNER:C001] [--fast] [--json]'
+  assert_output_contains "$output" 'usage: lemurs pr PLAN|--latest [--review|--fix|--handoff|--merged|--repair-verify OWNER:C001] [--fast] [--json]'
 )
 
 test_pr_fast_delivery() (
@@ -10198,6 +10198,111 @@ PYREVISION
   cmp "$parent/plan.md" "$TEST_HOME/completed" || return 1
 )
 
+# A merge on GitHub ends delivery. Plain status takes it from its one GitHub read; pr PLAN --merged
+# records it and retires a correction the merge left undeliverable. Closed without merging is not merged.
+test_merged_delivery() (
+  local output status parent=.lemurs/plans/feature child=.lemurs/plans/feature-fix-001
+  set_pr_state() {
+    python3 - "$TEST_HOME/mock-github.json" "$@" <<'PYSTATE'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['prs'][0].update(state=sys.argv[2], mergedAt=sys.argv[3] if len(sys.argv) > 3 else None)
+if len(sys.argv) > 4:
+    s['feedback']['issues/1/comments'] = [[{'id': 10, 'body': sys.argv[4], 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYSTATE
+  }
+  # status_has EXPRESSION: a Python expression over the last pr --json record s.
+  status_has() {
+    python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); assert eval(sys.argv[2]), (sys.argv[2], s)' \
+      "$TEST_HOME/status.json" "$1"
+  }
+  listed_stages() {
+    HOME="$TEST_HOME" "$LEMURS" list-plans --json >"$TEST_HOME/plans.json" || return 1
+    python3 -B "$PROJECT_DIR/tests/status_json.py" "$PROJECT_DIR/docs/schemas/status.schema.json" --listing "$TEST_HOME/plans.json" || return 1
+    python3 -c 'import json, sys; print(" ".join(p["plan"] + "=" + p["stage"] for p in json.load(open(sys.argv[1]))["plans"]))' "$TEST_HOME/plans.json"
+  }
+  new_repo merged-delivery
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  activate_plan feature || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_status_json feature || return 1
+  status_has "s['stage'] == 'author-review' and s['pr']['state'] == 'open' and s['pr']['merged_at'] is None and s['obsolete_corrections'] == []" || return 1
+
+  # Closed without merging pauses delivery: reopening the PR resumes it, so the stage and next action stay.
+  set_pr_state CLOSED || return 1
+  assert_status_json feature || return 1
+  status_has "s['stage'] == 'author-review' and s['next_action']['token'] == 'author-review' and s['pr']['state'] == 'closed'" || return 1
+  status_has "s['pr']['checks'] == 'unknown' and s['pr']['checks_detail'] == 'not verified: PR closed without merging'" || return 1
+  assert_contains "$TEST_HOME/status-prose" 'PR state: closed without merging' || return 1
+  cp "$parent/delivery.json" "$TEST_HOME/delivery-before"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --merged 2>&1); status=$?
+  assert_equals "$status" 5 || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'delivery PR #1 has not merged (CLOSED)' || return 1
+  cmp "$parent/delivery.json" "$TEST_HOME/delivery-before" || return 1
+
+  # An activated correction blocks, then the draft is merged on GitHub.
+  set_pr_state OPEN '' 'Correct the feature' || return 1
+  if output=$(HOME="$TEST_HOME" MOCK_OUTCOME=blocked MOCK_BLOCKER_REVIEW=escalate \
+    MOCK_DETAILS='Process listing requires a user decision.' MOCK_BLOCKER_DECISION='Choose an authorized verification method.' \
+    "$LEMURS" pr feature --fix 2>&1); then fail 'correction unexpectedly completed'; return 1; fi
+  assert_contains "$child/plan.md" 'T001 [blocked]' || { fail "$output"; return 1; }
+  assert_status_json feature 'Choose an authorized verification method.' || return 1
+  status_has "s['stage'] == 'corrections' and s['active_plan'] == 'feature-fix-001' and s['task']['state'] == 'blocked'" || return 1
+  set_pr_state MERGED 2026-10-08T07:00:00Z || return 1
+  cp "$parent/plan.md" "$TEST_HOME/parent-plan"
+  cp "$child/plan.md" "$TEST_HOME/child-plan"
+  for output in feature feature-fix-001; do
+    assert_status_json "$output" || return 1
+    status_has "s['active_plan'] == 'feature' and s['status'] == 'completed' and s['stage'] == 'merged'" || return 1
+    status_has "s['task'] is None and s['blocker'] is None and s['obsolete_corrections'] == ['feature-fix-001']" || return 1
+    status_has "s['next_action'] == {'token': 'record-merge', 'text': 'lemurs pr feature --merged'}" || return 1
+    status_has "s['pr']['state'] == 'merged' and s['pr']['merged_at'] == '2026-10-08T07:00:00Z' and s['pr']['role'] == 'draft'" || return 1
+    status_has "s['pr']['checks'] == 'unknown' and s['pr']['checks_detail'] == 'not verified: PR merged'" || return 1
+    assert_contains "$TEST_HOME/status-prose" 'PR state: merged 2026-10-08T07:00:00Z' || return 1
+    assert_contains "$TEST_HOME/status-prose" 'Obsolete correction: feature-fix-001 (the delivery merged first)' || return 1
+    assert_contains "$TEST_HOME/status-prose" 'Blocker: none recorded' || return 1
+  done
+  # The listing never asks GitHub: it reports the recorded stage until the merge is recorded.
+  output=$(listed_stages) || return 1
+  assert_equals "$output" 'feature-fix-001=corrections feature=corrections' || return 1
+  for output in '--merged --json' '--merged --fix' '--merged --fast'; do
+    HOME="$TEST_HOME" "$LEMURS" pr feature $output >/dev/null 2>&1; assert_equals "$?" 64 || { fail "accepted $output"; return 1; }
+  done
+  # Recording takes the delivery locks: a live holder is a transient refusal.
+  mkdir .lemurs/.lock && printf '%s\n' "$$" >.lemurs/.lock/pid || return 1
+  HOME="$TEST_HOME" "$LEMURS" pr feature --merged >/dev/null 2>&1; assert_equals "$?" 4 || return 1
+  rm -r .lemurs/.lock || return 1
+  "$LEMURS" --version --json | grep -q '"merged-status"' || { fail 'merged-status capability is not listed'; return 1; }
+
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature-fix-001 --merged 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Delivery merged: https://github.com/example/project/pull/1 (2026-10-08T07:00:00Z)' || return 1
+  assert_output_contains "$output" 'Retired correction: feature-fix-001' || return 1
+  python3 - "$parent/delivery.json" <<'PYRECORDED' || return 1
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['merged'] == {'role': 'draft', 'number': 1, 'at': '2026-10-08T07:00:00Z'}, s['merged']
+round = s['rounds'][-1]
+assert round['status'] == 'superseded' and round['retired']['reason'] == 'delivery merged' and round['retired']['from'] == 'active', round
+assert s['stage'] == 'author-review' and not s.get('pending') and not s.get('blocker'), s
+PYRECORDED
+  # Retiring keeps the history of both plans.
+  cmp "$parent/plan.md" "$TEST_HOME/parent-plan" && cmp "$child/plan.md" "$TEST_HOME/child-plan" || return 1
+  [ -n "$(find "$child/reviews" "$child/runs" -type f | head -1)" ] || return 1
+  # A recorded merge is final: status no longer asks GitHub.
+  set_pr_state OPEN || return 1
+  assert_status_json feature || return 1
+  status_has "s['stage'] == 'merged' and s['next_action'] == {'token': 'merged', 'text': 'merged; new work: lemurs maurice feature --follow-up'}" || return 1
+  status_has "s['pr']['state'] == 'merged' and s['task'] is None and s['blocker'] is None and s['obsolete_corrections'] == []" || return 1
+  output=$(listed_stages) || return 1
+  assert_equals "$output" 'feature-fix-001=merged feature=merged' || return 1
+  cp "$parent/delivery.json" "$TEST_HOME/delivery-before"
+  output=$(HOME="$TEST_HOME" "$LEMURS" pr feature --merged 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Delivery merged: https://github.com/example/project/pull/1 (2026-10-08T07:00:00Z)' || return 1
+  cmp "$parent/delivery.json" "$TEST_HOME/delivery-before" || return 1
+)
+
 test_delivery_revision_escalation() (
   local planner=${1:-0}
   new_repo "revision-escalation-$planner"
@@ -11459,6 +11564,7 @@ run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision inherited base escalation" test_delivery_revision_escalation
 run_test "delivery revision continuation and merge boundary" test_delivery_revision
+run_test "merged delivery: status, obsolete corrections and pr --merged" test_merged_delivery
 run_test "UI design storage integrity and recoverable publication" python3 "$PROJECT_DIR/tests/ui_design.py"
 run_test "UI design meetings and retained provider contexts codex" test_ui_design_meetings codex
 run_test "UI design meetings and retained provider contexts claude" test_ui_design_meetings claude

@@ -30,11 +30,12 @@ Base precedence is explicit `--base`, project `default-base`, global `default-ba
 
 ### Status as JSON
 
-`lemurs pr PLAN --json` (or `--latest --json`) prints the same status as one JSON object on stdout, validated by [`schemas/status.schema.json`](schemas/status.schema.json). Prose status renders the same record, so `stage`, `task`, and the `Next:` text (`next_action.text`, with a stable `next_action.token`) always agree. It is read-only and takes no locks; it cannot be combined with `--review`, `--fix`, `--handoff`, or `--repair-verify`. A plan without a delivery record reports `stage: "planning"` instead of failing.
+`lemurs pr PLAN --json` (or `--latest --json`) prints the same status as one JSON object on stdout, validated by [`schemas/status.schema.json`](schemas/status.schema.json). Prose status renders the same record, so `stage`, `task`, and the `Next:` text (`next_action.text`, with a stable `next_action.token`) always agree. It is read-only and takes no locks; it cannot be combined with `--review`, `--fix`, `--handoff`, `--merged`, or `--repair-verify`. A plan without a delivery record reports `stage: "planning"` instead of failing.
 
 - `task` adds the task's position and the latest attempt from the [plan event log](execution.md#plan-event-log).
 - `blocker.kind` is `escalation` when the event log records the decision Lemurs printed after `User action required:` (for the blocked task, or a goal-level escalation in the latest run when that run is still going or ended `escalated`). It is `blocked`, `environment`, `delivery`, or `pending-operation` when only the delivery record explains the stop.
 - `pr.checks` is `pending`, `passing`, `failing`, or `unknown`; a `gh` failure reports `unknown` and never fails the command.
+- `pr.state` is `open`, `merged`, `closed` (closed without merging), or `unknown` after a `gh` failure. It comes from the GitHub read that reports the checks. Once it is `merged`, `stage` is `merged`, `task` and `blocker` are null, and `obsolete_corrections` names the corrections the merge left undelivered; see [After the merge](#after-the-merge). `pr.draft` is the PR's role (the author draft), not GitHub's draft flag.
 - `run` reports the plan lock's PID and whether it is alive, the latest `run_started` time, and the last event. `locks.holder` is derived, because locks record only a PID: a live lock that holds a planning session is `maurice-meeting`; otherwise the `run_started` command with the same PID gives `mort`, `pr-fix`, or `pr-handoff`; anything else is `other`.
 - `tdd` is the complete retained reviewed-TDD state; prose shows a one-line summary.
 
@@ -80,9 +81,23 @@ Guidance escalation is retained as `awaiting-decision`. Run `lemurs pr PLAN --re
 
 `lemurs pr PLAN --handoff` approves the current reviewed source snapshot. It rejects unfinished corrections, unexplained changes, and unprocessed feedback (run `--fix` to classify it first). Lemurs folds author corrections into a fresh colleague branch, verifies every intermediate logical commit and exact final-tree equality, and has Clover review the history. It creates a colleague draft, cross-links both PRs, and waits for checks on the exact colleague head. Failed preparation or CI preserves the author draft; rerunning resumes and reconciles operations. Lemurs marks the colleague PR ready so readiness-triggered workflows can start, then requires fresh, nonempty passing checks before closing the author draft **without merging**. It polls every 15 seconds; pending checks have no timeout. If checks remain absent for two continuous minutes, it exits with an error and retains the author draft and prepared delivery. Inspect CI on the PR, then resume with `pr PLAN --handoff`; each invocation gets a fresh two-minute absence window. Later `--fix` rounds add commits to the colleague PR. Final merge belongs to the user or repository automation.
 
-Manually marking the author draft ready or merging it does not invalidate its reviewed code, but Lemurs remains in author-review mode: `--fix` ignores colleague feedback, separately created PRs are untracked, and merging the draft prevents later `--fix` or `--handoff`. Check the PR’s CI yourself when bypassing handoff.
+Manually marking the author draft ready or merging it does not invalidate its reviewed code, but Lemurs remains in author-review mode: `--fix` ignores colleague feedback, separately created PRs are untracked, and merging the draft prevents later `--fix` or `--handoff`. Check the PR’s CI yourself when bypassing handoff. Once the draft is merged, status reads `merged`; see [After the merge](#after-the-merge).
 
 `lemurs follow` includes correction, preparation, and delivery events. Plain `pr PLAN` stays read-only and shows live GitHub checks when a PR exists. Guidance publication can proceed during compatible different-plan Maurice meetings. Source work and publication evidence remain available for a later resume. New unexplained edits are never silently included in a resumed delivery.
+
+## After the merge
+
+Lemurs never merges; it reads the merge from GitHub. Plain `lemurs pr PLAN` already asks GitHub for the PR's checks, and that read returns the PR's state as well, so status makes no extra request and still never fetches. Once the delivery PR (the colleague PR after handoff, else the author draft) is merged:
+
+- `Stage` is `merged`, with no task and no blocker, and `PR state: merged <time>` follows the `PR:` line. In JSON, `pr.state` is `merged` and `pr.merged_at` is GitHub's merge time.
+- A correction that was still unfinished can no longer be delivered: Mort, `--fix`, and `--handoff` refuse a merged PR. Status lists it as `Obsolete correction: CHILD (the delivery merged first)`, `obsolete_corrections` in JSON, instead of reporting its task or blocker.
+- `Next:` is `lemurs pr PLAN --merged`.
+
+`lemurs pr PLAN --merged` records the merge. It takes the repository and plan locks, verifies with GitHub that the PR is merged, and writes the PR's role, number, and merge time to the delivery record. Every unfinished correction round is marked superseded with `retired` (reason, time, previous status), and its pending operation and recorded blocker are cleared with it. Nothing is deleted: both plans, their reviews, runs, and retained work stay, and the correction's `plan.md` is unchanged, so `list-plans` still prints its own status. The command starts no provider and needs no terminal. It exits 0, also when the merge was already recorded, 4 while another Lemurs process holds a lock, and 5 when the PR is not merged.
+
+Afterwards status reads `merged` without asking GitHub, `Next:` names `lemurs maurice PLAN --follow-up` for new work, and `lemurs list-plans --json` reports `stage: merged` for the delivery and its corrections. Until then the listing, which never asks GitHub, reports the recorded stage. `lemurs --version --json` lists `merged-status`.
+
+A PR closed without merging is not finished work, because it can be reopened. Status keeps the recorded stage, task, blocker, and next action, adds `PR state: closed without merging` (`pr.state` `closed`), and `--merged` refuses it.
 
 ## Resume corrections that need an advanced base
 
