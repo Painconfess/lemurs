@@ -2777,8 +2777,13 @@ def correction_withdraw(root, plan, operation, interface=None, authority='', del
     # A revision meeting of this correction is abandoned with it; judge the state it started from.
     effective = pending['baseline']['delivery'] if pending else state
     round = effective['rounds'][-1] if effective['rounds'] else {}
-    require(effective['stage'] == 'corrections' and round.get('status') == 'planning',
+    require(effective['stage'] == 'corrections' and round.get('status') in ('planning', 'active'),
             'no correction is being planned; nothing to withdraw')
+    if round['status'] == 'active':
+        # An activated correction that committed nothing leaves no source to keep (a blocked first task).
+        require(not any(c['plan'] == round['plan'] for c in effective['commits']),
+                f"the correction has committed work; revise it with lemurs maurice {round['plan']}")
+        selected_source(root, parent)  # refuses unrecorded commits on the delivery branch
     require(not pending or pending['plan'] == round['plan'],
             f'a delivery revision is pending; finish it with lemurs maurice {parent.name}')
     require(not any(round.get(key) for key in ('internal', 'carried', 'guidance', 'base_integration')),
@@ -2799,13 +2804,15 @@ def correction_withdraw(root, plan, operation, interface=None, authority='', del
                                                  'authority': authority, 'reason': reason})
     state['pending'] = None
     state.pop('blocker', None)
-    state['stage'] = 'author-review' if round['role'] == 'draft' else 'colleague-review'
+    state['stage'] = {'work': 'draft-preparation', 'draft': 'author-review', 'colleague': 'colleague-review'}[round['role']]
     store_delivery(root, parent, state)
     # Comments the correction answered are open again; without any, the draft can be handed off.
     if round['feedback']:
         record['next_command'] = f'lemurs pr {parent.name} --review'
     elif state['stage'] == 'author-review':
         record['next_command'] = f'lemurs pr {parent.name} --handoff'
+    elif state['stage'] == 'draft-preparation':
+        record['next_command'] = f'lemurs mort {parent.name}'
     return json.dumps(record, ensure_ascii=False)
 
 
@@ -3893,6 +3900,22 @@ def compatibility_planning_result(root, plan, outcome, details, provider_status,
             'planning report does not belong to compatibility attempt')
     record['planning_result'] = {'outcome': outcome, 'details': details, 'provider_status': int(provider_status),
                                  'path': str(path), 'hash': digest(read(root, path, limit=None))}
+    store_delivery(root, parent, state)
+
+
+def compatibility_planning_failure(root, plan):
+    """Julien judged Maurice's selection escalation correctable: retain it as a reviewed compatibility failure,
+    so the correction integrates the exact base like a failed check would (docs/delivery.md)."""
+    parent, state = delivery_state(root, plan)
+    record = state['compatibility']
+    result = record.get('planning_result') or {}
+    require(record['status'] == 'selection' and result.get('outcome') == 'escalate',
+            'no compatibility planning escalation to correct')
+    require(record['inputs'] == compatibility_inputs(root, parent, state, record['inputs']['base']),
+            'compatibility inputs changed; select checks again')
+    require(digest(read(root, result['path'], limit=None)) == result['hash'], 'compatibility planning evidence changed')
+    record.update(status='failed', failure={'phase': 'planning', 'command': '', 'exit_status': 0,
+                                            'evidence': result['path'], 'error': result['details']})
     store_delivery(root, parent, state)
 
 
@@ -5997,6 +6020,8 @@ def main():
         print(compatibility_context(root, plan))
     elif command == 'base-planning-result':
         compatibility_planning_result(root, plan, *args)
+    elif command == 'base-planning-failure':
+        compatibility_planning_failure(root, plan)
     elif command == 'base-selection':
         print(compatibility_selection(root, plan))
     elif command == 'base-approve':

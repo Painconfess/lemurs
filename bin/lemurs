@@ -8184,8 +8184,23 @@ Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationa
       case "$outcome" in
         cancelled) return 130 ;;
         escalate)
+          # A conflict a correction can fix must reach reviewed base integration, never a plain revision
+          # on the unintegrated branch: Julien's base-failure review decides, as for a failed check.
+          review_attempt=$((attempt + 1)) review_attempt_total=$((mort_max_retries + 1))
+          run_reviewer_review base-failure "" "" "$prior"
+          write_review_report "$plan_dir" "$mort_plan" base-failure base-failure "Base compatibility failure" "$reviewer_agent" "$reviewer_model_display" "$reviewer_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" ""
+          if [ "$REVIEW_RESULT" = replan ]; then
+            delivery base-planning-failure "$mort_plan" || return 1
+            if [ "${INTEGRATION_REFRESH:-0}" = 1 ]; then
+              delivery integration-refresh "$mort_plan" "$LAST_REVIEW_REPORT" || return 1
+              return 0
+            fi
+            correct_preparation_issue "$LAST_REVIEW_REPORT" || return "$?"
+            return 2
+          fi
           parent=$(delivery parent "$mort_plan") || return 1
           run_lifecycle "Maurice base compatibility escalation: $details"
+          run_lifecycle "Julien: $LAST_REVIEW_REPORT"
           run_lifecycle "Report: $planner"
           run_lifecycle "Recovery: lemurs maurice $parent"
           run_summary escalated
@@ -8336,7 +8351,8 @@ terminal or approval_delegation covers it (correction to approve the proposed
 correction, no-change to close without one); otherwise the review stays unfinished.
 Exit 0 decided, 3 unfinished, 4 transient failure, 5 permanent failure, 64 usage.
 --withdraw --reason TEXT retires the correction that is still being planned, for
-example after its feedback review escalated: no meeting, no provider. The round is
+example after its feedback review escalated, or an activated one that committed
+nothing (a blocked first task): no meeting, no provider. The round is
 recorded as withdrawn with the reason and the authority (the user at a terminal,
 or approval_delegation no-change), and delivery returns to review. --json prints
 one object (docs/schemas/review.schema.json#/$defs/withdrawal). Exit 0 withdrawn,
@@ -8824,7 +8840,7 @@ run_reviewer_review() {
         review_instruction="Approve only focused commands that assess the accepted feature against the exact advanced base. Verify the rationale against the merged checkout and approved scope. An empty command list needs explicit, justified no-test approval. Do not change files or execute proposed commands before approval."
       else
         review_outcomes='replan|escalate'
-        review_instruction="Read retained merge and verification logs. Return replan only for a concrete defect or conflict that can be corrected within the approved scope. The original plan pin remains immutable; reviewed base integration may merge the exact updated base into the execution branch. These findings go directly to Maurice and Julien corrective planning, never regrouping. Escalate environment failures with the missing tools, credentials, or services; escalate conflicts requiring scope expansion or a new contract with the exact user decision. Preserve completed tasks and unpublished corrections."
+        review_instruction="Read retained merge and verification logs; when compatibility.planning_result.outcome is escalate, Maurice escalated during check selection, so judge its report and the merged checkout instead. Return replan only for a concrete defect or conflict that can be corrected within the approved scope. The original plan pin remains immutable; reviewed base integration may merge the exact updated base into the execution branch. These findings go directly to Maurice and Julien corrective planning, never regrouping. Escalate environment failures with the missing tools, credentials, or services; escalate conflicts requiring scope expansion or a new contract with the exact user decision. Preserve completed tasks and unpublished corrections."
       fi
       ;;
     compatibility)
