@@ -10070,18 +10070,33 @@ PYRETRY
 
 # A repository without PR CI (pr_checks=none): handoff closes the author draft without waiting,
 # also when rerun after an earlier handoff timed out on absent checks; reported checks still count.
+# closed: after that timeout the author closed the draft by hand with a comment; once the colleague PR
+# is published, --fix refuses, so that draft comment must not block resuming the handoff.
 test_handoff_without_pr_checks() (
   local output status scenario
-  for scenario in fresh rerun failing; do
+  for scenario in fresh rerun closed failing; do
     new_repo "handoff-no-checks-$scenario"
     cd "$TEST_REPO" || return 1
     init_repo && activate_plan feature || return 1
     HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
     setup_quota_clock
-    if [ "$scenario" = rerun ]; then
+    if [ "$scenario" = rerun ] || [ "$scenario" = closed ]; then
       status=0
       env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/ci.out" 2>&1 || status=$?
       assert_equals "$status" 4 || { fail "$(cat "$TEST_HOME/ci.out")"; return 1; }
+    fi
+    if [ "$scenario" = closed ]; then
+      python3 - "$TEST_HOME/mock-github.json" <<'PYCLOSE' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['prs'][0]['state'] = 'CLOSED'
+s['feedback']['issues/1/comments'] = [[{'id': 11, 'body': 'Closed: superseded by #2', 'user': {'login': 'author', 'type': 'User'}}]]
+p.write_text(json.dumps(s))
+PYCLOSE
+      status=0
+      HOME="$TEST_HOME" "$LEMURS" pr feature --fix >"$TEST_HOME/fix.out" 2>&1 || status=$?
+      assert_equals "$status" 5 || { fail "$(cat "$TEST_HOME/fix.out")"; return 1; }
+      assert_output_contains "$(cat "$TEST_HOME/fix.out")" 'colleague publication has started' || return 1
     fi
     status=0
     HOME="$TEST_HOME" "$LEMURS" config --global set pr-checks none >/dev/null 2>&1 || status=$?

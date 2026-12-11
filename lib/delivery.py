@@ -5498,7 +5498,10 @@ def author_approve(root, plan):
     pr_review(root, parent, 'handoff')
     require(state['stage'] in ('author-review', 'colleague-preparation', 'colleague-review'), 'handoff requires finished author corrections')
     assert_accepted(root, state)
-    require(not feedback(root, parent), 'new submitted feedback requires classification with pr --fix before handoff')
+    # Once the colleague PR exists, --fix refuses until the handoff finishes (feedback_begin), so later
+    # comments on the author draft must not block the resume; feedback goes to the colleague PR.
+    if state.get('active_role') == 'colleague' or not state['prs'].get('colleague'):
+        require(not feedback(root, parent), 'new submitted feedback requires classification with pr --fix before handoff')
     if state.get('active_role') == 'colleague':
         require(state['prs']['colleague']['headRefOid'] == state['accepted']['head'], 'colleague PR differs from reviewed revision')
         state['author_approval'] = dict(state['accepted'])
