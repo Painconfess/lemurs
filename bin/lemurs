@@ -8849,6 +8849,8 @@ run_reviewer_review() {
   review_task_block=""
   review_evidence_block=""
   review_candidate_block=""
+  review_plan_file=$plan_file
+  review_plan_note=""
   review_outcomes='approve|revise|replan|escalate'
   case "$review_kind" in
     base-checks|base-failure)
@@ -8900,7 +8902,12 @@ Approved private guidance evidence: $plan_dir/history/planning-guidance.json (ab
 ${review_before%$'\n'*}
 $candidate_design"
       review_before=${review_before##*$'\n'}
-      if [ "$review_candidate" != "$plan_file" ]; then
+      if [ "$review_kind" = feedback ]; then
+        # plan.md is still the provisional correction draft until approval; review the candidate itself.
+        review_plan_file=$review_candidate
+        review_plan_note="Corrective plan candidate under review: $review_candidate (plan.md keeps the provisional draft until approval)
+"
+      elif [ "$review_candidate" != "$plan_file" ]; then
         review_candidate_block="$review_candidate_block
 $(cat "$review_candidate")"
       fi
@@ -9035,7 +9042,7 @@ Review kind: $review_kind
 Review attempt: $review_attempt/$review_attempt_total
 
 --- Active plan ---
-$(sed -n '1,$p' "$plan_file")
+$review_plan_note$(sed -n '1,$p' "$review_plan_file")
 
 $review_task_block
 
