@@ -2291,7 +2291,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.5.1" || return 1
+  assert_equals "$installed_version" "lemurs 3.5.2" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -10501,7 +10501,7 @@ test_feedback_delivery() (
   bash "$PROJECT_DIR/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.1' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.2' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
