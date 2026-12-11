@@ -9873,6 +9873,13 @@ PYOVERLAP
     output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
     assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+    # Julien reviews the approved proposal, not the provisional draft plan.md still holds.
+    python3 - "$MOCK_LOG" <<'PYCANDIDATE' || return 1
+import pathlib, sys
+review = pathlib.Path(sys.argv[1]).read_text().split('--- Julien feedback planning review ---', 1)[1].split('LEMURS_REVIEW:', 1)[0]
+assert 'Describe this group’s requested fixes' not in review and 'Address submitted review feedback' not in review, review
+assert 'Corrective plan candidate under review: ' in review and 'Clarify feature behavior' in review, review
+PYCANDIDATE
     assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
     git merge-base --is-ancestor "$before" HEAD || return 1
     # Assess the corrected head, then approve a contract revision through the same pipeline.
