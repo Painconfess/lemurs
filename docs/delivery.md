@@ -119,6 +119,16 @@ A withdrawal is a decision of the user: it applies when the command runs at the 
 
 `lemurs pr PLAN --handoff` approves the current reviewed source snapshot. It rejects unfinished corrections, unexplained changes, and unprocessed feedback (run `--fix` to classify it first). Lemurs folds author corrections into a fresh colleague branch, verifies every intermediate logical commit and exact final-tree equality, and has Clover review the history. It creates a colleague draft, cross-links both PRs, and waits for checks on the exact colleague head. Failed preparation or CI preserves the author draft; rerunning resumes and reconciles operations. Lemurs marks the colleague PR ready so readiness-triggered workflows can start, then requires fresh, nonempty passing checks before closing the author draft **without merging**. It polls every 15 seconds; pending checks have no timeout. If checks remain absent for two continuous minutes, it exits with an error and retains the author draft and prepared delivery. Inspect CI on the PR, then resume with `pr PLAN --handoff`; each invocation gets a fresh two-minute absence window. Later `--fix` rounds add commits to the colleague PR. Final merge belongs to the user or repository automation.
 
+### A repository without pull request checks
+
+If the repository runs no CI on pull requests, say so once in the checkout:
+
+```bash
+lemurs config set pr-checks none        # project-only; required (the default) restores the wait
+```
+
+Handoff then does not wait for checks that will never come. After the colleague PR is published, cross-linked and marked ready, and every other handoff requirement holds, an empty check list on its exact head counts as done: Lemurs closes the author draft **without merging**, prints `Colleague PR checks: not required: no CI checks reported and pr_checks is none`, records that result, moves to colleague review and exits 0. Checks GitHub does report still apply: pending checks are waited for and a failing check fails the handoff and keeps the draft. Plain status shows such a PR with `checks` `unknown` and that text in `checks_detail`. A plan whose earlier handoff stopped on the two-minute absence window, with the colleague PR open and the author draft still open, is tidied by setting `pr-checks none` and running `lemurs pr PLAN --handoff` again: it resumes, closes the draft and finishes the handoff. Without the setting nothing changes: absent checks still stop the handoff after two minutes and keep the draft.
+
 Manually marking the author draft ready or merging it does not invalidate its reviewed code, but Lemurs remains in author-review mode: `--fix` ignores colleague feedback, separately created PRs are untracked, and merging the draft prevents later `--fix` or `--handoff`. Check the PR’s CI yourself when bypassing handoff. Once the draft is merged, status reads `merged`; see [After the merge](#after-the-merge).
 
 `lemurs follow` includes correction, preparation, and delivery events. Plain `pr PLAN` stays read-only and shows live GitHub checks when a PR exists. Guidance publication can proceed during compatible different-plan Maurice meetings. Source work and publication evidence remain available for a later resume. New unexplained edits are never silently included in a resumed delivery.

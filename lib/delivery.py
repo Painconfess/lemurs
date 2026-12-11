@@ -5835,6 +5835,9 @@ def check_ci(root, state, role, value=None):
     require(value['headRefOid'] == pr['headRefOid'] and value['state'] == 'OPEN', 'PR head or state changed during CI verification')
     checks = value['statusCheckRollup']
     if not checks:
+        config = safe(root, '.lemurs/config')
+        if config.exists() and re.findall(r'^pr_checks=(.*)$', config.read_text(), re.M)[-1:] == ['none']:
+            return 'not required: no CI checks reported and pr_checks is none'
         return 'absent: no CI checks reported for this exact head'
     pending = False
     for check in checks:
@@ -5880,7 +5883,7 @@ def handoff_finish(root, plan):
         if role == 'colleague' and value['isDraft']:
             gh(root, state, 'pr', 'ready', str(pr['number']))
     outcome = observe_ci()
-    if outcome != 'passed':
+    if outcome != 'passed' and not outcome.startswith('not required:'):
         return outcome
     colleague = gh_json(root, state, 'pr', 'view', str(state['prs']['colleague']['number']), '--json', 'isDraft,state,headRefOid')
     require(not colleague['isDraft'] and colleague['state'] == 'OPEN' and colleague['headRefOid'] == state['prs']['colleague']['headRefOid'], 'colleague PR is not ready at its verified head')
