@@ -419,6 +419,11 @@ Accepted values and defaults:
     Switching it on needs a terminal and a confirmation (default No); no
     message, plan, review comment or agent can set it. See
     docs/configuration.md#approval-delegation.
+  pr_checks, pr-checks
+    Project-only. required (default) or none. none says the repository runs no
+    checks on pull requests: pr --handoff then closes the author draft once the
+    colleague PR is ready, without waiting for checks. Checks GitHub does
+    report still have to pass.
   maurice_model, maurice-model; julien_model, julien-model;
   clover_model, clover-model
     Provider model names or default, with the same precedence and provider
@@ -436,6 +441,7 @@ Examples:
   lemurs config set mort_model provider/model-name
   lemurs config set writable-roots '/path/one,/path/two'
   lemurs config set approval-delegation no-change,correction
+  lemurs config set pr-checks none
   lemurs config --global set mort-reasoning-effort medium
   lemurs config connect /path/to/backend --as backend --self-as client
 EOF
@@ -1648,6 +1654,7 @@ normalize_key() {
     worktree_setup|worktree-setup) printf '%s\n' worktree_setup ;;
     default_base|default-base) printf '%s\n' default_base ;;
     approval_delegation|approval-delegation) printf '%s\n' approval_delegation ;;
+    pr_checks|pr-checks) printf '%s\n' pr_checks ;;
     mort_mode|mort-mode) die_usage "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
@@ -1680,6 +1687,10 @@ validate_setting() {
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort)
       case "$2" in default|none|minimal|low|medium|high|xhigh|max|ultra) return 0 ;; esac
       die "$1 must be 'default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'ultra'"
+      ;;
+    pr_checks)
+      case "$2" in required|none) return 0 ;; esac
+      die "$1 must be 'required' or 'none'"
       ;;
     approval_delegation)
       [ "$2" != none ] || return 0
@@ -1762,6 +1773,11 @@ config_write() {
   mv -f "$config_tmp" "$config_file" || die "cannot replace configuration: $config_file"
 }
 
+project_only_key() {
+  case "$1" in writable_roots|worktree_setup|approval_delegation|pr_checks) return 0 ;; esac
+  return 1
+}
+
 resolve_setting() {
   setting_key=$1
   invocation_value=${2:-}
@@ -1781,7 +1797,7 @@ resolve_setting() {
     RESOLVED_SOURCE='project (legacy mort_writable_roots)'
     return
   fi
-  if [ "$setting_key" != writable_roots ] && [ "$setting_key" != worktree_setup ] && [ "$setting_key" != approval_delegation ]; then
+  if ! project_only_key "$setting_key"; then
     global_file=$(global_config_path)
     if global_value=$(config_read "$global_file" "$setting_key" 2>/dev/null); then
       RESOLVED_VALUE=$global_value
@@ -1799,6 +1815,7 @@ resolve_setting() {
     mort_model|maurice_model|julien_model|clover_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort) RESOLVED_VALUE=default ;;
     writable_roots|worktree_setup|approval_delegation) RESOLVED_VALUE=none ;;
+    pr_checks) RESOLVED_VALUE=required ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -6081,6 +6098,8 @@ cmd_config() {
     say "clover_reasoning_effort=$display_clover_reasoning_effort ($display_clover_reasoning_effort_source)"
     resolve_setting approval_delegation ""
     say "approval_delegation=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
+    resolve_setting pr_checks ""
+    say "pr_checks=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     return
   fi
   case "$config_action" in
@@ -6092,7 +6111,7 @@ cmd_config() {
     get)
       [ "$#" -eq 2 ] || die_usage "usage: lemurs config [--global] get KEY"
       config_key=$(normalize_key "$2") || exit $?
-      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ] || [ "$config_key" = approval_delegation ]; }; then
+      if [ "$config_global" -eq 1 ] && project_only_key "$config_key"; then
         die_usage "$config_key is project-only"
       fi
       if [ "$config_global" -eq 1 ]; then
@@ -6112,7 +6131,7 @@ cmd_config() {
       config_key=$(normalize_key "$2") || exit $?
       config_value=$3
       validate_setting "$config_key" "$config_value"
-      if [ "$config_global" -eq 1 ] && { [ "$config_key" = writable_roots ] || [ "$config_key" = worktree_setup ] || [ "$config_key" = approval_delegation ]; }; then
+      if [ "$config_global" -eq 1 ] && project_only_key "$config_key"; then
         die_usage "$config_key is project-only"
       fi
       # Only the user switches a delegation on: at a terminal, after an explicit default-No confirmation.
@@ -7873,7 +7892,7 @@ finish_delivery_publication() {
     started=$(date +%s)
     while :; do
       outcome=$(delivery handoff-finish "$mort_plan") || return 1
-      [ "$outcome" != passed ] || break
+      case "$outcome" in passed|'not required:'*) break ;; esac
       now=$(date +%s)
       case "$outcome" in
         absent:*)
@@ -8368,6 +8387,9 @@ and closes the author draft only after reported checks pass, without merging.
 Polls every 15 seconds; pending checks have no timeout. If checks stay absent
 for two minutes, inspect CI on the PR and resume with pr PLAN --handoff.
 The author draft and prepared delivery are retained. Final merge remains manual.
+In a repository without PR CI, lemurs config set pr-checks none: absent checks
+then do not hold the handoff, which closes the author draft at once. Rerunning
+--handoff after an absent-checks timeout closes the draft it left open.
 Once GitHub reports the PR merged, status reads stage merged with no task or
 blocker and lists unfinished corrections as obsolete. --merged records that
 merge under the delivery locks and retires those corrections; their plans and

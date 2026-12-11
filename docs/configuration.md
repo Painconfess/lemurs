@@ -196,6 +196,14 @@ Every decision applied without a meeting names its authority: the JSON result ca
 
 Lemurs, not Maurice, activates a plan. Maurice writes a meeting result that reports the approval it received; Lemurs validates the candidate, decides whose authority the approval carries and sets the status. No agent session has to judge whether an approval is genuine in order to edit a plan's status.
 
+## Pull request checks
+
+`pr_checks` (`pr-checks`) is project-only: `required` (default) or `none`. Set `none` in a repository that runs no CI on pull requests, so `lemurs pr PLAN --handoff` closes the author draft without waiting for checks; see [delivery](delivery.md#a-repository-without-pull-request-checks).
+
+```bash
+lemurs config set pr-checks none
+```
+
 ## Provider permissions
 
 All Codex launches use workspace-write and network access. Autonomous Mort, Maurice replanning, and every Julien review use `--approve-for-me` with `approval_policy=on-request`, so native automatic review can evaluate escalation requests. That flag selects workspace-write itself and must not be combined with `--sandbox`. Interactive Codex sessions retain the provider's configured approval policy. An initial sandbox failure permits native escalation for necessary authorized work, or an equivalent permitted evidence path. Final approval rejection and explicit prohibitions remain terminal for the operation. Failed optional diagnostics do not block implementation, while explicit prerequisites such as Maven exclusivity still require evidence. See [Codex automatic review](https://learn.chatgpt.com/docs/sandboxing/auto-review).

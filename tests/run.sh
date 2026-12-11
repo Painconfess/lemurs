@@ -10068,6 +10068,63 @@ PYRETRY
   done
 )
 
+# A repository without PR CI (pr_checks=none): handoff closes the author draft without waiting,
+# also when rerun after an earlier handoff timed out on absent checks; reported checks still count.
+test_handoff_without_pr_checks() (
+  local output status scenario
+  for scenario in fresh rerun failing; do
+    new_repo "handoff-no-checks-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo && activate_plan feature || return 1
+    HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature >/dev/null 2>&1 || return 1
+    setup_quota_clock
+    if [ "$scenario" = rerun ]; then
+      status=0
+      env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/ci.out" 2>&1 || status=$?
+      assert_equals "$status" 4 || { fail "$(cat "$TEST_HOME/ci.out")"; return 1; }
+    fi
+    status=0
+    HOME="$TEST_HOME" "$LEMURS" config --global set pr-checks none >/dev/null 2>&1 || status=$?
+    assert_equals "$status" 64 || return 1
+    HOME="$TEST_HOME" "$LEMURS" config set pr-checks none >/dev/null || return 1
+    assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get pr_checks)" none || return 1
+    assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'pr_checks=none (project)' || return 1
+    if [ "$scenario" = failing ]; then
+      python3 - "$TEST_HOME/mock-github.json" <<'PYFAIL' || return 1
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); s = json.loads(p.read_text())
+s['on_ready'] = {'statusCheckRollup': [{'name': 'lint', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]}
+p.write_text(json.dumps(s))
+PYFAIL
+    fi
+    : >"$QUOTA_SLEEP_LOG"
+    status=0
+    env HOME="$TEST_HOME" PATH="$quota_bin:$PATH" "$LEMURS" pr feature --handoff >"$TEST_HOME/ci.out" 2>&1 || status=$?
+    output=$(cat "$TEST_HOME/ci.out")
+    if [ "$scenario" = failing ]; then
+      assert_equals "$status" 5 || { fail "$output"; return 1; }
+    else
+      assert_equals "$status" 0 || { fail "$output"; return 1; }
+      assert_output_contains "$output" 'Colleague PR checks: not required' || return 1
+      assert_equals "$(grep -c '^SLEEP=' "$QUOTA_SLEEP_LOG" || true)" 0 || return 1
+      assert_status_json feature || return 1
+    fi
+    python3 - "$TEST_HOME/mock-github.json" "$scenario" <<'PYASSERT' || return 1
+import json, pathlib, sys
+remote = json.loads(pathlib.Path(sys.argv[1]).read_text())
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert len(remote['prs']) == 2 and not remote['prs'][1]['isDraft'], remote['prs']
+if sys.argv[2] == 'failing':
+    assert remote['prs'][0]['state'] == 'OPEN' and 'CI failed: lint' in s['ci']['result'], s['ci']
+else:
+    assert remote['prs'][0]['state'] == 'CLOSED' and remote['prs'][1]['state'] == 'OPEN'
+    assert s['stage'] == 'colleague-review' and s['ci']['result'].startswith('not required'), s
+    status = json.loads(pathlib.Path(sys.argv[1]).with_name('status.json').read_text())
+    assert status['pr']['role'] == 'colleague' and status['pr']['checks'] == 'unknown' and 'not required' in status['pr']['checks_detail'], status['pr']
+PYASSERT
+  done
+)
+
 test_pr_correction_maurice_recovery() (
   local provider output parent child published_head scenario protected ready release meeting_pid=""
   trap '[ -z "$meeting_pid" ] || { : >"$release"; wait "$meeting_pid" 2>/dev/null || true; }' EXIT
@@ -12005,6 +12062,7 @@ run_test "PR review evidence and state transitions" python3 "$PROJECT_DIR/tests/
 run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py" --preflight
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
+run_test "handoff without PR checks" test_handoff_without_pr_checks
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision inherited base escalation" test_delivery_revision_escalation
 run_test "delivery revision continuation and merge boundary" test_delivery_revision
