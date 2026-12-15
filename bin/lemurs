@@ -4,6 +4,10 @@
 
 set -u
 
+# An agent can write to the bytecode directory of its session (prepare_python_cache), so a lemurs
+# command it runs must not load modules from there. A directory the user chose stays in force.
+case "${PYTHONPYCACHEPREFIX:-}" in */lemurs-python-cache.*) unset PYTHONPYCACHEPREFIX ;; esac
+
 LEMURS_VERSION="3.5.3"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
@@ -28,6 +32,7 @@ FOLLOW_TAIL_PID=""
 FOLLOW_RELAY_PID=""
 FOLLOW_TEMP_DIR=""
 FOLLOW_CAPTURE_OPEN=0
+PYTHON_CACHE_DIR=""
 DELIVERY_PID=""
 DELIVERY_PREPARE_OUTPUT_FILE=""
 STOP_PLAN=""
@@ -1506,6 +1511,7 @@ signal_exit() {
   stop_delivery
   finish_mort_run 130
   cleanup_interactive_prompt
+  cleanup_python_cache
   cleanup_meeting_schema
   cleanup_follow
   cleanup_mort
@@ -1518,7 +1524,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'exit_status=$?; contract_status "$exit_status"; exit_status=$CONTRACT_STATUS; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; guard_approval_delegation; release_lock; finish_stop_record "$exit_status"; exit "$exit_status"' EXIT
+trap 'exit_status=$?; contract_status "$exit_status"; exit_status=$CONTRACT_STATUS; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_python_cache; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; guard_approval_delegation; release_lock; finish_stop_record "$exit_status"; exit "$exit_status"' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -3309,8 +3315,26 @@ Proposed lessons do not replace the current grading rules. Mort must verify each
   fi
 }
 
+cleanup_python_cache() {
+  [ -z "$PYTHON_CACHE_DIR" ] || rm -rf "$PYTHON_CACHE_DIR"
+  PYTHON_CACHE_DIR=""
+}
+
+# Python that an agent runs would otherwise write __pycache__ into the audited source.
+# One private directory per session, because Python executes the bytecode it finds there: a reviewer
+# must not run what the implementer left. Only providers get PYTHONPYCACHEPREFIX: with it, every
+# Lemurs helper would recompile the standard library.
+prepare_python_cache() {
+  local cache_parent=${TMPDIR:-/tmp}
+  cleanup_python_cache
+  # Inside a checkout, the audits would see the bytecode itself as new source.
+  ! git -C "$cache_parent" rev-parse --git-dir >/dev/null 2>&1 || cache_parent=/tmp
+  PYTHON_CACHE_DIR=$(mktemp -d "$cache_parent/lemurs-python-cache.XXXXXX") || die "cannot create Python bytecode directory"
+}
+
 append_launch_permissions() {
   delivery worktrees-ready storage || die "worktree migration required before launching providers"
+  prepare_python_cache
   local launch_role=$1
   local launch_agent=$2
   local launch_kind=$3
@@ -3595,12 +3619,13 @@ ${maurice_message_task:-The text above is the only input to this meeting; nobody
   if [ -n "${MEETING_SOURCE_ROOT:-}" ]; then meeting_args=(--add-dir "$ROOT"); fi
   prepare_interactive_prompt "$selected_agent" "$selected_model" "$selected_reasoning_effort" || return 1
   if [ "$selected_agent" = codex ]; then
-    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
+    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
   else
-    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+-- "$SESSION_PROMPT"})
+    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+-- "$SESSION_PROMPT"})
   fi
   provider_status=$?
   cleanup_interactive_prompt
+  cleanup_python_cache
   return "$provider_status"
 }
 
@@ -4963,6 +4988,7 @@ normalize_autonomous_session() {
 }
 
 run_autonomous_provider() (
+  export PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR"
   if [ -n "${MEETING_SOURCE_ROOT:-}" ]; then cd "$MEETING_SOURCE_ROOT" || exit 1; fi
   if [ "$(uname -s 2>/dev/null)" = Darwin ] && command -v caffeinate >/dev/null 2>&1; then
     exec caffeinate -i "$@"
@@ -5269,6 +5295,7 @@ $(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)"
   if [ "$KNOWLEDGE_WRITABLE" -eq 0 ]; then
     cleanup_repository_knowledge
   fi
+  cleanup_python_cache
   return "$private_agent_status"
 }
 
@@ -5490,6 +5517,7 @@ run_mort_agent() {
     case "$(uname -s 2>/dev/null)" in
       Darwin|FreeBSD)
         env \
+          PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" \
           LEMURS_INTERACTIVE_SPEED="${MORT_SPEED:-}" \
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
@@ -5502,6 +5530,7 @@ run_mort_agent() {
         ;;
       *)
         env \
+          PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" \
           LEMURS_INTERACTIVE_SPEED="${MORT_SPEED:-}" \
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
@@ -5515,6 +5544,7 @@ run_mort_agent() {
     esac
     provider_status=$?
     cleanup_interactive_prompt
+    cleanup_python_cache
     return "$provider_status"
   fi
   run_autonomous_role_agent Mort "" "$selected_agent" "$output_file" "$selected_model" "$selected_reasoning_effort"
@@ -6679,7 +6709,7 @@ $maurice_revision_context"
   maurice_target_hash=$(delivery meeting-integrity "$maurice_plan" "${maurice_target_files[@]}") || die "cannot protect meeting source"
   maurice_target_context="$maurice_target_context
 Only when the user explicitly asks to refresh this unactivated draft onto the latest recorded base, run this internal controller operation:
-$(printf '%q ' python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" draft-refresh "$maurice_plan" "$$" "$MAURICE_PLANNING_TOKEN")
+$(printf '%q ' python3 -B -X pycache_prefix= "$(lemurs_lib_dir)/delivery.py" "$ROOT" draft-refresh "$maurice_plan" "$$" "$MAURICE_PLANNING_TOKEN")
 It rejects activated or approved plans. Its returned authoritative pin supersedes the initial pin above. Continue this same conversation, reread affected code and applicable guidance at the same source path, revise affected tasks, and obtain normal explicit approval. Never edit refresh records yourself."
   delivery design-prepare "$maurice_plan" || die "cannot prepare design candidate"
   maurice_supplied_schema=$(plan_schema "$meeting_file")
@@ -6706,7 +6736,7 @@ Meeting kind: $meeting_kind
 Edit this file directly: $meeting_file
 Optional design artifacts may be created or imported only in: $plan_dir/design/candidate
 Inspect existing UI conventions and recommend written design, mockups, a standalone HTML/CSS/JavaScript prototype, or a combination. Use local assets and sample data, no dependencies, backend, or build. Present local preview paths through available tooling. Remove discarded alternatives before approval. Record layout, states, interactions, responsive behavior, entry points and required visual verification in ## Design. Prototype code is disposable unless this plan explicitly authorizes reuse. Fingerprint the entire candidate with this read-only internal operation:
-$(printf '%q ' python3 -B "$(lemurs_lib_dir)/delivery.py" "$ROOT" design-fingerprint "$maurice_plan")
+$(printf '%q ' python3 -B -X pycache_prefix= "$(lemurs_lib_dir)/delivery.py" "$ROOT" design-fingerprint "$maurice_plan")
 Record its exact - Artifacts: digest beneath ## Design. Run preflight before approval. Walk through the design with scope, tasks and verification in the single approval request; unresolved design choices remain draft. Do not change artifacts after approval. Never edit snapshots, application source, or the detached inspection checkout.
 Earlier instruction proposals are retained under $plan_dir/history/guidance-session-*/candidate.md. If resuming a requested instruction edit, compare the prior proposal with its instructions.md baseline and current captured guidance, reconcile explicitly with the user, and place the reviewed proposal in the new candidate.
 ${MAURICE_REVISION_SUMMARY:+Maintain a concise change summary and rationale in: $MAURICE_REVISION_SUMMARY}
