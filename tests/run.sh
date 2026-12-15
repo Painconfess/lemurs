@@ -375,6 +375,12 @@ if [ -n "${MOCK_EXPECT_MEETING_SOURCE:-}" ] && { [[ "$prompt" == *'--- Living pl
   printf 'SOURCE_VIEW=%s\n' "$PWD" >>"$MOCK_LOG"
 fi
 
+# Agents import repository modules and compile them as a syntax check.
+if [ "${MOCK_RUN_PYTHON:-0}" = 1 ]; then
+  python3 -c 'import sys; sys.path.insert(0, "."); import checked' && python3 -m py_compile checked.py || exit 98
+  printf 'PYTHON_RAN=%s:%s\n' "$structured_output" "$PWD" >>"$MOCK_LOG"
+fi
+
 if [ "${MOCK_REPEAT_CHECK:-0}" = 1 ] && [[ "$prompt" == *'Search the individual Julien and Clover findings in this execution.'* ]]; then
   evidence_root=$(sed -n 's/^Execution evidence under \(.*\):$/\1/p' <<<"$prompt")
   repeat_summary='Check the shared expectation on every unfinished task.'
@@ -8191,6 +8197,28 @@ PYSOURCE
   trap - EXIT
 )
 
+test_python_bytecode_outside_source() (
+  local provider=$1 output
+  new_repo "python-bytecode-$provider"
+  cd "$TEST_REPO" || return 1
+  init_repo "$provider" || return 1
+  printf 'VALUE = 1\n' >checked.py
+  git add checked.py && git commit -qm 'Python fixture' && git push -q origin HEAD || return 1
+  mkdir "$TEST_HOME/tmp"
+  export HOME="$TEST_HOME" TMPDIR="$TEST_HOME/tmp" MOCK_RUN_PYTHON=1
+  # An approved interactive meeting with Julien's prerequisite review, then a one-message meeting.
+  output=$(MOCK_ACTION=activate "$LEMURS" maurice --new interactive 2>&1) || { fail "$output"; return 1; }
+  assert_contains "$MOCK_LOG" 'PYTHON_RAN=0:' || return 1
+  output=$(MOCK_ACTION=save "$LEMURS" maurice --new message --message 'Draft it' </dev/null 2>&1)
+  assert_output_contains "$output" 'Maurice needs more input to continue.' || return 1
+  assert_contains "$MOCK_LOG" 'PYTHON_RAN=1:' || return 1
+  # Mort and Julien's task review in the checkout itself.
+  output=$("$LEMURS" mort interactive --one-task 2>&1) || { fail "$output"; return 1; }
+  assert_contains "$MOCK_LOG" "PYTHON_RAN=1:$(pwd -P)" || return 1
+  [ ! -e __pycache__ ] || { fail 'bytecode was written to the checkout'; return 1; }
+  [ -z "$(find "$TMPDIR" -name 'lemurs-python-cache.*')" ] || { fail 'bytecode cache was left behind'; return 1; }
+)
+
 test_retrospective_planning_overlap() (
   local timing=$1 ending=$2 retro_pid="" peer_pid="" result=0
   new_repo "retro-overlap-$timing-$ending"
@@ -12093,6 +12121,8 @@ run_test "UI design storage integrity and recoverable publication" python3 "$PRO
 run_test "UI design meetings and retained provider contexts codex" test_ui_design_meetings codex
 run_test "UI design meetings and retained provider contexts claude" test_ui_design_meetings claude
 run_test "concurrent meeting sources reach both providers and prerequisite review" test_concurrent_meeting_sources
+run_test "Python bytecode stays outside reviewed source codex" test_python_bytecode_outside_source codex
+run_test "Python bytecode stays outside reviewed source claude" test_python_bytecode_outside_source claude
 run_test "quiet PR preparation before lookup and checks" test_quiet_pr_preparation
 run_test "draft refresh same provider conversation codex" test_draft_refresh_meeting codex
 run_test "draft refresh same provider conversation claude" test_draft_refresh_meeting claude

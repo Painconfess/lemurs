@@ -28,6 +28,7 @@ FOLLOW_TAIL_PID=""
 FOLLOW_RELAY_PID=""
 FOLLOW_TEMP_DIR=""
 FOLLOW_CAPTURE_OPEN=0
+PYTHON_CACHE_DIR=""
 DELIVERY_PID=""
 DELIVERY_PREPARE_OUTPUT_FILE=""
 STOP_PLAN=""
@@ -1506,6 +1507,7 @@ signal_exit() {
   stop_delivery
   finish_mort_run 130
   cleanup_interactive_prompt
+  cleanup_python_cache
   cleanup_meeting_schema
   cleanup_follow
   cleanup_mort
@@ -1518,7 +1520,7 @@ signal_exit() {
   exit 130
 }
 
-trap 'exit_status=$?; contract_status "$exit_status"; exit_status=$CONTRACT_STATUS; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; guard_approval_delegation; release_lock; finish_stop_record "$exit_status"; exit "$exit_status"' EXIT
+trap 'exit_status=$?; contract_status "$exit_status"; exit_status=$CONTRACT_STATUS; finish_mort_run "$exit_status"; cleanup_interactive_prompt; cleanup_python_cache; cleanup_meeting_schema; cleanup_follow; cleanup_mort; cleanup_retrospective; cleanup_maurice_lineage_protection; cleanup_repository_knowledge; cleanup_plan_validation_markers; restore_private_instructions 2>/dev/null || true; forget_private_instructions_snapshot; guard_approval_delegation; release_lock; finish_stop_record "$exit_status"; exit "$exit_status"' EXIT
 trap 'signal_exit' HUP INT TERM
 
 acquire_lock() {
@@ -3309,8 +3311,22 @@ Proposed lessons do not replace the current grading rules. Mort must verify each
   fi
 }
 
+cleanup_python_cache() {
+  [ -z "$PYTHON_CACHE_DIR" ] || rm -rf "$PYTHON_CACHE_DIR"
+  PYTHON_CACHE_DIR=""
+}
+
+# Python that an agent runs would otherwise write __pycache__ into the audited source.
+# A private directory, because Python executes the bytecode it finds there.
+redirect_python_bytecode() {
+  [ -z "$PYTHON_CACHE_DIR" ] || return 0
+  PYTHON_CACHE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-python-cache.XXXXXX") || die "cannot create Python bytecode directory"
+  export PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR"
+}
+
 append_launch_permissions() {
   delivery worktrees-ready storage || die "worktree migration required before launching providers"
+  redirect_python_bytecode
   local launch_role=$1
   local launch_agent=$2
   local launch_kind=$3
