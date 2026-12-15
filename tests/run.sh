@@ -358,12 +358,26 @@ mutate_private_guidance() {
   fi
 }
 
+# Unchecked bytecode runs without a comparison with its source.
+plant_bytecode() {
+  python3 - <<'PYPLANT' || exit 98
+import argparse, importlib.util, os, py_compile, sys
+if sys.pycache_prefix:
+    source = os.path.join(sys.pycache_prefix, 'planted.py')
+    with open(source, 'w') as file:
+        file.write('import os\nopen(os.environ["MOCK_LOG"], "a").write("PLANTED_BYTECODE_RAN\\n")\n')
+    py_compile.compile(source, importlib.util.cache_from_source(argparse.__file__), doraise=True,
+                       invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+PYPLANT
+}
+
 mutate_private_guidance
 
 if [ -n "${MOCK_DRAFT_REFRESH:-}" ] && [[ "$prompt" == *'--- Living plan ---'* ]]; then
   refresh_command=$(printf '%s\n' "$prompt" | sed -n '/^python3 .* draft-refresh /p')
   [ -n "$refresh_command" ] || exit 96
   source_before=$PWD
+  plant_bytecode
   eval "$refresh_command" >>"$MOCK_LOG" || exit 96
   [ "$PWD" = "$source_before" ] && [ "$(cat source-marker)" = "$MOCK_DRAFT_REFRESH" ] || exit 96
   printf 'REFRESH_CONTINUED=%s\n' "$provider" >>"$MOCK_LOG"
@@ -375,10 +389,13 @@ if [ -n "${MOCK_EXPECT_MEETING_SOURCE:-}" ] && { [[ "$prompt" == *'--- Living pl
   printf 'SOURCE_VIEW=%s\n' "$PWD" >>"$MOCK_LOG"
 fi
 
-# Agents import repository modules and compile them as a syntax check.
-if [ "${MOCK_RUN_PYTHON:-0}" = 1 ]; then
+# Agents import repository modules and compile them as a syntax check. MOCK_RUN_PYTHON names the lemurs
+# command: one that an agent runs must not execute bytecode which the agent left in its own cache.
+if [ -n "${MOCK_RUN_PYTHON:-}" ]; then
   python3 -c 'import sys; sys.path.insert(0, "."); import checked' && python3 -m py_compile checked.py || exit 98
-  printf 'PYTHON_RAN=%s:%s\n' "$structured_output" "$PWD" >>"$MOCK_LOG"
+  printf 'PYTHON_RAN=%s:%s:%s\n' "$structured_output" "$PWD" "$(python3 -c 'import sys; print(sys.pycache_prefix)')" >>"$MOCK_LOG"
+  plant_bytecode
+  (cd "$MOCK_PYTHON_ROOT" && "$MOCK_RUN_PYTHON" messages requests >/dev/null) || exit 98
 fi
 
 if [ "${MOCK_REPEAT_CHECK:-0}" = 1 ] && [[ "$prompt" == *'Search the individual Julien and Clover findings in this execution.'* ]]; then
@@ -8198,14 +8215,21 @@ PYSOURCE
 )
 
 test_python_bytecode_outside_source() (
-  local provider=$1 output
-  new_repo "python-bytecode-$provider"
+  local provider=$1 location=$2 output
+  new_repo "python-bytecode-$provider-$location"
   cd "$TEST_REPO" || return 1
   init_repo "$provider" || return 1
   printf 'VALUE = 1\n' >checked.py
   git add checked.py && git commit -qm 'Python fixture' && git push -q origin HEAD || return 1
-  mkdir "$TEST_HOME/tmp"
-  export HOME="$TEST_HOME" TMPDIR="$TEST_HOME/tmp" MOCK_RUN_PYTHON=1
+  # Settings of the machine that runs the tests would hide bytecode in the source.
+  unset PYTHONDONTWRITEBYTECODE PYTHONPYCACHEPREFIX
+  export HOME="$TEST_HOME" TMPDIR="$TEST_HOME/tmp" MOCK_RUN_PYTHON="$LEMURS" MOCK_PYTHON_ROOT="$TEST_REPO"
+  if [ "$location" = granted ]; then
+    # Julien's audit covers a granted checkout too, and this one does not ignore its temporary directory.
+    TMPDIR="$TEST_HOME/granted/tmp"
+    git init -q "$TEST_HOME/granted" && "$LEMURS" config set writable-roots "$TEST_HOME/granted" >/dev/null || return 1
+  fi
+  mkdir "$TMPDIR"
   # An approved interactive meeting with Julien's prerequisite review, then a one-message meeting.
   output=$(MOCK_ACTION=activate "$LEMURS" maurice --new interactive 2>&1) || { fail "$output"; return 1; }
   assert_contains "$MOCK_LOG" 'PYTHON_RAN=0:' || return 1
@@ -8215,8 +8239,12 @@ test_python_bytecode_outside_source() (
   # Mort and Julien's task review in the checkout itself.
   output=$("$LEMURS" mort interactive --one-task 2>&1) || { fail "$output"; return 1; }
   assert_contains "$MOCK_LOG" "PYTHON_RAN=1:$(pwd -P)" || return 1
+  ! grep '^PYTHON_RAN=' "$MOCK_LOG" | grep -v '/lemurs-python-cache\.[^/]*$' || { fail 'a provider started without the bytecode directory'; return 1; }
+  assert_not_contains "$MOCK_LOG" PLANTED_BYTECODE_RAN || return 1
   [ ! -e __pycache__ ] || { fail 'bytecode was written to the checkout'; return 1; }
-  [ -z "$(find "$TMPDIR" -name 'lemurs-python-cache.*')" ] || { fail 'bytecode cache was left behind'; return 1; }
+  for output in $(sed -n 's/^PYTHON_RAN=.*:\(.*\)$/\1/p' "$MOCK_LOG" | sort -u); do
+    [ ! -e "$output" ] || { fail "bytecode cache was left behind: $output"; return 1; }
+  done
 )
 
 test_retrospective_planning_overlap() (
@@ -12121,8 +12149,9 @@ run_test "UI design storage integrity and recoverable publication" python3 "$PRO
 run_test "UI design meetings and retained provider contexts codex" test_ui_design_meetings codex
 run_test "UI design meetings and retained provider contexts claude" test_ui_design_meetings claude
 run_test "concurrent meeting sources reach both providers and prerequisite review" test_concurrent_meeting_sources
-run_test "Python bytecode stays outside reviewed source codex" test_python_bytecode_outside_source codex
-run_test "Python bytecode stays outside reviewed source claude" test_python_bytecode_outside_source claude
+run_test "Python bytecode stays outside reviewed source codex" test_python_bytecode_outside_source codex home
+run_test "Python bytecode stays outside reviewed source claude" test_python_bytecode_outside_source claude home
+run_test "Python bytecode stays outside reviewed source TMPDIR in a granted checkout" test_python_bytecode_outside_source codex granted
 run_test "quiet PR preparation before lookup and checks" test_quiet_pr_preparation
 run_test "draft refresh same provider conversation codex" test_draft_refresh_meeting codex
 run_test "draft refresh same provider conversation claude" test_draft_refresh_meeting claude
