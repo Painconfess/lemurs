@@ -3317,16 +3317,16 @@ cleanup_python_cache() {
 }
 
 # Python that an agent runs would otherwise write __pycache__ into the audited source.
-# A private directory, because Python executes the bytecode it finds there.
-redirect_python_bytecode() {
+# A private directory, because Python executes the bytecode it finds there. Only providers get
+# PYTHONPYCACHEPREFIX: with it, every Lemurs helper would recompile the standard library.
+prepare_python_cache() {
   [ -z "$PYTHON_CACHE_DIR" ] || return 0
   PYTHON_CACHE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-python-cache.XXXXXX") || die "cannot create Python bytecode directory"
-  export PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR"
 }
 
 append_launch_permissions() {
   delivery worktrees-ready storage || die "worktree migration required before launching providers"
-  redirect_python_bytecode
+  prepare_python_cache
   local launch_role=$1
   local launch_agent=$2
   local launch_kind=$3
@@ -3611,9 +3611,9 @@ ${maurice_message_task:-The text above is the only input to this meeting; nobody
   if [ -n "${MEETING_SOURCE_ROOT:-}" ]; then meeting_args=(--add-dir "$ROOT"); fi
   prepare_interactive_prompt "$selected_agent" "$selected_model" "$selected_reasoning_effort" || return 1
   if [ "$selected_agent" = codex ]; then
-    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
+    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" "${provider_args[@]}" --profile "$INTERACTIVE_PROMPT_PROFILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+"$SESSION_PROMPT"})
   else
-    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+-- "$SESSION_PROMPT"})
+    (cd "${MEETING_SOURCE_ROOT:-$INVOCATION_DIR}" && PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" "${provider_args[@]}" --append-system-prompt-file "$INTERACTIVE_PROMPT_FILE" ${meeting_args[@]+"${meeting_args[@]}"} ${SESSION_PROMPT:+-- "$SESSION_PROMPT"})
   fi
   provider_status=$?
   cleanup_interactive_prompt
@@ -4979,6 +4979,7 @@ normalize_autonomous_session() {
 }
 
 run_autonomous_provider() (
+  export PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR"
   if [ -n "${MEETING_SOURCE_ROOT:-}" ]; then cd "$MEETING_SOURCE_ROOT" || exit 1; fi
   if [ "$(uname -s 2>/dev/null)" = Darwin ] && command -v caffeinate >/dev/null 2>&1; then
     exec caffeinate -i "$@"
@@ -5506,6 +5507,7 @@ run_mort_agent() {
     case "$(uname -s 2>/dev/null)" in
       Darwin|FreeBSD)
         env \
+          PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" \
           LEMURS_INTERACTIVE_SPEED="${MORT_SPEED:-}" \
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
@@ -5518,6 +5520,7 @@ run_mort_agent() {
         ;;
       *)
         env \
+          PYTHONPYCACHEPREFIX="$PYTHON_CACHE_DIR" \
           LEMURS_INTERACTIVE_SPEED="${MORT_SPEED:-}" \
           LEMURS_INTERACTIVE_AGENT="$selected_agent" \
           LEMURS_INTERACTIVE_MODEL="$selected_model" \
