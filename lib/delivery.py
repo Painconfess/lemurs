@@ -722,7 +722,11 @@ def cleanup_index_tree(directory):
     with tempfile.TemporaryDirectory() as temporary:
         index = Path(temporary) / 'index'
         index.write_bytes(Path(git(directory, 'rev-parse', '--path-format=absolute', '--git-path', 'index')).read_bytes())
-        return run(directory, 'git', 'write-tree', env=dict(os.environ, GIT_INDEX_FILE=str(index))).decode().strip()
+        # Reviewer sandboxes cannot write Git metadata: lock and rebuild trees only in temporary storage.
+        objects = git(directory, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+        return run(directory, 'git', 'write-tree', env=dict(
+            os.environ, GIT_INDEX_FILE=str(index), GIT_OBJECT_DIRECTORY=temporary,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(objects, ensure_ascii=False))).decode().strip()
 
 
 class UnretainedCommit(Invalid):
@@ -1410,7 +1414,7 @@ def tdd_evidence(root, plan):
                 cleanup_removed(root, directory, red)
                 evidence[task] = {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}
                 continue
-            require(git(directory, 'rev-parse', 'HEAD') == red['head'] and git(directory, 'write-tree') == red['tree'] and digest(canonical(source_content(directory)).encode()) == red['content'], 'red verification checkout was modified')
+            require(git(directory, 'rev-parse', 'HEAD') == red['head'] and cleanup_index_tree(directory) == red['tree'] and digest(canonical(source_content(directory)).encode()) == red['content'], 'red verification checkout was modified')
         evidence[task] = {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}
     return evidence
 

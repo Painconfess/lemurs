@@ -92,6 +92,18 @@ with tempfile.TemporaryDirectory() as temporary:
     assert (Path(first['red']['path']) / 'old-test.bin').read_bytes() == binary
     d.tdd_review(root, plan, 'T001')
     assert d.tdd_state(root, plan)['tasks']['T001'] == first
+    # Reviewer sandboxes make Git metadata read-only; checking retained evidence must not write there.
+    red_index = Path(first['red']['path'])
+    d.git(red_index, 'rm', '-q', '--cached', 'source.py')
+    d.git(red_index, 'add', 'source.py')  # Same content without a cached tree.
+    metadata = [root / '.git', *(p for p in (root / '.git').rglob('*') if p.is_dir())]
+    for path in metadata:
+        path.chmod(0o555)
+    try:
+        assert 'T001' in d.tdd_evidence(root, plan)
+    finally:
+        for path in metadata:
+            path.chmod(0o755)
     approval = approve('T001')
     d.git(root, 'add', '-A')
     d.git(root, 'commit', '-qm', 'Reviewed red tests')
