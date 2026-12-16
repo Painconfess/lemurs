@@ -2402,6 +2402,16 @@ def preparation_specification(root, parent, plan, state):
     return {'verification': 'committed-snapshot-v1', 'scope': scope, 'outline': outline, 'checks': checks, 'tree': (state.get('accepted') or {}).get('tree')}
 
 
+def replan_contract(root, parent, state, plan, candidate):
+    """Repin a contract taken from this plan; an unpinned contract already follows plan.md."""
+    if not state.get('contract') or safe(root, parent / 'revision-session.json').exists():
+        return  # revision_finish repins an interactive revision after checking its baseline.
+    # A PR review's contract covers the whole delivery, so a correction's replan must not replace it.
+    if re.search(r'^name: (.+)$', current_contract(root, parent).decode(), re.M)[1] == plan.name:
+        revision_contract(root, parent, state, plan, parent / 'history' / ('delivery-revision-' + uuid.uuid4().hex),
+                          read(root, candidate))
+
+
 def activate_delivery(root, plan, candidate):
     design_freeze(root, plan, read(root, candidate).decode())
     parent, state = delivery_state(root, plan)
@@ -2425,6 +2435,7 @@ def activate_delivery(root, plan, candidate):
             state['correction_head'] = expected
         if state['rounds'][-1].get('revision'):
             state['rounds'][-1]['status'] = 'active'
+        replan_contract(root, parent, state, plan, candidate)
         store_delivery(root, parent, state)
         return
     target(root, plan, state['base'])
@@ -2437,6 +2448,7 @@ def activate_delivery(root, plan, candidate):
         new = {task: g['id'] for g in outline for task in g['tasks']}
         require(all(old[t] == new.get(t) for t in completed), "completed task grouping is immutable")
     reconcile_verification(root, parent, state, plan, outline)
+    replan_contract(root, parent, state, plan, candidate)
     store_delivery(root, plan, state)
 
 

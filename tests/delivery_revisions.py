@@ -152,6 +152,38 @@ Original requirement.
     assert state['pending'] is None and not state.get('preparation')
     assert state['preparations'][-1]['path'] == 'retained preparation evidence'
     assert (root / '.git/index').read_bytes() == index
+    # A reviewed replan during the run refreshes a contract pinned by an earlier interactive revision.
+    replanned = revised.replace('Use focused tests.', 'Lock the rank first.').replace(
+        '- Verify: git diff --check\n\n## Tasks', '- Verify: git diff --check\n\n#### C002 Retry\n- Tasks: T002\n'
+        '- Verify: git diff --check\n\n## Tasks') + '''
+### T002 [pending] Retry
+- Change: Retry once.
+- Approach:
+  - Inspect and verify the retry.
+- Done when: The retry works.
+- Verify: git diff --check
+- TDD: exception
+'''
+    before = copy.deepcopy(d.delivery_state(root, plan)[1])
+    original_target, d.target = d.target, lambda *args: None
+    (plan / 'revision.md').write_text(replanned)
+    d.activate_delivery(root, plan, plan / 'revision.md')
+    assert [g['id'] for g in d.delivery_state(root, plan)[1]['groups']] == ['C001', 'C002']
+    assert d.current_contract(root, plan).decode() == replanned, 'replan left the earlier contract pinned'
+    # A correction's replan keeps the whole-delivery contract.
+    state = d.delivery_state(root, plan)[1]
+    pinned = copy.deepcopy(state)
+    d.replan_contract(root, plan, state, plan.with_name('feature-fix-001'), plan / 'revision.md')
+    assert state == pinned
+    # An interactive revision repins in revision_finish, after checking the contract it started from.
+    d.store_delivery(root, plan, before)
+    d.revision_begin(root, plan)
+    d.activate_delivery(root, plan, plan / 'revision.md')
+    assert d.current_contract(root, plan).decode() == revised
+    d.revision_finish(root, plan, 'abandon')
+    d.store_delivery(root, plan, before)
+    (plan / 'revision.md').unlink()
+    d.target = original_target
     # Approval never adopts unexplained work into the execution checkpoint.
     rejected(lambda: d.start_delivery(root, plan), 'unexplained source changes')
     state = d.delivery_state(root, plan)[1]
