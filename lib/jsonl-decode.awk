@@ -383,6 +383,7 @@ function codex_quota(info,    code,message) {
     diagnostic = text
     if (diagnostic == "") diagnostic = $0
     emit_text("provider_error", diagnostic)
+    provider_failed = 1
     if ((type == "assistant" && json_top_string($0, "error") == "invalid_request" && index(text, "Prompt is too long")) ||
         ((type == "error" || type == "turn.failed") &&
          (json_top_string(error, "code") ~ /^(context_length_exceeded|input_too_large)$/ ||
@@ -417,6 +418,9 @@ function codex_quota(info,    code,message) {
        json_top_string($0, "is_error", 1) != "true")) {
     quota_pending = 0
     quota_reset = ""
+    # Earlier errors, such as reconnect notices, did not end the turn.
+    if (provider_failed) emit_text("provider_recovered", "completed")
+    provider_failed = 0
   }
 
   if (!provider_failure && (type == "assistant" || type == "assistant_message" || type == "agent_message" || type == "message")) {

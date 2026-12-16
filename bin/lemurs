@@ -4935,6 +4935,9 @@ normalize_autonomous_session() {
       provider_error)
         SESSION_PROVIDER_ERROR=$(printf '%b' "$record_value")
         ;;
+      provider_recovered)
+        SESSION_PROVIDER_ERROR=""
+        ;;
       context_limit)
         SESSION_CONTEXT_LIMIT=$(printf '%b' "$record_value")
         ;;
@@ -7729,7 +7732,7 @@ LEMURS_DETAILS: concise rationale or blocker"
 
 run_feedback_plan() {
   local attempt=0 action result details captures planner_report candidate="$plan_dir/feedback-candidate"
-  local meeting_status planner_status=0 integration_status
+  local meeting_status planner_status=0 integration_status repeat_review=0
   integration_status=$(delivery integration-recover "$mort_plan") || return 1
   if [ "$integration_status" = refresh ] || [ "$integration_status" = check ]; then
     local INTEGRATION_REFRESH=1
@@ -7747,7 +7750,10 @@ run_feedback_plan() {
       attempt=$(delivery guidance-attempt "$mort_plan" "$mort_max_retries" planning) || return 1
       attempt=$((attempt - 1))
     fi
-    if [ "$meeting_status" != ready ] || [ "$attempt" -gt 0 ]; then
+    if [ "$repeat_review" -eq 1 ]; then
+      # The last review gave no finding; review the unchanged candidate again without Maurice.
+      repeat_review=0
+    elif [ "$meeting_status" != ready ] || [ "$attempt" -gt 0 ]; then
     captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-feedback.XXXXXX") || return 1
     build_base_prompt maurice "$mort_maurice_agent"
     PROMPT="$PROMPT
@@ -7835,6 +7841,7 @@ LEMURS_DETAILS: concise classification rationale or exact required user decision
         return 0
       fi
       [ "$REVIEW_RESULT" != escalate ] || return 1
+      [ "$REVIEW_RESULT" != retry ] || repeat_review=1
     fi
     attempt=$((attempt + 1))
   done
