@@ -10788,19 +10788,26 @@ latest_task_report() {
 
 
 latest_review_escalation() {
-  escalation_plan_dir=$1
+  local escalation_reports=("$1/reviews/"*.md) escalation_candidate escalation_index review_identity
+  local settled_reviews=$'\n'
   LATEST_REVIEW_ESCALATION=""
-  for escalation_candidate in "$escalation_plan_dir/reviews/"*.md; do
+  # Newest first: a later approval by the same reviewer, kind, and target settles an escalation.
+  for ((escalation_index = ${#escalation_reports[@]} - 1; escalation_index >= 0; escalation_index--)); do
+    escalation_candidate=${escalation_reports[escalation_index]}
     [ -f "$escalation_candidate" ] || continue
-    # Prerequisite reviews are supplied separately to every Maurice meeting.
-    grep -Fq '# Julien prerequisites review' "$escalation_candidate" && continue
-    if ! grep -Fq '# Julien escalation' "$escalation_candidate" 2>/dev/null &&
-       [ "$(review_report_outcome "$escalation_candidate")" != escalate ]; then
-      continue
-    fi
+    # Prerequisite and compatibility reviews are supplied separately to every Maurice meeting.
+    grep -Eq '^# Julien (prerequisites|compatibility) review$' "$escalation_candidate" && continue
+    review_identity=$(awk -F '`' 'NR == 1 { heading = $0 } /^- Target: `/ { target = $2; exit } END { print heading "|" target }' "$escalation_candidate")
+    case "$(review_report_outcome "$escalation_candidate")" in
+      approve) settled_reviews="$settled_reviews$review_identity"$'\n'; continue ;;
+      escalate) ;;
+      *) grep -Fq '# Julien escalation' "$escalation_candidate" 2>/dev/null || continue ;;
+    esac
+    case "$settled_reviews" in *$'\n'"$review_identity"$'\n'*) continue ;; esac
     LATEST_REVIEW_ESCALATION=$escalation_candidate
+    return 0
   done
-  [ -n "$LATEST_REVIEW_ESCALATION" ]
+  return 1
 }
 
 maurice_escalation_evidence() {

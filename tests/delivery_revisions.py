@@ -99,6 +99,31 @@ Original requirement.
     invalid = base_report('invalid.md', 'task')
     assert read_escalation(invalid).returncode != 0, 'task reports still require Mort evidence'
     invalid.unlink()
+    # A later approval settles only the same reviewer, kind, and target.
+    finder = 'latest_review_escalation() {' + cli.split('latest_review_escalation() {', 1)[1].split('\n}', 1)[0] + '\n}'
+    finder += '\nreview_report_outcome() {' + cli.split('review_report_outcome() {', 1)[1].split('\n}', 1)[0] + '\n}'
+    def latest_escalation(*entries):
+        for number, (kind, target, outcome) in enumerate(entries):
+            (reviews / f'2026111{number}-review.md').write_text(
+                f'# {kind} review\n\n- Plan: `{plan.name}`\n- Target: `{target}` — Title {number}\n\n'
+                f'## Outcome\n\n{outcome}\n')
+        found = subprocess.run(['bash', '-uc', finder + '\nlatest_review_escalation "$1" && basename "$LATEST_REVIEW_ESCALATION"',
+                                'test', str(plan)], text=True, capture_output=True)
+        assert not found.stderr, found.stderr
+        for path in reviews.iterdir():
+            path.unlink()
+        return int(found.stdout[7]) if found.returncode == 0 else None
+    escalated = ('Julien feedback', 'feedback', 'escalate')
+    settled = ('Julien feedback', 'feedback', 'approve')
+    open_task = ('Julien task', 'T001', 'escalate')
+    assert latest_escalation() is None
+    assert latest_escalation(escalated, settled) is None
+    assert latest_escalation(escalated) == 0
+    assert latest_escalation(settled, escalated) == 1
+    assert latest_escalation(open_task, escalated, settled) == 0
+    for other in (('Clover task', 'T001', 'approve'), ('Julien task', 'T002', 'approve'),
+                  ('Julien revision', 'T001', 'approve'), ('Julien task', 'T001', 'revise')):
+        assert latest_escalation(open_task, other) == 0, other
     # Numeric report suffixes must not resurrect escalation after review 10.
     base_report('20261117-base-checks-review-9.md', 'base-checks')
     base_report('20261117-base-checks-review-10.md', 'base-checks', outcome='approve')
