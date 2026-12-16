@@ -9926,9 +9926,11 @@ PYOVERLAP
     done
     assert_equals "$(cat .lemurs/instructions.md)" "Deferred wording after" || return 1
     : >"$MOCK_LOG"
-    output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
+    # An unusable first review repeats the review; Maurice has no finding to plan from.
+    output=$(HOME="$TEST_HOME" MOCK_STATE_DIR="$TEST_HOME/feedback-review-state" MOCK_PREREQUISITE_SEQUENCE=malformed,approve \
+      MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_IMPLEMENT_CONTENT=corrected "$LEMURS" pr feature --fix 2>&1) || { fail "$output"; return 1; }
     assert_not_contains "$MOCK_LOG" '--- GitHub correction planning ---' || return 1
-    assert_contains "$MOCK_LOG" '--- Julien feedback planning review ---' || return 1
+    assert_equals "$(grep -c -- '--- Julien feedback planning review ---' "$MOCK_LOG")" 2 || return 1
     # Julien reviews the approved proposal, not the provisional draft plan.md still holds.
     python3 - "$MOCK_LOG" <<'PYCANDIDATE' || return 1
 import pathlib, sys

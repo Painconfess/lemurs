@@ -49,4 +49,26 @@ normalize_autonomous_session codex empty decoded output stderr 2 3 1
 normalize_autonomous_session codex empty decoded output stderr 2 3 0
 [ -z "$SESSION_CONTEXT_LIMIT" ] && [ -z "$SESSION_PROVIDER_ERROR" ]
 '''], cwd=directory, check=True)
+    # Reconnect notices before a completed turn are history; only a turn that did not complete failed.
+    notice = {'type': 'error', 'message': 'Reconnecting... 4/5 (workspace routing discovery timed out)'}
+    answer = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'LEMURS_REVIEW: revise'}}
+    limited = {'type': 'assistant', 'error': 'server_error', 'message': {'content': [{'type': 'text', 'text': 'Overloaded'}]}}
+    for agent, events, failure in (
+            ('codex', [notice, answer, {'type': 'turn.completed'}], ''),
+            ('codex', [answer, notice, {'type': 'turn.failed', 'error': {'message': 'routing failed'}}], 'routing failed'),
+            ('codex', [notice, answer], notice['message']),
+            ('codex', [answer, {'type': 'turn.completed'}, notice], notice['message']),
+            ('codex', [codex, {'type': 'turn.completed', 'status': 'failed'}], codex['error']['message']),
+            ('claude', [limited, {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'LEMURS_REVIEW: revise'}], ''),
+            ('claude', [limited, {'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Overloaded'}], 'Overloaded')):
+        (directory / 'raw').write_text(''.join(json.dumps(event) + '\n' for event in events))
+        (directory / 'decoded').write_text(subprocess.check_output(['awk', '-f', str(root / 'lib/jsonl-decode.awk'), str(directory / 'raw')], text=True))
+        outcome = subprocess.check_output(['bash', '-c', normalize + r'''
+set -eu
+epoch_iso() { echo timestamp; }
+normalize_autonomous_session "$1" raw decoded output empty 1 2 0
+printf '%s|%s' "$SESSION_PROVIDER_ERROR" "$SESSION_FINAL_RESPONSE"
+''', 'bash', agent], cwd=directory, text=True)
+        assert outcome.split('|')[0] == failure, (events, outcome)
+        assert failure or outcome == '|LEMURS_REVIEW: revise', (events, outcome)
 print('structured context errors and session reset passed')
