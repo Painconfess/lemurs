@@ -822,7 +822,11 @@ case "$prompt" in
       printf 'LEMURS_REVIEW: %s\n' "${MOCK_COMPATIBILITY_REVIEW:-approve}"
       printf 'LEMURS_FEEDBACK: verify planned tasks against current private instructions\n'
       printf 'LEMURS_EVIDENCE: unchanged approved plan and pinned Git tree\n'
-      printf 'LEMURS_USER_DECISION: none\n'
+      if [ "${MOCK_COMPATIBILITY_REVIEW:-}" = escalate ]; then
+        printf 'LEMURS_USER_DECISION: choose which rule applies\n'
+      else
+        printf 'LEMURS_USER_DECISION: none\n'
+      fi
     } | mock_review_output
     exit 0
     ;;
@@ -7573,13 +7577,13 @@ test_planning_publication_review_integrity() (
 )
 
 test_planning_compatibility_conflict() (
-  new_repo planning-compatibility
+  new_repo "planning-compatibility-$1"
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   activate_plan waiting || return 1
   printf 'New consequential private rule.\n' >>.lemurs/instructions.md
   local output
-  if output=$(env HOME="$TEST_HOME" MOCK_COMPATIBILITY_REVIEW=revise "$LEMURS" mort waiting 2>&1); then
+  if output=$(env HOME="$TEST_HOME" MOCK_COMPATIBILITY_REVIEW="$1" "$LEMURS" mort waiting 2>&1); then
     fail 'conflicting guidance started implementation'; return 1
   fi
   assert_output_contains "$output" 'stopped before implementation' || return 1
@@ -7588,6 +7592,7 @@ test_planning_compatibility_conflict() (
   if output=$(env HOME="$TEST_HOME" "$LEMURS" mort waiting 2>&1); then return 1; fi
   [ ! -s "$MOCK_LOG" ] || { fail 'identical rejected compatibility review repeated'; return 1; }
   env HOME="$TEST_HOME" MOCK_ACTION=approve_existing "$LEMURS" maurice waiting >/dev/null || return 1
+  assert_contains "$MOCK_LOG" '--- Rejected activation or guidance compatibility review ---' || return 1
   : >"$MOCK_LOG"
   output=$(env HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/approved.txt" "$LEMURS" mort waiting 2>&1) || { fail "$output"; return 1; }
   assert_not_contains "$MOCK_LOG" '--- Julien approved plan guidance compatibility review ---' || return 1
@@ -12353,7 +12358,8 @@ run_test "Maurice uses one in-session approval and normalizes retained revisions
 run_test "Mort permits different-plan Maurice and cleans repository and plan locks" test_mort_allows_different_plan_maurice
 run_test "concurrent planning preserves published instructions on exit failure and interruption" test_planning_publication_cleanup
 run_test "concurrent planning keeps instruction publication journal protected during review" test_planning_publication_review_integrity
-run_test "concurrent planning guidance conflict stops execution and requires renewed approval" test_planning_compatibility_conflict
+run_test "concurrent planning guidance conflict stops execution and requires renewed approval" test_planning_compatibility_conflict revise
+run_test "concurrent planning guidance escalation can be resolved with Maurice" test_planning_compatibility_conflict escalate
 run_test "Maurice meetings lock only their target plans" test_maurice_meetings_lock_only_their_plan
 run_test "directory lock rejects concurrent changes" test_lock_rejects_concurrent_change
 run_test "retrospective selection, option conflicts, configuration, chooser, and evidence-first prompt" test_retrospective_selection_options_and_prompt
