@@ -8282,7 +8282,8 @@ Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationa
         *)
           attempt=$((attempt + 1))
           result=$(delivery tdd-budget "$mort_plan" goal charge "$mort_max_retries") || return 1
-          [ "$result" -le "$mort_max_retries" ] || return 1
+          # The persistent goal budget can be spent before this loop's own count; escalate below either way.
+          [ "$result" -le "$mort_max_retries" ] || break
           continue ;;
       esac
       base_status=approved
