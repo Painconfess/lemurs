@@ -11477,6 +11477,14 @@ assert events[-1]['type'] == 'run_ended' and events[-1]['data']['status'] == 3, 
 PYEVENTS
   report=$(find .lemurs/plans/feature/reviews -name '*base-checks-review.md' | tail -1)
   assert_contains "$report" 'TDD recovery owner: `goal`; remaining: 0' || return 1
+  # The first selection had no base-checks review to answer, not the goal review's feedback.
+  assert_contains "$TEST_HOME/base-planner-prompt" 'Prior review: none' || return 1
+  # A rerun gives the retained revise to the selection and to Julien, so recovery converges.
+  unset MOCK_BASE_CHECKS
+  output=$(HOME="$TEST_HOME" "$LEMURS" mort feature --max-retries 3 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Author draft ready:' || return 1
+  assert_contains "$TEST_HOME/base-planner-prompt" 'Prior review: Correct the feature for the advanced base' || return 1
+  assert_contains "$TEST_HOME/base-reviewer-prompt" 'TDD recovery owner: `goal`; remaining: 0' || return 1
 )
 
 test_base_compatibility() (

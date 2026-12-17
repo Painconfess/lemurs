@@ -3935,6 +3935,17 @@ def compatibility_planning_failure(root, plan):
     store_delivery(root, parent, state)
 
 
+def base_prior_review(root, plan):
+    """The newest retained base-checks review of this delivery, when it asked for a revised selection.
+    A fresh process (a rerun after escalation) otherwise starts check selection without it."""
+    parent, _ = delivery_state(root, plan)
+    plans = [parent, *parent.parent.glob(f'{parent.name}-fix-[0-9][0-9][0-9]')]
+    reports = sorted((r for d in plans for r in (d / 'reviews').glob('*-base-checks-review*.md')), key=lambda r: r.name)
+    if not reports or report_fields(root, reports[-1])[0] != 'revise':
+        return ''
+    return f'{reports[-1]}\n{report_fields(root, reports[-1])[1]}'
+
+
 def compatibility_escalation_context(root, parent, state):
     record = state.get('compatibility') or {}
     result = record.get('planning_result') or {}
@@ -6038,6 +6049,8 @@ def main():
         print(delivery_base(root, plan))
     elif command == 'base-begin':
         print(compatibility_begin(root, plan, *args))
+    elif command == 'base-prior-review':
+        print(base_prior_review(root, plan))
     elif command == 'base-context':
         print(compatibility_context(root, plan))
     elif command == 'base-planning-result':
