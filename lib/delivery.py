@@ -1551,12 +1551,15 @@ def revision_lock_target(root, plan):
     if not (selected / 'plan.md').exists() or not re.search(r'^status: completed$', read(root, selected / 'plan.md').decode(), re.M):
         return name
     parent, state = delivery_state(root, selected)
+    return next_correction(root, parent, state)[1].name
+
+
+def next_correction(root, parent, state):
+    """The next unused correction number and plan: an abandoned revision keeps its draft directory as evidence."""
     number = len(state['rounds']) + 1
-    child = safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}')
-    while child.exists():
+    while safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}').exists():
         number += 1
-        child = safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}')
-    return child.name
+    return number, safe(root, f'.lemurs/plans/{parent.name}-fix-{number:03d}')
 
 
 def revision_resolve(root, plan):
@@ -4712,8 +4715,7 @@ def pr_review(root, plan, operation, provider_status='0', session=None, session_
         inputs = pr_review_inputs(root, parent)
         directory = parent / 'history' / ('pr-review-' + uuid.uuid4().hex)
         candidate = directory / 'candidate'
-        child = parent.with_name(f"{parent.name}-fix-{len(state['rounds']) + 1:03d}")
-        require(not child.exists(), 'correction plan name already exists; preserve it before review')
+        child = next_correction(root, parent, state)[1]
         created = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         atomic(root, directory / 'baseline.md', current_contract(root, parent), immutable=True)
         atomic(root, directory / 'inputs.json', (canonical(inputs) + '\n').encode(), immutable=True)
@@ -4883,7 +4885,7 @@ def pr_review(root, plan, operation, provider_status='0', session=None, session_
     for round in state['rounds']:
         if round['status'] == 'planning':
             round['status'] = 'superseded'
-    round = {'number': len(state['rounds']) + 1, 'plan': review['plan'], 'feedback': review['inputs']['feedback'],
+    round = {'number': int(review['plan'].rsplit('-', 1)[1]), 'plan': review['plan'], 'feedback': review['inputs']['feedback'],
              'status': 'planning', 'role': review['inputs']['role'], 'internal': False,
              'created': review['created'], 'pr_review': review}
     for key in ('guidance', 'guidance_attempts', 'carried', 'internal'):
@@ -5024,10 +5026,9 @@ def feedback_begin(root, plan, internal=None, materialize=True, guidance=None):
             entries = feedback(root, parent)
         if not entries:
             return ''
-        number = len(state['rounds']) + 1
-        round = {'number': number, 'plan': f'{parent.name}-fix-{number:03d}', 'feedback': entries,
+        number, child = next_correction(root, parent, state)
+        round = {'number': number, 'plan': child.name, 'feedback': entries,
                  'status': 'planning', 'role': role, 'internal': bool(internal), 'created': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
-        require(not safe(root, f".lemurs/plans/{round['plan']}").exists(), 'correction plan name already exists; preserve the existing plan before retrying')
         if carried_plans:
             round['carried'] = carried_plans
         state['rounds'].append(round)

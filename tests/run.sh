@@ -11487,6 +11487,37 @@ PYEVENTS
   assert_contains "$TEST_HOME/base-reviewer-prompt" 'TDD recovery owner: `goal`; remaining: 0' || return 1
 )
 
+# An abandoned revision keeps its draft directory as evidence; the next correction takes the next free name.
+test_correction_name_after_abandoned_revision() (
+  local output draft
+  new_repo correction-name-abandoned
+  cd "$TEST_REPO" || return 1
+  init_repo && activate_plan feature || return 1
+  export MOCK_STATE_DIR="$TEST_HOME/base-sequence" MOCK_IMPLEMENT_SEQUENCE=initial,corrected
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=save "$LEMURS" maurice feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Revision draft saved' || return 1
+  output=$(HOME="$TEST_HOME" MOCK_ACTION=abandon_revision "$LEMURS" maurice feature 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Revision abandoned' || return 1
+  [ -f .lemurs/plans/feature-fix-001/plan.md ] || { fail 'abandoned draft not retained'; return 1; }
+  cp .lemurs/plans/feature-fix-001/plan.md "$TEST_HOME/abandoned-plan"
+  draft=$(git branch --show-current)
+  git switch -q master || return 1
+  printf 'advanced\n' >base.txt
+  git add base.txt && git commit -qm 'Advance base' && git push -q origin master || return 1
+  git switch -q "$draft" || return 1
+  export MOCK_BASE_CHECK='test "$(git show HEAD:feature.txt)" = corrected'
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" MOCK_GH_CI_SUCCESS=1 "$LEMURS" pr feature --handoff 2>&1) || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Implementation completed: feature-fix-002' || return 1
+  assert_output_contains "$output" 'Reviewed corrections pushed:' || return 1
+  cmp .lemurs/plans/feature-fix-001/plan.md "$TEST_HOME/abandoned-plan" || return 1
+  python3 - <<'PYNAME' || return 1
+import json, pathlib
+s = json.loads(pathlib.Path('.lemurs/plans/feature/delivery.json').read_text())
+assert [(r['number'], r['plan'], r['status']) for r in s['rounds']] == [(2, 'feature-fix-002', 'completed')], s['rounds']
+PYNAME
+)
+
 test_base_compatibility() (
   local scenario=$1 output original
   new_repo "base-compatibility-$scenario"
@@ -12216,6 +12247,7 @@ run_test "base compatibility planning invalid" test_base_planning_result invalid
 run_test "base compatibility planning malformed" test_base_planning_result malformed
 run_test "base compatibility revision recovery Maurice" test_delivery_revision_escalation 1
 run_test "base compatibility check review exhausted budget escalates" test_base_checks_budget_exhausted
+run_test "base compatibility correction after an abandoned revision takes the next name" test_correction_name_after_abandoned_revision
 run_test "base compatibility CLI clean merge" test_base_compatibility clean
 run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
 run_test "base compatibility CLI planning escalation becomes reviewed integration" test_base_compatibility escalated
