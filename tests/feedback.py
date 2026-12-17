@@ -248,10 +248,10 @@ Keep the feature readable.
     collision = root / '.lemurs/plans/feature-fix-001'
     collision.mkdir()
     (collision / 'plan.md').write_text('Unrelated existing plan')
-    rejected(lambda: d.feedback_begin(root, plan), 'name already exists')
-    assert not d.delivery_state(root, plan)[1]['rounds']
-    (collision / 'plan.md').unlink(); collision.rmdir()
+    # An existing plan of that name (an abandoned revision draft, unrelated work) is kept; the round takes the next name.
     child = root / '.lemurs/plans' / d.feedback_begin(root, plan)
+    assert child.name == 'feature-fix-002' and (collision / 'plan.md').read_text() == 'Unrelated existing plan'
+    assert [(r['number'], r['plan']) for r in d.delivery_state(root, plan)[1]['rounds']] == [(2, child.name)]
     assert 'task_complexity:' not in (child / 'plan.md').read_text()
     assert 'lemurs: 5' in (child / 'plan.md').read_text()
     assert d.groups(root, child / 'plan.md')[0]['title'] == 'Describe this group’s requested fixes'
