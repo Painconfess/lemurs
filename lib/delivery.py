@@ -6140,7 +6140,8 @@ def main():
     elif command == "tdd-summary":
         retained = tdd_state(root, plan)
         item = retained['tasks'].get(args[0], {})
-        owner = item.get('owner', args[0])
+        # Targets that are not plan tasks (goal, base-checks, ...) charge the goal budget, as in tdd_budget.
+        owner = item.get('owner') or (args[0] if re.fullmatch(r'T\d{3}', args[0]) else 'goal')
         print(f"- TDD recovery owner: `{owner}`; remaining: {tdd_remaining(retained, owner)}")
         print('- TDD evidence: ' + canonical(item))
     elif command == "tdd-owner":

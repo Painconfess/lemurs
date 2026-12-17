@@ -462,6 +462,7 @@ fi
 if [[ "$prompt" == *"--- Julien base compatibility review ---"* ]]; then
   printf '%s\n' "$prompt" >"$HOME/base-reviewer-prompt"
   outcome=approve
+  [[ "$prompt" != *'Review kind: base-checks'* ]] || outcome=${MOCK_BASE_CHECKS:-approve}
   if [ -n "${MOCK_BASE_CHECKS_AFTER_FIRST:-}" ] && [[ "$prompt" == *'Review kind: base-checks'* ]]; then
     if [ -f "$HOME/base-reviewed" ]; then outcome=$MOCK_BASE_CHECKS_AFTER_FIRST; fi
     touch "$HOME/base-reviewed"
@@ -11456,6 +11457,28 @@ PYRESULT
   fi
 )
 
+# A base-checks revise past the shared goal recovery budget escalates; it never ends failed-permanent in silence.
+test_base_checks_budget_exhausted() (
+  local output status=0
+  new_repo base-checks-budget
+  cd "$TEST_REPO" || return 1
+  init_repo && activate_plan feature || return 1
+  printf 'advanced\n' >base.txt
+  git add base.txt && git commit -qm 'Advance base' && git push -q origin master || return 1
+  export MOCK_BASE_CHECKS=revise
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature --max-retries 0 2>&1) || status=$?
+  assert_equals "$status" 3 || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'Base compatibility retry budget exhausted' || return 1
+  python3 - <<'PYEVENTS' || return 1
+import json
+events = [json.loads(l) for l in open('.lemurs/plans/feature/events.jsonl')]
+assert any(e['type'] == 'escalation' and 'base-checks-review' in e['data']['decision'] for e in events), events[-3:]
+assert events[-1]['type'] == 'run_ended' and events[-1]['data']['status'] == 3, events[-1]
+PYEVENTS
+  report=$(find .lemurs/plans/feature/reviews -name '*base-checks-review.md' | tail -1)
+  assert_contains "$report" 'TDD recovery owner: `goal`; remaining: 0' || return 1
+)
+
 test_base_compatibility() (
   local scenario=$1 output original
   new_repo "base-compatibility-$scenario"
@@ -12184,6 +12207,7 @@ run_test "base compatibility planning missing" test_base_planning_result missing
 run_test "base compatibility planning invalid" test_base_planning_result invalid
 run_test "base compatibility planning malformed" test_base_planning_result malformed
 run_test "base compatibility revision recovery Maurice" test_delivery_revision_escalation 1
+run_test "base compatibility check review exhausted budget escalates" test_base_checks_budget_exhausted
 run_test "base compatibility CLI clean merge" test_base_compatibility clean
 run_test "base compatibility CLI reviewed correction" test_base_compatibility correction
 run_test "base compatibility CLI planning escalation becomes reviewed integration" test_base_compatibility escalated
