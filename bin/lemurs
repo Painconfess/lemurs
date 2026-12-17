@@ -8,7 +8,7 @@ set -u
 # command it runs must not load modules from there. A directory the user chose stays in force.
 case "${PYTHONPYCACHEPREFIX:-}" in */lemurs-python-cache.*) unset PYTHONPYCACHEPREFIX ;; esac
 
-LEMURS_VERSION="3.5.8"
+LEMURS_VERSION="3.5.9"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
 LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation merged-status)
