@@ -8188,6 +8188,10 @@ verify_delivery_base() {
   local base_status candidate captures result selection planner outcome details parent prior="" attempt=0
   local BASE_COMPATIBILITY_PLANNING=1
   local REVIEWER_ID=julien REVIEWER_NAME=Julien REVIEW_EXTRA_ROOT=""
+  # Start from the retained base-checks revise, never from an earlier review's feedback.
+  prior=$(delivery base-prior-review "$mort_plan") || return 1
+  REVIEW_FEEDBACK=${prior#*$'\n'}
+  prior=${prior%%$'\n'*}
   while [ "$attempt" -le "$mort_max_retries" ]; do
     base_status=$(delivery base-begin "$mort_plan" "$mort_max_retries") || return 1
     if [ "$base_status" = passed ]; then
