@@ -6210,6 +6210,7 @@ test_autonomous_blocker_budget() {
         [ "$budget_status" -ne 0 ] || fail "unbounded blocker recovery: $scenario" || return 1
         assert_contains "$budget_dir/plan.md" '### T001 [blocked]' || return 1
         assert_output_contains "$budget_output" 'Review retry limit exhausted' || return 1
+        grep -Fq -- "resume with --max-retries $((budget + 1)) or more" "$budget_dir/reviews/"*.md || { fail "$scenario: exhausted decision names no --max-retries"; return 1; }
       fi
       assert_contains "$budget_dir/plan.md" '### T002 [pending]' || return 1
       assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" "$expected_mort" || return 1
@@ -9228,6 +9229,8 @@ test_unrelated_branch_mort_resume() (
   git branch unrelated || return 1
   output=$(HOME="$TEST_HOME" "$LEMURS" mort resume --max-retries 0 2>&1) && return 1
   assert_output_contains "$output" 'recovery allowance exhausted' || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'recovery remaining 0.' || { fail "$output"; return 1; }
+  assert_output_contains "$output" 'T002 used 1 of 0; rerun with --max-retries 1 or more' || { fail "$output"; return 1; }
   python3 - "$plan" "$TEST_HOME/completed.json" <<'PYRESUME' || return 1
 import json, sys
 from pathlib import Path

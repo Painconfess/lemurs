@@ -9593,7 +9593,7 @@ review_retry_exhausted() {
   REVIEW_RESULT=escalate
   REVIEW_FEEDBACK="The review and feedback retry limit of $mort_max_retries was exhausted."
   REVIEW_EVIDENCE="The retained reports show the shared Mort and review recovery budget was exhausted."
-  REVIEW_USER_DECISION="Review the retained evidence with Maurice and decide how execution should continue."
+  REVIEW_USER_DECISION="Review the retained evidence with Maurice and decide how execution should continue. This task's recovery allowance is used up: after an approved revision, resume with --max-retries $mort_retry_count or more (lemurs maurice --no-start, then lemurs mort)."
   write_review_report "$plan_dir" "$mort_plan" "$exhausted_kind" "${TASK_ID:-goal}" "${TASK_TITLE:-Goal acceptance}" "$mort_julien_agent" "$mort_julien_model_display" "$mort_julien_effort_display" "$REVIEW_RESULT" "$REVIEW_FEEDBACK" "$REVIEW_EVIDENCE" "$REVIEW_USER_DECISION" "$exhausted_source"
   [ -z "${TASK_ID:-}" ] || update_task_state "$plan_file" "$TASK_ID" blocked || die "cannot block exhausted review task"
   run_lifecycle "Review retry limit exhausted: ${TASK_ID:-goal}"
@@ -10287,7 +10287,7 @@ cmd_mort_impl() {
         MORT_REPLAN_HISTORY_DIR=""
       fi
       mort_retry_count=$(delivery tdd-budget "$mort_plan" goal get "$mort_max_retries") || die "cannot read final recovery budget"
-      [ "$mort_retry_count" -le "$mort_max_retries" ] || die "final recovery allowance exhausted; explicitly increase --max-retries"
+      [ "$mort_retry_count" -le "$mort_max_retries" ] || die "final recovery allowance exhausted; goal used $mort_retry_count of $mort_max_retries; rerun with --max-retries $mort_retry_count or more"
       review_attempt=$((mort_retry_count + 1))
       review_attempt_total=$((mort_max_retries + 1))
       local lessons_refresh
@@ -10390,8 +10390,8 @@ cmd_mort_impl() {
     delivery integration-begin "$mort_plan" "$TASK_ID" || die "cannot resume approved base integration"
     delivery tdd-enter "$mort_plan" "$TASK_ID" || die "cannot enter reviewed TDD task"
     mort_retry_count=$(delivery tdd-budget "$mort_plan" "$TASK_ID" get "$mort_max_retries") || die "cannot read recovery budget"
-    run_lifecycle "Reviewed TDD: $TASK_ID; $(delivery tdd-owner "$mort_plan" "$TASK_ID"); recovery remaining $((mort_max_retries - mort_retry_count))."
-    [ "$mort_retry_count" -le "$mort_max_retries" ] || die "recovery allowance exhausted; explicitly increase --max-retries to continue"
+    run_lifecycle "Reviewed TDD: $TASK_ID; $(delivery tdd-owner "$mort_plan" "$TASK_ID"); recovery remaining $((mort_retry_count > mort_max_retries ? 0 : mort_max_retries - mort_retry_count))."
+    [ "$mort_retry_count" -le "$mort_max_retries" ] || die "recovery allowance exhausted; $TASK_ID used $mort_retry_count of $mort_max_retries; rerun with --max-retries $mort_retry_count or more"
     if [ -n "$HANDOFF_CHANGE" ]; then
       delivery approval-invalidate "$mort_plan" || die "cannot invalidate superseded approvals"
       reset_automatic_commit_result 1

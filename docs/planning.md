@@ -2,7 +2,7 @@
 
 Start with `lemurs maurice --new my-change --base main` if your target branch is `main`. Describe the outcome you want and how you’ll know it works.
 
-`lemurs maurice PLAN --message TEXT` answers one meeting without an interactive turn, including the decision behind an escalated task: when Maurice settles it and the revision is approved, the blocked task returns to pending and the next `lemurs mort PLAN` resumes it. It never waits on standard input that is not a terminal; prompts answer No. It follows the [exit-code contract](execution.md#exit-codes):
+`lemurs maurice PLAN --message TEXT` answers one meeting without an interactive turn, including the decision behind an escalated task: when Maurice settles it and the revision is approved, the blocked task returns to pending and the next `lemurs mort PLAN` resumes it. The revision keeps the task's consumed recovery allowance; when the escalation was an exhausted review budget, use `--no-start` and resume with the `--max-retries` value the escalation names, because a Mort started with the default stops at once (exit 5). It never waits on standard input that is not a terminal; prompts answer No. It follows the [exit-code contract](execution.md#exit-codes):
 
 | Result | Exit |
 | --- | --- |
