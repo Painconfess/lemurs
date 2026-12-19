@@ -54,6 +54,10 @@ with tempfile.TemporaryDirectory() as temporary:
                        '    def value(self):\n        return 0\n')
     owner_widget = original_widget.replace('return 0', 'return 2')
     shared.write_text(original_widget)
+    undone, partly_undone = root / 'undone_check.py', root / 'partly_undone_check.py'
+    original_checks = ''.join(f'assert {number} == {number}\n' for number in range(20))
+    for path in (undone, partly_undone):
+        path.write_text(original_checks)
     d.git(root, 'add', '-A')
     d.git(root, 'commit', '-qm', 'base')
     base = d.git(root, 'rev-parse', 'HEAD')
@@ -113,6 +117,9 @@ with tempfile.TemporaryDirectory() as temporary:
     d.tdd_enter(root, plan, 'T002')
     (root / 'source.py').write_text('answer = 2\n')
     shared.write_text(owner_widget)
+    for path in (undone, partly_undone):
+        path.write_text(original_checks + 'assert "dropped"\n')
+    (root / 'dropped_check.py').write_text('assert "dropped"\n')
     before_revision = file.read_text()
     file.write_text(document(task('T001', 'tests', 'done') + task('T003', 'correction T002') + task('T002', 'implementation T001'), 'T001 T003 T002'))
     (root / 'check.py').write_text('from source import answer\nassert answer == 99  # dirty implementation expectation\n')
@@ -127,6 +134,11 @@ with tempfile.TemporaryDirectory() as temporary:
     (root / unusual).write_bytes(b'\x00new binary test')
     (root / 'check.py').chmod(0o755)
     shared.write_text(owner_widget.replace('declared = False', 'declared = True'))
+    # Removing the owner's uncommitted checks is already satisfied at the red baseline.
+    corrected_checks = original_checks.replace('0 == 0', '0 == 0, "corrected"', 1)
+    undone.write_text(original_checks)
+    partly_undone.write_text(corrected_checks)
+    (root / 'dropped_check.py').unlink()
     # Resume a saved pre-fix guard failure with the original entry and retry count.
     assert d.tdd_budget(root, plan, 'T002', 'charge', '5') == 1
     saved = d.tdd_state(root, plan)
@@ -139,11 +151,15 @@ with tempfile.TemporaryDirectory() as temporary:
     correction = state['tasks']['T003']
     d.tdd_review(root, plan, 'T003')
     assert d.tdd_state(root, plan) == state
-    assert 'red_error' not in correction and state['budgets'] == saved['budgets']
+    assert 'red_error' not in correction, correction['red_error']
+    assert state['budgets'] == saved['budgets']
     assert correction['entry'] == entry['entry'] and correction['entry_tree'] == entry['entry_tree']
     red = Path(correction['red']['path'])
     red_widget = original_widget.replace('declared = False', 'declared = True')
     assert (red / 'widget.py').read_text() == red_widget
+    assert (red / 'undone_check.py').read_text() == original_checks
+    assert (red / 'partly_undone_check.py').read_text() == corrected_checks
+    assert not (red / 'dropped_check.py').exists()
     assert shared.read_text() == owner_widget.replace('declared = False', 'declared = True')
     assert (red / 'check.py').read_text() == 'from source import answer\nassert answer == 2\n'
     assert (red / unusual).read_bytes() == b'\x00new binary test'
