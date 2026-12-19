@@ -1354,7 +1354,8 @@ def tdd_review(root, plan, task):
                 run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
         if item['kind'] == 'correction':
             red_tree = git(directory, 'write-tree')
-            touched = tdd_paths(root, record['entry_tree'], current)
+            # A path the correction returns to its red baseline content needs no change there.
+            touched = tdd_paths(root, record['entry_tree'], current) & tdd_paths(root, red_tree, current)
             tests = state['tasks'][tasks[item['owner']]['ref']]
             tdd_approved(root, tests)
             approved_paths = set()
@@ -1372,7 +1373,8 @@ def tdd_review(root, plan, task):
         else:
             data = tdd_read(root, patch, limit=None)
         if data:
-            run(directory, 'git', 'apply', '--index', '--binary', '-', input=data)
+            # Three-way: a hunk may also remove retained lines the red baseline never had.
+            run(directory, 'git', 'apply', '--3way', '--index', '--binary', '-', input=data)
         result_tree = git(directory, 'write-tree')
         if item['kind'] == 'correction':
             patch = tdd_blob(root, plan, tdd_patch(root, red_tree, result_tree))
