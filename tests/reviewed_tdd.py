@@ -88,6 +88,8 @@ with tempfile.TemporaryDirectory() as temporary:
 
     # The reviewed red checkpoint precedes production work.
     (root / 'check.py').write_text('from source import answer\nassert answer == 1\n')
+    retained_check = root / 'retained_check.py'
+    retained_check.write_text(original_checks)
     binary = b'\x00' + hashlib.shake_256(b'large TDD evidence').digest(d.LIMIT)
     (root / 'old-test.bin').write_bytes(binary)
     d.tdd_review(root, plan, 'T001')
@@ -120,6 +122,7 @@ with tempfile.TemporaryDirectory() as temporary:
     for path in (undone, partly_undone):
         path.write_text(original_checks + 'assert "dropped"\n')
     (root / 'dropped_check.py').write_text('assert "dropped"\n')
+    retained_check.write_text(original_checks + 'assert "retained owner test"\n')
     before_revision = file.read_text()
     file.write_text(document(task('T001', 'tests', 'done') + task('T003', 'correction T002') + task('T002', 'implementation T001'), 'T001 T003 T002'))
     (root / 'check.py').write_text('from source import answer\nassert answer == 99  # dirty implementation expectation\n')
@@ -139,6 +142,8 @@ with tempfile.TemporaryDirectory() as temporary:
     undone.write_text(original_checks)
     partly_undone.write_text(corrected_checks)
     (root / 'dropped_check.py').unlink()
+    # The correction edits an approved test file whose other retained hunks stay with the owner.
+    retained_check.write_text(corrected_checks + 'assert "retained owner test"\n')
     # Resume a saved pre-fix guard failure with the original entry and retry count.
     assert d.tdd_budget(root, plan, 'T002', 'charge', '5') == 1
     saved = d.tdd_state(root, plan)
@@ -160,6 +165,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert (red / 'undone_check.py').read_text() == original_checks
     assert (red / 'partly_undone_check.py').read_text() == corrected_checks
     assert not (red / 'dropped_check.py').exists()
+    assert (red / 'retained_check.py').read_text() == corrected_checks
     assert shared.read_text() == owner_widget.replace('declared = False', 'declared = True')
     assert (red / 'check.py').read_text() == 'from source import answer\nassert answer == 2\n'
     assert (red / unusual).read_bytes() == b'\x00new binary test'
