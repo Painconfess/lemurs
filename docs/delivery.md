@@ -163,6 +163,10 @@ The integration is a dedicated first correction group and a fixed history bounda
 Its two-parent commit is preserved through preparation, draft corrections and
 colleague handoff. Published history remains append-only.
 
+A user decision on an escalated integration plan before any PR goes through `lemurs maurice PLAN`;
+approving that revision ties the merge to the plan's first task the same way, so the controller still
+starts and commits it.
+
 Interrupted merges retain working files, index stages and expected parents. Resume
 with the same `--fix` command; do not abort, reset or manually commit the merge.
 A changed base before planning approval requires fresh compatibility findings.

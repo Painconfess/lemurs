@@ -2459,6 +2459,12 @@ def activate_delivery(root, plan, candidate):
             require(selected_source(root, plan)['head'] == expected, 'unexplained committed source changes; revision cannot authorize unrecorded commits')
             state['rounds'][-1]['revision'] = True
             state['correction_head'] = expected
+            # A meeting approval stands in for the planning review, so it ties the merge the same way.
+            record = state['rounds'][-1].get('base_integration')
+            if record and record['phase'] == 'planning':
+                require(delivery_base(root, parent) == record['base'], 'base advanced before integration approval; refresh compatibility')
+                integration_evidence(root, record)
+                integration_approve(record, outline)
         if state['rounds'][-1].get('revision'):
             state['rounds'][-1]['status'] = 'active'
         replan_contract(root, parent, state, plan, candidate)
@@ -3269,6 +3275,12 @@ def integration_refresh(root, plan, report=None):
     round['base_refreshed'] = current['inputs']
     state.pop('blocker', None)
     store_delivery(root, parent, state)
+
+
+def integration_approve(record, outline):
+    """Hand the reviewed merge to the controller as the first task of the approved plan."""
+    record.update(task=outline[0]['tasks'][0], group=outline[0]['id'], phase='approved')
+    record['approved'] = integration_identity(record)
 
 
 def integration_context(root, plan):
@@ -5412,8 +5424,7 @@ def feedback_approve(root, plan, report, action):
                     'candidate': digest(read(root, candidate)),
                     'classification': digest(read(root, plan / 'classification.json'))},
                     'base integration proposal changed since planning review')
-            record.update(task=outline[0]['tasks'][0], group=outline[0]['id'], phase='approved')
-            record['approved'] = integration_identity(record)
+            integration_approve(record, outline)
         round.update(status='activating', candidate_hash=digest(read(root, candidate)), classification_hash=digest(read(root, plan / 'classification.json')), review_hash=digest(read(root, report)))
         store_delivery(root, parent, state)
         lessons_prepare(root, plan)

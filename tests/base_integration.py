@@ -134,6 +134,20 @@ with tempfile.TemporaryDirectory() as temporary:
     feedback_id = state['rounds'][-1]['feedback'][0]['id']
     candidate.write_text(document('C002', 'draft') + f'- Feedback: {feedback_id}\n')
     d.save(root, child / 'classification.json', {'format': 1, 'actionable': [feedback_id], 'ignored': [], 'lessons': []})
+    # A pre-PR revision meeting approval also hands the merge to the controller.
+    planning = d.delivery_state(root, parent)[1]
+    draft = (child / 'plan.md').read_bytes()
+    session = {'format': 1, 'plan': child.name, 'baseline': {'plan': child.name, 'delivery': copy.deepcopy(planning)}}
+    d.save(root, parent / 'revision-session.json', session)
+    (child / 'plan.md').write_text(candidate.read_text())
+    d.activate_delivery(root, child, child / 'plan.md')
+    met = d.delivery_state(root, parent)[1]['rounds'][-1]
+    assert met['status'] == 'active' and met['base_integration']['phase'] == 'approved', met['base_integration']
+    assert met['base_integration']['approved'] == d.integration_identity(met['base_integration'])
+    assert (met['base_integration']['task'], met['base_integration']['group']) == ('T001', 'C002')
+    (parent / 'revision-session.json').unlink()
+    (child / 'plan.md').write_bytes(draft)
+    d.store_delivery(root, parent, planning)
     review = child / 'planning-review.md'
     review.write_text('# Julien feedback review\n\n## Outcome\n\napprove\n\n## Feedback\n\nReviewed\n\n## Evidence\n\nInspected\n\n## User Decision\n\nnone\n')
     d.feedback_meeting_ready(root, child, 'proposed', 'Integrate reviewed base')
