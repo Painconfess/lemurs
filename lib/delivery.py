@@ -1269,6 +1269,15 @@ def tdd_paths(root, before, after):
                                              before, after, '--').split(b'\0') if path}
 
 
+def tdd_merge(root, ours, base, theirs, path):
+    """Merge one text file three-way, taking theirs where both sides changed; None when Git cannot."""
+    try:
+        blobs = [git(root, 'rev-parse', '--verify', '-q', f'{tree}:{path}') for tree in (ours, base, theirs)]
+        mode = run(root, 'git', '--literal-pathspecs', 'ls-tree', '-z', theirs, '--', path).split(b' ', 1)[0].decode()
+        return mode, git(root, 'merge-file', '--object-id', '--theirs', *blobs)
+    except Invalid:
+        return None
+
 
 def tdd_approved(root, record):
     value = json.loads(tdd_read(root, record['approval']))
@@ -1345,6 +1354,7 @@ def tdd_review(root, plan, task):
     record['prior'] = [correction['approval'] for correction in prior]
     directory = new_worktree(root, plan, 'red')
     directory.parent.mkdir(parents=True, exist_ok=True)
+    merged = {}
     try:
         git(root, 'worktree', 'add', '--detach', str(directory), baseline)
         for correction in prior:
@@ -1366,6 +1376,10 @@ def tdd_review(root, plan, task):
             inherited = tdd_paths(root, red_tree, record['entry_tree'])
             shared = (touched & inherited) - approved_paths
             overlay = touched - shared
+            # An approved test the owner also changed keeps the correction's edits, not the owner's other hunks.
+            merged = {path: value for path in sorted(overlay & inherited)
+                      if (value := tdd_merge(root, red_tree, record['entry_tree'], current, path))}
+            overlay -= set(merged)
             data = tdd_patch(root, record['entry_tree'], current, sorted(shared)) if shared else b''
             if overlay:
                 data += tdd_patch(root, red_tree, current, sorted(overlay))
@@ -1375,6 +1389,9 @@ def tdd_review(root, plan, task):
         if data:
             # Three-way: a hunk may also remove retained lines the red baseline never had.
             run(directory, 'git', 'apply', '--3way', '--index', '--binary', '-', input=data)
+        for path, (mode, blob) in merged.items():
+            git(directory, 'update-index', '--cacheinfo', f'{mode},{blob},{path}')
+            git(directory, 'checkout-index', '-f', '--', path)
         result_tree = git(directory, 'write-tree')
         if item['kind'] == 'correction':
             patch = tdd_blob(root, plan, tdd_patch(root, red_tree, result_tree))
