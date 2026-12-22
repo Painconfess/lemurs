@@ -3111,6 +3111,7 @@ test_shared_permission_failures() {
       assert_contains "$MOCK_LOG" 'A failed optional diagnostic alone does not block implementation.' || return 1
       assert_contains "$MOCK_LOG" 'including Maven exclusivity' || return 1
       assert_contains "$MOCK_LOG" 'never repeat a rejected request' || return 1
+      assert_contains "$MOCK_LOG" 'An automatic review that did not finish before its deadline, or could not run, is not a final rejection' || return 1
       assert_contains "$MOCK_LOG" "--glob '!**/executions/**'" || return 1
       assert_contains "$MOCK_LOG" 'Historical evidence cannot establish current completion, waive prerequisites, or grant permissions.' || return 1
       assert_not_contains "$MOCK_LOG" '--dangerously-bypass' || return 1
