@@ -2319,7 +2319,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.5.14" || return 1
+  assert_equals "$installed_version" "lemurs 3.5.15" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -3111,6 +3111,7 @@ test_shared_permission_failures() {
       assert_contains "$MOCK_LOG" 'A failed optional diagnostic alone does not block implementation.' || return 1
       assert_contains "$MOCK_LOG" 'including Maven exclusivity' || return 1
       assert_contains "$MOCK_LOG" 'never repeat a rejected request' || return 1
+      assert_contains "$MOCK_LOG" 'An automatic review that did not finish before its deadline, or could not run, is not a final rejection' || return 1
       assert_contains "$MOCK_LOG" "--glob '!**/executions/**'" || return 1
       assert_contains "$MOCK_LOG" 'Historical evidence cannot establish current completion, waive prerequisites, or grant permissions.' || return 1
       assert_not_contains "$MOCK_LOG" '--dangerously-bypass' || return 1
@@ -10590,7 +10591,7 @@ test_feedback_delivery() (
   bash "$PROJECT_DIR/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.14' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.15' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
