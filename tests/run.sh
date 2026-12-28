@@ -2319,7 +2319,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.5.16" || return 1
+  assert_equals "$installed_version" "lemurs 3.5.17" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -5551,6 +5551,38 @@ test_mort_stop_handoff() {
   assert_contains .lemurs/plans/plan-one/plan.md 'status: completed' || return 1
   assert_output_not_contains "$(cat "$HOME/resume")" 'for task 1/2: T001'
 }
+
+test_mort_interrupt_survives_closed_output_pipe() (
+  new_repo mort-interrupt-pipe
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  write_active_plan piped || return 1
+  export HOME="$TEST_HOME"
+  local run reader result
+  mkfifo "$HOME/out" || return 1
+  cat "$HOME/out" >/dev/null &
+  reader=$!
+  MOCK_WAIT_ROLE=mort MOCK_READY_FILE="$HOME/ready" MOCK_RELEASE_FILE="$HOME/go" \
+    "$LEMURS" mort piped >"$HOME/out" 2>&1 &
+  run=$!
+  wait_for_file "$HOME/ready" || return 1
+  # Ctrl-C in a terminal also ends a `| tee` reader; Lemurs must still record the attempt.
+  # A background job ignores SIGINT, so TERM stands in for it (same trap).
+  kill -TERM "$run" || return 1
+  kill "$reader"
+  wait "$reader" 2>/dev/null
+  touch "$HOME/go"
+  wait "$run"
+  result=$?
+  assert_equals "$result" 130 || return 1
+  python3 - "$TEST_REPO/.lemurs/plans/piped/delivery.json" <<'PY' || { fail 'interrupted attempt left no reconstructable checkpoint'; return 1; }
+import json, sys
+working = json.load(open(sys.argv[1]))['working']
+assert working.get('source') and working.get('content'), working
+PY
+  # A Maurice revision can freeze the interrupted attempt at once.
+  python3 -B "$PROJECT_DIR/lib/delivery.py" "$TEST_REPO" revision-begin piped >/dev/null || return 1
+)
 
 test_mort_one_task_composes_with_execution_options() {
   new_repo "one-task"
@@ -10592,7 +10624,7 @@ test_feedback_delivery() (
   bash "$PROJECT_DIR/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.16' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.17' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
@@ -12393,6 +12425,7 @@ run_test "Mort stop waits for deferred correction ownership" test_stop_deferred
 run_test "Mort stop rejects stale, dirty and late handoffs" test_mort_stop_protocol
 run_test "Mort stop between tasks and at a blocker" test_mort_stop_boundaries
 run_test "Mort stop hands the checkout to another plan" test_mort_stop_handoff
+run_test "Mort interruption records its checkpoint after the output pipe closes" test_mort_interrupt_survives_closed_output_pipe
 run_test "--one-task composes with Mort execution options" test_mort_one_task_composes_with_execution_options
 run_test "Mort commits approved tasks and rejects unexplained work" test_mort_default_commits
 run_test "Mort resumes retained commit-enabled retry and blocker work" test_mort_resumes_retained_commit_work
