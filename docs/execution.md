@@ -204,6 +204,12 @@ the review stays unfinished or no authority covers the decision (see
 | 64 | Invalid usage (every `lemurs` command) | fix the invocation |
 | 130 | Cancelled | none |
 
+Ctrl-C (SIGINT, SIGTERM or SIGHUP) during a Mort session ends the provider, records the attempt's checkpoint and
+report, leaves the task pending and exits 130, also when the signal ended the reader of Lemurs' output (such as
+`lemurs mort PLAN | tee log`). `lemurs maurice PLAN` can then revise the plan from that checkpoint at once; a later
+`lemurs mort PLAN` resumes with the attempt's work retained. A process killed outright (SIGKILL, power loss) records
+no checkpoint: resume it with `lemurs mort PLAN` before a revision.
+
 Waiting for a prerequisite or a provider usage limit is not an exit; Mort waits
 in-process. Escalations include a reviewer `escalate` verdict, an interactive Mort `blocked` result, an exhausted
 review or blocker-recovery budget that blocks a task, a first unfinished task

@@ -1506,7 +1506,18 @@ finish_mort_run() {
   exec 9>&-
 }
 
+# Ctrl-C also ends a reader such as `lemurs mort | tee log`. Writing into that closed pipe would kill
+# Lemurs with SIGPIPE before it records the interrupted attempt, so later output goes through a forwarder
+# that drops what it cannot deliver.
+protect_interrupted_output() {
+  [ -z "${INTERRUPTED_OUTPUT_PROTECTED:-}" ] || return 0
+  INTERRUPTED_OUTPUT_PROTECTED=1
+  [ -t 1 ] || exec > >(trap '' PIPE; cat 2>/dev/null; exec cat >/dev/null)
+  [ -t 2 ] || exec 2> >(trap '' PIPE; cat >&2 2>/dev/null; exec cat >/dev/null)
+}
+
 signal_exit() {
+  protect_interrupted_output
   [ -z "${review_resume:-}" ] || warn "$review_resume"
   stop_delivery
   finish_mort_run 130
@@ -5353,7 +5364,7 @@ run_autonomous_role_agent_unprotected() {
   ) &
   provider_pid=$!
   [ "$provider_monitor" -eq 1 ] || set +m
-  trap 'provider_interrupted=1; mort_interrupted=1; kill -TERM -- "-$provider_pid" 2>/dev/null || true; sleep 0.1; kill -KILL -- "-$provider_pid" 2>/dev/null || true' HUP INT TERM
+  trap 'provider_interrupted=1; mort_interrupted=1; protect_interrupted_output; kill -TERM -- "-$provider_pid" 2>/dev/null || true; sleep 0.1; kill -KILL -- "-$provider_pid" 2>/dev/null || true' HUP INT TERM
   wait "$provider_pid"
   command_status=$?
   if [ "$provider_interrupted" -eq 1 ]; then
@@ -10555,7 +10566,7 @@ cmd_mort_impl() {
       say "Starting Mort with $mort_agent ($mort_mode, model: $mort_model_display, reasoning effort: $mort_reasoning_effort_display) for $mort_plan $TASK_ID...${MORT_SPEED:+ (requested speed: $MORT_SPEED)}"
     fi
     mort_interrupted=0
-    trap 'mort_interrupted=1' HUP INT TERM
+    trap 'mort_interrupted=1; protect_interrupted_output' HUP INT TERM
     mort_integrity_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-mort-integrity.XXXXXX") || die "cannot capture Mort control state"
     tdd_session begin-mort
     capture_plan_control_state "$mort_integrity_snapshot/before" "$MORT_RESULT_FILE" "$plan_dir" || die "cannot capture Mort control state"
@@ -10713,6 +10724,12 @@ Execution stopped with the task pending; no automatic retry or review was starte
     fi
 
     trap 'signal_exit' HUP INT TERM
+    if [ "$mort_mode" = autonomous ] && [ "$mort_interrupted" -eq 1 ]; then
+      # Handled cancellation: the checkpoint and report are recorded, the task stays pending.
+      release_lock
+      cleanup_mort
+      return 130
+    fi
     if [ "$mort_size_stop" -eq 1 ]; then
       run_lifecycle "$result_details"
       release_lock
