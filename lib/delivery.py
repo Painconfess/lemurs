@@ -1450,7 +1450,15 @@ def tdd_context(root, plan, task):
     item = tasks[task]
     owner = item['owner']
     record = state['tasks'].get(task, {})
-    return ('Reviewed TDD: ' + canonical(item) + '\nRecovery owner: ' + owner +
+    scope = ''
+    if item['kind'] == 'correction' and record:
+        # The checkout diff against HEAD also holds the owner's retained work; name the correction's own change.
+        scope = ('\nCorrection scope: the changes present when ' + task + ' started (entry patch ' + record['entry']['path'] +
+                 ') are ' + owner + "'s retained unfinished implementation. They stay in place and are reviewed with " +
+                 owner + ', not as part of ' + task + '. ' + task + "'s own change is only " +
+                 ('the correction patch ' + record['patch']['path'] + ', applied in RED CHECKOUT.' if record.get('patch')
+                  else 'what it changes on top of that entry state.'))
+    return ('Reviewed TDD: ' + canonical(item) + scope + '\nRecovery owner: ' + owner +
             '\nConsumed recovery allowance: ' + str(state['budgets'].get(owner, 0)) +
             '\nRemaining recovery allowance: ' + str(tdd_remaining(state, owner)) +
             '\nRetained behavior and correction evidence (read the patches and approval reports):\n' +

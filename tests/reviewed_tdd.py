@@ -159,6 +159,12 @@ with tempfile.TemporaryDirectory() as temporary:
     assert 'red_error' not in correction, correction['red_error']
     assert state['budgets'] == saved['budgets']
     assert correction['entry'] == entry['entry'] and correction['entry_tree'] == entry['entry_tree']
+    # Reviewers diff the dirty checkout against HEAD; the context must separate the owner's retained work.
+    context = d.tdd_context(root, plan, 'T003')
+    assert 'Correction scope: ' in context, context
+    scope = context.split('Correction scope: ', 1)[1]
+    assert correction['entry']['path'] in scope and correction['patch']['path'] in scope, context
+    assert "T002's retained unfinished implementation" in scope, context
     red = Path(correction['red']['path'])
     red_widget = original_widget.replace('declared = False', 'declared = True')
     assert (red / 'widget.py').read_text() == red_widget
