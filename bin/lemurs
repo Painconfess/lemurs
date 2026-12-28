@@ -8,7 +8,7 @@ set -u
 # command it runs must not load modules from there. A directory the user chose stays in force.
 case "${PYTHONPYCACHEPREFIX:-}" in */lemurs-python-cache.*) unset PYTHONPYCACHEPREFIX ;; esac
 
-LEMURS_VERSION="3.5.17"
+LEMURS_VERSION="3.5.18"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
 LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation merged-status)
@@ -9055,29 +9055,23 @@ Changed-file inventory (delivery start to worktree):
 $review_files
 Run these safely quoted Bash commands to inspect the complete evidence:
 ${review_git}diff --no-ext-diff --no-textconv $(printf '%q ' "$review_start" "$review_head")--"
-  elif [ "$review_kind" = task ]; then
-    review_head=$(git -C "$ROOT" rev-parse --verify HEAD) || die "cannot read task review HEAD"
-    review_state=$(git -C "$ROOT" status --short --untracked-files=all) || die "cannot read task review status"
+  else
+    # Every other kind (task, blocker, revision, ...) gets commands, never the inline diff:
+    # a retained base merge can be megabytes and exceed the provider context.
+    review_head=$(git -C "$ROOT" rev-parse --verify HEAD) || die "cannot read $review_kind review HEAD"
+    review_state=$(git -C "$ROOT" status --short --untracked-files=all) || die "cannot read $review_kind review status"
     printf -v review_git '%q ' git -C "$ROOT"
     review_repository="--- Repository state ---
 $review_state"
     review_instruction="$review_instruction Run the Git commands below to inspect staged and unstaged changes, and read relevant untracked files in full."
     review_evidence_block="$review_evidence_block
---- Task inspection against HEAD ($review_head) ---"
+--- Worktree inspection against HEAD ($review_head) ---"
   fi
-  if [ "$review_kind" = task ] || [ "$review_kind" = final ] || [ "${GUIDANCE_REVALIDATION:-0}" -eq 1 ]; then
-    review_evidence_block="$review_evidence_block
+  review_evidence_block="$review_evidence_block
 ${review_git}diff --no-ext-diff --no-textconv --cached $(printf '%q ' "$review_head")--
 ${review_git}diff --no-ext-diff --no-textconv --
 ${review_git}ls-files --others --exclude-standard
 Read relevant untracked files in full."
-  else
-    review_repository="--- Repository state ---
-$(git -C "$ROOT" status --short --untracked-files=all 2>/dev/null || true)
-
---- Repository diff against HEAD ---
-$(git -C "$ROOT" diff --no-ext-diff HEAD 2>/dev/null || true)"
-  fi
   append_coordination_prompt "$mort_plan" "$REVIEWER_ID"
   review_prior_block=None.
   if [ -n "$review_prior" ] && [ -f "$review_prior" ]; then

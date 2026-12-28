@@ -116,6 +116,16 @@ run_reviewer_review "$6" "$plan_file" "" "$prior"
         commands = [line for line in prompt.splitlines() if line.startswith('git -C ')]
         inspected = ''.join(subprocess.check_output(['bash', '-c', command], text=True) for command in commands)
         assert all(item in inspected for item in ('+staged consumer', '+current consumer', 'TASK_DIFF_BULK', 'new-test.txt'))
+    # Blocker and other non-task reviews also point at a retained diff instead of embedding it.
+    for kind in ('blocker', 'revision', 'base-failure'):
+        result = run(kind=kind)
+        assert result.returncode == 0, result.stderr
+        prompt = result.stdout
+        assert 'PROVIDER_LAUNCHED' in prompt and 'TASK_DIFF_BULK' not in prompt, kind
+        assert 'MM consumer.txt' in prompt and '?? new-test.txt' in prompt, kind
+        commands = [line for line in prompt.splitlines() if line.startswith('git -C ')]
+        inspected = ''.join(subprocess.check_output(['bash', '-c', command], text=True) for command in commands)
+        assert all(item in inspected for item in ('+staged consumer', '+current consumer', 'TASK_DIFF_BULK', 'new-test.txt')), kind
     inline = subprocess.check_output(['bash', '-c', evidence + '\nROOT=$1; plan_review_evidence "$2"',
                                       'test', str(root), str(parent)], text=True)
     assert 'RETAINED_BULK' in inline
