@@ -4301,6 +4301,10 @@ def prepare_history(root, plan, role):
                         git(directory, 'write-tree') == expected_tree and
                         source_content(directory) == expected_source and
                         not git(directory, 'status', '--porcelain'), 'commit hook changed intended snapshot')
+                # Each group's checks start like a fresh worktree: ignored build output of earlier groups
+                # (stale classes, renamed migrations) can fail or falsely pass them. Setup restores dependencies.
+                # ponytail: setup reinstalls per group; keep setup-made paths if that ever costs too much.
+                git(directory, 'clean', '-fdXq')
                 before = [checkout_identity(checkout) for checkout in (root, directory)]
                 worktree_setup(root, plan, directory, setup_diagnostic)
                 setup_diagnostic = {}
