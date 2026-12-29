@@ -8,7 +8,7 @@ set -u
 # command it runs must not load modules from there. A directory the user chose stays in force.
 case "${PYTHONPYCACHEPREFIX:-}" in */lemurs-python-cache.*) unset PYTHONPYCACHEPREFIX ;; esac
 
-LEMURS_VERSION="3.5.19"
+LEMURS_VERSION="3.5.20"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
 LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation merged-status)
@@ -7681,9 +7681,11 @@ write_review_report() {
   fi
 }
 
+INTEGRATION_BOUNDARY_RULE="A base integration group (the group of each base_integrations entry in the preparation context) is a fixed history boundary: it stays a commit of its own, source groups committed before it stay before it and those after it stay after it, whatever group order the contract lists. Lemurs refuses any grouping that combines it with other groups or moves work across it; never request or propose that."
+
 run_mort_grouping() {
   local feedback=$1 candidate captures grouping_status grouping_result
-  PREPARATION_CODE_ISSUE=""
+  PREPARATION_CODE_ISSUE="" GROUPING_REFUSAL=""
   candidate=$(delivery grouping-candidate "$mort_plan") || return 1
   captures=$(mktemp -d "${TMPDIR:-/tmp}/lemurs-grouping.XXXXXX") || return 1
   build_base_prompt mort "$mort_agent"
@@ -7693,7 +7695,7 @@ run_mort_grouping() {
 Edit only: $candidate
 Current preparation: $(delivery preparation-context "$mort_plan")
 Preparation feedback: $feedback
-Preserve every planned source group exactly once. You may combine or reorder source groups and improve titles. After failed preparation, change group membership or commit order; title-only changes and reordering sources inside one commit cannot repair it. After successful preparation, title adjustments requested by the history reviewer are allowed. Lemurs runs the current approved checks contributed by every owning plan; an approved revision replaces only that plan’s checks. For corrections, preserve exactly the selected current and carried groups shown in the preparation specification. This grouping applies only to those rounds; later handoff uses the full-delivery outline. Do not change implementation, plans, Git state, or delivery records.
+Preserve every planned source group exactly once. You may combine or reorder source groups and improve titles. $INTEGRATION_BOUNDARY_RULE After failed preparation, change group membership or commit order; title-only changes and reordering sources inside one commit cannot repair it. After successful preparation, title adjustments requested by the history reviewer are allowed. Lemurs runs the current approved checks contributed by every owning plan; an approved revision replaces only that plan’s checks. For corrections, preserve exactly the selected current and carried groups shown in the preparation specification. This grouping applies only to those rounds; later handoff uses the full-delivery outline. Do not change implementation, plans, Git state, or delivery records.
 Inspect every contributing owner's titles in the preparation context. Reused source IDs are indivisible: prefer a truthful combined title when splitting is impossible. For a history-only disagreement needing a user decision, report history; this never creates implementation work. For missing tools, credentials, services, or other environment blockers, report escalate with the required intervention. For a concrete code defect, report blocked with corrective work for the existing reviewed correction path; never hide a code change inside compaction.
 
 Return two single-line fields:
@@ -7737,7 +7739,13 @@ LEMURS_DETAILS: concise rationale or blocker"
     fi
     return 1
   }
-  delivery grouping-apply "$mort_plan" || return 1
+  # A refused proposal changes nothing; the caller returns the refusal to Mort within the retry budget.
+  if ! GROUPING_REFUSAL=$(delivery grouping-apply "$mort_plan" 2>&1); then
+    GROUPING_REFUSAL=${GROUPING_REFUSAL:-grouping refused}
+    run_lifecycle "Grouping refused: $GROUPING_REFUSAL"
+    return 1
+  fi
+  GROUPING_REFUSAL=""
   run_lifecycle "Grouping adjusted; source content and all planned checks remain required."
 }
 
@@ -8334,7 +8342,7 @@ Return LEMURS_BASE_CHECKS: proposed|escalate and LEMURS_DETAILS: concise rationa
 }
 
 prepare_and_review_delivery() {
-  local preparation_feedback history_prior="" attempt=0 base_result=0
+  local preparation_feedback grouping_feedback history_prior="" attempt=0 base_result=0
   verify_delivery_base || base_result=$?
   [ "$base_result" -eq 0 ] || return "$base_result"
   local REVIEWER_ID=clover REVIEWER_NAME=Clover REVIEW_EXTRA_ROOT=""
@@ -8374,11 +8382,18 @@ prepare_and_review_delivery() {
       attempt=$((attempt + 1))
       continue
     fi
-    if ! run_mort_grouping "$preparation_feedback"; then
-      [ -n "$PREPARATION_CODE_ISSUE" ] || return 1
-      correct_preparation_issue "$PREPARATION_CODE_ISSUE" || return "$?"
-      return 2
-    fi
+    grouping_feedback=$preparation_feedback
+    while ! run_mort_grouping "$grouping_feedback"; do
+      if [ -z "$GROUPING_REFUSAL" ]; then
+        [ -n "$PREPARATION_CODE_ISSUE" ] || return 1
+        correct_preparation_issue "$PREPARATION_CODE_ISSUE" || return "$?"
+        return 2
+      fi
+      attempt=$((attempt + 1))
+      [ "$attempt" -lt "$mort_max_retries" ] || break 2
+      grouping_feedback="$preparation_feedback
+Lemurs refused the previous grouping proposal: $GROUPING_REFUSAL"
+    done
     attempt=$((attempt + 1))
   done
   run_lifecycle "Preparation remains blocked; retained execution and preparation evidence are available."
@@ -9011,7 +9026,7 @@ $(sed -n '1,$p' "$review_candidate")"
       review_target=history
       review_title="Logical review commits"
       review_evidence_block="$(delivery preparation-context "$mort_plan")" || die "cannot read prepared history context"
-      review_instruction="Inspect the supplied temporary worktree and each logical commit from the recorded base. Use the pinned Git command to inspect the complete delivery-start-to-prepared-head feature changes, including during corrections. Read relevant individual verification evidence files from the index with targeted reads; distinguish current preparation checks from historical evidence and their recorded owners. Assess coherent purpose, reading order, meaningful planned verification, and readable titles. Compare each prepared commit title with its actual diff; a mismatch is blocking and requires revise, including provisional headings or inherited feature titles that misdescribe corrections. The final tree must match the accepted implementation. Do not change source or history. Regrouping can only combine or reorder whole source groups and retitle commits; it cannot move individual files, hunks or test cases between source groups. Use revise only for grouping corrections reachable that way; a split inside a source group is advisory, and replan is for a code defect that needs implementation and fresh reviews."
+      review_instruction="Inspect the supplied temporary worktree and each logical commit from the recorded base. Use the pinned Git command to inspect the complete delivery-start-to-prepared-head feature changes, including during corrections. Read relevant individual verification evidence files from the index with targeted reads; distinguish current preparation checks from historical evidence and their recorded owners. Assess coherent purpose, reading order, meaningful planned verification, and readable titles. Compare each prepared commit title with its actual diff; a mismatch is blocking and requires revise, including provisional headings or inherited feature titles that misdescribe corrections. The final tree must match the accepted implementation. Do not change source or history. Regrouping can only combine or reorder whole source groups and retitle commits; it cannot move individual files, hunks or test cases between source groups. Use revise only for grouping corrections reachable that way; a split inside a source group is advisory, and replan is for a code defect that needs implementation and fresh reviews. $INTEGRATION_BOUNDARY_RULE"
       ;;
     final)
       review_heading="${REVIEWER_NAME} final goal review"

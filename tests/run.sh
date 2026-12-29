@@ -481,7 +481,9 @@ fi
 if [[ "$prompt" == *"--- Logical commit grouping adjustment ---"* ]]; then
   printf '%s\n' "$prompt" >"$HOME/grouping-prompt"
   candidate=$(printf '%s\n' "$prompt" | sed -n 's/^Edit only: //p')
-  if [ "${MOCK_GROUPING_ACTION:-}" = title ]; then
+  grouping_action=$(sequence_value MOCK_GROUPING_ACTION_SEQUENCE "${MOCK_GROUPING_ACTION:-}")
+  [ "$grouping_action" != empty ] || printf '[]\n' >"$candidate"
+  if [ "$grouping_action" = title ]; then
     python3 - "$candidate" <<'PYGROUPING'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); groups = json.loads(p.read_text())
@@ -797,6 +799,7 @@ case "$prompt" in
     if [ -n "${MOCK_REVIEW_HANDOFF_CHECK:-}" ]; then
       printf '%s' "$prompt" | python3 -B "$MOCK_REVIEW_HANDOFF_CHECK" || exit 96
     fi
+    [[ "$prompt" != *'--- Clover compact history review ---'* ]] || printf '%s\n' "$prompt" >"$HOME/history-prompt"
     if [[ "$prompt" == *'--- Clover compact history review ---'* ]] && [ -n "${MOCK_HISTORY_ERROR:-}" ]; then
       cat "$MOCK_HISTORY_ERROR"
       exit 0
@@ -2319,7 +2322,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.5.19" || return 1
+  assert_equals "$installed_version" "lemurs 3.5.20" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -10624,7 +10627,7 @@ test_feedback_delivery() (
   bash "$PROJECT_DIR/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.19' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.20' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
@@ -11629,6 +11632,10 @@ CHECK
       command='git diff --check'
       export MOCK_CLOVER_SEQUENCE=approve,approve,revise,approve MOCK_GROUPING_ACTION=title ;;
     title) export MOCK_GROUPING_ACTION=title ;;
+    refused)
+      # Mort's first proposal is refused by Lemurs; the refusal goes back to Mort instead of ending the run.
+      command='git diff --check'
+      export MOCK_CLOVER_SEQUENCE=approve,approve,revise,approve MOCK_GROUPING_ACTION_SEQUENCE=empty,title ;;
     escalate)
       export MOCK_GROUPING_RESULT=escalate MOCK_GROUPING_DETAILS='Required toolchain unavailable; restore the environment' ;;
     blocked)
@@ -11641,13 +11648,21 @@ CHECK
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
   assert_launch_speed unspecified || return 1
   case "$scenario" in
-    inherited|history|blocked)
+    inherited|history|refused|blocked)
       [ "$status" -eq 0 ] || { fail "$output"; return 1; }
       assert_delivery_completion "$output" || return 1
       assert_output_contains "$output" 'Author draft ready:' || return 1
       if [ "$scenario" = history ]; then
         assert_equals "$(git log -1 --format=%s)" 'Clarify the delivered behavior' || return 1
         assert_contains "$TEST_HOME/grouping-prompt" 'Preparation feedback: conventions and readability reviewed' || return 1
+      elif [ "$scenario" = refused ]; then
+        assert_equals "$(git log -1 --format=%s)" 'Clarify the delivered behavior' || return 1
+        assert_output_contains "$output" 'Grouping refused: lemurs: delivery: grouping must be a nonempty list' || return 1
+        assert_contains "$TEST_HOME/grouping-prompt" 'Lemurs refused the previous grouping proposal: lemurs: delivery: grouping must be a nonempty list' || return 1
+        assert_contains "$TEST_HOME/grouping-prompt" 'Preparation feedback: conventions and readability reviewed' || return 1
+        for prompt in "$TEST_HOME/grouping-prompt" "$TEST_HOME/history-prompt"; do
+          assert_contains "$prompt" 'fixed history boundary' || return 1
+        done
       elif [ "$scenario" = blocked ]; then
         assert_output_contains "$output" 'Preparation found a code defect' || return 1
         assert_equals "$(cat feature.txt)" corrected || return 1
@@ -12238,6 +12253,7 @@ run_test "preparation failure evidence reaches Mort" test_preparation_recovery e
 run_test "preparation unchanged grouping stops before retry" test_preparation_recovery unchanged
 run_test "preparation title-only grouping stops before retry" test_preparation_recovery title
 run_test "preparation history review may adjust titles" test_preparation_recovery history
+run_test "preparation refused grouping returns to Mort" test_preparation_recovery refused
 run_test "preparation environment escalation retains evidence" test_preparation_recovery escalate
 run_test "preparation grouping code defects use reviewed corrections" test_preparation_recovery blocked
 run_test "PR review meetings and approved correction consumption codex" test_pr_review codex

@@ -57,7 +57,7 @@ Delivery fetches the recorded target branch’s exact SHA without changing the o
 
 Before initial PR publication, `lemurs pr PLAN --repair-verify OWNER:C001` can remove exactly one enclosing Markdown backtick pair from that owner's saved Verify command; commands containing additional backticks are ambiguous and rejected. The terminal previews the old/new command and any unused preparation recovery to close, then requires explicit default-No approval under execution and plan locks. It preserves plan history, failed logs, and other owners' checks; it runs no commands or providers. An interrupted repair resumes with the same command. Run Mort afterward to prepare and verify again. Activated corrections, stale inputs, unrelated recovery, and published delivery are excluded. Write Review Commits Verify fields as raw executable commands without enclosing Markdown formatting.
 
-Correction preparation orders carried rounds chronologically before the current round, keeping each group’s first occurrence. Mort can reorder or combine exactly those selected groups after intermediate check failures or Clover history revisions. Combined groups replay physical commits once in recorded execution order and run all effective checks. Correction regrouping is scoped to those rounds, so later handoff retains the full-delivery outline. Setup and environment blockers stop for repair; code defects return through reviewed corrective planning, carrying unpublished work into the next round. Resume rebuilds stale unpublished preparations while retaining their logs and worktrees. Published history is never rebuilt.
+Correction preparation orders carried rounds chronologically before the current round, keeping each group’s first occurrence. Mort can reorder or combine exactly those selected groups after intermediate check failures or Clover history revisions. Lemurs refuses a proposal that breaks these rules or an integration boundary and returns the refusal to Mort within the retry budget. Combined groups replay physical commits once in recorded execution order and run all effective checks. Correction regrouping is scoped to those rounds, so later handoff retains the full-delivery outline. Setup and environment blockers stop for repair; code defects return through reviewed corrective planning, carrying unpublished work into the next round. Resume rebuilds stale unpublished preparations while retaining their logs and worktrees. Published history is never rebuilt.
 
 ## Respond to review feedback
 
@@ -159,9 +159,11 @@ stops recovery without changing source.
 When Julien approves integration, the controller merges the exact reviewed base
 into the recorded execution branch. Mort resolves conflicts and repairs incoming
 callers; Julien and Clover review the result before the controller commits it.
-The integration is a dedicated first correction group and a fixed history boundary.
-Its two-parent commit is preserved through preparation, draft corrections and
-colleague handoff. Published history remains append-only.
+The integration is a dedicated first correction group and a fixed history boundary:
+it follows the groups committed before it, whatever group order the contract lists,
+and regrouping never combines it or moves work across it. Clover's history review and
+Mort's grouping adjustment are told so. Its two-parent commit is preserved through
+preparation, draft corrections and colleague handoff. Published history remains append-only.
 
 A user decision on an escalated integration plan before any PR goes through `lemurs maurice PLAN`;
 approving that revision ties the merge to the plan's first task the same way, so the controller still
