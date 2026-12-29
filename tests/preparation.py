@@ -264,15 +264,17 @@ with tempfile.TemporaryDirectory() as temporary:
     script = root / '.lemurs/setup.sh'
     config = root / '.lemurs/config'
     config.write_text('worktree_setup=.lemurs/setup.sh\n')
-    script.write_text('mkdir -p .lemurs\ngit write-tree >>.lemurs/snapshots\n')
+    # Ignored worktree output is cleaned between groups, so setup logs to the source checkout.
+    script.write_text('git write-tree >>"$LEMURS_SOURCE_ROOT/.lemurs/snapshots"\n')
     for role in ('draft', 'colleague'):
         value = reset()
         value['groups'].insert(0, {'id': 'C003', 'title': 'Empty', 'tasks': [], 'verify': 'true'})
         value['blocker'] = 'Missing tool'
         value['blocker_phase'] = 'environment'
         d.store_delivery(root, plan, value)
+        (root / '.lemurs/snapshots').unlink(missing_ok=True)
         directory = Path(d.prepare_history(root, plan, role))
-        snapshots = (directory / '.lemurs/snapshots').read_text().splitlines()
+        snapshots = (root / '.lemurs/snapshots').read_text().splitlines()
         assert len(snapshots) == 3 and len(set(snapshots)) == 3
         assert snapshots[-1] == value['accepted']['tree']
         assert 'blocker' not in d.delivery_state(root, plan)[1]
@@ -287,6 +289,16 @@ with tempfile.TemporaryDirectory() as temporary:
     assert Path(failed['failure']['evidence']).exists()
     assert (directory / '.lemurs/dependency').is_file()
     config.unlink()
+
+    # Ignored build output of one group's checks never reaches the next group's checks.
+    (root / '.git/info/exclude').write_text('/build/\n')
+    value = reset()
+    value['groups'][0]['verify'] = 'mkdir -p build && touch build/stale.class'
+    value['groups'][1]['verify'] = 'test ! -e build/stale.class && test -z "$(git status --porcelain --ignored)"'
+    d.store_delivery(root, plan, value)
+    directory = Path(d.prepare_history(root, plan, 'draft'))
+    assert d.git(directory, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
+    (root / '.git/info/exclude').write_text('')
 
     # Each check sees the current committed group, not only its staged changes.
     value = reset()

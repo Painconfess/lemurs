@@ -362,7 +362,9 @@ executed as shell code.
 The script must be idempotent: setup runs after each assembled logical group,
 including empty groups and correction/colleague delivery, and before exposing
 new or reused TDD red checkouts to reviewers. Group manifests can change between
-runs. Only ignored dependencies and artifacts may change; Lemurs stops if HEAD,
+runs. Before each group's setup, preparation removes the worktree's ignored files
+(`git clean -fdX`), so build output of an earlier group never reaches a later
+group's checks; setup recreates the dependencies every group needs. Only ignored dependencies and artifacts may change; Lemurs stops if HEAD,
 the staged index entries, tracked content, or nonignored files change in either
 checkout. This is a post-execution integrity check, not a sandbox or rollback.
 The repository owns dependency installation/copy policy and prerequisite checks.
