@@ -743,6 +743,26 @@ def final_replan_order():
             process.wait(timeout=15)
 
 
+def revision_publication():
+    # The spec handoff's evidence comes from a later task, so its publication waits. An applied review revision
+    # stays applied: it is not reported as invalid and re-proposed into its own read-only history.
+    source, client = repo("backend space"), repo("client space")
+    active(source, "api")
+    active(client, "client")
+    run(source, "config", "connect", str(client), "--as", "client", "--self-as", "backend")
+    text = planfile(source, "api").read_text()
+    text = text.replace("## Tasks", "## Handoffs\n\n" + definition(client, "client").replace("backend-setup.md", "later-setup.md") + "## Tasks")
+    assert "handoff publication needs correction" in revision(source, "api", task_field(text, "T001", "Produces", "api@1"), status=1)
+    output = run(source, "mort", "api", "--max-retries", "3", status=3,
+                 env={"MOCK_STATE_DIR": str(BASE / "publication-state"), "MOCK_REVIEW_SEQUENCE": "replan,escalate",
+                      "MOCK_REPLAN_ACTION": "pending"})
+    history = sorted((source / ".lemurs/plans/api/history/revisions").iterdir())[-1]
+    assert sorted(path.name for path in history.glob("proposal-*.md")) == ["proposal-1.md"], output
+    assert "- Result: `applied`" in (history / "record.md").read_text(), output
+    assert "handoff publication is pending" in output, output
+    assert "failed Lemurs validation" not in output, output
+
+
 def storage_snapshot(root):
     return {str(p.relative_to(root)): (p.lstat().st_mode,
             os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None)

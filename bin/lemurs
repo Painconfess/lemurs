@@ -9504,7 +9504,8 @@ apply_review_revision() {
   if [ -z "${HANDOFF_CHANGE:-}" ] && [ -n "$apply_task" ]; then
     coordination_boundary "$apply_task" || { [ "$?" = 3 ] && return 3; exit 2; }
   fi
-  publish_plan_handoffs "$mort_plan"
+  # The revision is applied and archived; a publication failure must not send it back for another proposal.
+  publish_plan_handoffs "$mort_plan" || warn "handoff publication is pending; reconnect the declared recipient and resume this plan"
 }
 
 mort_run_replan_cycle() {

@@ -12334,6 +12334,7 @@ run_test "Mort prompt size rejection claude" test_mort_context_limit claude
 run_test "coordination activation prerequisite review" test_coordination activation
 run_test "coordination default waiting resumes reviewed deployment chains" test_coordination live_waiting
 run_test "coordination final replans preserve independent task order" test_coordination final_replan_order
+run_test "coordination applied revision keeps pending spec publication" test_coordination revision_publication
 run_test "coordination waiting survives restarts at every review boundary" test_coordination live_boundaries
 run_test "coordination waiting survives blocker recovery and stops after escalation" test_coordination blocker_recovery
 run_test "coordination blocker ownership validation and recovery races" test_coordination blocker_ownership
