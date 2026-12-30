@@ -494,6 +494,11 @@ Keep the feature readable.
     assert d.groups(root, child / 'plan.md')[0]['title'] == 'Clarify feature behavior'
     assert d.groups(root, child / 'plan.md')[0]['id'] == 'C002'
     assert d.delivery_state(root, plan)[1]['groups'][0]['title'] == 'Feature'
+    # Prompts show proposed lessons as exact edits, not two full copies of each guidance file.
+    context = d.lessons_context(root, child)
+    assert str(child / 'lessons.json') in context and '"before"' not in context, context
+    assert '+Use descriptive public names.' in context and '+The feature lives at feature.py.' in context, context
+    assert '+Evidence: feature.py' in context and '"kind":"convention"' in context, context
     approval = approve(child)
     owner = str(os.getpid())
     d.atomic(root, '.lemurs/.knowledge.lock/pid', (owner + '\n').encode())
@@ -505,6 +510,8 @@ Keep the feature readable.
     d.store_delivery(root, noop, copy.deepcopy(state))
     d.save(root, noop / 'classification.json', {'format': 1, 'lessons': []})
     d.lessons_prepare(root, noop)
+    context = d.lessons_context(root, noop)
+    assert 'Existing guidance.' not in context and context.count('unchanged; no proposed lessons') == 2, context
     noop_approval = approve(noop)
     assert not d.lessons_publish(root, noop, noop_approval, '', owner)
     assert d.load(root, noop / 'guidance-publication.json')['files'] == {}
