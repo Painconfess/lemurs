@@ -5845,6 +5845,24 @@ def lessons_prepare(root, plan):
     atomic(root, path, (canonical({'format': FORMAT, 'files': files}) + '\n').encode(), immutable=True)
 
 
+def lessons_context(root, plan):
+    # The proposal stores two full copies of each guidance file; prompts get the exact edit instead.
+    path = safe(root, plan / 'lessons.json')
+    if not path.exists():
+        return ''
+    lines = [f'Full proposal with exact before and after bytes (read-only): {path}']
+    for name, item in load(root, path)['files'].items():
+        if item['before'] == item['after']:
+            lines.append(f'{name}: unchanged; no proposed lessons.')
+            continue
+        lines.append(f'{name}: proposed lessons:')
+        lines.extend(canonical(lesson) for lesson in item['lessons'])
+        lines.append(f'{name}: exact proposed edit (unified diff):')
+        lines.extend(line.rstrip('\n') for line in difflib.unified_diff(
+            item['before'].splitlines(True), item['after'].splitlines(True), f'before/{name}', f'after/{name}'))
+    return '\n'.join(lines)
+
+
 def lessons_publish(root, plan, approval, evidence, owner, maximum=None):
     path = safe(root, plan / 'lessons.json')
     if not path.exists():
@@ -6085,6 +6103,8 @@ def main():
         design_bundle(root, plan, read(root, args[0]).decode(), candidate=True)
     elif command == 'design-context':
         print(design_context(root, plan, *args))
+    elif command == 'lessons-context':
+        print(lessons_context(root, plan))
     elif command == 'design-revision':
         require(design_section(read(root, args[0]).decode()) == design_section(read(root, args[1]).decode()),
                 'autonomous Design changes require interactive approval')

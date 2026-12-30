@@ -10704,6 +10704,10 @@ PYLIVE
     assert_contains "$MOCK_LOG" 'Compare each prepared commit title with its actual diff; a mismatch is blocking' || return 1
     assert_contains "$MOCK_LOG" '--- Current approved delivery contract ---' || return 1
     assert_contains "$MOCK_LOG" '--- Complete feature diff:' || return 1
+    assert_contains "$MOCK_LOG" '--- Fixed proposed guidance before and after ---' || return 1
+    assert_contains "$MOCK_LOG" 'unchanged; no proposed lessons.' || return 1
+    assert_contains "$MOCK_LOG" 'exact proposed edit (unified diff):' || return 1
+    assert_not_contains "$MOCK_LOG" '{"files":{"instructions.md":' || return 1
     python3 - "$TEST_HOME/mock-github.json" <<'PYSUMMARY' || return 1
 import json, pathlib, sys
 body = json.loads(pathlib.Path(sys.argv[1]).read_text())['prs'][0]['body']
