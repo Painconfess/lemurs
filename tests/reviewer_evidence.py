@@ -56,6 +56,7 @@ delivery() {
     approval-begin) echo "$TASK_ID-$COORDINATION_EVIDENCE" ;;
     approval-knowledge|tdd-review|tdd-red-path|approval-report|approval-record) : ;;
     approval-seal) echo sealed ;;
+    approval-reviewers) echo julien clover ;;
     *) exit 1 ;;
   esac
 }

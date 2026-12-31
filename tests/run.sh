@@ -9361,7 +9361,7 @@ test_reviewed_tdd() (
   local scenario output
   export MOCK_TDD_PROVIDER="$PROJECT_DIR/tests/tdd-provider.py"
   for scenario in "$@"; do
-    new_repo "tdd-$scenario"
+    new_repo "tdd-$scenario${STOP_DEFERRED_TEST:+-stop}"
     cd "$TEST_REPO" || return 1
     init_repo || return 1
     HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
