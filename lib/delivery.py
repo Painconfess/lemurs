@@ -4325,13 +4325,29 @@ def prepare_history(root, plan, role):
                 worktree_setup(root, plan, directory, setup_diagnostic)
                 setup_diagnostic = {}
                 commands = dict.fromkeys(command for source in group['sources'] for command in specification['checks'][source])
-                for command in commands:
-                    status = 130
+                def check(command):
                     status = verify_command(directory, command, log, evidence)
                     require(before == [checkout_identity(checkout) for checkout in (root, directory)],
                             'verification changed HEAD, index, or source content')
+                    return status
+
+                def note(text):
+                    log.write((text + '\n').encode())
+                    log.flush()
+                    progress(text)
+
+                for command in commands:
+                    status = 130
+                    status = check(command)
                     if status:
-                        raise Invalid(f'intermediate verification failed (exit status {status}): {command}; retained {directory}, evidence {evidence}')
+                        # A flaky check should not cost a Mort regroup: rerun it once, keeping both results.
+                        first_status, status = status, 130
+                        note(f'Check failed (exit status {first_status}); rerunning it once before regrouping: {command}')
+                        status = check(command)
+                        note(f'Rerun passed; the first run failed (exit status {first_status}): {command}' if status == 0 else
+                             f'Rerun failed (exit status {status}); the first run failed (exit status {first_status}): {command}')
+                    if status:
+                        raise Invalid(f'intermediate verification failed twice (exit status {first_status}, then {status}): {command}; retained {directory}, evidence {evidence}')
         except (Invalid, OSError, KeyboardInterrupt):
             evidence.chmod(0o444)
             prep['failure'] = setup_diagnostic or {'command': command, 'exit_status': status, 'evidence': str(evidence)}

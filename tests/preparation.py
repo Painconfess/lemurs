@@ -209,7 +209,9 @@ with tempfile.TemporaryDirectory() as temporary:
     rejected(lambda: d.preparation_review(root, plan, summary_report(plan)), 'all preparation checks must pass')
     failure = failed['preparation']['failure']
     assert failure['command'] == 'false' and failure['exit_status'] == 1
-    assert Path(failure['evidence']).read_text() == '$ false\n'
+    # A failed check runs once more before regrouping; the evidence keeps both results.
+    retried = Path(failure['evidence']).read_text()
+    assert retried.count('$ false\n') == 2 and 'rerunning it once' in retried and 'Rerun failed (exit status 1)' in retried, retried
     assert d.load(root, plan / 'delivery.json')['preparation']['failure'] == failure
     candidate = Path(d.grouping_candidate(root, plan))
     unchanged = candidate.read_text()
@@ -234,6 +236,18 @@ with tempfile.TemporaryDirectory() as temporary:
     renamed = Path(d.prepare_history(root, plan, 'draft'))
     assert d.git(renamed, 'log', '--reverse', '--format=%s', start + '..HEAD').splitlines()[0] == 'A clearer data title'
     assert d.git(renamed, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
+
+    # A check that fails once and passes on its rerun neither blocks preparation nor asks for regrouping.
+    value = reset()
+    marker = Path(temporary) / 'flaky-once'
+    value['groups'][0]['verify'] = f'test -e {marker} || {{ : >{marker}; exit 3; }}'
+    d.store_delivery(root, plan, value)
+    flaky = Path(d.prepare_history(root, plan, 'draft'))
+    assert d.git(flaky, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
+    flaky_state = d.delivery_state(root, plan)[1]['preparation']
+    assert flaky_state['complete'] and 'failure' not in flaky_state
+    flaky_log = Path(flaky_state['verified'][0]['evidence']).read_text()
+    assert 'failed (exit status 3); rerunning it once' in flaky_log and 'Rerun passed' in flaky_log, flaky_log
 
     value = reset()
     value['commits'].pop()
