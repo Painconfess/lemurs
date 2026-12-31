@@ -11193,6 +11193,13 @@ test_worktree_setup_recovery() (
   if HOME="$TEST_HOME" "$LEMURS" config --global set worktree-setup none >/dev/null 2>&1; then fail 'global setup accepted'; return 1; fi
   HOME="$TEST_HOME" "$LEMURS" config set worktree-setup .lemurs/setup.sh >/dev/null || return 1
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get worktree_setup)" .lemurs/setup.sh || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get worktree-setup-keep)" none || return 1
+  for value in ../node_modules /tmp/node_modules . 'node_*' 'a,,b'; do
+    if HOME="$TEST_HOME" "$LEMURS" config set worktree-setup-keep "$value" >/dev/null 2>&1; then fail "unsafe kept path accepted: $value"; return 1; fi
+  done
+  if HOME="$TEST_HOME" "$LEMURS" config --global set worktree-setup-keep node_modules >/dev/null 2>&1; then fail 'global kept paths accepted'; return 1; fi
+  HOME="$TEST_HOME" "$LEMURS" config set worktree-setup-keep node_modules,packages/app/node_modules >/dev/null || return 1
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'worktree_setup_keep=node_modules,packages/app/node_modules (project)' || return 1
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
   [ "$status" -ne 0 ] || { fail 'failed setup published'; return 1; }

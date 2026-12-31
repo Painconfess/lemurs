@@ -3755,6 +3755,27 @@ def checkout_identity(directory):
             run(directory, 'git', 'ls-files', '--stage', '-v', '-z'), source_content(directory))
 
 
+def setup_kept_paths(root):
+    """Ignored paths the worktree setup owns (worktree_setup_keep); git clean between groups spares them."""
+    config = safe(root, '.lemurs/config')
+    settings = dict(line.partition('=')[::2] for line in config.read_text().splitlines()) if config.exists() else {}
+    if settings.get('worktree_setup', 'none') == 'none':
+        return []
+    return kept_paths(settings.get('worktree_setup_keep', 'none'))
+
+
+def kept_paths(value):
+    if value == 'none':
+        return []
+    paths = value.split(',')
+    for path in paths:
+        parts = Path(path).parts
+        require(path and not Path(path).is_absolute() and '..' not in parts and parts not in ((), ('.',)) and
+                not re.search(r'[*?\[\\!#\n]|\s$', path),
+                f'worktree_setup_keep must name repository-relative paths inside the worktree: {path!r}')
+    return ['/'.join(Path(path).parts) for path in paths]
+
+
 def worktree_setup(root, plan, directory, diagnostic=None):
     directory = worktree_path(root, directory, plan if directory.name.startswith('red-') else None)
     config = safe(root, '.lemurs/config')
@@ -4236,6 +4257,7 @@ def prepare_history(root, plan, role):
     if previous:
         # Retain failed worktrees; restart native replay from immutable task commits.
         state.setdefault('preparations', []).append(previous)
+    kept = setup_kept_paths(root)
     directory = new_worktree(root, parent, role)
     prep = {'role': role, 'path': str(directory), 'head': base, 'base': base, 'source_head': state['accepted']['head'], 'verified': [], 'review': None, 'complete': False, 'specification': specification}
     state['preparation'] = prep
@@ -4302,9 +4324,9 @@ def prepare_history(root, plan, role):
                         source_content(directory) == expected_source and
                         not git(directory, 'status', '--porcelain'), 'commit hook changed intended snapshot')
                 # Each group's checks start like a fresh worktree: ignored build output of earlier groups
-                # (stale classes, renamed migrations) can fail or falsely pass them. Setup restores dependencies.
-                # ponytail: setup reinstalls per group; keep setup-made paths if that ever costs too much.
-                git(directory, 'clean', '-fdXq')
+                # (stale classes, renamed migrations) can fail or falsely pass them. Setup restores dependencies;
+                # paths it declares in worktree_setup_keep (such as node_modules) stay for it to reuse.
+                git(directory, 'clean', '-fdXq', *(f'--exclude=!/{path}' for path in kept))
                 before = [checkout_identity(checkout) for checkout in (root, directory)]
                 worktree_setup(root, plan, directory, setup_diagnostic)
                 setup_diagnostic = {}
@@ -6197,6 +6219,8 @@ def main():
 
     elif command == "setup-validate":
         setup_script(root, args[0])
+    elif command == "setup-keep-validate":
+        kept_paths(args[0])
     elif command == "mort-eligible":
         sys.exit(0 if mort_recovery(root, plan) else 1)
     elif command == "tdd-validate":

@@ -364,7 +364,22 @@ including empty groups and correction/colleague delivery, and before exposing
 new or reused TDD red checkouts to reviewers. Group manifests can change between
 runs. Before each group's setup, preparation removes the worktree's ignored files
 (`git clean -fdX`), so build output of an earlier group never reaches a later
-group's checks; setup recreates the dependencies every group needs. Only ignored dependencies and artifacts may change; Lemurs stops if HEAD,
+group's checks; setup recreates the dependencies every group needs.
+
+Paths the setup script owns and can reuse, such as a cloned `node_modules`, can be
+kept between groups so setup need not recreate them each time:
+
+```bash
+lemurs config set worktree-setup-keep node_modules
+```
+
+The value is project-only: `none` (default) or comma-separated repository-relative
+paths without glob characters. It applies only while `worktree_setup` is set, and
+only to those paths: every other ignored file is still removed. A kept path is
+not reset between groups, so name only paths the script itself checks and refreshes
+(an idempotent script that reuses a copy only when its inputs match). Never name
+build output such as `build/` or `target/`. Git cannot keep a path whose parent
+directory is itself ignored; name the ignored directory instead. Only ignored dependencies and artifacts may change; Lemurs stops if HEAD,
 the staged index entries, tracked content, or nonignored files change in either
 checkout. This is a post-execution integrity check, not a sandbox or rollback.
 The repository owns dependency installation/copy policy and prerequisite checks.
