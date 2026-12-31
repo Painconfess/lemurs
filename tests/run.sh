@@ -1155,7 +1155,9 @@ p = Path(sys.argv[1])
 s = p.read_text().replace('- Verify: Run its focused tests.', '- Verify: ' + sys.argv[2])
 tasks = ' '.join(re.findall(r'^### (T\d{3}) \[', s, re.M))
 s = s.replace('## Tasks', f'## Review Commits\n\n#### C001 Deliver the feature\n- Tasks: {tasks}\n- Verify: {sys.argv[2]}\n\n## Tasks')
-if __import__('os').environ.get('MOCK_TDD'):
+if __import__('os').environ.get('MOCK_TDD', '').startswith('combined'):
+    s = re.sub(r'^(### T\d{3} .*?)$', r'\1\n- TDD: combined', s, flags=re.M)
+elif __import__('os').environ.get('MOCK_TDD'):
     s = s.replace('### T001 [pending] Implement the first objective', '### T001 [pending] Implement the first objective\n- TDD: tests')
     s = s.replace('### T002 [pending] Implement the second objective', '### T002 [pending] Implement the second objective\n- TDD: implementation T001')
 else:
@@ -2322,7 +2324,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.5.23" || return 1
+  assert_equals "$installed_version" "lemurs 3.5.24" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -9357,6 +9359,42 @@ PYRECOVERY
   done
 )
 
+# TDD: combined is one task with tests and implementation; Julien must confirm Mort's red checkpoint.
+test_combined_tdd() (
+  local scenario output status plan
+  export MOCK_TDD_PROVIDER="$PROJECT_DIR/tests/tdd-provider.py"
+  for scenario in combined combined-missing-red; do
+    new_repo "tdd-$scenario${STOP_DEFERRED_TEST:+-stop}"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    printf 'answer = 0\n' >source.py
+    git add source.py && git commit -qm 'Original production' || return 1
+    setup_delivery_remote || return 1
+    export MOCK_TDD=$scenario MOCK_GROUP_VERIFY='python3 -B check.py'
+    activate_plan behavior 1 || return 1
+    plan="$TEST_REPO/.lemurs/plans/behavior"
+    assert_contains "$plan/plan.md" '- TDD: combined' || return 1
+    # Maurice plans by surface and picks the TDD form by the change.
+    assert_contains "$MOCK_LOG" 'Size tasks by surface or area, not one per correction or finding.' || return 1
+    assert_contains "$MOCK_LOG" 'Use TDD: combined for a small behavior fix' || return 1
+    assert_contains "$MOCK_LOG" 'Use TDD: exception for pure copy, style, layout, or configuration changes' || return 1
+    assert_contains "$MOCK_LOG" 'Correction plans follow the same rules.' || return 1
+    status=0
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task --max-retries 0 2>&1) || status=$?
+    assert_contains "$MOCK_LOG" 'red checkpoint' || return 1
+    if [ "$scenario" = combined ]; then
+      [ "$status" = 0 ] || { fail "$output"; return 1; }
+      assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+      grep -Fq 'Reviewed red checkpoint: Red checkpoint: python3 -B check.py exit 1' "$plan"/reviews/*-T001-review.md || return 1
+    else
+      [ "$status" != 0 ] || { fail 'combined task approved without a red checkpoint'; return 1; }
+      assert_not_contains "$plan/plan.md" 'T001 [done]' || return 1
+      assert_output_contains "$output" 'red checkpoint is missing' || return 1
+      ! grep -Fq 'Reviewed red checkpoint:' "$plan"/reviews/*-T001-review*.md || return 1
+    fi
+  done
+)
+
 test_reviewed_tdd() (
   local scenario output
   export MOCK_TDD_PROVIDER="$PROJECT_DIR/tests/tdd-provider.py"
@@ -10668,7 +10706,7 @@ test_feedback_delivery() (
   bash "$PROJECT_DIR/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.23' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.24' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
@@ -12288,6 +12326,7 @@ run_test "worktree setup CLI configuration failure and completed recovery" test_
 run_test "completion evidence precedes status and resumes interruption" python3 "$PROJECT_DIR/tests/completion.py"
 run_test "PNG command in Claude review transcript" test_reviewed_tdd png-complete png-incomplete
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"
+run_test "combined TDD task records its red checkpoint in Julien's review" test_combined_tdd
 run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper
 run_test "guidance revalidation integrity and recovery" python3 "$PROJECT_DIR/tests/guidance.py"

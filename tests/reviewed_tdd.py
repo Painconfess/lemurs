@@ -72,6 +72,13 @@ with tempfile.TemporaryDirectory() as temporary:
                     paired + task('T003', 'correction T001')):
         file.write_text(document(invalid, ' '.join(re.findall(r'^### (T\d+)', invalid, re.M))))
         rejected(lambda: d.tdd_tasks(root, file))
+    # A combined task writes its tests and implementation together and stands alone, like an exception.
+    file.write_text(document(task('T001', 'combined') + task('T002', 'exception'), 'T001 T002'))
+    assert d.tdd_tasks(root, file)['T001']['kind'] == 'combined'
+    for invalid in (task('T001', 'combined T002') + task('T002', 'exception'),
+                    task('T001', 'tests') + task('T002', 'implementation T001') + task('T003', 'correction T002').replace('correction T002', 'combined T002')):
+        file.write_text(document(invalid, ' '.join(re.findall(r'^### (T\d+)', invalid, re.M))))
+        rejected(lambda: d.tdd_tasks(root, file))
     file.write_text(document(paired, 'T001 T002'))
     d.tdd_enter(root, plan, 'T001')
     rejected(lambda: d.tdd_enter(root, plan, 'T002'))
