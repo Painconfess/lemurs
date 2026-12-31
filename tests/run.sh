@@ -2322,7 +2322,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.5.22" || return 1
+  assert_equals "$installed_version" "lemurs 3.5.23" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -2595,13 +2595,15 @@ test_repository_knowledge_synchronization() {
   local fact='Use bash tests/run.sh from the repository root.'
   local knowledge="$TEST_REPO/.lemurs/knowledge.md"
   local output report scenario mode
-  for scenario in omitted unrelated unsafe interactive failed; do
+  local second='Run tests/schemas.py for schema changes.'
+  for scenario in omitted unrelated partial unsafe interactive failed; do
     write_active_plan "sync-$scenario" || return 1
     : >"$MOCK_LOG"
     local args=("MOCK_LEARNINGS=$fact" MOCK_OUTCOME=done)
     mode=""
     case "$scenario" in
       unrelated) args+=(MOCK_KNOWLEDGE_ACTION=append 'MOCK_KNOWLEDGE_CONTENT=Unrelated fact (bin/lemurs).') ;;
+      partial) args=("MOCK_LEARNINGS=$second $fact" MOCK_OUTCOME=done MOCK_KNOWLEDGE_ACTION=append "MOCK_KNOWLEDGE_CONTENT=- $second") ;;
       unsafe) args+=(MOCK_KNOWLEDGE_ACTION=directory) ;;
       interactive) mode=--interactive ;;
       failed) args+=(MOCK_EXIT=1 MOCK_KNOWLEDGE_ACTION=reported) ;;
@@ -2635,6 +2637,15 @@ test_repository_knowledge_synchronization() {
   assert_contains "$knowledge" "$fact" || return 1
   assert_contains "$MOCK_LOG" 'do not unnecessarily repeat implementation or verification' || return 1
   assert_equals "$(find .lemurs/plans/sync-correct/runs -name '*.md' | wc -l | tr -d ' ')" 2 || return 1
+
+  # Several reported facts may be separate entries, in any section and order.
+  write_active_plan sync-separate || return 1
+  : >"$MOCK_LOG"
+  output=$(env HOME="$TEST_HOME" MOCK_LEARNINGS="Fact one (bin/lemurs). - $second" MOCK_KNOWLEDGE_ACTION=append \
+    MOCK_KNOWLEDGE_CONTENT="$(printf '%s\n' "- $second" '' '## Other' '' '- Fact one (bin/lemurs).')" \
+    "$LEMURS" mort sync-separate --max-retries 0 2>&1) || { fail "$output"; return 1; }
+  assert_equals "$(grep -Fc 'Execute exactly this one task in a fresh' "$MOCK_LOG")" 1 || return 1
+  assert_contains "$knowledge" 'Fact one (bin/lemurs).' || return 1
 
   # Existing facts need no edit; wrapped Markdown text compares identically.
   printf '%s\n' '- Use bash tests/run.sh' '  from the repository root.' >"$knowledge"
@@ -10627,7 +10638,7 @@ test_feedback_delivery() (
   bash "$PROJECT_DIR/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.22' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.23' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
