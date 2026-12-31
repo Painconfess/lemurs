@@ -21,6 +21,7 @@ import events as plan_events
 
 FORMAT = 1
 REVIEWERS = ["julien", "clover"]
+TASK_ONLY_REVIEWERS = ["julien"]
 TDD_EVIDENCE_FIELDS = ("kind", "owner", "group", "start", "entry_tree", "entry", "tests", "prior", "patch", "red", "red_error")
 
 
@@ -1030,13 +1031,29 @@ def approval_knowledge(root, plan, value):
     return context['hash']
 
 
+def required_reviewers(root, kind):
+    """clover_reviews=final leaves task approvals to Julien; final approval always needs both."""
+    config = safe(root, '.lemurs/config')
+    final_only = config.exists() and re.findall(r'^clover_reviews=(.*)$', config.read_text(), re.M)[-1:] == ['final']
+    return TASK_ONLY_REVIEWERS if kind == 'task' and final_only else REVIEWERS
+
+
+def approval_reviewers(value, root=None):
+    """Sealed sets keep the reviewers of their time; the live set must match the current setting."""
+    required = value['required']
+    require(required == REVIEWERS or (value['kind'] == 'task' and required == TASK_ONLY_REVIEWERS),
+            'unexpected reviewer set')
+    require(root is None or required == required_reviewers(root, value['kind']), 'reviewer set changed')
+    return required
+
+
 def approval_begin(root, plan, kind, target, evidence):
     require(not git(root, "ls-files", "--unmerged"), "unresolved index cannot receive code approval")
     path = plan / "approval.json"
     knowledge = read(root, '.lemurs/knowledge.md')
     knowledge_hash = digest(knowledge)
     current = {"format": FORMAT, "plan": plan.name,
-               "kind": kind, "target": target, "required": REVIEWERS, "reports": {},
+               "kind": kind, "target": target, "required": required_reviewers(root, kind), "reports": {},
                "decisions": decision_evidence(root, plan)}
     if kind == "final":
         with mailbox(root):
@@ -1088,7 +1105,7 @@ def guidance_disposed(identifier, feedback):
 
 def approval_record(root, plan, reviewer, report, expected, evidence):
     value = load(root, plan / "approval.json")
-    require(reviewer in value["required"] == REVIEWERS, "unexpected reviewer set")
+    require(reviewer in approval_reviewers(value, root), "unexpected reviewer set")
     require(value["snapshot"] == expected == snapshot(root, plan, evidence, approval_knowledge(root, plan, value)),
             "reviewed content or guidance changed; fresh approvals required")
     fields = report_fields(root, report)
@@ -1101,6 +1118,8 @@ def approval_record(root, plan, reviewer, report, expected, evidence):
         if task.get('kind') in ('tests', 'correction'):
             require(tdd_state(root, plan)['tasks'][value['target']].get('red') and
                     fields[2].startswith('Reviewed red verification: '), 'meaningful red verification is required')
+        if task.get('kind') == 'combined':
+            require(fields[2].startswith('Reviewed red checkpoint: '), 'a reviewed red checkpoint is required')
     if value["kind"] == "final" and fields[0] == "approve":
         for identifier in value.get("guidance", []):
             require(guidance_disposed(identifier, fields[1]), f"final review feedback needs a disposition for local guidance {identifier}")
@@ -1110,7 +1129,7 @@ def approval_record(root, plan, reviewer, report, expected, evidence):
 
 def approval_report(root, plan, reviewer):
     value = load(root, plan / "approval.json")
-    require(value["required"] == REVIEWERS, "reviewer set changed")
+    approval_reviewers(value, root)
     report = value["reports"].get(reviewer)
     if report and report["outcome"] == "approve":
         require(digest(read(root, report["path"])) == report["hash"], "retained review was modified")
@@ -1121,7 +1140,7 @@ def approval_report(root, plan, reviewer):
 def approval_check(root, plan, evidence):
     value = load(root, plan / "approval.json")
     require(value["snapshot"] == snapshot(root, plan, evidence, approval_knowledge(root, plan, value)), "approval snapshot changed")
-    require(value["required"] == REVIEWERS and all(approval_report(root, plan, r) for r in REVIEWERS),
+    require(all(approval_report(root, plan, r) for r in approval_reviewers(value, root)),
             "complete approval set required")
     return value["snapshot"]
 
@@ -1148,13 +1167,12 @@ def validate_set_report(root, text, target):
     value = load(root, match[1])
     require(safe(root, match[1]).parent == root / f".lemurs/plans/{value['plan']}/history/approvals", "approval is outside plan history")
     require(f"- Plan: `{value['plan']}`" in text, "approval plan mismatch")
-    require(value["required"] == REVIEWERS and value["target"] == target and value["kind"] == "task",
-            "approval identity mismatch")
+    require(value["target"] == target and value["kind"] == "task", "approval identity mismatch")
     require(f"- Reviewed snapshot: `{value['snapshot']}`" in text, "approval snapshot mismatch")
     approval_knowledge(root, root / f".lemurs/plans/{value['plan']}", value)
     validate_decisions(root, value.get('decisions', []))
     paths = [match[1]]
-    for reviewer in REVIEWERS:
+    for reviewer in approval_reviewers(value):
         report = value["reports"][reviewer]
         require(report["outcome"] == "approve" and digest(read(root, report["path"])) == report["hash"],
                 "reviewer approval missing or modified")
@@ -1178,7 +1196,7 @@ def tdd_tasks(root, path):
     for index, heading in enumerate(headings):
         body = text[heading.end():headings[index + 1].start() if index + 1 < len(headings) else len(text)]
         body = re.split(r'^## ', body, maxsplit=1, flags=re.M)[0]
-        fields = re.findall(r'^- TDD: (tests|exception|implementation T\d{3}|correction T\d{3})$', body, re.M)
+        fields = re.findall(r'^- TDD: (tests|exception|combined|implementation T\d{3}|correction T\d{3})$', body, re.M)
         require(len(fields) == 1 and len(re.findall(r'^- TDD:', body, re.M)) == 1, f'{heading[1]} requires one valid TDD field')
         kind, _, ref = fields[0].partition(' ')
         tasks[heading[1]] = dict(kind=kind, ref=ref, owner=ref if kind == 'correction' else heading[1],
@@ -1282,9 +1300,9 @@ def tdd_merge(root, ours, base, theirs, path):
 def tdd_approved(root, record):
     value = json.loads(tdd_read(root, record['approval']))
     approval_knowledge(root, root / f".lemurs/plans/{value['plan']}", value)
-    require(value['required'] == REVIEWERS and value['kind'] == 'task', 'TDD checkpoint requires both task reviewers')
+    require(value['kind'] == 'task', 'TDD checkpoint requires a task approval')
     require(value.get('tdd', {}).get(value['target']) == {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}, 'approved TDD evidence changed')
-    for reviewer in REVIEWERS:
+    for reviewer in approval_reviewers(value):
         report = value['reports'].get(reviewer, {})
         require(report.get('outcome') == 'approve', 'TDD checkpoint lacks approval')
         tdd_read(root, report)
@@ -2521,7 +2539,8 @@ def tdd_summary(retained):
         return 'none'
     kinds = [record.get('kind') for record in tasks.values()]
     counts = ', '.join(f'{kinds.count(kind)} {label}' for kind, label in
-                       (('tests', 'test'), ('implementation', 'implementation'), ('correction', 'correction'), ('exception', 'exception'))
+                       (('tests', 'test'), ('implementation', 'implementation'), ('correction', 'correction'),
+                        ('combined', 'combined'), ('exception', 'exception'))
                        if kind in kinds)
     text = f"{len(tasks)} task{'' if len(tasks) == 1 else 's'}" + (f' ({counts})' if counts else '')
     limits = retained.get('limits', {})
@@ -3755,6 +3774,27 @@ def checkout_identity(directory):
             run(directory, 'git', 'ls-files', '--stage', '-v', '-z'), source_content(directory))
 
 
+def setup_kept_paths(root):
+    """Ignored paths the worktree setup owns (worktree_setup_keep); git clean between groups spares them."""
+    config = safe(root, '.lemurs/config')
+    settings = dict(line.partition('=')[::2] for line in config.read_text().splitlines()) if config.exists() else {}
+    if settings.get('worktree_setup', 'none') == 'none':
+        return []
+    return kept_paths(settings.get('worktree_setup_keep', 'none'))
+
+
+def kept_paths(value):
+    if value == 'none':
+        return []
+    paths = value.split(',')
+    for path in paths:
+        parts = Path(path).parts
+        require(path and not Path(path).is_absolute() and '..' not in parts and parts not in ((), ('.',)) and
+                not re.search(r'[*?\[\\!#\n]|\s$', path),
+                f'worktree_setup_keep must name repository-relative paths inside the worktree: {path!r}')
+    return ['/'.join(Path(path).parts) for path in paths]
+
+
 def worktree_setup(root, plan, directory, diagnostic=None):
     directory = worktree_path(root, directory, plan if directory.name.startswith('red-') else None)
     config = safe(root, '.lemurs/config')
@@ -4236,6 +4276,7 @@ def prepare_history(root, plan, role):
     if previous:
         # Retain failed worktrees; restart native replay from immutable task commits.
         state.setdefault('preparations', []).append(previous)
+    kept = setup_kept_paths(root)
     directory = new_worktree(root, parent, role)
     prep = {'role': role, 'path': str(directory), 'head': base, 'base': base, 'source_head': state['accepted']['head'], 'verified': [], 'review': None, 'complete': False, 'specification': specification}
     state['preparation'] = prep
@@ -4302,20 +4343,36 @@ def prepare_history(root, plan, role):
                         source_content(directory) == expected_source and
                         not git(directory, 'status', '--porcelain'), 'commit hook changed intended snapshot')
                 # Each group's checks start like a fresh worktree: ignored build output of earlier groups
-                # (stale classes, renamed migrations) can fail or falsely pass them. Setup restores dependencies.
-                # ponytail: setup reinstalls per group; keep setup-made paths if that ever costs too much.
-                git(directory, 'clean', '-fdXq')
+                # (stale classes, renamed migrations) can fail or falsely pass them. Setup restores dependencies;
+                # paths it declares in worktree_setup_keep (such as node_modules) stay for it to reuse.
+                git(directory, 'clean', '-fdXq', *(f'--exclude=!/{path}' for path in kept))
                 before = [checkout_identity(checkout) for checkout in (root, directory)]
                 worktree_setup(root, plan, directory, setup_diagnostic)
                 setup_diagnostic = {}
                 commands = dict.fromkeys(command for source in group['sources'] for command in specification['checks'][source])
-                for command in commands:
-                    status = 130
+                def check(command):
                     status = verify_command(directory, command, log, evidence)
                     require(before == [checkout_identity(checkout) for checkout in (root, directory)],
                             'verification changed HEAD, index, or source content')
+                    return status
+
+                def note(text):
+                    log.write((text + '\n').encode())
+                    log.flush()
+                    progress(text)
+
+                for command in commands:
+                    status = 130
+                    status = check(command)
                     if status:
-                        raise Invalid(f'intermediate verification failed (exit status {status}): {command}; retained {directory}, evidence {evidence}')
+                        # A flaky check should not cost a Mort regroup: rerun it once, keeping both results.
+                        first_status, status = status, 130
+                        note(f'Check failed (exit status {first_status}); rerunning it once before regrouping: {command}')
+                        status = check(command)
+                        note(f'Rerun passed; the first run failed (exit status {first_status}): {command}' if status == 0 else
+                             f'Rerun failed (exit status {status}); the first run failed (exit status {first_status}): {command}')
+                    if status:
+                        raise Invalid(f'intermediate verification failed twice (exit status {first_status}, then {status}): {command}; retained {directory}, evidence {evidence}')
         except (Invalid, OSError, KeyboardInterrupt):
             evidence.chmod(0o444)
             prep['failure'] = setup_diagnostic or {'command': command, 'exit_status': status, 'evidence': str(evidence)}
@@ -6197,6 +6254,8 @@ def main():
 
     elif command == "setup-validate":
         setup_script(root, args[0])
+    elif command == "setup-keep-validate":
+        kept_paths(args[0])
     elif command == "mort-eligible":
         sys.exit(0 if mort_recovery(root, plan) else 1)
     elif command == "tdd-validate":
@@ -6418,6 +6477,8 @@ def main():
         approval_invalidate(root, plan)
     elif command == "approval-record":
         approval_record(root, plan, *args)
+    elif command == "approval-reviewers":
+        print(' '.join(approval_reviewers(load(root, plan / 'approval.json'), root)))
     elif command == "approval-report":
         print(approval_report(root, plan, *args))
     elif command == "approval-seal":

@@ -1155,7 +1155,9 @@ p = Path(sys.argv[1])
 s = p.read_text().replace('- Verify: Run its focused tests.', '- Verify: ' + sys.argv[2])
 tasks = ' '.join(re.findall(r'^### (T\d{3}) \[', s, re.M))
 s = s.replace('## Tasks', f'## Review Commits\n\n#### C001 Deliver the feature\n- Tasks: {tasks}\n- Verify: {sys.argv[2]}\n\n## Tasks')
-if __import__('os').environ.get('MOCK_TDD'):
+if __import__('os').environ.get('MOCK_TDD', '').startswith('combined'):
+    s = re.sub(r'^(### T\d{3} .*?)$', r'\1\n- TDD: combined', s, flags=re.M)
+elif __import__('os').environ.get('MOCK_TDD'):
     s = s.replace('### T001 [pending] Implement the first objective', '### T001 [pending] Implement the first objective\n- TDD: tests')
     s = s.replace('### T002 [pending] Implement the second objective', '### T002 [pending] Implement the second objective\n- TDD: implementation T001')
 else:
@@ -2322,7 +2324,7 @@ test_install_and_upgrade() {
   assert_file "$install_prefix/share/lemurs/lib/jsonl-decode.awk" || return 1
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
-  assert_equals "$installed_version" "lemurs 3.5.23" || return 1
+  assert_equals "$installed_version" "lemurs 3.5.24" || return 1
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -9357,11 +9359,47 @@ PYRECOVERY
   done
 )
 
+# TDD: combined is one task with tests and implementation; Julien must confirm Mort's red checkpoint.
+test_combined_tdd() (
+  local scenario output status plan
+  export MOCK_TDD_PROVIDER="$PROJECT_DIR/tests/tdd-provider.py"
+  for scenario in combined combined-missing-red; do
+    new_repo "tdd-$scenario"
+    cd "$TEST_REPO" || return 1
+    init_repo || return 1
+    printf 'answer = 0\n' >source.py
+    git add source.py && git commit -qm 'Original production' || return 1
+    setup_delivery_remote || return 1
+    export MOCK_TDD=$scenario MOCK_GROUP_VERIFY='python3 -B check.py'
+    activate_plan behavior 1 || return 1
+    plan="$TEST_REPO/.lemurs/plans/behavior"
+    assert_contains "$plan/plan.md" '- TDD: combined' || return 1
+    # Maurice plans by surface and picks the TDD form by the change.
+    assert_contains "$MOCK_LOG" 'Size tasks by surface or area, not one per correction or finding.' || return 1
+    assert_contains "$MOCK_LOG" 'Use TDD: combined for a small behavior fix' || return 1
+    assert_contains "$MOCK_LOG" 'Use TDD: exception for pure copy, style, layout, or configuration changes' || return 1
+    assert_contains "$MOCK_LOG" 'Correction plans follow the same rules.' || return 1
+    status=0
+    output=$(HOME="$TEST_HOME" "$LEMURS" mort behavior --one-task --max-retries 0 2>&1) || status=$?
+    assert_contains "$MOCK_LOG" 'red checkpoint' || return 1
+    if [ "$scenario" = combined ]; then
+      [ "$status" = 0 ] || { fail "$output"; return 1; }
+      assert_contains "$plan/plan.md" 'T001 [done]' || return 1
+      grep -Fq 'Reviewed red checkpoint: Red checkpoint: python3 -B check.py exit 1' "$plan"/reviews/*-T001-review.md || return 1
+    else
+      [ "$status" != 0 ] || { fail 'combined task approved without a red checkpoint'; return 1; }
+      assert_not_contains "$plan/plan.md" 'T001 [done]' || return 1
+      assert_output_contains "$output" 'red checkpoint is missing' || return 1
+      ! grep -Fq 'Reviewed red checkpoint:' "$plan"/reviews/*-T001-review*.md || return 1
+    fi
+  done
+)
+
 test_reviewed_tdd() (
   local scenario output
   export MOCK_TDD_PROVIDER="$PROJECT_DIR/tests/tdd-provider.py"
   for scenario in "$@"; do
-    new_repo "tdd-$scenario"
+    new_repo "tdd-$scenario${STOP_DEFERRED_TEST:+-stop}"
     cd "$TEST_REPO" || return 1
     init_repo || return 1
     HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
@@ -10190,6 +10228,36 @@ PYRETRY
   done
 )
 
+# clover_reviews=final: tasks need Julien alone; Clover still reviews the complete goal.
+test_clover_final_only() (
+  new_repo clover-final-only
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local status=0 output plan=.lemurs/plans/feature
+  HOME="$TEST_HOME" "$LEMURS" config set clover-reviews sometimes >/dev/null 2>&1 || status=$?
+  [ "$status" -ne 0 ] || { fail 'accepted an unknown clover_reviews value'; return 1; }
+  status=0
+  HOME="$TEST_HOME" "$LEMURS" config --global set clover-reviews final >/dev/null 2>&1 || status=$?
+  [ "$status" -ne 0 ] || { fail 'clover_reviews is not project-only'; return 1; }
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'clover_reviews=tasks (default)' || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-reviews final >/dev/null || return 1
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'clover_reviews=final (project)' || return 1
+  activate_plan feature 2 || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/application" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_contains "$plan/plan.md" 'T002 [done]' || return 1
+  assert_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+  assert_contains "$MOCK_LOG" '--- Clover final goal review ---' || return 1
+  assert_contains "$MOCK_LOG" 'Clover did not review tasks individually' || return 1
+  python3 - "$plan" <<'PYSETS' || return 1
+import json, pathlib, sys
+sets = [json.loads(p.read_text()) for p in pathlib.Path(sys.argv[1], 'history/approvals').glob('*.json')]
+kinds = {(s['kind'], tuple(s['required'])) for s in sets if s.get('reports')}
+assert ('task', ('julien',)) in kinds and ('final', ('julien', 'clover')) in kinds, kinds
+assert ('task', ('julien', 'clover')) not in kinds, kinds
+PYSETS
+)
+
 # A repository without PR CI (pr_checks=none): handoff closes the author draft without waiting,
 # also when rerun after an earlier handoff timed out on absent checks; reported checks still count.
 # closed: after that timeout the author closed the draft by hand with a comment; once the colleague PR
@@ -10638,7 +10706,7 @@ test_feedback_delivery() (
   bash "$PROJECT_DIR/install.sh" --prefix "$stable_prefix" >/dev/null || return 1
   cp "$stable_prefix/bin/lemurs" "$TEST_HOME/stable-binary-before" || return 1
   bash "$PROJECT_DIR/install.sh" --prefix "$beta_prefix" >/dev/null || return 1
-  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.23' || return 1
+  assert_equals "$("$LEMURS" --version)" 'lemurs 3.5.24' || return 1
   cd "$TEST_REPO" || return 1
   init_repo || return 1
   HOME="$TEST_HOME" "$LEMURS" config set clover-agent claude >/dev/null || return 1
@@ -11193,6 +11261,13 @@ test_worktree_setup_recovery() (
   if HOME="$TEST_HOME" "$LEMURS" config --global set worktree-setup none >/dev/null 2>&1; then fail 'global setup accepted'; return 1; fi
   HOME="$TEST_HOME" "$LEMURS" config set worktree-setup .lemurs/setup.sh >/dev/null || return 1
   assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get worktree_setup)" .lemurs/setup.sh || return 1
+  assert_equals "$(HOME="$TEST_HOME" "$LEMURS" config get worktree-setup-keep)" none || return 1
+  for value in ../node_modules /tmp/node_modules . 'node_*' 'a,,b'; do
+    if HOME="$TEST_HOME" "$LEMURS" config set worktree-setup-keep "$value" >/dev/null 2>&1; then fail "unsafe kept path accepted: $value"; return 1; fi
+  done
+  if HOME="$TEST_HOME" "$LEMURS" config --global set worktree-setup-keep node_modules >/dev/null 2>&1; then fail 'global kept paths accepted'; return 1; fi
+  HOME="$TEST_HOME" "$LEMURS" config set worktree-setup-keep node_modules,packages/app/node_modules >/dev/null || return 1
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'worktree_setup_keep=node_modules,packages/app/node_modules (project)' || return 1
   activate_plan feature || return 1
   output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/feature.txt" "$LEMURS" mort feature 2>&1) || status=$?
   [ "$status" -ne 0 ] || { fail 'failed setup published'; return 1; }
@@ -12251,6 +12326,7 @@ run_test "worktree setup CLI configuration failure and completed recovery" test_
 run_test "completion evidence precedes status and resumes interruption" python3 "$PROJECT_DIR/tests/completion.py"
 run_test "PNG command in Claude review transcript" test_reviewed_tdd png-complete png-incomplete
 run_test "reviewed TDD contracts and evidence" python3 "$PROJECT_DIR/tests/reviewed_tdd.py"
+run_test "combined TDD task records its red checkpoint in Julien's review" test_combined_tdd
 run_test "reviewed TDD dirty correction, deferred commit, resume and delivery" test_reviewed_tdd correction
 run_test "reviewed TDD red gates, disagreement, malformed and cancellation" test_reviewed_tdd missing-red unexpected-pass unrelated-failure disagree malformed cancel tamper
 run_test "guidance revalidation integrity and recovery" python3 "$PROJECT_DIR/tests/guidance.py"
@@ -12278,6 +12354,7 @@ run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "handoff without PR checks" test_handoff_without_pr_checks
+run_test "Clover reviews only the final goal when clover_reviews is final" test_clover_final_only
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision inherited base escalation" test_delivery_revision_escalation
 run_test "delivery revision continuation and merge boundary" test_delivery_revision

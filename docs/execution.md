@@ -18,7 +18,7 @@ lemurs mort email-registration --one-task
 
 Each pending task receives a fresh Mort session. An accepted `done` result stores the Mort report, moves the task to `review`, and starts a fresh independent Julien session before any automatic commit. Julien returns one structured outcome:
 
-- `approve` proceeds to Clover review for schema 5; both approvals are required to commit and mark the task `done`.
+- `approve` proceeds to Clover review for schema 5; both approvals are required to commit and mark the task `done`. With `clover_reviews=final` ([configuration](configuration.md#clover-reviews)) Julien's approval alone commits a task, and Clover reviews only the complete goal at final acceptance.
 - `revise` returns the task to `pending` and supplies the retained review to fresh Mort.
 - `replan` starts fresh Maurice on the narrowest in-scope revision. Maurice may change unfinished work or add ordered tasks but cannot alter completed tasks. Fresh Julien reviews the candidate before Lemurs applies it.
 - `escalate` retains the evidence, blocks a task-level issue, and stops for a user decision through `lemurs maurice PLAN`.
@@ -364,7 +364,22 @@ including empty groups and correction/colleague delivery, and before exposing
 new or reused TDD red checkouts to reviewers. Group manifests can change between
 runs. Before each group's setup, preparation removes the worktree's ignored files
 (`git clean -fdX`), so build output of an earlier group never reaches a later
-group's checks; setup recreates the dependencies every group needs. Only ignored dependencies and artifacts may change; Lemurs stops if HEAD,
+group's checks; setup recreates the dependencies every group needs.
+
+Paths the setup script owns and can reuse, such as a cloned `node_modules`, can be
+kept between groups so setup need not recreate them each time:
+
+```bash
+lemurs config set worktree-setup-keep node_modules
+```
+
+The value is project-only: `none` (default) or comma-separated repository-relative
+paths without glob characters. It applies only while `worktree_setup` is set, and
+only to those paths: every other ignored file is still removed. A kept path is
+not reset between groups, so name only paths the script itself checks and refreshes
+(an idempotent script that reuses a copy only when its inputs match). Never name
+build output such as `build/` or `target/`. Git cannot keep a path whose parent
+directory is itself ignored; name the ignored directory instead. Only ignored dependencies and artifacts may change; Lemurs stops if HEAD,
 the staged index entries, tracked content, or nonignored files change in either
 checkout. This is a post-execution integrity check, not a sandbox or rollback.
 The repository owns dependency installation/copy policy and prerequisite checks.
@@ -380,8 +395,9 @@ symlink when the ignore pattern is the directory-only `/node_modules/`.
 Setup failures stop before regrouping or agent retries. Use `lemurs pr PLAN` for
 the failed phase, command, status, evidence, and recovery command. Repair the
 script for **fresh** worktrees, then run `lemurs mort PLAN`; retries preserve the
-failed checkout and logs but assemble another checkout. Genuine verification
-failures still use grouping or reviewed corrections. Mort's chooser and `--latest`
+failed checkout and logs but assemble another checkout. A failed check is rerun
+once before regrouping (a flaky check passes the second time); a check that fails
+twice still uses grouping or reviewed corrections. Mort's chooser and `--latest`
 include completed plans with unfinished delivery, while settled author/colleague
 review and no-change deliveries are excluded. Maurice keeps completed plans
 immutable; resume their delivery through Mort.

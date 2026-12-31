@@ -8,7 +8,7 @@ set -u
 # command it runs must not load modules from there. A directory the user chose stays in force.
 case "${PYTHONPYCACHEPREFIX:-}" in */lemurs-python-cache.*) unset PYTHONPYCACHEPREFIX ;; esac
 
-LEMURS_VERSION="3.5.23"
+LEMURS_VERSION="3.5.24"
 # Increase only on a breaking change to a JSON shape, an event type or an exit code.
 LEMURS_INTERFACE=1
 LEMURS_CAPABILITIES=(events status-json exit-codes message-json request-sources plan-from-requests message-closing correction-withdraw review-message approval-delegation merged-status)
@@ -412,6 +412,11 @@ Accepted values and defaults:
     Runs in verification worktrees with LEMURS_SOURCE_ROOT set to this checkout.
     Must be idempotent and change only ignored dependencies or artifacts.
     Traversal and symlinked scripts are rejected.
+  worktree_setup_keep, worktree-setup-keep
+    Project-only comma-separated repository-relative ignored paths the setup
+    script creates and can reuse (for example node_modules), or none (default).
+    Delivery preparation keeps them when it removes ignored files between
+    groups; other build output is still removed.
   writable_roots, writable-roots
     A project-only comma-separated list of absolute directories all roles may
     write outside the repository, or none (default). mort_writable_roots and
@@ -429,6 +434,9 @@ Accepted values and defaults:
     checks on pull requests: pr --handoff then closes the author draft once the
     colleague PR is ready, without waiting for checks. Checks GitHub does
     report still have to pass.
+  clover_reviews, clover-reviews
+    Project-only. tasks (default) or final. final makes Clover review only the
+    complete goal at the final review; each task then needs Julien alone.
   maurice_model, maurice-model; julien_model, julien-model;
   clover_model, clover-model
     Provider model names or default, with the same precedence and provider
@@ -551,7 +559,8 @@ help_mort() {
   cat <<'EOF'
 Execute remaining tasks in an active plan.
 
-Schema-5 delivery requires Julien and Clover approval of one snapshot. Start
+Schema-5 delivery requires Julien and Clover approval of one snapshot (with
+clover_reviews=final, Julien alone per task and both at final review). Start
 with a clean working tree; commits are required. Final acceptance automatically
 prepares, verifies, and publishes a logical draft PR. Rerun the same command to
 resume interrupted preparation and pending Maurice completion analysis.
@@ -1669,9 +1678,11 @@ normalize_key() {
     julien_agent|julien-agent) printf '%s\n' julien_agent ;;
     clover_agent|clover-agent) printf '%s\n' clover_agent ;;
     worktree_setup|worktree-setup) printf '%s\n' worktree_setup ;;
+    worktree_setup_keep|worktree-setup-keep) printf '%s\n' worktree_setup_keep ;;
     default_base|default-base) printf '%s\n' default_base ;;
     approval_delegation|approval-delegation) printf '%s\n' approval_delegation ;;
     pr_checks|pr-checks) printf '%s\n' pr_checks ;;
+    clover_reviews|clover-reviews) printf '%s\n' clover_reviews ;;
     mort_mode|mort-mode) die_usage "mort_mode was removed; use lemurs mort PLAN --interactive" ;;
     mort_model|mort-model) printf '%s\n' mort_model ;;
     mort_reasoning_effort|mort-reasoning-effort) printf '%s\n' mort_reasoning_effort ;;
@@ -1708,6 +1719,10 @@ validate_setting() {
     pr_checks)
       case "$2" in required|none) return 0 ;; esac
       die "$1 must be 'required' or 'none'"
+      ;;
+    clover_reviews)
+      case "$2" in tasks|final) return 0 ;; esac
+      die "$1 must be 'tasks' or 'final'"
       ;;
     approval_delegation)
       [ "$2" != none ] || return 0
@@ -1791,7 +1806,7 @@ config_write() {
 }
 
 project_only_key() {
-  case "$1" in writable_roots|worktree_setup|approval_delegation|pr_checks) return 0 ;; esac
+  case "$1" in writable_roots|worktree_setup|worktree_setup_keep|approval_delegation|pr_checks|clover_reviews) return 0 ;; esac
   return 1
 }
 
@@ -1831,8 +1846,9 @@ resolve_setting() {
     default_base) RESOLVED_VALUE=master ;;
     mort_model|maurice_model|julien_model|clover_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort) RESOLVED_VALUE=default ;;
-    writable_roots|worktree_setup|approval_delegation) RESOLVED_VALUE=none ;;
+    writable_roots|worktree_setup|worktree_setup_keep|approval_delegation) RESOLVED_VALUE=none ;;
     pr_checks) RESOLVED_VALUE=required ;;
+    clover_reviews) RESOLVED_VALUE=tasks ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
   esac
   RESOLVED_SOURCE=default
@@ -6108,6 +6124,8 @@ cmd_config() {
     display_reasoning_effort_source=$RESOLVED_SOURCE
     resolve_setting worktree_setup ""
     say "worktree_setup=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
+    resolve_setting worktree_setup_keep ""
+    say "worktree_setup_keep=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     resolve_setting writable_roots ""
     display_writable_roots=$RESOLVED_VALUE
     display_writable_roots_source=$RESOLVED_SOURCE
@@ -6148,6 +6166,8 @@ cmd_config() {
     say "approval_delegation=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     resolve_setting pr_checks ""
     say "pr_checks=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
+    resolve_setting clover_reviews ""
+    say "clover_reviews=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     return
   fi
   case "$config_action" in
@@ -6215,6 +6235,9 @@ cmd_config() {
       fi
       if [ "$config_key" = worktree_setup ]; then
         delivery setup-validate config "$config_value" || return 1
+      fi
+      if [ "$config_key" = worktree_setup_keep ]; then
+        delivery setup-keep-validate config "$config_value" || return 1
       fi
       config_write "$config_file" "$config_key" "$config_value"
       release_lock
@@ -8801,7 +8824,7 @@ run_code_reviews() {
   [ "$gate_kind" != final ] || gate_target=goal
   local REVIEWER_ID REVIEWER_NAME retained_report REVIEW_KNOWLEDGE_CONTEXT="" CURRENT_JULIEN_REPORT=""
   local gate_result=approve gate_feedback="" gate_evidence="" gate_decision=none
-  local candidate_rank result_rank=0 gate_coordination
+  local candidate_rank result_rank=0 gate_coordination gate_reviewers
   local REVIEW_EXTRA_ROOT=${REVIEW_EXTRA_ROOT:-}
   coordination_boundary "${TASK_ID:-all}" || { [ "$?" = 3 ] && return 3; exit 2; }
   REVIEW_APPROVAL_SET=""
@@ -8815,7 +8838,8 @@ run_code_reviews() {
     gate_coordination=$COORDINATION_EVIDENCE
     REVIEW_SNAPSHOT=$(delivery approval-begin "$mort_plan" "$gate_kind" "$gate_target" "$COORDINATION_EVIDENCE") || die "cannot begin approval set"
     REVIEW_KNOWLEDGE_CONTEXT=$(delivery approval-knowledge "$mort_plan") || die "cannot read approval knowledge"
-    for REVIEWER_ID in julien clover; do
+    gate_reviewers=$(delivery approval-reviewers "$mort_plan") || die "cannot read required reviewers"
+    for REVIEWER_ID in $gate_reviewers; do
       role_definition "$REVIEWER_ID"
       REVIEWER_NAME=$ROLE_NAME
       retained_report=$(delivery approval-report "$mort_plan" "$REVIEWER_ID") || die "cannot read retained approval"
@@ -9056,6 +9080,10 @@ $(plan_review_evidence "$plan_dir" "" "${CURRENT_JULIEN_REPORT:-}" paths)"
   esac
   if [ "$REVIEWER_ID" = clover ] && [ "$review_kind" != history ]; then
     review_instruction="Review agreed conventions and concrete readability problems only. Blocking findings must cite the applicable rule or explain the reading difficulty and required correction. Personal preferences and architectural suggestions are advisory. Do not duplicate correctness review."
+    resolve_setting clover_reviews ""
+    if [ "$review_kind" = final ] && [ "$RESOLVED_VALUE" = final ]; then
+      review_instruction="$review_instruction Clover did not review tasks individually (clover_reviews=final): review the complete delivery diff."
+    fi
   fi
   if [ "$REVIEWER_ID" = clover ] && [ -n "${CURRENT_JULIEN_REPORT:-}" ]; then
     review_evidence_block="$review_evidence_block
@@ -9157,6 +9185,10 @@ $(delivery tdd-context "$mort_plan" "$TASK_ID")" || die "cannot read TDD review 
       PROMPT="$PROMPT
 For approval, run the specified verification in RED CHECKOUT, never in the unfinished implementation checkout. Require a behavioral assertion failure for the intended missing behavior. Tooling failures, skipped tests, unconditional failures, patch conflicts, missing prerequisites, unrelated failures, and unexpected passes cannot establish red. Record checkout identity, exact commands, exit results, observed assertion and why it is intended in LEMURS_EVIDENCE. Also return LEMURS_RED: verified only after this independent verification; otherwise LEMURS_RED: unverified. Do not import production code into this checkout."
     fi
+    if [ "$REVIEWER_ID" = julien ] && task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: combined$'; then
+      PROMPT="$PROMPT
+This is a combined TDD task: Mort wrote the tests and the implementation in one task. Approve only when Mort's report records a red checkpoint: the task's tests run before any production change, with the exact command, exit result and a behavioral assertion failure for the intended missing behavior, followed by the same tests passing after the implementation. Judge from the report, the test diff and the retained evidence whether that failure demonstrates the intended behavior and whether the tests would fail without the implementation. Tooling failures, skipped tests, unconditional failures, unrelated failures and a missing or unconvincing checkpoint cannot establish red. Begin LEMURS_EVIDENCE with the checkpoint (command, result, observed assertion) and your judgment. Also return LEMURS_RED: verified only when the checkpoint is present and meaningful; otherwise LEMURS_RED: unverified."
+    fi
   fi
   if [ -n "${HANDOFF_CHANGE:-}" ]; then
     PROMPT="$PROMPT
@@ -9194,6 +9226,15 @@ For blocker diagnosis return replan or escalate. Read both handoff sections in t
       else
         REVIEW_EVIDENCE="Reviewed red verification: $REVIEW_EVIDENCE"
       fi
+    fi
+  fi
+  if [ "$review_kind" = task ] && [ "$REVIEWER_ID" = julien ] && [ "$REVIEW_RESULT" = approve ] &&
+     task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: combined$'; then
+    if [ "$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RED:' 2>/dev/null || true)" != verified ] || [ -z "$REVIEW_EVIDENCE" ] || [ "$REVIEW_EVIDENCE" = none ]; then
+      REVIEW_RESULT=revise
+      REVIEW_FEEDBACK="The combined task's red checkpoint is missing or not meaningful; record the tests failing for the intended reason before the implementation, then passing."
+    else
+      REVIEW_EVIDENCE="Reviewed red checkpoint: $REVIEW_EVIDENCE"
     fi
   fi
   if [ "$review_kind" = history ] && [ "$review_status" -eq 0 ] && [ -z "${SESSION_PROVIDER_ERROR:-}" ]; then
