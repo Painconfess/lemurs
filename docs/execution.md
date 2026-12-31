@@ -380,8 +380,9 @@ symlink when the ignore pattern is the directory-only `/node_modules/`.
 Setup failures stop before regrouping or agent retries. Use `lemurs pr PLAN` for
 the failed phase, command, status, evidence, and recovery command. Repair the
 script for **fresh** worktrees, then run `lemurs mort PLAN`; retries preserve the
-failed checkout and logs but assemble another checkout. Genuine verification
-failures still use grouping or reviewed corrections. Mort's chooser and `--latest`
+failed checkout and logs but assemble another checkout. A failed check is rerun
+once before regrouping (a flaky check passes the second time); a check that fails
+twice still uses grouping or reviewed corrections. Mort's chooser and `--latest`
 include completed plans with unfinished delivery, while settled author/colleague
 review and no-change deliveries are excluded. Maurice keeps completed plans
 immutable; resume their delivery through Mort.
