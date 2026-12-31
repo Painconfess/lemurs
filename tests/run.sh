@@ -9364,7 +9364,7 @@ test_combined_tdd() (
   local scenario output status plan
   export MOCK_TDD_PROVIDER="$PROJECT_DIR/tests/tdd-provider.py"
   for scenario in combined combined-missing-red; do
-    new_repo "tdd-$scenario${STOP_DEFERRED_TEST:+-stop}"
+    new_repo "tdd-$scenario"
     cd "$TEST_REPO" || return 1
     init_repo || return 1
     printf 'answer = 0\n' >source.py
