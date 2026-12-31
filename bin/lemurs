@@ -412,6 +412,11 @@ Accepted values and defaults:
     Runs in verification worktrees with LEMURS_SOURCE_ROOT set to this checkout.
     Must be idempotent and change only ignored dependencies or artifacts.
     Traversal and symlinked scripts are rejected.
+  worktree_setup_keep, worktree-setup-keep
+    Project-only comma-separated repository-relative ignored paths the setup
+    script creates and can reuse (for example node_modules), or none (default).
+    Delivery preparation keeps them when it removes ignored files between
+    groups; other build output is still removed.
   writable_roots, writable-roots
     A project-only comma-separated list of absolute directories all roles may
     write outside the repository, or none (default). mort_writable_roots and
@@ -1673,6 +1678,7 @@ normalize_key() {
     julien_agent|julien-agent) printf '%s\n' julien_agent ;;
     clover_agent|clover-agent) printf '%s\n' clover_agent ;;
     worktree_setup|worktree-setup) printf '%s\n' worktree_setup ;;
+    worktree_setup_keep|worktree-setup-keep) printf '%s\n' worktree_setup_keep ;;
     default_base|default-base) printf '%s\n' default_base ;;
     approval_delegation|approval-delegation) printf '%s\n' approval_delegation ;;
     pr_checks|pr-checks) printf '%s\n' pr_checks ;;
@@ -1800,7 +1806,7 @@ config_write() {
 }
 
 project_only_key() {
-  case "$1" in writable_roots|worktree_setup|approval_delegation|pr_checks|clover_reviews) return 0 ;; esac
+  case "$1" in writable_roots|worktree_setup|worktree_setup_keep|approval_delegation|pr_checks|clover_reviews) return 0 ;; esac
   return 1
 }
 
@@ -1840,7 +1846,7 @@ resolve_setting() {
     default_base) RESOLVED_VALUE=master ;;
     mort_model|maurice_model|julien_model|clover_model) RESOLVED_VALUE=default ;;
     mort_reasoning_effort|maurice_reasoning_effort|julien_reasoning_effort|clover_reasoning_effort) RESOLVED_VALUE=default ;;
-    writable_roots|worktree_setup|approval_delegation) RESOLVED_VALUE=none ;;
+    writable_roots|worktree_setup|worktree_setup_keep|approval_delegation) RESOLVED_VALUE=none ;;
     pr_checks) RESOLVED_VALUE=required ;;
     clover_reviews) RESOLVED_VALUE=tasks ;;
     *) die "cannot resolve unknown setting: $setting_key" ;;
@@ -6118,6 +6124,8 @@ cmd_config() {
     display_reasoning_effort_source=$RESOLVED_SOURCE
     resolve_setting worktree_setup ""
     say "worktree_setup=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
+    resolve_setting worktree_setup_keep ""
+    say "worktree_setup_keep=$RESOLVED_VALUE ($RESOLVED_SOURCE)"
     resolve_setting writable_roots ""
     display_writable_roots=$RESOLVED_VALUE
     display_writable_roots_source=$RESOLVED_SOURCE
@@ -6227,6 +6235,9 @@ cmd_config() {
       fi
       if [ "$config_key" = worktree_setup ]; then
         delivery setup-validate config "$config_value" || return 1
+      fi
+      if [ "$config_key" = worktree_setup_keep ]; then
+        delivery setup-keep-validate config "$config_value" || return 1
       fi
       config_write "$config_file" "$config_key" "$config_value"
       release_lock

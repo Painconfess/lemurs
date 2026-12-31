@@ -314,6 +314,26 @@ with tempfile.TemporaryDirectory() as temporary:
     assert d.git(directory, 'rev-parse', 'HEAD^{tree}') == original['accepted']['tree']
     (root / '.git/info/exclude').write_text('')
 
+    # Setup-declared paths (worktree_setup_keep) survive between groups, so setup can reuse them;
+    # other ignored output is still cleaned.
+    (root / '.git/info/exclude').write_text('/build/\n/node_modules/\n')
+    config.write_text('worktree_setup=.lemurs/setup.sh\nworktree_setup_keep=node_modules\n')
+    script.write_text('if test -e node_modules/.installed; then echo reused; else mkdir -p node_modules && touch node_modules/.installed && echo installed; fi >>"$LEMURS_SOURCE_ROOT/.lemurs/installs"\n')
+    (root / '.lemurs/installs').unlink(missing_ok=True)
+    value = reset()
+    value['groups'][0]['verify'] = 'mkdir -p build && touch build/stale.class'
+    value['groups'][1]['verify'] = 'test ! -e build/stale.class && test -e node_modules/.installed'
+    d.store_delivery(root, plan, value)
+    directory = Path(d.prepare_history(root, plan, 'draft'))
+    assert (root / '.lemurs/installs').read_text().splitlines() == ['installed', 'reused']
+    # A path outside the worktree, or the whole worktree, is refused.
+    for keep in ('../outside', '/abs', '.', 'a/../..', ''):
+        config.write_text(f'worktree_setup=.lemurs/setup.sh\nworktree_setup_keep={keep}\n')
+        reset()
+        rejected(lambda: d.prepare_history(root, plan, 'draft'), 'worktree_setup_keep')
+    config.unlink()
+    (root / '.git/info/exclude').write_text('')
+
     # Each check sees the current committed group, not only its staged changes.
     value = reset()
     value['groups'][0]['verify'] = f'git cat-file -e "$(git merge-tree --write-tree HEAD {start}):payload.bin" && git cat-file -e HEAD:payload.bin && test "$(git rev-parse HEAD^{{tree}})" = "$(git write-tree)" && test -z "$(git status --porcelain)"'
