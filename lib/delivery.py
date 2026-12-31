@@ -1101,6 +1101,8 @@ def approval_record(root, plan, reviewer, report, expected, evidence):
         if task.get('kind') in ('tests', 'correction'):
             require(tdd_state(root, plan)['tasks'][value['target']].get('red') and
                     fields[2].startswith('Reviewed red verification: '), 'meaningful red verification is required')
+        if task.get('kind') == 'combined':
+            require(fields[2].startswith('Reviewed red checkpoint: '), 'a reviewed red checkpoint is required')
     if value["kind"] == "final" and fields[0] == "approve":
         for identifier in value.get("guidance", []):
             require(guidance_disposed(identifier, fields[1]), f"final review feedback needs a disposition for local guidance {identifier}")
@@ -1178,7 +1180,7 @@ def tdd_tasks(root, path):
     for index, heading in enumerate(headings):
         body = text[heading.end():headings[index + 1].start() if index + 1 < len(headings) else len(text)]
         body = re.split(r'^## ', body, maxsplit=1, flags=re.M)[0]
-        fields = re.findall(r'^- TDD: (tests|exception|implementation T\d{3}|correction T\d{3})$', body, re.M)
+        fields = re.findall(r'^- TDD: (tests|exception|combined|implementation T\d{3}|correction T\d{3})$', body, re.M)
         require(len(fields) == 1 and len(re.findall(r'^- TDD:', body, re.M)) == 1, f'{heading[1]} requires one valid TDD field')
         kind, _, ref = fields[0].partition(' ')
         tasks[heading[1]] = dict(kind=kind, ref=ref, owner=ref if kind == 'correction' else heading[1],
@@ -2521,7 +2523,8 @@ def tdd_summary(retained):
         return 'none'
     kinds = [record.get('kind') for record in tasks.values()]
     counts = ', '.join(f'{kinds.count(kind)} {label}' for kind, label in
-                       (('tests', 'test'), ('implementation', 'implementation'), ('correction', 'correction'), ('exception', 'exception'))
+                       (('tests', 'test'), ('implementation', 'implementation'), ('correction', 'correction'),
+                        ('combined', 'combined'), ('exception', 'exception'))
                        if kind in kinds)
     text = f"{len(tasks)} task{'' if len(tasks) == 1 else 's'}" + (f' ({counts})' if counts else '')
     limits = retained.get('limits', {})

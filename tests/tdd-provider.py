@@ -40,6 +40,11 @@ elif re.search(r'--- (Julien|Clover) .*review ---', prompt):
         if mode != 'missing-red' and command.returncode == 1 and 'AssertionError' in command.stderr:
             extra = '\nLEMURS_RED: verified'
         evidence = f'{directory}: python3 -B check.py exit {command.returncode}; assertion failed because original answer is zero'
+    elif '--- Julien task review ---' in prompt and mode.startswith('combined'):
+        assert 'red checkpoint' in prompt
+        if mode == 'combined':
+            extra = '\nLEMURS_RED: verified'
+        evidence = 'Red checkpoint: python3 -B check.py exit 1 (AssertionError) before source.py changed; exit 0 after'
     else:
         evidence = 'Reviewed supplied evidence and readable assertions'
     if '--- Clover task review ---' in prompt and mode == 'disagree':
@@ -60,7 +65,10 @@ elif re.search(r'--- (Julien|Clover) .*review ---', prompt):
 else:
     task = re.search(r'--- Selected task ---\n### (T\d{3})', prompt)[1]
     outcome = 'done'
-    if task == 'T001':
+    if mode.startswith('combined'):
+        Path('check.py').write_text('from source import answer\nassert answer == 1\n')
+        Path('source.py').write_text('answer = 1\n')
+    elif task == 'T001':
         contents = 'from source import answer\nassert answer == 1\n'
         if mode == 'unexpected-pass':
             contents = 'from source import answer\nassert answer == 0\n'

@@ -50,7 +50,12 @@ New feature and bug-fix plans use **tests → Julien and Clover → implementati
 | `TDD: tests` | Write tests and demonstrate the intended behavioral failure. |
 | `TDD: implementation T001` | Implement the behavior specified by tests task T001. |
 | `TDD: correction T002` | Correct approved tests for unfinished implementation T002. |
+| `TDD: combined` | For a small behavior fix: write the tests and the implementation in one task, recording the tests' intended failure before the implementation as the red checkpoint. |
 | `TDD: exception` | Use Maurice's documented rationale and concrete alternative verification. |
+
+A combined task stands alone, like an exception. Mort records the red checkpoint in its verification; Julien approves only when that checkpoint shows the intended assertion failure, and Lemurs keeps it in the review evidence as `Reviewed red checkpoint:`. It is weaker evidence than a reviewed tests task, which Julien reruns in a separate red checkout, so Maurice keeps tests-first pairs for real logic and uses combined tasks for small behavior fixes and exceptions for pure copy and style.
+
+Maurice sizes tasks by surface or area, not one per correction or finding: small related corrections on one surface (copy, padding, labels, one-line fixes) go into one task, and each task stays reviewable at one surface and roughly a few hundred changed lines. Correction plans follow the same rules.
 
 Write these as task fields, for example `- TDD: tests`. Keep each tests/implementation pair together and in the same `Review Commits` group. Specify concrete commands in `Verify` and the intended failure in `Done when`. Julien evaluates behavioral adequacy, red-to-green evidence, exceptions, and regressions. Clover evaluates readable scenarios, assertions, fixtures, isolation, determinism, and maintainability. Existing code is context, not an automatic convention.
 

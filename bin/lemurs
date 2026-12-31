@@ -9157,6 +9157,10 @@ $(delivery tdd-context "$mort_plan" "$TASK_ID")" || die "cannot read TDD review 
       PROMPT="$PROMPT
 For approval, run the specified verification in RED CHECKOUT, never in the unfinished implementation checkout. Require a behavioral assertion failure for the intended missing behavior. Tooling failures, skipped tests, unconditional failures, patch conflicts, missing prerequisites, unrelated failures, and unexpected passes cannot establish red. Record checkout identity, exact commands, exit results, observed assertion and why it is intended in LEMURS_EVIDENCE. Also return LEMURS_RED: verified only after this independent verification; otherwise LEMURS_RED: unverified. Do not import production code into this checkout."
     fi
+    if [ "$REVIEWER_ID" = julien ] && task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: combined$'; then
+      PROMPT="$PROMPT
+This is a combined TDD task: Mort wrote the tests and the implementation in one task. Approve only when Mort's report records a red checkpoint: the task's tests run before any production change, with the exact command, exit result and a behavioral assertion failure for the intended missing behavior, followed by the same tests passing after the implementation. Judge from the report, the test diff and the retained evidence whether that failure demonstrates the intended behavior and whether the tests would fail without the implementation. Tooling failures, skipped tests, unconditional failures, unrelated failures and a missing or unconvincing checkpoint cannot establish red. Begin LEMURS_EVIDENCE with the checkpoint (command, result, observed assertion) and your judgment. Also return LEMURS_RED: verified only when the checkpoint is present and meaningful; otherwise LEMURS_RED: unverified."
+    fi
   fi
   if [ -n "${HANDOFF_CHANGE:-}" ]; then
     PROMPT="$PROMPT
@@ -9194,6 +9198,15 @@ For blocker diagnosis return replan or escalate. Read both handoff sections in t
       else
         REVIEW_EVIDENCE="Reviewed red verification: $REVIEW_EVIDENCE"
       fi
+    fi
+  fi
+  if [ "$review_kind" = task ] && [ "$REVIEWER_ID" = julien ] && [ "$REVIEW_RESULT" = approve ] &&
+     task_section "$plan_file" "$TASK_ID" | grep -Eq '^- TDD: combined$'; then
+    if [ "$(parse_result_field "$ROLE_OUTPUT_FILE" 'LEMURS_RED:' 2>/dev/null || true)" != verified ] || [ -z "$REVIEW_EVIDENCE" ] || [ "$REVIEW_EVIDENCE" = none ]; then
+      REVIEW_RESULT=revise
+      REVIEW_FEEDBACK="The combined task's red checkpoint is missing or not meaningful; record the tests failing for the intended reason before the implementation, then passing."
+    else
+      REVIEW_EVIDENCE="Reviewed red checkpoint: $REVIEW_EVIDENCE"
     fi
   fi
   if [ "$review_kind" = history ] && [ "$review_status" -eq 0 ] && [ -z "${SESSION_PROVIDER_ERROR:-}" ]; then
