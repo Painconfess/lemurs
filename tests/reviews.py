@@ -77,6 +77,19 @@ with tempfile.TemporaryDirectory() as temporary:
     value['required'] = ['julien']
     d.save(root, plan / 'approval.json', value)
     rejected(lambda: d.approval_check(root, plan, 'ready'))
+    # clover_reviews=final leaves a task to Julien alone; final approval still needs both.
+    config = root / '.lemurs/config'
+    config_before = config.read_text() if config.exists() else ''
+    config.write_text(config_before + 'clover_reviews=final\n')
+    assert d.required_reviewers(root, 'task') == ['julien'] and d.required_reviewers(root, 'final') == d.REVIEWERS
+    assert d.approval_check(root, plan, 'ready') == snapshot
+    value['kind'] = 'final'
+    d.save(root, plan / 'approval.json', value)
+    rejected(lambda: d.approval_check(root, plan, 'ready'))
+    value['kind'] = 'task'
+    d.save(root, plan / 'approval.json', value)
+    config.write_text(config_before)
+    rejected(lambda: d.approval_check(root, plan, 'ready'))
     d.approval_begin(root, plan, 'task', 'T001', 'ready')
     assert not d.approval_report(root, plan, 'julien')
     assert list((plan / 'history/approvals').glob('*.json'))

@@ -204,6 +204,16 @@ Lemurs, not Maurice, activates a plan. Maurice writes a meeting result that repo
 lemurs config set pr-checks none
 ```
 
+## Clover reviews
+
+`clover_reviews` (`clover-reviews`) is project-only: `tasks` (default) or `final`. With `final`, Clover reviews only the complete delivery diff at the plan's final review; each task is committed after Julien's approval alone. Final acceptance still needs both Julien and Clover on the same snapshot. Use it where Clover's per-task reviews rarely change the outcome, for example many small UI tasks.
+
+```bash
+lemurs config set clover-reviews final
+```
+
+Change it between runs. A task approval begun under the other value is not reused: its reviews start again with the reviewers the current value requires. Approvals already sealed for completed tasks keep the reviewers of their time.
+
 ## Provider permissions
 
 All Codex launches use workspace-write and network access. Autonomous Mort, Maurice replanning, and every Julien review use `--approve-for-me` with `approval_policy=on-request`, so native automatic review can evaluate escalation requests. That flag selects workspace-write itself and must not be combined with `--sandbox`. Interactive Codex sessions retain the provider's configured approval policy. An initial sandbox failure permits native escalation for necessary authorized work, or an equivalent permitted evidence path. Final approval rejection and explicit prohibitions remain terminal for the operation. An automatic review that timed out or could not run is not a final rejection; the session requests the operation once more. Failed optional diagnostics do not block implementation, while explicit prerequisites such as Maven exclusivity still require evidence. See [Codex automatic review](https://learn.chatgpt.com/docs/sandboxing/auto-review).

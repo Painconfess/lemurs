@@ -21,6 +21,7 @@ import events as plan_events
 
 FORMAT = 1
 REVIEWERS = ["julien", "clover"]
+TASK_ONLY_REVIEWERS = ["julien"]
 TDD_EVIDENCE_FIELDS = ("kind", "owner", "group", "start", "entry_tree", "entry", "tests", "prior", "patch", "red", "red_error")
 
 
@@ -1030,13 +1031,29 @@ def approval_knowledge(root, plan, value):
     return context['hash']
 
 
+def required_reviewers(root, kind):
+    """clover_reviews=final leaves task approvals to Julien; final approval always needs both."""
+    config = safe(root, '.lemurs/config')
+    final_only = config.exists() and re.findall(r'^clover_reviews=(.*)$', config.read_text(), re.M)[-1:] == ['final']
+    return TASK_ONLY_REVIEWERS if kind == 'task' and final_only else REVIEWERS
+
+
+def approval_reviewers(value, root=None):
+    """Sealed sets keep the reviewers of their time; the live set must match the current setting."""
+    required = value['required']
+    require(required == REVIEWERS or (value['kind'] == 'task' and required == TASK_ONLY_REVIEWERS),
+            'unexpected reviewer set')
+    require(root is None or required == required_reviewers(root, value['kind']), 'reviewer set changed')
+    return required
+
+
 def approval_begin(root, plan, kind, target, evidence):
     require(not git(root, "ls-files", "--unmerged"), "unresolved index cannot receive code approval")
     path = plan / "approval.json"
     knowledge = read(root, '.lemurs/knowledge.md')
     knowledge_hash = digest(knowledge)
     current = {"format": FORMAT, "plan": plan.name,
-               "kind": kind, "target": target, "required": REVIEWERS, "reports": {},
+               "kind": kind, "target": target, "required": required_reviewers(root, kind), "reports": {},
                "decisions": decision_evidence(root, plan)}
     if kind == "final":
         with mailbox(root):
@@ -1088,7 +1105,7 @@ def guidance_disposed(identifier, feedback):
 
 def approval_record(root, plan, reviewer, report, expected, evidence):
     value = load(root, plan / "approval.json")
-    require(reviewer in value["required"] == REVIEWERS, "unexpected reviewer set")
+    require(reviewer in approval_reviewers(value, root), "unexpected reviewer set")
     require(value["snapshot"] == expected == snapshot(root, plan, evidence, approval_knowledge(root, plan, value)),
             "reviewed content or guidance changed; fresh approvals required")
     fields = report_fields(root, report)
@@ -1110,7 +1127,7 @@ def approval_record(root, plan, reviewer, report, expected, evidence):
 
 def approval_report(root, plan, reviewer):
     value = load(root, plan / "approval.json")
-    require(value["required"] == REVIEWERS, "reviewer set changed")
+    approval_reviewers(value, root)
     report = value["reports"].get(reviewer)
     if report and report["outcome"] == "approve":
         require(digest(read(root, report["path"])) == report["hash"], "retained review was modified")
@@ -1121,7 +1138,7 @@ def approval_report(root, plan, reviewer):
 def approval_check(root, plan, evidence):
     value = load(root, plan / "approval.json")
     require(value["snapshot"] == snapshot(root, plan, evidence, approval_knowledge(root, plan, value)), "approval snapshot changed")
-    require(value["required"] == REVIEWERS and all(approval_report(root, plan, r) for r in REVIEWERS),
+    require(all(approval_report(root, plan, r) for r in approval_reviewers(value, root)),
             "complete approval set required")
     return value["snapshot"]
 
@@ -1148,13 +1165,12 @@ def validate_set_report(root, text, target):
     value = load(root, match[1])
     require(safe(root, match[1]).parent == root / f".lemurs/plans/{value['plan']}/history/approvals", "approval is outside plan history")
     require(f"- Plan: `{value['plan']}`" in text, "approval plan mismatch")
-    require(value["required"] == REVIEWERS and value["target"] == target and value["kind"] == "task",
-            "approval identity mismatch")
+    require(value["target"] == target and value["kind"] == "task", "approval identity mismatch")
     require(f"- Reviewed snapshot: `{value['snapshot']}`" in text, "approval snapshot mismatch")
     approval_knowledge(root, root / f".lemurs/plans/{value['plan']}", value)
     validate_decisions(root, value.get('decisions', []))
     paths = [match[1]]
-    for reviewer in REVIEWERS:
+    for reviewer in approval_reviewers(value):
         report = value["reports"][reviewer]
         require(report["outcome"] == "approve" and digest(read(root, report["path"])) == report["hash"],
                 "reviewer approval missing or modified")
@@ -1282,9 +1298,9 @@ def tdd_merge(root, ours, base, theirs, path):
 def tdd_approved(root, record):
     value = json.loads(tdd_read(root, record['approval']))
     approval_knowledge(root, root / f".lemurs/plans/{value['plan']}", value)
-    require(value['required'] == REVIEWERS and value['kind'] == 'task', 'TDD checkpoint requires both task reviewers')
+    require(value['kind'] == 'task', 'TDD checkpoint requires a task approval')
     require(value.get('tdd', {}).get(value['target']) == {key: record[key] for key in TDD_EVIDENCE_FIELDS if key in record}, 'approved TDD evidence changed')
-    for reviewer in REVIEWERS:
+    for reviewer in approval_reviewers(value):
         report = value['reports'].get(reviewer, {})
         require(report.get('outcome') == 'approve', 'TDD checkpoint lacks approval')
         tdd_read(root, report)
@@ -6418,6 +6434,8 @@ def main():
         approval_invalidate(root, plan)
     elif command == "approval-record":
         approval_record(root, plan, *args)
+    elif command == "approval-reviewers":
+        print(' '.join(approval_reviewers(load(root, plan / 'approval.json'), root)))
     elif command == "approval-report":
         print(approval_report(root, plan, *args))
     elif command == "approval-seal":

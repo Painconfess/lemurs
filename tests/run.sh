@@ -10190,6 +10190,36 @@ PYRETRY
   done
 )
 
+# clover_reviews=final: tasks need Julien alone; Clover still reviews the complete goal.
+test_clover_final_only() (
+  new_repo clover-final-only
+  cd "$TEST_REPO" || return 1
+  init_repo || return 1
+  local status=0 output plan=.lemurs/plans/feature
+  HOME="$TEST_HOME" "$LEMURS" config set clover-reviews sometimes >/dev/null 2>&1 || status=$?
+  [ "$status" -ne 0 ] || { fail 'accepted an unknown clover_reviews value'; return 1; }
+  status=0
+  HOME="$TEST_HOME" "$LEMURS" config --global set clover-reviews final >/dev/null 2>&1 || status=$?
+  [ "$status" -ne 0 ] || { fail 'clover_reviews is not project-only'; return 1; }
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'clover_reviews=tasks (default)' || return 1
+  HOME="$TEST_HOME" "$LEMURS" config set clover-reviews final >/dev/null || return 1
+  assert_output_contains "$(HOME="$TEST_HOME" "$LEMURS" config)" 'clover_reviews=final (project)' || return 1
+  activate_plan feature 2 || return 1
+  output=$(HOME="$TEST_HOME" MOCK_IMPLEMENT_FILE="$TEST_REPO/application" "$LEMURS" mort feature 2>&1) || { fail "$output"; return 1; }
+  assert_contains "$plan/plan.md" 'T002 [done]' || return 1
+  assert_contains "$MOCK_LOG" '--- Julien task review ---' || return 1
+  assert_not_contains "$MOCK_LOG" '--- Clover task review ---' || return 1
+  assert_contains "$MOCK_LOG" '--- Clover final goal review ---' || return 1
+  assert_contains "$MOCK_LOG" 'Clover did not review tasks individually' || return 1
+  python3 - "$plan" <<'PYSETS' || return 1
+import json, pathlib, sys
+sets = [json.loads(p.read_text()) for p in pathlib.Path(sys.argv[1], 'history/approvals').glob('*.json')]
+kinds = {(s['kind'], tuple(s['required'])) for s in sets if s.get('reports')}
+assert ('task', ('julien',)) in kinds and ('final', ('julien', 'clover')) in kinds, kinds
+assert ('task', ('julien', 'clover')) not in kinds, kinds
+PYSETS
+)
+
 # A repository without PR CI (pr_checks=none): handoff closes the author draft without waiting,
 # also when rerun after an earlier handoff timed out on absent checks; reported checks still count.
 # closed: after that timeout the author closed the draft by hand with a comment; once the colleague PR
@@ -12278,6 +12308,7 @@ run_test "feedback candidate preflight" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "schema-5 feedback provenance and guidance publication recovery" python3 "$PROJECT_DIR/tests/feedback.py"
 run_test "handoff CI transitions timeout and cancellation" test_handoff_ci_wait
 run_test "handoff without PR checks" test_handoff_without_pr_checks
+run_test "Clover reviews only the final goal when clover_reviews is final" test_clover_final_only
 run_test "PR correction Maurice recovery" test_pr_correction_maurice_recovery
 run_test "delivery revision inherited base escalation" test_delivery_revision_escalation
 run_test "delivery revision continuation and merge boundary" test_delivery_revision

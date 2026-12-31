@@ -18,7 +18,7 @@ lemurs mort email-registration --one-task
 
 Each pending task receives a fresh Mort session. An accepted `done` result stores the Mort report, moves the task to `review`, and starts a fresh independent Julien session before any automatic commit. Julien returns one structured outcome:
 
-- `approve` proceeds to Clover review for schema 5; both approvals are required to commit and mark the task `done`.
+- `approve` proceeds to Clover review for schema 5; both approvals are required to commit and mark the task `done`. With `clover_reviews=final` ([configuration](configuration.md#clover-reviews)) Julien's approval alone commits a task, and Clover reviews only the complete goal at final acceptance.
 - `revise` returns the task to `pending` and supplies the retained review to fresh Mort.
 - `replan` starts fresh Maurice on the narrowest in-scope revision. Maurice may change unfinished work or add ordered tasks but cannot alter completed tasks. Fresh Julien reviews the candidate before Lemurs applies it.
 - `escalate` retains the evidence, blocks a task-level issue, and stops for a user decision through `lemurs maurice PLAN`.
