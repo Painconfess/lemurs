@@ -33,9 +33,11 @@ fi
 [ -f "$SCRIPT_DIR/bin/lemurs" ] || die "bin/lemurs is missing"
 
 BIN_DIR="$PREFIX/bin"
-INSTRUCTION_DIR="$PREFIX/share/lemurs/instructions"
-LIB_DIR="$PREFIX/share/lemurs/lib"
-mkdir -p "$BIN_DIR" "$INSTRUCTION_DIR" "$LIB_DIR" || die "cannot create installation directories"
+VERSION=$(sed -n 's/^LEMURS_VERSION="\(.*\)"$/\1/p' "$SCRIPT_DIR/bin/lemurs")
+[ -n "$VERSION" ] || die "bin/lemurs carries no LEMURS_VERSION"
+# The shared copies serve older builds; a running build reads versions/<its version>, which later installs keep.
+# ponytail: earlier versions/ directories are never pruned (about 0.5 MB each); prune old ones if that grows.
+SHARE_DIRS=("$PREFIX/share/lemurs/versions/$VERSION" "$PREFIX/share/lemurs")
 
 install_file() {
   source_file=$1
@@ -47,20 +49,18 @@ install_file() {
   mv -f "$temporary_file" "$target_file" || die "cannot replace $target_file"
 }
 
-install_file "$SCRIPT_DIR/bin/lemurs" "$BIN_DIR/lemurs" 755
-for instruction_name in principles.md maurice.md mort.md julien.md clover.md pr-review.md retrospective.md plan.md; do
-  [ -f "$SCRIPT_DIR/instructions/$instruction_name" ] || die "instructions/$instruction_name is missing"
-  install_file "$SCRIPT_DIR/instructions/$instruction_name" "$INSTRUCTION_DIR/$instruction_name" 644
+for share_dir in "${SHARE_DIRS[@]}"; do
+  mkdir -p "$share_dir/instructions" "$share_dir/lib" || die "cannot create installation directories"
+  for instruction_name in principles.md maurice.md mort.md julien.md clover.md pr-review.md retrospective.md plan.md; do
+    [ -f "$SCRIPT_DIR/instructions/$instruction_name" ] || die "instructions/$instruction_name is missing"
+    install_file "$SCRIPT_DIR/instructions/$instruction_name" "$share_dir/instructions/$instruction_name" 644
+  done
+  for lib_name in jsonl-decode.awk coordination.py compactions.py delivery.py artifacts.py events.py; do
+    [ -f "$SCRIPT_DIR/lib/$lib_name" ] || die "lib/$lib_name is missing"
+    install_file "$SCRIPT_DIR/lib/$lib_name" "$share_dir/lib/$lib_name" 644
+  done
 done
-[ -f "$SCRIPT_DIR/lib/jsonl-decode.awk" ] || die "lib/jsonl-decode.awk is missing"
-install_file "$SCRIPT_DIR/lib/jsonl-decode.awk" "$LIB_DIR/jsonl-decode.awk" 644
-[ -f "$SCRIPT_DIR/lib/coordination.py" ] || die "lib/coordination.py is missing"
-install_file "$SCRIPT_DIR/lib/coordination.py" "$LIB_DIR/coordination.py" 644
-
-install_file "$SCRIPT_DIR/lib/compactions.py" "$LIB_DIR/compactions.py" 644
-
-install_file "$SCRIPT_DIR/lib/delivery.py" "$LIB_DIR/delivery.py" 644
-install_file "$SCRIPT_DIR/lib/artifacts.py" "$LIB_DIR/artifacts.py" 644
-install_file "$SCRIPT_DIR/lib/events.py" "$LIB_DIR/events.py" 644
+mkdir -p "$BIN_DIR" || die "cannot create installation directories"
+install_file "$SCRIPT_DIR/bin/lemurs" "$BIN_DIR/lemurs" 755
 
 printf 'Installed lemurs %s to %s\n' "$("$BIN_DIR/lemurs" --version | awk '{ print $2 }')" "$PREFIX"

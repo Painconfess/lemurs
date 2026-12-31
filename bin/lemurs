@@ -2964,6 +2964,8 @@ require_current_plan_contract() {
 instruction_dir() {
   if [ -n "${LEMURS_INSTRUCTIONS_DIR:-}" ] && [ -d "$LEMURS_INSTRUCTIONS_DIR" ]; then
     printf '%s\n' "$LEMURS_INSTRUCTIONS_DIR"
+  elif [ -d "$SCRIPT_DIR/../share/lemurs/versions/$LEMURS_VERSION/instructions" ]; then
+    printf '%s\n' "$SCRIPT_DIR/../share/lemurs/versions/$LEMURS_VERSION/instructions"
   elif [ -d "$SCRIPT_DIR/../share/lemurs/instructions" ]; then
     printf '%s\n' "$SCRIPT_DIR/../share/lemurs/instructions"
   elif [ -d "$SCRIPT_DIR/../instructions" ]; then
@@ -2976,6 +2978,8 @@ instruction_dir() {
 lemurs_lib_dir() {
   if [ -n "${LEMURS_LIB_DIR:-}" ] && [ -d "$LEMURS_LIB_DIR" ]; then
     printf '%s\n' "$LEMURS_LIB_DIR"
+  elif [ -d "$SCRIPT_DIR/../share/lemurs/versions/$LEMURS_VERSION/lib" ]; then
+    printf '%s\n' "$SCRIPT_DIR/../share/lemurs/versions/$LEMURS_VERSION/lib"
   elif [ -d "$SCRIPT_DIR/../share/lemurs/lib" ]; then
     printf '%s\n' "$SCRIPT_DIR/../share/lemurs/lib"
   elif [ -d "$SCRIPT_DIR/../lib" ]; then

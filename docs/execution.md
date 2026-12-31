@@ -161,8 +161,10 @@ Colors require a terminal, a nonempty `TERM` other than `dumb`, and an empty or
 unset `NO_COLOR`; stdout and stderr are checked independently. Redirected output,
 stored events, and reports remain plain. No locale or UTF-8 check is required. The
 workflow uses Bash, awk, and Python 3. `install.sh` installs
-the executable, built-in instructions, and bundled JSONL decoder under
-`share/lemurs/`.
+the executable, and the built-in instructions and helper libraries under
+`share/lemurs/` and `share/lemurs/versions/VERSION/`. A build reads its own
+version's copies, so a run that is live during an upgrade keeps its own prompts and
+helpers; the executable is replaced last.
 
 ## Following Runs
 

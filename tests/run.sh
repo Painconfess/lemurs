@@ -2325,6 +2325,17 @@ test_install_and_upgrade() {
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   installed_version=$("$install_prefix/bin/lemurs" --version)
   assert_equals "$installed_version" "lemurs 3.5.24" || return 1
+  # A run keeps its own build's helpers and prompts when a newer install replaces the shared copies mid-run.
+  versioned_dir="$install_prefix/share/lemurs/versions/${installed_version#lemurs }"
+  cmp "$PROJECT_DIR/lib/delivery.py" "$versioned_dir/lib/delivery.py" || return 1
+  cmp "$PROJECT_DIR/instructions/julien.md" "$versioned_dir/instructions/julien.md" || return 1
+  new_repo "install probe"
+  cd "$TEST_REPO" || return 1
+  HOME="$TEST_HOME" "$install_prefix/bin/lemurs" init >/dev/null || return 1
+  printf 'raise SystemExit("SHARED_LIB_USED")\n' >"$install_prefix/share/lemurs/lib/coordination.py"
+  probe_output=$(HOME="$TEST_HOME" "$install_prefix/bin/lemurs" list-plans --connected peer 2>&1)
+  assert_output_not_contains "$probe_output" SHARED_LIB_USED || return 1
+  mkdir -p "$install_prefix/share/lemurs/versions/0.0.1/lib"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/principles.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/instructions/mort.md"
   printf '%s\n' stale >"$install_prefix/share/lemurs/lib/jsonl-decode.awk"
@@ -2332,7 +2343,8 @@ test_install_and_upgrade() {
   cmp "$PROJECT_DIR/instructions/principles.md" "$install_prefix/share/lemurs/instructions/principles.md" || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "isolated task execution" || return 1
   assert_contains "$install_prefix/share/lemurs/instructions/mort.md" "Treat acceptance criteria as desired outcomes, not predefined test cases." || return 1
-  assert_contains "$install_prefix/share/lemurs/lib/jsonl-decode.awk" "function json_string"
+  assert_contains "$install_prefix/share/lemurs/lib/jsonl-decode.awk" "function json_string" || return 1
+  [ -d "$install_prefix/share/lemurs/versions/0.0.1/lib" ] || fail "an install removed an earlier build's files"
 }
 
 test_init_and_config_precedence() {
