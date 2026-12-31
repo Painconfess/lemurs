@@ -3446,7 +3446,7 @@ Execute exactly this one task in a fresh $session_kind, then stop. File order is
 
 Before relevant environment probes, search this repository's retained live reports from the repository root with rg --hidden --no-ignore -n -e 'RELEVANT_TOOL_OR_FACT' .lemurs/plans --glob '**/runs/*.md' --glob '**/reviews/*.md' --glob '!**/executions/**'. Read relevant excerpts with their source paths, including successful alternatives. Search again by exact diagnostic (-F -e) on unfamiliar failures. Do not load every report or search restarted execution archives. Historical evidence cannot establish current completion, waive prerequisites, or grant permissions. Reverify applicable tooling facts in the current environment before retaining them in the candidate.
 
-Before returning any outcome, reconcile repository facts in the candidate: add missing verified facts, correct stale facts, and reuse existing entries. Non-none LEMURS_LEARNINGS must reproduce the concise evidence-backed fact text in the candidate exactly, ignoring only whitespace and line wrapping; keep multiple reported facts together as one text block. Unrelated candidate edits do not satisfy this contract. Exclude policy, authorization, and transient process snapshots. A knowledge synchronization retry retains implementation and verification evidence: reconcile the candidate and result without unnecessarily repeating implementation or verification. Publication can still be discarded on concurrent updates; the retained report remains available for later reconciliation and is not proof that knowledge was saved.
+Before returning any outcome, reconcile repository facts in the candidate: add missing verified facts, correct stale facts, and reuse existing entries. Every sentence of non-none LEMURS_LEARNINGS must reproduce concise evidence-backed fact text in the candidate exactly, ignoring only whitespace and line wrapping; separate facts may stay separate entries in their proper sections. Unrelated candidate edits do not satisfy this contract. Exclude policy, authorization, and transient process snapshots. A knowledge synchronization retry retains implementation and verification evidence: reconcile the candidate and result without unnecessarily repeating implementation or verification. Publication can still be discarded on concurrent updates; the retained report remains available for later reconciliation and is not proof that knowledge was saved.
 
 Do not return retry while a command you started is still running. Elapsed silence alone is not evidence that a command stalled; keep waiting unless the process exits or applicable repository guidance provides a concrete stall test and it is met. Lemurs creates the retained run report after your session from the structured fields below; never edit a retained report. Put task-required verbatim or multi-line Implementation Summary content after LEMURS_SUMMARY and before LEMURS_VERIFICATION.
 
@@ -7272,7 +7272,20 @@ validate_mort_knowledge_sync() {
          return text
        }
        { candidate = candidate " " $0 }
-       END { exit !index(" " normalize(candidate) " ", " " normalize(ENVIRON["LEMURS_REPORTED_FACTS"]) " ") }
+       END {
+         # Each reported sentence must appear verbatim; facts may be separate entries.
+         candidate = " " normalize(candidate) " "
+         facts = normalize(ENVIRON["LEMURS_REPORTED_FACTS"]) " "
+         while (facts != "") {
+           if (match(facts, /[.!?][])"`]* /)) {
+             fact = substr(facts, 1, RSTART + RLENGTH - 1)
+             facts = substr(facts, RSTART + RLENGTH)
+           } else { fact = facts; facts = "" }
+           fact = normalize(fact)
+           sub(/^([-*+]|[0-9]+[.)]) /, "", fact)
+           if (fact != "" && !index(candidate, " " fact " ")) exit 1
+         }
+       }
      ' "$KNOWLEDGE_CANDIDATE_FILE"; then
     return 0
   fi
