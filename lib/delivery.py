@@ -2101,6 +2101,10 @@ def groups(root, path):
         require(tasks and all(re.fullmatch(r"T\d{3}", task) and task not in seen for task in tasks), "review tasks must be mapped once")
         seen.update(tasks)
         result.append({"id": heading[1], "title": heading[2], "tasks": tasks, "verify": fields["Verify"]})
+        replace = re.findall(r"^- Replace earlier checks: (.+)$", body, re.M)
+        require(replace in ([], ["yes"]), f"{heading[1]} allows at most one - Replace earlier checks: yes")
+        if replace:
+            result[-1]["replace"] = True
     task_ids = re.findall(r"^### (T\d{3}) \[", text, re.M)
     require(result and len({g['id'] for g in result}) == len(result), "review group IDs must be unique")
     require(seen == set(task_ids) and sum(len(g['tasks']) for g in result) == len(task_ids), "map every task exactly once to a review commit")
@@ -2381,7 +2385,10 @@ def reconcile_verification(root, parent, state, plan=None, outline=None):
             if group['title'] not in existing['titles']:
                 existing['titles'].append(group['title'])
             existing['title'] = '; '.join(existing['titles'])
-            if group['verify'] not in existing['checks']:
+            if group.get('replace'):
+                # An approved plan may explicitly supersede the checks earlier plans gave this group.
+                existing['checks'] = [group['verify']]
+            elif group['verify'] not in existing['checks']:
                 existing['checks'].append(group['verify'])
     state['groups'] = effective
 

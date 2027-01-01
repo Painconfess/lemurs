@@ -100,6 +100,25 @@ with tempfile.TemporaryDirectory() as temporary:
     assert legacy['groups'][0]['checks'] == ['parent', 'replacement', 'other']
     d.reconcile_verification(root, parent, legacy, first, [group('C001', 'new')])
     assert legacy['groups'][0]['checks'] == ['parent', 'new', 'other']
+    # An approved correction may replace, explicitly, the checks earlier plans gave its group; later ones still add.
+    opt_in = document([group('C001', 'split')]).replace('- Verify: split\n', '- Verify: split\n- Replace earlier checks: yes\n')
+    (second / 'candidate.md').write_text(opt_in)
+    replacing = d.groups(root, second / 'candidate.md')
+    assert replacing == [dict(group('C001', 'split'), replace=True)], replacing
+    assert d.groups(root, second / 'history/activation.md') == [group('C001', 'other')]  # Absent field: unchanged shape.
+    replaced = copy.deepcopy(legacy)
+    d.reconcile_verification(root, parent, replaced, second, replacing)
+    assert replaced['groups'][0]['checks'] == ['split'], replaced['groups']
+    later = copy.deepcopy(replaced)
+    later['verification_contributions']['feature-fix-004'] = {'groups': [group('C001', 'later')], 'source': 'fixture'}
+    d.reconcile_verification(root, parent, later)
+    assert later['groups'][0]['checks'] == ['split', 'later'], later['groups']
+    for value in ('no', 'yes please'):
+        (second / 'candidate.md').write_text(opt_in.replace(': yes\n', f': {value}\n'))
+        rejected(lambda: d.groups(root, second / 'candidate.md'), 'Replace earlier checks')
+    (second / 'candidate.md').write_text(opt_in.replace('- Replace earlier checks: yes\n', '- Replace earlier checks: yes\n' * 2))
+    rejected(lambda: d.groups(root, second / 'candidate.md'), 'Replace earlier checks')
+    (second / 'candidate.md').unlink()
     (revision / 'record.md').write_text('- Outcome: `abandoned`\n')
     rejected(lambda: d.verification_contributions(root, parent, before), 'cannot account')
     (revision / 'record.md').write_text('- Outcome: `approve`\n- Result: `applied`\n')
